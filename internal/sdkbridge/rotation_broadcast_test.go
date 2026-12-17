@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package sdkbridge
+
+// spec credential-rotation-propagation §N1/§N3/§N5、V3/V6：
+//   - 轮转成功后必须走既有的组级广播链（`GetAccountGroups` → `PublishGroups`）；
+//     空组静默、查询失败只 Warn、失败不回滚已落库的轮转；
+//   - 回写被围栏拒（两枚陈旧哨兵）⇒ **不 panic、不判死、不广播**，只做本地失效采纳；
+//   - 其余存储错误保持 fail-closed（panic 交给 SDK 的 pending/重试链）。
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/storeerr"
+)
+
+// fakeGroupSource 组解析替身：记录被查询的账号，返回可注入的组集/错误。
+type fakeGroupSource struct {
+	mu         sync.Mutex
+	gids       []int64
+	err        error
+	calls      int
+	accountIDs []int64
+}
+
+func (f *fakeGroupSource) GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.accountIDs = append(f.accountIDs, accountID)
+	return append([]int64(nil), f.gids...), f.err
+}
+
+func (f *fakeGroupSource) snapshot() (int, []int64, []int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls, append([]int64(nil), f.gids...), append([]int64(nil), f.accountIDs...)
+}
+
+// fakeGroupPublisher 广播替身：记录每次发布的组集。
+type fakeGroupPublisher struct {
+	mu    sync.Mutex
+	calls [][]int64
+}
+
+func (f *fakeGroupPublisher) PublishGroups(ctx context.Context, gids []int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, append([]int64(nil), gids...))
+}
+
+func (f *fakeGroupPublisher) snapshot() [][]int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([][]int64, len(f.calls))
+	copy(out, f.calls)
+	return out
+}
+
+// rotationRig 轮转回写的测试装配（替身 + 计数器）。
+type rotationRig struct {
+	codex        *Codex
+	store        *fakeRotationStore
+	groups       *fakeGroupSource
+	publisher    *fakeGroupPublisher
+	failures     *recordingHandler
+	invals       int
+	invalMu      sync.Mutex
+	logPath      string
+	entry        *codexEntry
+	entryErr     error
+	rotationDeps RotationDeps
+}
+
+func newRotationRig(t *testing.T, storeErr error, groups []int64, groupErr error) *rotationRig {
+	t.Helper()
+	r := &rotationRig{
+		store:     &fakeRotationStore{err: storeErr},
+		groups:    &fakeGroupSource{gids: groups, err: groupErr},
+		publisher: &fakeGroupPublisher{},
+		failures:  &recordingHandler{},
+	}
+	log, logPath := newEpochTestLogger(t)
+	r.logPath = logPath
+	r.codex = NewCodex(r.failures.add, testEgressPool(nil), nil, RotationDeps{
+		Store:              r.store,
+		InvalidateSnapshot: r.noteInvalidate,
+		Log:                log,
+		GroupSource:        r.groups,
+		Publisher:          r.publisher,
+	})
+	r.entry, r.entryErr = r.codex.entryFor(oauthCredWithRev(7, "at-old", "rt-old", 1))
+	require.NoError(t, r.entryErr)
+	return r
+}
+
+func (r *rotationRig) noteInvalidate(int64) {
+	r.invalMu.Lock()
+	r.invals++
+	r.invalMu.Unlock()
+}
+
+func (r *rotationRig) invalCalls() int {
+	r.invalMu.Lock()
+	defer r.invalMu.Unlock()
+	return r.invals
+}
+
+// TestRotateWritebackPublishesGroups V3：成功回写 ⇒ 本地失效 + 组解析 + 广播，
+// 且 CAS 用**旧** AT、材料槽 AT+RT 一起换代。
+func TestRotateWritebackPublishesGroups(t *testing.T) {
+	r := newRotationRig(t, nil, []int64{20}, nil)
+
+	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
+
+	calls := r.store.snapshot()
+	require.Len(t, calls, 1, "每次轮转恰一次回写")
+	require.Equal(t, int64(7), calls[0].accountID)
+	require.Equal(t, int64(1), calls[0].sourceRevision, "围栏带来源身份代际 K")
+	require.Equal(t, "at-old", calls[0].expectedAT,
+		"CAS 谓词用**产生这次轮转的**旧 AT（不是新 AT）：写进去的新值不能当自己的期望值")
+	require.Equal(t, "at-new", calls[0].at)
+	require.Equal(t, "rt-new", calls[0].rt)
+	require.Equal(t, 1, r.invalCalls(), "成功后失效本地快照（下个会话重载新凭据）")
+
+	gotCalls, _, accountIDs := r.groups.snapshot()
+	require.Equal(t, 1, gotCalls, "组解析恰一次")
+	require.Equal(t, []int64{7}, accountIDs)
+	require.Equal(t, [][]int64{{20}}, r.publisher.snapshot(),
+		"广播载荷 = 受影响组（走既有 Change{Groups} 链）")
+
+	at, rt := r.entry.rotationTokens()
+	require.Equal(t, "at-new", at, "成功回写必须更新轮转材料槽的 AT")
+	require.Equal(t, "rt-new", rt, "RT 槽也一起换代（§N4 的已换代判定要它）")
+	require.Empty(t, r.failures.snapshot(), "轮转成功不是账号级事件")
+}
+
+// TestRotateWritebackEmptyGroupsStaysSilent 空组（账号无组/不在本地快照）⇒
+// 静默返回：不发布、不 Warn（`GetAccountGroups` 对不存在账号返回空集而非错误）。
+func TestRotateWritebackEmptyGroupsStaysSilent(t *testing.T) {
+	r := newRotationRig(t, nil, nil, nil)
+
+	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
+
+	require.Equal(t, 1, r.invalCalls())
+	_, _, accountIDs := r.groups.snapshot()
+	require.Equal(t, []int64{7}, accountIDs, "仍然查询了组（只是结果为空）")
+	require.Empty(t, r.publisher.snapshot(), "空组不发布")
+	require.Empty(t, droppedWarns(t, r.logPath), "空组不是错误，不得留丢弃 Warn")
+}
+
+// TestRotateWritebackGroupLookupFailureOnlyWarns 组查询失败只 Warn、不 panic、
+// 不回滚已落库的轮转（令牌已经生效，广播只是收敛加速）。
+func TestRotateWritebackGroupLookupFailureOnlyWarns(t *testing.T) {
+	r := newRotationRig(t, nil, []int64{20}, errors.New("db down"))
+
+	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") },
+		"组查询失败不得把已落库的轮转升级成投递失败（那会让 SDK 重试到摘账号）")
+
+	require.Equal(t, 1, r.invalCalls(), "本地失效仍然发生")
+	require.Empty(t, r.publisher.snapshot(), "查询失败不发布")
+	require.Contains(t, readEpochLog(t, r.logPath), "codex rotation group lookup failed",
+		"组查询失败必须留可见痕迹")
+	at, _ := r.entry.rotationTokens()
+	require.Equal(t, "at-new", at, "已落库的轮转不回滚：材料槽照常更新")
+}
+
+// TestRotateWritebackWithoutGroupWiring 未装配广播面（GroupSource/Publisher 任一
+// 为 nil）⇒ no-op，不 panic（旧装配/测试形态）。
+func TestRotateWritebackWithoutGroupWiring(t *testing.T) {
+	for name, deps := range map[string]RotationDeps{
+		"both_nil":         {Store: &fakeRotationStore{}},
+		"publisher_nil":    {Store: &fakeRotationStore{}, GroupSource: &fakeGroupSource{gids: []int64{20}}},
+		"group_source_nil": {Store: &fakeRotationStore{}, Publisher: &fakeGroupPublisher{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := NewCodex(nil, testEgressPool(nil), nil, deps)
+			e, err := a.entryFor(oauthCredWithRev(7, "at-old", "rt-old", 1))
+			require.NoError(t, err)
+			require.NotPanics(t, func() { a.rotateWriteback(e, "at-new", "rt-new") })
+		})
+	}
+}
+
+// TestRotateWritebackStaleAdopts V6：两枚陈旧哨兵都**不 panic、不判死、不广播**，
+// 只做本地失效（采纳 DB 真值），且**不得**改写轮转材料槽（本地材料仍是旧版，
+// 由快照重载后重建条目来换代）。
+func TestRotateWritebackStaleAdopts(t *testing.T) {
+	cases := map[string]struct {
+		err    error
+		reason string
+	}{
+		"stale_credential":        {storeerr.ErrStaleCredential, "rotation_superseded_credential"},
+		"stale_identity_revision": {storeerr.ErrStaleIdentityRevision, "rotation_superseded_identity"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRotationRig(t, tc.err, []int64{20}, nil)
+
+			require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") },
+				"围栏拒绝是**陈旧事件**、不是投递失败：panic 会触发 SDK 重试链直到摘账号")
+
+			require.Empty(t, r.failures.snapshot(), "陈旧轮转不得升级为账号级失效（账号仍然可用）")
+			require.Empty(t, r.publisher.snapshot(), "陈旧轮转不得广播（其他实例不该被叫去重载旧结论）")
+			require.Equal(t, 1, r.invalCalls(), "唯一动作：本地失效快照（采纳 DB 真值）")
+
+			at, rt := r.entry.rotationTokens()
+			require.Equal(t, "at-old", at, "被拒的轮转不得改写材料槽 AT")
+			require.Equal(t, "rt-old", rt, "被拒的轮转不得改写材料槽 RT")
+
+			requireDroppedWarn(t, r.logPath, 7, 1, 1, tc.reason)
+		})
+	}
+}
+
+// TestRotateWritebackOtherStoreErrorStillPanics 非围栏错误保持 fail-closed：
+// panic 交给 SDK 的 pending/重试链（连续失败达阈值 → CallbackDeliveryError fatal）。
+func TestRotateWritebackOtherStoreErrorStillPanics(t *testing.T) {
+	r := newRotationRig(t, errors.New("db down"), []int64{20}, nil)
+	require.Panics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
+	require.Empty(t, r.publisher.snapshot(), "失败路径不广播")
+}

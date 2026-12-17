@@ -768,10 +768,16 @@ func (r *Repository) FindAccountExtByCodexKey(ctx context.Context, codexEmail, c
 	return r.AccountExts.FindAccountExtByCodexKey(ctx, codexEmail, codexAccountID, credType)
 }
 
-// WriteOAuthRotation oauth 凭据三列部分更新（SDK 轮转回写 sdkbridge.RotationStore
-// 的唯一写面）。带提交围栏：`expectedIdentityRevision` 是产生这次轮转的那版凭据
-// 的 K，K 已被管理面推进 ⇒ ErrStaleIdentityRevision（陈旧事件，调用方丢弃）；
-// 行缺失 → ErrNotFound。
+// WriteOAuthRotation oauth 凭据三列部分更新（`service.AccountExtStore` 的历史
+// 签名）。带提交围栏：`expectedIdentityRevision` 是产生这次轮转的那版凭据的 K，
+// K 已被管理面推进 ⇒ ErrStaleIdentityRevision（陈旧事件，调用方丢弃）；行缺失 →
+// ErrNotFound。
+//
+// **SDK 数据面不再走这一层**：它缺"旧 AT"谓词（spec credential-rotation-propagation
+// §N3），多实例并发轮转时后到者会覆盖先到者刚落地的新 RT。数据面经
+// `AccountExtRepo.WriteOAuthRotationCAS`（`domain.RotationWrite` 值对象，K + 旧 AT
+// 双围栏），装配侧由 `cmd/server` 的 `rotationStoreAdapter` 适配成
+// `sdkbridge.RotationStore`。本方法保留只为服务门面的既有接口签名与既有测试。
 func (r *Repository) WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error {
 	return r.AccountExts.WriteOAuthRotation(ctx, accountID, expectedIdentityRevision, at, rt, expiresAt)
 }

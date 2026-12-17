@@ -22,6 +22,7 @@ import (
 	"github.com/is7qin/c3api/internal/ent"
 	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/accountext"
+	"github.com/is7qin/c3api/internal/storeerr"
 )
 
 // AccountExtRepo 账号类型化鉴权扩展（account_ext 1:1 边缘表；Codex/BPS
@@ -332,43 +333,102 @@ func lockOwnedAccountForUpdate(ctx context.Context, driver dialect.Driver, accou
 	return nil
 }
 
-// WriteOAuthRotation 轮转回写（SDK 接入 §1——SDK OnTokenRotated 回调落库
-// 面）：account_ext **部分更新**（幂等收敛语义与 upsert 等价——重复回调重复
-// UPDATE 收敛）仅 codex_oauth_token / codex_oauth_refresh_token /
-// codex_oauth_expires_at 三列——其余列不动（避免 UpsertAccountExt 全量
-// upsert 的 ClearX 清空：nil 字段会把 codex_identity/pat/email 等列清 NULL，
-// ext_codex_repo.go:43-85）。
+// ErrStaleCredential 是 storeerr.ErrStaleCredential 的**同值别名**（本包纪律：canonical
+// 在 internal/storeerr，这里只做同值别名，登记在 storeerr_alias_gate_test.go）。
+//
+// 语义：轮转回写的 CAS 命中 0 行，且身份代际 K **没有**变——同一身份下这份凭据已经
+// 被别的实例换掉了（spec credential-rotation-propagation §N3）。
+var ErrStaleCredential = storeerr.ErrStaleCredential
+
+// WriteOAuthRotationCAS 轮转回写（SDK 接入 §1——SDK OnTokenRotated 回调落库面；
+// spec credential-rotation-propagation §N3 的**带旧 AT 围栏**实现）：account_ext
+// **部分更新**（幂等收敛语义与 upsert 等价——重复回调重复 UPDATE 收敛）仅
+// codex_oauth_token / codex_oauth_refresh_token / codex_oauth_expires_at 三列——
+// 其余列不动（避免 UpsertAccountExt 全量 upsert 的 ClearX 清空：nil 字段会把
+// codex_identity/pat/email 等列清 NULL，ext_codex_repo.go:43-85）。
 //
 // expiresAt 为调用方携带的旧过期时刻（SDK 回调无 expiry、refreshResponse 无
 // expires_in——保旧语义：恒写携带值，不引入新值；nil = 写 NULL，与"未知过
 // 期"语义一致）。at/rt 由 SDK 保证非空（响应缺 refresh_token 时 SDK 保留内
 // 存旧 rt 后回调——盲写不落空）。
 //
-// **提交围栏（§3.3b-2 的"轮转回写"半边）**：`expectedIdentityRevision` 是产生
-// 这次轮转的那版凭据的 K，谓词 `account.identity_revision = $K` 与更新在同一条
-// SQL 里提交。管理面换凭据（K 推进）后，旧 Auth 在途 refresh 迟到的结果命中 0 行
-// ⇒ 返回 ErrStaleIdentityRevision（**陈旧事件**，不是投递失败：调用方丢弃即可，
-// 不得因此禁用账号）。
+// **提交围栏（§3.3b-2 的"轮转回写"半边 + §N3）**：谓词
+// `account_id = $id AND account.identity_revision = $K AND
+// COALESCE(codex_oauth_token,”) = $oldAT` 与更新在**同一条** SQL 里提交：
+//   - K：管理面换凭据（身份写入）后，旧 Auth 在途 refresh 迟到的结果必须落空；
+//   - 旧 AT：同一身份下**别的实例**先轮转成功之后，后到者不得把先写者的新 RT 覆盖成
+//     自己那一版。AT 是"这一版凭据是否已被换掉"的证据；RT 每轮都换，不能作谓词
+//     （见下方"为什么围栏维度不是旧 RT"）。
 //
-// 为什么围栏维度不是"旧 RT"：RT 每轮都换。多实例下同一账号的两个 Auth 各自轮转，
-// DB 的 RT 由先到者写成新的——用旧 RT 作谓词会把**合法**轮转判成陈旧，让 DB 永久
-// 停在已吊销的那一版。K 只由管理面身份写入推进、SDK 自刷新中性，才是正确判据。
+// 命中 0 行 ⇒ 回读**单条**语句 `GetOwnedAccountCredential`（凭据列与父行
+// `identity_revision` 同一次快照）区分：
+//   - 行缺失/越域 ⇒ ErrNotFound（配置损坏：codex 账号必有 ext 行，选号前提；
+//     fail-closed——错误 → SDK 回调重试 → 连续达阈值 CallbackDeliveryError fatal，
+//     管理员重新导入后恢复。不做 INSERT 路径：回调无身份/类型材料）；
+//   - `cred.IdentityRevision != ExpectedIdentityRevision` ⇒ ErrStaleIdentityRevision；
+//   - 否则 ⇒ ErrStaleCredential（新的同族哨兵；K 没变，凭据被别的实例换代）。
 //
-// 行缺失（配置损坏——codex 账号必有 ext 行，选号前提）→ 0 行；回读区分后报
-// ErrNotFound（fail-closed：错误 → SDK 回调重试 → 连续达阈值 CallbackDeliveryError
-// fatal，管理员重新导入后恢复）。不做 INSERT 路径——回调无身份/类型材料（缺行场景
-// = 配置损坏，应报错而非以空身份静默建行）。
+// 两枚陈旧哨兵对调用方的行为一致（丢弃陈旧事件、不判死、不改账号状态），但语义
+// 必须分开：一个说"身份被管理面替换"，另一个说"同一身份下凭据被别的实例换代"——
+// 合并会让日志/审计把两类运维事实混成一条（§3 的两个哨兵裁决）。
+//
+// **COALESCE 与调度器 `derefString` 的 nil→"" 投影逐字对齐**：NULL 的 legacy 行
+// （`codex_oauth_token IS NULL`）在 `ExpectedAccessToken == ""` 时也算命中——否则
+// 老库存量账号的第一次 SDK 轮转会被误判成陈旧，永久停在 NULL 上。
+//
+// 为什么围栏维度不是"旧 RT"（沿用既有裁决）：RT 每轮都换。多实例下同一账号的两个
+// Auth 各自轮转，DB 的 RT 由先到者写成新的——用旧 RT 作谓词会把**合法**轮转判成
+// 陈旧，让 DB 永久停在已吊销的那一版。K 只由管理面身份写入推进、SDK 自刷新中性，
+// 是身份维度的正确判据；AT 只承担"凭据内容是否已被换代"这一维。
+//
+// **RT 的换代不靠 CAS，靠采纳**（spec credential-rotation-propagation §N4）：后到者
+// 的 RT 已经过期（先写者换掉了它），这件事在 SDK 侧由"刷新终态 + DB 凭据回读"判定
+// ——`sdkbridge` 的每条目一次裁决比对 DB 的 (K, AT, RT)，任一异于本地就采纳 DB、
+// 不判死。CAS 侧只保证"不会把新 RT 覆盖成旧 RT"，不负责让后到者发现自己落后。
+func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error {
+	return r.writeOAuthRotation(ctx, w, true)
+}
+
+// WriteOAuthRotation 是轮转回写的**无 AT 围栏**入口（历史签名，仅身份 K 围栏）。
+//
+// 它只保留给两处既有消费面：`Repository.WriteOAuthRotation`（服务门面的
+// `AccountExtStore` 接口方法）与既有测试夹具。SDK 数据面**不得**走这里——它缺
+// 旧 AT 谓词，多实例并发轮转时后到者会覆盖先到者刚落地的新 RT（§N3 的缺陷）。
+// 新调用点一律用 `WriteOAuthRotationCAS`。
+//
+// 注：仓储同时暴露两个名字**不是**行为分叉——两者共用同一个实现
+// （`writeOAuthRotation`），差别只有一枚谓词。
 func (r *AccountExtRepo) WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error {
+	return r.writeOAuthRotation(ctx, domain.RotationWrite{
+		AccountID:                accountID,
+		ExpectedIdentityRevision: expectedIdentityRevision,
+		AccessToken:              at,
+		RefreshToken:             rt,
+		ExpiresAt:                expiresAt,
+	}, false)
+}
+
+// writeOAuthRotation 是两条入口的共同实现：fenceAccessToken 决定是否加旧 AT 谓词。
+func (r *AccountExtRepo) writeOAuthRotation(ctx context.Context, w domain.RotationWrite, fenceAccessToken bool) error {
 	// 与重导同序：只锁这个账号，等并发写提交后 PG 会在最新父行上复核 K，再写 ext。
 	u := r.client.AccountExt.Update().
-		Where(accountext.AccountIDEQ(accountID), accountext.HasAccountWith(
-			account.IDEQ(accountID), account.IdentityRevisionEQ(expectedIdentityRevision),
+		Where(accountext.AccountIDEQ(w.AccountID), accountext.HasAccountWith(
+			account.IDEQ(w.AccountID), account.IdentityRevisionEQ(w.ExpectedIdentityRevision),
 			func(s *entsql.Selector) { s.ForUpdate() },
 		)).
-		SetCodexOauthToken(at).
-		SetCodexOauthRefreshToken(rt)
-	if expiresAt != nil {
-		u = u.SetCodexOauthExpiresAt(*expiresAt)
+		SetCodexOauthToken(w.AccessToken).
+		SetCodexOauthRefreshToken(w.RefreshToken)
+	if fenceAccessToken {
+		// COALESCE(codex_oauth_token,'') = $oldAT 的 ent 拼写：非空 ⇒ 等值；
+		// 空 ⇒ "= '' 或 IS NULL"（SQL 里 col = '' 不匹配 NULL，必须显式 OR）。
+		if w.ExpectedAccessToken == "" {
+			u = u.Where(accountext.Or(accountext.CodexOauthTokenEQ(""), accountext.CodexOauthTokenIsNil()))
+		} else {
+			u = u.Where(accountext.CodexOauthTokenEQ(w.ExpectedAccessToken))
+		}
+	}
+	if w.ExpiresAt != nil {
+		u = u.SetCodexOauthExpiresAt(*w.ExpiresAt)
 	} else {
 		u = u.ClearCodexOauthExpiresAt() // SetNillable(nil) 是 no-op——保旧 nil 需显式清
 	}
@@ -377,12 +437,24 @@ func (r *AccountExtRepo) WriteOAuthRotation(ctx context.Context, accountID int64
 		return err
 	}
 	if n == 0 {
-		// 只有确认 ext 仍在才是旧 K；缺行返回 ErrNotFound，其他读取错误原样返回。
-		if _, err := r.GetAccountExt(ctx, accountID); err != nil {
-			return err
+		// 0 行 ⇒ 单次回读区分"身份被换"与"凭据被换"。缺行/越域 ⇒ ErrNotFound；
+		// 其它读取错误原样返回（fail-closed，由调用方按 DB 故障处理）。
+		cred, rerr := r.GetOwnedAccountCredential(ctx, w.AccountID)
+		if rerr != nil {
+			return rerr
 		}
-		return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
-			ErrStaleIdentityRevision, accountID, expectedIdentityRevision)
+		if cred == nil || cred.IdentityRevision != w.ExpectedIdentityRevision {
+			return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
+				ErrStaleIdentityRevision, w.AccountID, w.ExpectedIdentityRevision)
+		}
+		if !fenceAccessToken {
+			// 无 AT 谓词时 0 行只可能来自并发身份推进/行消失之后的竞态，仍按
+			// 身份陈旧报（与改动前逐字一致）。
+			return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
+				ErrStaleIdentityRevision, w.AccountID, w.ExpectedIdentityRevision)
+		}
+		return fmt.Errorf("%w: account_id=%d identity_revision=%d rotation from superseded credential",
+			ErrStaleCredential, w.AccountID, w.ExpectedIdentityRevision)
 	}
 	return nil
 }

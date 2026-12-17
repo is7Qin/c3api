@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package repository_test
+
+// spec credential-rotation-propagation §N3 / V5：轮转回写的 CAS 是
+// `account_id AND identity_revision = $K AND COALESCE(codex_oauth_token,'') = $oldAT`。
+//
+// 要证明的四件事（缺一条都不算"围栏真的生效"）：
+//  1. 首写成功（旧 AT 命中）；
+//  2. 第二个写者带**已被换掉的**旧 AT ⇒ ErrStaleCredential，且 DB 不被覆盖；
+//  3. legacy 行（`codex_oauth_token IS NULL`）能被空期望值命中——COALESCE 与调度器
+//     `derefString` 的 nil→"" 投影逐字对齐，否则老库存量账号的第一次 SDK 轮转会被
+//     误判成陈旧、永久停在 NULL 上；
+//  4. K 被管理面推进 ⇒ ErrStaleIdentityRevision（身份维优先于凭据维）。
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/storeerr"
+)
+
+// rotationWrite 造一条 CAS 写：expiresAt 为 nil ⇒ 写 NULL（"未知过期"语义，
+// 与 rotateWriteback 读条目槽的既有口径一致）；需要保旧时传原值。
+func rotationWrite(accountID, k int64, expectedAT, at, rt string, expiresAt *time.Time) domain.RotationWrite {
+	return domain.RotationWrite{
+		AccountID:                accountID,
+		ExpectedIdentityRevision: k,
+		ExpectedAccessToken:      expectedAT,
+		AccessToken:              at,
+		RefreshToken:             rt,
+		ExpiresAt:                expiresAt,
+	}
+}
+
+// TestWriteOAuthRotationCAS V5 主判据：成功 / 陈旧凭据 / 同 AT 无害重复 / K 变化 /
+// NULL AT legacy 行 / 行缺失。
+func TestWriteOAuthRotationCAS(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
+	acc, _ := seedPGOAuthExt(t, repos, "rotcas", "at-old", "rt-old", &expires)
+
+	// ① 首写：旧 AT 命中，三列部分更新。
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "at-old", "at-new", "rt-new", &expires)))
+	got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "at-new", *got.CodexOAuthToken)
+	require.Equal(t, "rt-new", *got.CodexOAuthRefreshToken)
+	require.NotNil(t, got.CodexOAuthExpiresAt, "expiry 保旧——不得被 ClearX 清空")
+	require.True(t, got.CodexOAuthExpiresAt.Equal(expires))
+
+	// ② 第二个写者（另一实例，快照里仍是旧 AT）⇒ 陈旧凭据，DB 不被覆盖。
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "at-old", "at-other", "rt-other", &expires))
+	require.Error(t, err, "同一旧 AT 的第二次写必须落空（否则先写者刚落地的 RT 被覆盖）")
+	require.ErrorIs(t, err, repository.ErrStaleCredential,
+		"同身份下凭据被换 ⇒ ErrStaleCredential（不是身份陈旧）")
+	require.ErrorIs(t, err, storeerr.ErrStaleCredential,
+		"仓储别名必须与 storeerr canonical 是同一个值（跨包 errors.Is 成立）")
+	require.ErrorIs(t, err, storeerr.ErrConflict, "陈旧哨兵是 ErrConflict 的 %w 派生")
+	require.NotErrorIs(t, err, repository.ErrStaleIdentityRevision,
+		"过期判断必须区分两枚哨兵：K 没变就不是身份陈旧")
+	after, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "at-new", *after.CodexOAuthToken, "被拒的写不得覆盖")
+	require.Equal(t, "rt-new", *after.CodexOAuthRefreshToken)
+
+	// ③ 同 AT 的无害重复刷新：CAS 命中，写同值/新 RT（无账号风险）。
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "at-new", "at-new", "rt-new2", &expires)),
+		"同一个 AT 的重复刷新必须命中（上游不下发新 AT 时有发生）")
+	again, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "at-new", *again.CodexOAuthToken)
+	require.Equal(t, "rt-new2", *again.CodexOAuthRefreshToken, "同 AT 写新 RT 是合法的")
+
+	// ④ K 被管理面推进 ⇒ 身份陈旧（身份维优先）。
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 99, "at-new", "at-ghost", "rt-ghost", &expires))
+	require.ErrorIs(t, err, repository.ErrStaleIdentityRevision,
+		"K 不匹配 ⇒ ErrStaleIdentityRevision（不是凭据陈旧）")
+	require.NotErrorIs(t, err, repository.ErrStaleCredential)
+}
+
+// TestWriteOAuthRotationCASLegacyNullAT V5 的 legacy 分支：`codex_oauth_token IS NULL`
+// 的行在期望旧 AT 为空串时命中（COALESCE 语义），写完之后再带旧 AT 就变成陈旧。
+func TestWriteOAuthRotationCASLegacyNullAT(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	acc, _ := seedPGOAuthExt(t, repos, "rotnull", "at-old", "rt-old", nil)
+
+	// 把 AT 清成 NULL（legacy 存量行的形态：只有 RT、没有 AT）。
+	_, err := repos.AccountExts.UpsertAccountExt(ctx, &domain.AccountExt{
+		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
+		CodexOAuthRefreshToken: new("rt-legacy"),
+	})
+	require.NoError(t, err)
+	legacy, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Nil(t, legacy.CodexOAuthToken, "夹具必须是 NULL AT（不是空串）")
+
+	// 空期望旧 AT 命中 NULL 行：COALESCE(codex_oauth_token,'') = ''。
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "", "at-first", "rt-first", nil)),
+		"NULL AT 的 legacy 行必须被空期望值命中（否则老库账号的第一次轮转永久失败)")
+	got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "at-first", *got.CodexOAuthToken)
+	require.Equal(t, "rt-first", *got.CodexOAuthRefreshToken)
+
+	// 再带空旧 AT 就是陈旧（这一版凭据已经被本次写换掉了）。
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, 1, "", "at-second", "rt-second", nil))
+	require.ErrorIs(t, err, repository.ErrStaleCredential)
+	stale, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, "at-first", *stale.CodexOAuthToken, "被拒的写不得覆盖")
+}
+
+// TestWriteOAuthRotationCASMissingRow 行缺失（配置损坏）⇒ ErrNotFound（fail-closed：
+// 调用方按 DB 故障处理，回调重试链最终摘账号；不做 INSERT 路径）。
+func TestWriteOAuthRotationCASMissingRow(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
+		Name: "t-rotcas-missing", BaseURL: "",
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat},
+		ModelMapping:     domain.ModelMapping{},
+	})
+	require.NoError(t, err)
+	acc, err := repos.Accounts.CreateAccount(ctx, &domain.Account{
+		Name: "rotcas-missing", TemplateID: tpl.ID, UpstreamKey: "sk-miss", MaxConcurrency: 8, Enabled: true})
+	require.NoError(t, err)
+
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx, rotationWrite(acc.ID, 1, "", "at", "rt", nil))
+	require.ErrorIs(t, err, repository.ErrNotFound,
+		"缺 ext 行 ⇒ ErrNotFound（不做以空身份建行的 INSERT 路径）")
+}

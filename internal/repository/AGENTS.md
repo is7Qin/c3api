@@ -363,6 +363,26 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation`，spec §N3）：
+  - **轮转回写有了两个入口，一个实现**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
+    domain.RotationWrite)` 是数据面（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
+    与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行回读
+    `GetOwnedAccountCredential` 区分身份陈旧/凭据陈旧）；`WriteOAuthRotation` 保留旧
+    签名的**无 AT 围栏**入口，只服务 `service.AccountExtStore` 门面与既有测试，新调用点
+    禁止使用。两者共用 `writeOAuthRotation`，差别只有一枚谓词。`write_surface_gate_test`
+    的 `AccountExtRepo` 方法面登记已同步（两个名字都在）。
+  - **新哨兵 `storeerr.ErrStaleCredential`**（`%w: stale oauth credential`，`ErrConflict`
+    派生）+ 本包同值别名 `repository.ErrStaleCredential`（登记在
+    `storeerr_alias_gate_test.go` 的名字表、canonical 形状表与文案/`errors.Is` 链）。
+    与 `ErrStaleIdentityRevision` **不合并**：一个是"身份被管理面替换"，一个是"同身份
+    下凭据被别的实例换代"，行为一致但运维语义不同。
+  - **探针注释改真**（`group_repo.go` 的 `compileStalenessSQL`）：SDK 自刷新不推进 C/K，
+    `account_exts` 无时间列 ⇒ 探针元组**看不见轮转**；凭据收敛只走 NOTIFY（写者
+    `Change{Groups}`，接收端组重载），丢通知由监听器重连 FullRefresh 兜底，**不是**这个
+    探针。不要再声称"每次 ext 写都 co-bump 父行 lifecycle_revision"。
+  - 门禁：`TestWriteOAuthRotationCAS` / `TestWriteOAuthRotationCASLegacyNullAT` /
+    `TestWriteOAuthRotationCASMissingRow`（真 PG）、`TestRepositoryAliasesStoreerrSentinels`、
+    `TestStoreerrHoldsCanonicalSentinels`、`TestWritePATKeyRemoved`。
 - 2026-12（`subscription-contract` 0024，spec §1.1 + 复核轮 F1/L1/L6/L8）：
   `CancelAbandonedPurchasePendings` 改数据修改 CTE（判定 + 取消订阅行 + **关掉那张过期单**
   + **关掉挂在终态订阅上/无订阅的孤儿未决单**）；`ClosePendingSubscriptionOrders` 支持

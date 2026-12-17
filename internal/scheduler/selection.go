@@ -27,10 +27,20 @@ var (
 // 为什么私有指针放在**包装**而不是 Selection 里：api 是中立包，不能持有
 // identitypool.Session/identitypool.Pool/leaseToken 这些控制面类型。包装与嵌入的 Selection
 // 在同一个堆对象上（对外返回的是 &selected.Selection 内指针），所以这次拆分
-// **不多分配**：总尺寸 288B 仍落在同一个 288B 分配档（3 allocs / 328 B 基准）。
+// **不多分配**：契约 264B 不变，包装 320B 与旧的 288B/272B 同属一个分配档
+// （3 allocs/368B，见 selection_contract_test.go）。
+//
+// payloadDigest 是**随租借冻结**的载荷摘要（spec credential-rotation-propagation §N2）：
+// 它与 K/E 同一次视图读取取出，此后**只读**。为什么不能由 `Credential()` 现读
+// `accountSnapshot.static`：那样 digest 与 `Ext` 可能来自**不同代**的叶（认领后快照
+// 被替换）——凭据内容与"这份内容属于哪一版"必须是同一份快照，否则 SDK 侧的
+// 重建签名会指向另一版 AT，轮转结果又会被旧叶覆盖。
 type selection struct {
 	Selection
 	lease *leaseToken
+	// payloadDigest 认领时冻结的 OAuth 载荷摘要（`snapshotStatic.payload.payloadDigest`）；
+	// 零值 = 无租借/非 OAuth 凭据（消费方据此认为"未由租借填充"）。
+	payloadDigest [32]byte
 	// session 本次预留认领的 codex 会话（仅 codex 凭据；nil = 无会话——非 codex
 	// 面不认领）。Release 归还；Thread/StepIdentity 经它读写。
 	session *identitypool.Session
@@ -83,19 +93,33 @@ func (s *selection) StepIdentity() {
 	}
 }
 
-// Credential 本次请求的凭据投影：`CredentialFromExt` 的各列 + **来源 (K, E)**。
+// Credential 本次请求的凭据投影：`CredentialFromExt` 的各列 + **来源 (K, E)** +
+// **随租借冻结的载荷摘要**。
 //
 // 调用方一律用它而不是 `domain.CredentialFromExt(sel.Ext)`：凭据内容与代际必须
 // 同一次快照读，否则"内容属于某一版、代际属于另一版"会让 SDK 侧的事件围栏失准。
 // K 与 E 一起冻结在租借上（不是再读快照）——请求准备路径因此没有第二次静态读。
 //
+// CredentialDigest 同理只读 selection 上**冻结**的那一份：`Credential()` 绝不去
+// `accountSnapshot.static` 现取摘要，否则认领之后发生的快照替换会让"凭据内容"与
+// "这份内容属于哪一版"分属两代（见 selection.payloadDigest 的注释）。
+//
 // nil Ext ⇒ 零值 Credential（早退语义与 P3b 前逐字一致：CredentialFromExt(nil)
-// 返回零值，identityRevision / failureEpoch 也为 0）。
+// 返回零值，identityRevision / failureEpoch 也为 0；分离/零值 handle ⇒ 摘要零值）。
 func (s *selection) Credential() domain.AccountCredential {
 	cred := domain.CredentialFromExt(s.Ext)
 	cred.IdentityRevision = s.identityRevision()
 	cred.FailureEpoch = s.failureEpoch()
+	cred.CredentialDigest = s.payloadDigestForCredential()
 	return cred
+}
+
+// payloadDigestForCredential 本请求冻结的载荷摘要（nil/零值 handle ⇒ 零值）。
+func (s *selection) payloadDigestForCredential() [32]byte {
+	if s == nil {
+		return [32]byte{}
+	}
+	return s.payloadDigest
 }
 
 // identityRevision 本次请求所用凭据的**来源身份代际 K**（认领租借时冻结的那一版）。

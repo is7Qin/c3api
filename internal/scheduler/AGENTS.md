@@ -58,6 +58,17 @@
   凭据**填，非 Codex 为空；预留只做字段拷贝（私有域拼接放进预留会每次分配）。源字段已在
   静态键里，换值即换叶子。
 - `MaxConcurrency=0`（无池）时预留不 panic，按现状零身份。
+- **`selection.payloadDigest` 随租借冻结**（spec `credential-rotation-propagation` §N2）：
+  预留装配点从当前叶取 `curAv.payload.payloadDigest` 存进 `selection` 包装，
+  `Handle.Credential()` **只读那份冻结值**（`domain.AccountCredential.CredentialDigest`），
+  绝不再读 `accountSnapshot.static`——认领之后组重载可能把叶换掉，现读会让"凭据内容"
+  与"这份内容属于哪一版"分属两代（SDK 会按旧摘要复用条目、旧 AT 继续出网）。
+  代价是包装 288B → 320B、选号基准 336B → 368B（`selection_contract_test.go`
+  的 Sizeof 与 bytesPerOp 两条断言同步钉住；**不得**放宽成不等式）。零值/分离 handle
+  ⇒ 零值摘要（无 Selection 的调用面不参与换代判定）。静态读闭包门把该读点登记为
+  `$S.payload.payloadDigest`（derived：读的是已折叠的摘要，不是凭据原文）。
+  门禁：`TestSelectionCredentialUsesFrozenPayloadDigest`、
+  `TestCredentialDigestChangesOnATOnlyRotation`、`TestStaticReadClosureCoversEveryConsumerPath`。
 - **健康面里 `PROBING` 只能由 Sync 的保留转换产出**（OPEN/RETRY_AFTER 自然到期），
   任何同步写面都不得直接创建它。选号门要求 `EffectiveState == StateReady`，而
   PROBING 的离开条件完全在探针环手里——探针环是**可选组件**（可能没 `Start`、
@@ -108,4 +119,7 @@ go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveCo
 go test ./internal/scheduler/ -run 'TestSIWCSelectionNarrowedToSlotPath|TestAffinity|TestSlotSession|TestUnknownInstallation' -count=1 -v
 # 续期 worker 的两条硬判据：分批（K=1024 ⇒ 恰 1000+24）与空 tick 记 ok
 go test ./internal/scheduler/ -run 'TestSlotSessionWorkerSplitsAndWarnsMissing|TestSlotSessionWorkerEmptyTickIsOk' -count=1 -v
+# 轮转传播：冻结的载荷摘要（V1/V2）+ 组重载扇出预算（V11）
+go test ./internal/scheduler/ -run 'TestSelectionCredentialUsesFrozenPayloadDigest|TestCredentialDigestChangesOnATOnlyRotation|TestRotationFanoutBudget' -count=1 -v
+go test ./internal/scheduler/ -run XXX -bench 'BenchmarkSelect5000Accounts|BenchmarkPayloadKeyOf|BenchmarkInvalidateGroupsStage/M1_A60' -benchmem -count=1
 ```

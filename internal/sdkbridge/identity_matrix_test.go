@@ -11,12 +11,18 @@ package sdkbridge
 //
 //	字段                  | 条目/Auth 重建 | 会话 ts（owner） | 说明
 //	--------------------- | ------------- | ---------------- | ----
-//	AT 轮转               | 否            | 否               | 派生缓存
+//	AT 换代（凭摘要）      | 是            | 否               | 载荷摘要 credentialDigest 承载（spec credential-rotation-propagation §N2）
+//	AT 换代（零摘要）      | 否            | 否               | 无 Selection 的调用面没有版本事实 ⇒ 旧行为
 //	RT 轮转               | 是            | 否               | Auth 构造输入变了
 //	PAT 变更              | 是            | 是               | PAT 是秘密也是身份
 //	上游账号 ID 改绑       | 是            | 是               | 跨账号串台风险
 //	installation 变更     | 否            | 否               | 会话身份配置（会话重建另测）
 //	出口 / 传输变更        | 否            | 否               | clientKey 层
+//
+// **AT 那一行是本切片改写的结论**：改动前 AT 是"派生缓存，不参与任何一套判据"——
+// 于是"库里的 AT 被别的实例换掉、而 RT 恰好没变"时条目被复用，旧 Auth 继续用内存
+// 里的旧 AT 出网（上游 403 不会自愈）。现在 AT 的换代由调度器随租借冻结的载荷摘要
+// 承载（摘要只在快照重载时变，所以不会退化成每请求重建）。
 
 import (
 	"testing"
@@ -27,8 +33,10 @@ import (
 	"github.com/is7qin/c3api/pkg/egress"
 )
 
-// TestIdentityMatrixATRotationReusesEntry AT 是派生缓存：只换 AT 不重建条目/Auth，
-// owner 也不变（不清 ts）。
+// TestIdentityMatrixATRotationReusesEntry 零摘要调用面（无 Selection）下 AT 换代
+// 不重建条目/Auth，owner 也不变（不清 ts）——这是**旧语义的保留边界**，不是本切片
+// 的目标语义：没有租借就没有"这份材料属于哪一版"的事实。数据面走的
+// `CredentialDigest` 版本见 TestIdentityMatrixATRotationRebuildsEntryByDigest。
 func TestIdentityMatrixATRotationReusesEntry(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 	base := &domain.AccountCredential{AccountID: 7, InstallationID: "inst-1", CodexAccountID: "acc-1",
@@ -41,8 +49,31 @@ func TestIdentityMatrixATRotationReusesEntry(t *testing.T) {
 	p2, err := a.Prepare(&rotated)
 	require.NoError(t, err)
 
-	require.Same(t, p1.entry, p2.entry, "AT 轮转不重建条目（派生缓存不入 credKey）")
-	require.Equal(t, p1.Owner(), p2.Owner(), "AT 轮转不换 owner（不清 ts）")
+	require.Same(t, p1.entry, p2.entry, "零摘要 ⇒ 不重建条目（无版本事实，旧语义）")
+	require.Equal(t, p1.Owner(), p2.Owner(), "AT 换代不换 owner（会话 ts 不清）")
+}
+
+// TestIdentityMatrixATRotationRebuildsEntryByDigest AT 换代由**随租借冻结的载荷
+// 摘要**承载（spec credential-rotation-propagation §N2）：同 RT、只换 AT 也重建
+// 条目/Auth；owner 仍不变（AT 与 RT 都不属于会话身份）。
+func TestIdentityMatrixATRotationRebuildsEntryByDigest(t *testing.T) {
+	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
+	base := &domain.AccountCredential{AccountID: 7, InstallationID: "inst-1", CodexAccountID: "acc-1",
+		OAuthToken: "at-1", OAuthRefreshToken: "rt-1", CredentialDigest: digestRotateOld}
+	p1, err := a.Prepare(base)
+	require.NoError(t, err)
+
+	rotated := *base
+	rotated.OAuthToken = "at-2"
+	rotated.CredentialDigest = digestRotateNew // 同 RT：差异只能来自摘要
+	p2, err := a.Prepare(&rotated)
+	require.NoError(t, err)
+
+	require.NotSame(t, p1.entry, p2.entry, "AT 换代（同 RT）⇒ 重建条目（摘要入 credKey）")
+	require.Equal(t, p1.Owner(), p2.Owner(), "owner 不含 AT/RT：同一条上游对话的会话 ts 不清")
+	at, rt := p2.entry.rotationTokens()
+	require.Equal(t, "at-2", at, "新条目用 DB 新 AT 起步")
+	require.Equal(t, "rt-1", rt)
 }
 
 // TestIdentityMatrixRTRotationRebuildsAuthKeepsOwner RT 是 Auth 构造输入：换 RT 重建

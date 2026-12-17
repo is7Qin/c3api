@@ -136,7 +136,7 @@ var downstreamStoreInterfaces = []struct {
 	{"../sdkbridge/failure.go", "casStore", []string{"FailAccountCAS", "GetAccount"}},
 	{"../sdkbridge/failure.go", "casStoreTemplate", []string{"GetAccountWithTemplate"}},
 	{"../sdkbridge/failure.go", "groupGetter", []string{"GetAccountGroups"}},
-	{"../sdkbridge/codex.go", "RotationStore", []string{"WriteOAuthRotation"}},
+	{"../sdkbridge/codex.go", "RotationStore", []string{"WriteOAuthRotationCAS"}},
 }
 
 // managementWriteVerbs 是管理面写动词：下游持久化接口里一个都不许出现。
@@ -346,10 +346,15 @@ func TestWritePATKeyRemoved(t *testing.T) {
 	for _, name := range []string{"WritePATKey", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS"} {
 		require.False(t, funcDeclExists(files, name), "%s must stay removed", name)
 	}
+	// 轮转写面**恰有两个入口**，且它们共用同一实现（`writeOAuthRotation`），差别只有
+	// 一枚旧 AT 谓词（spec credential-rotation-propagation §N3）：
+	//   - WriteOAuthRotationCAS：数据面（K + 旧 AT 双围栏，`domain.RotationWrite`）；
+	//   - WriteOAuthRotation：历史签名（仅 K 围栏），服务门面 `AccountExtStore` 与既有
+	//     测试仍在用，新调用点禁止再加。
 	require.Equal(t, []string{
 		"AdminReimportAccountExtCAS", "AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey",
 		"GetAccountExt", "GetOwnedAccountCredential", "GetOwnedAccountExt", "TryInsertAccountExt",
-		"UpsertAccountExt", "WriteOAuthRotation",
+		"UpsertAccountExt", "WriteOAuthRotation", "WriteOAuthRotationCAS",
 	}, exportedMethodsOnReceiver(files, "AccountExtRepo"))
 }
 

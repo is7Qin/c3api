@@ -67,9 +67,17 @@
   `ClearCodexOauthExpiresAt()`，而探测面把本地过期列当唯一过期判据 ⇒ 传 nil = 让账号
   立刻被判过期。槽只在"从未有过过期信息"时才为 nil；
   `storeRotatedExpiry`（零值 = 不覆盖）。
-- **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id）：
-  `siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/单飞/轮转状态必须连续），
-  重登靠 oauth refresh 列换代。门禁：`TestCodexSIWCEntryReuseFollowsCredSigOnly`。
+- **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id /
+  **`credentialDigest`**）：`siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/
+  单飞/轮转状态必须连续），重登靠 oauth refresh 列换代。门禁：
+  `TestCodexSIWCEntryReuseFollowsCredSigOnly`。
+  `credentialDigest` 是调度器随租借冻结的载荷摘要（`CredentialDigest`；零值 = 无
+  Selection 的调用面 ⇒ 不参与判定）。它的唯一职责是让**AT 换代**（哪怕 RT 逐字不变）
+  也换条目——改前只看 RT，一旦上游不下发新 RT，库里的新 AT 就会被旧 Auth 的 at 缓存
+  永久盖住（生产 2026-12-17 的 403 长尾）。门禁：
+  `TestATOnlyRotationRebuildsCodexEntry`（换条目 + 换 client 桶）、
+  `TestATOnlyRotationWithoutDigestKeepsEntry`（零摘要边界）、
+  `TestCredentialDigestChangesOnATOnlyRotation`（调度器侧）。
 - **条目复用同时抬 K 与 E**（spec `upstream-error-attribution` B2，用户裁决）：
   `ClientTable.Entry` 在**同签名复用**分支按 `>` 单调抬升 `codexEntry.srcRev`（来源身份
   代际 K）与 `codexEntry.failureEpoch`（判决代际 E，`atomic.Int64`）。两者的语义都是
@@ -93,6 +101,29 @@
   三条入口的覆盖由源码门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 负责：
   `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
   实参必须是 `p.failureEpoch`，出现任何 `*.failureEpoch.Load(...)` 即红。
+- **轮转回写：CAS(K + 旧 AT) → 本地失效 → 组级广播 → 其他实例组重载**
+  （spec `credential-rotation-propagation` §N1/§N3/§N4）：
+  - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词
+    `account_id AND identity_revision = K AND COALESCE(codex_oauth_token,'') = 旧 AT`。
+    CAS **用旧 AT、不用旧 RT**（RT 每轮都换，用它作谓词会把合法轮转判陈旧）；命中
+    0 行 ⇒ 回读 `GetOwnedAccountCredential` 区分 `ErrStaleIdentityRevision`（管理面
+    推进了 K）与 `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。两枚都是
+    **陈旧事件**：不 panic、不判死、不广播，只做本地失效采纳（reason
+    `rotation_superseded_identity` / `rotation_superseded_credential`）。
+  - 成功后**两条动作按序**：更新条目轮转材料槽（`rotation atomic.Pointer[rotationMaterial]`，
+    AT+RT **一起**换代——它是 §N4 的判据另一半）→ `InvalidateSnapshot` →
+    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（有界 background ctx；
+    空组静默、查询失败只 Warn、发布失败不回滚已落库的轮转）。接收端**没有新代码
+    路径**：`cmd/server` 现有 `Change{Groups}` → `Accounts(gids,false)` → `Debouncer`
+    → `InvalidateGroups`。
+  - **刷新终态每条目一次裁决**（`decideCredentialVerdict`，在 `reported` CAS **之前**）：
+    只对 `*codexsdk.RefreshOAuthError` / `*codexsdk.AuthPermanentlyRevokedError` 生效；
+    `rotationVerdict` 0/1/2/3 原子单飞，DB 的 (K, AT, RT) 任一异于本地 ⇒ 置 2 + evict
+    + 本地失效（reason `credential_superseded`，**不判死、不消耗 `reported`**）；三值
+    全同 ⇒ 置 3 走现有判死链；读失败/缺失 ⇒ 置 3 + reason `credential_verdict_unavailable`
+    （fail-closed）。`ReadPersistedCredential == nil` ⇒ 不触碰裁决位（旧行为）。
+    并发约束：state=1 的 owner 用 `defer` 兜底推进到 2/3，**不得**留下永久 1（那会让
+    该条目此后所有 fatal 被静默丢弃 = fail-open）。
 - **失效链的两个可选当面**（`failure.go` / `warngate.go`）：
   - `FailureDeps.Invalidator AccountInvalidator`：K 陈旧或 `FailAccountCAS` 命中 0 行时
     **先失效调度快照再上抛** `ErrStaleFailureRevision`，让下一轮选号读到库里的真值；
@@ -212,6 +243,21 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation`）：
+  - **轮转传播**：`rotateWriteback` 成功后走既有 `Change{Groups}` 广播（新增
+    `RotationDeps.GroupSource` / `Publisher`，任一 nil ⇒ 不广播），其他实例由
+    `cmd/server` 的现成 dispatcher 链收敛。`group_repo.go` 的探针注释同步改真：
+    SDK 轮转**不**推进 C/K，探针看不见轮转，凭据收敛只走 NOTIFY。
+  - **回写 CAS 加旧 AT 维**（`WriteOAuthRotationCAS` + `domain.RotationWrite`）与
+    新哨兵 `storeerr.ErrStaleCredential`；仓储保留旧签名的无 AT 围栏入口给服务门面。
+  - **AT 换代入重建签名**：`credKey.credentialDigest` ← `domain.AccountCredential.CredentialDigest`
+    （调度器 `selection.payloadDigest` 随租借冻结）。
+  - **刷新终态陈旧凭据采纳**：每条目一次 DB 裁决（见上方不变量）；新增丢弃 reason
+    `credential_superseded` / `credential_verdict_unavailable` 与回写陈旧 reason
+    `rotation_superseded_identity` / `rotation_superseded_credential`（仍复用
+    `warnCredentialFailureDropped`，未新增 Warn 实现）。
+  - 门禁：`TestRotateWritebackPublishesGroups` / `TestRotateWritebackStaleAdopts` /
+    `TestFatalVerdict*` / `TestATOnlyRotation*` / `TestTwoCodexInstancesConvergeAfterRotation`。
 - 2026-12（`siwc-platform-normalization` 的 c3api 重钉片，SDK pin → `fcb18446`）：
   - **平台体归一化全家桶落在 SDK**：`platformBody` 按冻结顺序做 N1 字符串 `input`
     包装（用原 token 拼接，不解码重编码；空串同样包装）、N2 剥 item 顶层 `id`

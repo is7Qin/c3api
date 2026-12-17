@@ -36,15 +36,20 @@ type fakeRotationStore struct {
 type rotationCall struct {
 	accountID      int64
 	sourceRevision int64
-	at, rt         string
-	expiresAt      *time.Time
+	// expectedAT 是 CAS 谓词里的**旧 AT**（spec credential-rotation-propagation §N3）：
+	// 用当前轮转材料里的 AT，不是新 AT。
+	expectedAT string
+	at, rt     string
+	expiresAt  *time.Time
 }
 
-func (f *fakeRotationStore) WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error {
+func (f *fakeRotationStore) WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, rotationCall{
-		accountID: accountID, sourceRevision: expectedIdentityRevision, at: at, rt: rt, expiresAt: expiresAt,
+		accountID: w.AccountID, sourceRevision: w.ExpectedIdentityRevision,
+		expectedAT: w.ExpectedAccessToken, at: w.AccessToken, rt: w.RefreshToken,
+		expiresAt: w.ExpiresAt,
 	})
 	return f.err
 }

@@ -56,6 +56,15 @@
   消费）。状态走返回值（`authorized` / `reauth_required` / `denied`），`error` 只承载三类
   真实失败（回调非法 400 / scope 缺 502+提示 / 上游 502+status+request_id）；
   `SIWCError` **不含 body**（凭据边界 §6）。
+- `AccountCredential` 的**派生字段**（不落库、不序列化）：`CredentialDigest [32]byte`
+  = 调度器随租借冻结的 OAuth 载荷摘要（`scheduler.payloadDigest`），由
+  `scheduler.selection.Credential()` 填充；零值 = 未由租借填充（无 Selection 的调用面）。
+  它只入 sdkbridge 的重建签名（`credKey.credentialDigest`），让"AT 换代（哪怕 RT 不变）"
+  也能换条目；**不得**写进 DB/HTTP 响应/日志。`domain.RotationWrite`（同文件）是 SDK
+  轮转回写的**值对象**：`AccountID / ExpectedIdentityRevision / ExpectedAccessToken /
+  AccessToken / RefreshToken / ExpiresAt`——CAS 的两个期望值与三个新值必须一起传，
+  位置参数会让"少传一个期望值/新旧 AT 顺序"在调用点读不出来。`ExpectedAccessToken`
+  是**产生这次轮转的**旧 AT；`ExpiresAt == nil` ⇒ 写 NULL（"未知过期"，不得发明新值）。
 - `AccountExt.SIWCProfile`（`json:"-"`）是 `codex_identity.siwc` 子树的**原始投影**，
   解码点唯一在 `CredentialFromExt`（⇒ `AccountCredential.SIWC`）。at/rt/expires_at 的运行时
   真值在 oauth 三列，子树里的同名字段只是登录当次材料——两边**不许**都当真值
@@ -140,6 +149,13 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation`）：`AccountCredential` 新增派生字段
+  `CredentialDigest [32]byte`（见上方职责节；不落库/不序列化，只在内存缓存键里）；
+  `accountcred.go` 新增值对象 `RotationWrite`（轮转回写的 K + 旧 AT 双期望值）。
+  两处都**不改变**任何 HTTP/配置/schema 契约。门禁：
+  `internal/scheduler/TestSelectionCredentialUsesFrozenPayloadDigest`（冻结语义）、
+  `internal/sdkbridge/TestATOnlyRotationRebuildsCodexEntry`（换代语义）、
+  `internal/repository/TestWriteOAuthRotationCAS`（CAS 谓词语义）。
 - 2026-12（`subscription-email` E3，续费失败/宽限邮件提醒）：`EmailTemplatePurpose` 新增
   `EmailTemplateSubscriptionRenewalFailed = "subscription_renewal_failed"`（`Valid()` 与
   `DefaultEmailTemplate` 各一个 switch 分支）。默认英文模板 subject

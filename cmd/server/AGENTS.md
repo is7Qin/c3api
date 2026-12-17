@@ -49,6 +49,7 @@ go build ./...
 go vet ./...
 go test ./internal/service/ -run TestProbe -count=1
 go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring|TestCodexFailureChainWiring' -count=1
+go test ./cmd/server/ -run 'TestDispatcherAppliesRotationGroups|TestTwoCodexInstancesConvergeAfterRotation' -count=1 -v
 ```
 
 - **SIWC 登录适配器**：`SIWCLogin: sdkbridge.NewCodexSIWCLogin()` 与 `CodexLogin`/
@@ -59,6 +60,19 @@ go test ./cmd/server/ -run 'TestSIWCWiring|TestCaptchaWiring|TestProbeWiring|Tes
 - **BPS 适配器**：在 billing 阶段构造一次（failure handler 的 repos/sched/latch/pub/log
   都已就绪），经 `codexDeps.bps` 复用给数据面与探测；`bpsProber` 也在 `wiring_billing.go`
   内，**不得使用 `defer`**（关停链测试统计该文件的 defer）。
+- **codex 轮转面装配**（`wiring_codex.go`，spec `credential-rotation-propagation`
+  §N1/§N3/§N4）：`RotationDeps` 一次给齐五件——`Store: repos.AccountExts`（满足
+  `sdkbridge.RotationStore` 的 `WriteOAuthRotationCAS`）、`InvalidateSnapshot:
+  sched.InvalidateAccount`、`GroupSource: repos.Accounts`、`Publisher:
+  schedGroupPub{pub}`（**与失效链同一个 notify.Publisher**）、
+  `ReadPersistedCredential: repos.AccountExts.GetOwnedAccountCredential`。轮转成功后
+  的传播链是**既有**的：`Change{Groups}` → 本包 `dispatcher.Apply` →
+  `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`；本层**不新增**接收端
+  接口/字段。缺任一项都没有编译错误（该字段 nil = 回到旧的"只失效本实例"语义），
+  症状是别的实例拿着旧 AT 出网直到重启。门禁：
+  `TestTwoCodexInstancesConvergeAfterRotation`（两实例 + 真实 dispatcher/Debouncer +
+  共享 fake store/upstream：A 轮转 → 广播 → B 组重载后用新 AT，且 B 零 refresh）、
+  `TestDispatcherAppliesRotationGroups`（`notify.Change` 上无按账号的新字段）。
 - **codex 失效链装配**（`wiring_codex.go`）：`FailureDeps` 里 `Invalidator: sched` +
   `WarnGate: warnGate` 排在 `Latch` **之前**，且 `Latch` / `Publisher` 必须**相邻**
   （Latch 在前）。这条顺序是契约而非风格：`internal/proxy` 的装配门

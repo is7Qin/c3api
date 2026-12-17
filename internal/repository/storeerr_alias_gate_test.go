@@ -52,6 +52,10 @@ var storeerrAliases = []string{
 	"ErrConflict",
 	"ErrStaleRevision",
 	"ErrStaleIdentityRevision",
+	// ErrStaleCredential：轮转回写的 CAS 命中 0 行且 K 未变（同身份下凭据被别的实例
+	// 换代，spec credential-rotation-propagation §N3）。与 ErrStaleIdentityRevision
+	// 同族（%w 派生自 ErrConflict）但语义不同——两者都是"陈旧事件，调用方丢弃"。
+	"ErrStaleCredential",
 }
 
 // storeerrAliasConsumersBaseline 是 (a) 冻结的"仍在用 repository 旧名"的**文件路径**集合：
@@ -150,6 +154,8 @@ func TestRepositoryAliasesStoreerrSentinels(t *testing.T) {
 		"ErrStaleRevision 必须是 storeerr.ErrStaleRevision 的同值别名，不是文案相同的第二个实例")
 	require.True(t, ErrStaleIdentityRevision == storeerr.ErrStaleIdentityRevision,
 		"ErrStaleIdentityRevision 必须是 storeerr.ErrStaleIdentityRevision 的同值别名，不是文案相同的第二个实例")
+	require.True(t, ErrStaleCredential == storeerr.ErrStaleCredential,
+		"ErrStaleCredential 必须是 storeerr.ErrStaleCredential 的同值别名，不是文案相同的第二个实例")
 
 	// 文案断言必须同时钉在**本包别名**上：只钉 storeerr 的文案留不住
 	// 「别名换成 errors.New("repository: CONFLICT")」这类变异（文案变了，storeerr 一字未动）。
@@ -158,6 +164,7 @@ func TestRepositoryAliasesStoreerrSentinels(t *testing.T) {
 	require.Equal(t, "repository: conflict", ErrConflict.Error())
 	require.Equal(t, "repository: conflict: stale lifecycle_revision", ErrStaleRevision.Error())
 	require.Equal(t, "repository: conflict: stale identity_revision", ErrStaleIdentityRevision.Error())
+	require.Equal(t, "repository: conflict: stale oauth credential", ErrStaleCredential.Error())
 
 	// 跨包 errors.Is 链：别名必须仍能判到 **storeerr 的** ErrConflict。
 	//
@@ -169,6 +176,8 @@ func TestRepositoryAliasesStoreerrSentinels(t *testing.T) {
 		"errors.Is(ErrStaleRevision, storeerr.ErrConflict) 必须成立：别名的 %w 派生链断开了（stale 不再派生自 canonical ErrConflict）")
 	require.True(t, errors.Is(ErrStaleIdentityRevision, storeerr.ErrConflict),
 		"errors.Is(ErrStaleIdentityRevision, storeerr.ErrConflict) 必须成立：别名的 %w 派生链断开了（stale 不再派生自 canonical ErrConflict）")
+	require.True(t, errors.Is(ErrStaleCredential, storeerr.ErrConflict),
+		"errors.Is(ErrStaleCredential, storeerr.ErrConflict) 必须成立：别名的 %w 派生链断开了（stale 不再派生自 canonical ErrConflict）")
 
 	// (3) 别名的前提：本包至少有一个文件真的 import 了 storeerr。
 	imported := false
@@ -197,6 +206,7 @@ func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 	staleSuffix := map[string]string{
 		"ErrStaleRevision":         "%w: stale lifecycle_revision",
 		"ErrStaleIdentityRevision": "%w: stale identity_revision",
+		"ErrStaleCredential":       "%w: stale oauth credential",
 	}
 	for _, f := range files {
 		for _, d := range f.Decls {
@@ -263,6 +273,7 @@ func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 		"ErrConflict":              "errors.New",
 		"ErrStaleRevision":         "fmt.Errorf",
 		"ErrStaleIdentityRevision": "fmt.Errorf",
+		"ErrStaleCredential":       "fmt.Errorf",
 	}, shapes,
 		"%s 必须持有这 4 枚 canonical 哨兵且形状逐名固定：NotFound/Conflict = errors.New，"+
 			"两枚 stale = fmt.Errorf(%%w: ...)。stale 写成 errors.New 会静默打断 errors.Is 链",
@@ -273,6 +284,7 @@ func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 	require.Equal(t, "repository: conflict", storeerr.ErrConflict.Error())
 	require.Equal(t, "repository: conflict: stale lifecycle_revision", storeerr.ErrStaleRevision.Error())
 	require.Equal(t, "repository: conflict: stale identity_revision", storeerr.ErrStaleIdentityRevision.Error())
+	require.Equal(t, "repository: conflict: stale oauth credential", storeerr.ErrStaleCredential.Error())
 
 	// 跨包 errors.Is 链：这是唯一有判别力的语义断言。
 	// 不用 errors.Is(repository.ErrStaleX, repository.ErrConflict) —— "同一份 errors.New
@@ -281,6 +293,8 @@ func TestStoreerrHoldsCanonicalSentinels(t *testing.T) {
 		"errors.Is(ErrStaleRevision, storeerr.ErrConflict) 必须成立：%w 派生链断了")
 	require.True(t, errors.Is(ErrStaleIdentityRevision, storeerr.ErrConflict),
 		"errors.Is(ErrStaleIdentityRevision, storeerr.ErrConflict) 必须成立：%w 派生链断了")
+	require.True(t, errors.Is(ErrStaleCredential, storeerr.ErrConflict),
+		"errors.Is(ErrStaleCredential, storeerr.ErrConflict) 必须成立：%w 派生链断了")
 }
 
 // TestStoreerrAliasConsumersFrozen 断言 (a)：包外、非测试生产代码里**真实引用**（AST

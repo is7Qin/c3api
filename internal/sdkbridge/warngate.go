@@ -115,6 +115,19 @@ const (
 	warnReasonEntrySuperseded = "dropped_entry_superseded"
 	// warnReasonStaleRetry 重试车道的判决来源 K 与库里当前 K 不等（身份已被授权变更）。
 	warnReasonStaleRetry = "dropped_stale_retry"
+	// warnReasonRotationSupersededIdentity 轮转回写被**身份**围栏拒：管理面已换凭据
+	// （K 推进）。陈旧事件，丢弃即可（spec credential-rotation-propagation §N3/§N5）。
+	warnReasonRotationSupersededIdentity = "rotation_superseded_identity"
+	// warnReasonRotationSupersededCredential 轮转回写被**凭据**围栏拒：同身份下别的
+	// 实例已经轮转出新的 AT（§N3/§N5）。陈旧事件，本地采纳 DB 真值。
+	warnReasonRotationSupersededCredential = "rotation_superseded_credential"
+	// warnReasonCredentialSuperseded 刷新终态裁决发现 DB 凭据已换代 ⇒ 采纳 DB、不判死
+	// （§N4/§N5）。
+	warnReasonCredentialSuperseded = "credential_superseded"
+	// warnReasonVerdictUnavailable 刷新终态裁决**读不到** DB 凭据（读失败/条目缺失）
+	// ⇒ fail-closed 走现有判死链（§N4）。单独一个 reason 是刻意的：运维必须能区分
+	// "DB 说没换代"与"根本没读到 DB"——后者会把可能有救的账号判死。
+	warnReasonVerdictUnavailable = "credential_verdict_unavailable"
 )
 
 // warnCredentialFailureDropped 失效判决**被丢弃**的唯一 Warn 实现（七个落点共用）。
