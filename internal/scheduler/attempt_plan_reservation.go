@@ -298,9 +298,8 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 	// 为什么判据在这里而不是代理侧：`internal/proxy` 的凭据类型分支由 AST 门禁禁止，
 	// 而"哪种凭据面有会话簿语义"是能力事实（`credential.SupportsConversationBook`）。
 	bookable := credCh != credential.ChannelCodex || credential.SupportsConversationBook(curAv.tpl.CredentialType)
-	// 唯一的生产装配点：契约字段 + 私有句柄一次装配。Handle 指向包装自身——
-	// 与嵌入的 Selection 同属一个堆对象（&selected.Selection 内指针），所以
-	// 「契约在外、私有状态在背」不额外分配（272→288 档，见 size gate）。
+	// 契约与内联租约在同一个私有包装中装配。Handle 指向该包装，
+	// 对外返回 &selected.Selection，公开契约的副本继续共享同一份释放状态。
 	selected := &selection{
 		Selection: Selection{
 			AccountID: curAv.acc.ID, TemplateID: curAv.tpl.ID, BaseURL: candidate.BaseURL,
@@ -343,7 +342,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// 租借同时冻结账号的身份代际 K 与判决代际 E：本次请求的凭据投影
 		// （Handle.Credential）与由此产生的一切凭据事件都以它们作来源版本（§3.3b-2 /
 		// spec 2026-11-28 §4.7），不再回读"当前"。
-		lease: &leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision, failureEpoch: curAv.acc.FailureEpoch},
+		lease: leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision, failureEpoch: curAv.acc.FailureEpoch},
 		// 载荷摘要与 K/E **同一次视图读取**冻结（spec credential-rotation-propagation
 		// §N2）：SDK 侧据此判"凭据材料换代了"（AT 换代也换条目）。绝不在 Credential()
 		// 里再读快照——认领之后叶可能被替换，那会让内容与版本分属两代。

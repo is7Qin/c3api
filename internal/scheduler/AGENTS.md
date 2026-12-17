@@ -9,7 +9,9 @@
   预编译路由计划执行、账号并发槽、静态快照（`StaticView`）与出口解析。
 - 选号入口：`NewAttemptPlan` / `NewAttemptPlanWithCacheAffinity`（`attempt_plan_reservation.go`）
   → `ReserveAttempt(plan)` 返回 `*Selection` + `Attempt`；proxy 失败转移靠计划推进。
-- `Selection`（`scheduler.go`）：选中账号的只读视图 + 租约。Codex 相关：
+- `Selection`（`selection.go`）提供选中账号的只读视图。`Handle` 指向私有 `*selection`，
+  公开契约的所有副本共享同一份内联 `leaseToken`。私有包装不可复制，`lease.acc == nil`
+  表示无租约。`Release` 只在首次 CAS 成功后归还会话，再减原账号的并发计数。Codex 相关：
   - 槽位路径：`IdentityFor(first)` 取槽位会话身份（`first` = `!AnalyzeConversationInput(payload).FollowUp()`；
     `Sink=nil`、`Turn.State=""`，不带也不捕获 turn-state）；`StepIdentity()` 仅在成功取到
     usage 且上游连接已归还后调用一次；
@@ -63,9 +65,10 @@
   `Handle.Credential()` **只读那份冻结值**（`domain.AccountCredential.CredentialDigest`），
   绝不再读 `accountSnapshot.static`——认领之后组重载可能把叶换掉，现读会让"凭据内容"
   与"这份内容属于哪一版"分属两代（SDK 会按旧摘要复用条目、旧 AT 继续出网）。
-  代价是包装 288B → 320B、选号基准 336B → 368B（`selection_contract_test.go`
-  的 Sizeof 与 bytesPerOp 两条断言同步钉住；**不得**放宽成不等式）。零值/分离 handle
-  ⇒ 零值摘要（无 Selection 的调用面不参与换代判定）。静态读闭包门把该读点登记为
+  amd64 上公开契约 264B、私有包装 344B，稳态 `Select` 为 2 allocs/op、368 B/op。
+  `selection_contract_test.go` 按相等断言守住尺寸和分配预算，`-race` 仅豁免精确 B/op。
+  空 OAuth 三元组也会在建快照时计算摘要。零值或分离句柄返回零值摘要。
+  静态读闭包门把该读点登记为
   `$S.payload.payloadDigest`（derived：读的是已折叠的摘要，不是凭据原文）。
   门禁：`TestSelectionCredentialUsesFrozenPayloadDigest`、
   `TestCredentialDigestChangesOnATOnlyRotation`、`TestStaticReadClosureCoversEveryConsumerPath`。

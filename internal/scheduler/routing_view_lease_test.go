@@ -49,17 +49,25 @@ func TestLeaseExactReleaseIdempotent(t *testing.T) {
 	ri, _ := s.Runtime(1)
 	require.Equal(t, int64(1), ri.Concurrency)
 
+	copied := *sel
 	sel.Handle.Release()
 	ri, _ = s.Runtime(1)
 	require.Equal(t, int64(0), ri.Concurrency, "first release decrements")
 
-	sel.Handle.Release()
+	copied.Handle.Release()
 	ri, _ = s.Runtime(1)
-	require.Equal(t, int64(0), ri.Concurrency, "second release no-op")
+	require.Equal(t, int64(0), ri.Concurrency, "second release via public copy is a no-op")
 	require.GreaterOrEqual(t, ri.Concurrency, int64(0), "never negative")
 
 	sel.Handle.Release()
+	ri, _ = s.Runtime(1)
 	require.Equal(t, int64(0), ri.Concurrency, "third release still no-op")
+}
+
+func TestLeaseAbsentRelease(t *testing.T) {
+	var missing *selection
+	require.NotPanics(t, missing.Release)
+	require.NotPanics(t, (&selection{}).Release)
 }
 
 func TestLeaseSameIDReaddExactObject(t *testing.T) {
@@ -93,7 +101,9 @@ func TestLeaseSameIDReaddExactObject(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(0), ri.Concurrency, "readded account starts 0")
 
+	require.Equal(t, int64(1), oldLeaseAcc.runtime.concurrency.Load())
 	sel.Handle.Release()
+	require.Equal(t, int64(0), oldLeaseAcc.runtime.concurrency.Load(), "release must return the old account's slot")
 	ri, _ = s.Runtime(1)
 	require.Equal(t, int64(0), ri.Concurrency, "old lease release must not affect readded object")
 
