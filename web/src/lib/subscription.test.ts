@@ -308,6 +308,11 @@ describe('管理面套餐候选与 planInputFromRow（整行投影，10 个 requ
     await assert.rejects(fetchPlanChoices(async () => ({ items: [row], total: 2 })))
   })
 
+  it('暂停刷新时 isFetching 为 false，但不能提交缓存的成功结果', () => {
+    const paused = { isSuccess: true, isFetching: false, fetchStatus: 'paused' } as const
+    assert.equal(canSelectPlan(paused, [last], '1001'), false)
+  })
+
   it('次页失败后可从第一页重试，缓存旧选择、刷新中和已移除的目标都不能提交', async () => {
     const pages: number[] = []
     let fail = true
@@ -318,9 +323,9 @@ describe('管理面套餐候选与 planInputFromRow（整行投影，10 个 requ
       return { items: page === 1 ? first : [last], total: 1001 }
     })
     await assert.rejects(load(), /page failed/)
-    const ready = { isSuccess: true, isFetching: false }
+    const ready = { isSuccess: true, fetchStatus: 'idle' } as const
     assert.equal(canSelectPlan({ ...ready, isSuccess: false }, [last], '1001'), false)
-    assert.equal(canSelectPlan({ ...ready, isFetching: true }, [last], '1001'), false)
+    assert.equal(canSelectPlan({ ...ready, fetchStatus: 'fetching' }, [last], '1001'), false)
     assert.equal(canSelectPlan(ready, [row], '1001'), false)
     fail = false
     assert.equal(canSelectPlan(ready, await load(), '1001'), true)

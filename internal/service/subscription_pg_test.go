@@ -250,6 +250,23 @@ func TestSubscriptionEnabledReadFace(t *testing.T) {
 	require.True(t, svc.SubscriptionEnabled())
 }
 
+func TestSubscriptionFakePages(t *testing.T) {
+	fs := newFakeStore()
+	for id := int64(1); id <= 201; id++ {
+		fs.seedSubscription(domain.Subscription{ID: id})
+	}
+	first, total, err := fs.ListSubscriptions(t.Context(), inputmodel.SubscriptionListQuery{Limit: 200})
+	require.NoError(t, err)
+	require.EqualValues(t, 201, total)
+	require.Len(t, first, 200)
+	require.EqualValues(t, 2, first[199].ID)
+	last, total, err := fs.ListSubscriptions(t.Context(), inputmodel.SubscriptionListQuery{Limit: 200, Offset: 200})
+	require.NoError(t, err)
+	require.EqualValues(t, 201, total)
+	require.Len(t, last, 1)
+	require.EqualValues(t, 1, last[0].ID)
+}
+
 // TestUserPlanAndSubscriptionListGates 用户面读受总开关约束（spec §1 降级面）。
 func TestUserPlanAndSubscriptionListGates(t *testing.T) {
 	ctx := context.Background()
@@ -2112,7 +2129,7 @@ func TestFulfillSlotAheadOfGrid_PG(t *testing.T) {
 //   - 订阅必须**派生 active/grace**（`auto_renew=true` + `grace_days>0`、`period_end`
 //     刚过 ⇒ grace）。若夹具派生成 `expired`，④ 会先把它截走，永远测不到 ②′d；
 //   - 槽号必须有**空洞**（这里 0 与 2 存在、1 缺失），否则 ③（同槽已有周期行）先命中。
-//     空洞只能手工构造：正常发放路径的槽号恒为 `currentSlot` 或 `+1`，不会连续跳格。
+//     空洞只能手工构造：正常发放取 `m = max(next-1, 0)`，槽号只能是 `m` 或 `m+1`，不会连续跳格。
 func TestFulfillLateRenewalAcrossGrid_PG(t *testing.T) {
 	ctx := context.Background()
 	svc, repos := pgSubCheckoutSvc(t)

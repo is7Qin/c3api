@@ -27,7 +27,7 @@ func ListSubscriptions(subs map[int64]*domain.Subscription, q inputmodel.Subscri
 		q.Limit = 20
 	}
 	start := min(max(q.Offset, 0), len(out))
-	limit := min(q.Limit, 100, len(out)-start)
+	limit := min(q.Limit, 1000, len(out)-start)
 	return out[start : start+limit], int64(len(out)), nil
 }
 

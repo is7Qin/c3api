@@ -93,14 +93,14 @@ export async function fetchPlanChoices(list: ApiClient['listSubscriptionPlans'])
   return plans
 }
 
-// 刷新中或失败时 React Query 仍可能保留旧 data，不能据此开通或升级。
+// 刷新中、暂停或失败时 React Query 仍可能保留旧 data，不能据此开通或升级。
 export function canSelectPlan(
-  query: { isSuccess: boolean; isFetching: boolean },
+  query: { isSuccess: boolean; fetchStatus: 'idle' | 'fetching' | 'paused' },
   choices: readonly SubscriptionPlan[],
   selected: string,
 ): boolean {
   const id = Number(selected)
-  return query.isSuccess && !query.isFetching && id > 0 && choices.some((p) => p.id === id)
+  return query.isSuccess && query.fetchStatus === 'idle' && id > 0 && choices.some((p) => p.id === id)
 }
 
 // 套餐条款的归一化投影（升级判据的输入）。**订阅侧必须用订阅快照**

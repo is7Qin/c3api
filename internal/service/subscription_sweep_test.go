@@ -11,6 +11,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1091,23 +1092,23 @@ func TestSweepRenewalMailLogs(t *testing.T) {
 	})
 
 	output := readMailWorkerLog(t, logger, path)
-	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder enqueued"`)
-	require.Contains(t, output, `"mail":"enqueued"`)
-	require.Contains(t, output, `"subscription_id":77`)
-	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped"`)
-	require.Equal(t, 2, strings.Count(output, `"reason":"mail_not_configured"`),
-		"两个跳过点（未装配 MailEnqueue / 邮件未配置完整）都必须留痕，共用同一 reason")
-	require.Contains(t, output, `"subscription_id":81`)
-	require.Contains(t, output, `"subscription_id":78`)
-	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder skipped (load user failed)"`)
-	require.Contains(t, output, `"reason":"user_lookup_failed"`)
-	require.Contains(t, output, `"subscription_id":79`)
-	require.Contains(t, output, `"msg":"subscription sweep: renewal reminder enqueue failed"`)
-	require.Contains(t, output, `"reason":"enqueue_failed"`)
-	require.Contains(t, output, `"subscription_id":80`)
-	require.Contains(t, output, `"lane":"renew"`)
-	require.Equal(t, 2, strings.Count(output, `"level":"warn"`))
-	require.Equal(t, 4, strings.Count(output, `"mail":"skipped"`))
+	type mailLog struct {
+		SubscriptionID                 int64 `json:"subscription_id"`
+		Lane, Level, Mail, Reason, Msg string
+	}
+	var records []mailLog
+	for line := range strings.Lines(output) {
+		var record mailLog
+		require.NoError(t, json.Unmarshal([]byte(line), &record))
+		records = append(records, record)
+	}
+	require.ElementsMatch(t, []mailLog{
+		{77, "renew", "info", "enqueued", "", "subscription sweep: renewal reminder enqueued"},
+		{81, "renew", "debug", "skipped", "mail_not_configured", "subscription sweep: renewal reminder skipped"},
+		{78, "renew", "debug", "skipped", "mail_not_configured", "subscription sweep: renewal reminder skipped"},
+		{79, "renew", "warn", "skipped", "user_lookup_failed", "subscription sweep: renewal reminder skipped (load user failed)"},
+		{80, "renew", "warn", "skipped", "enqueue_failed", "subscription sweep: renewal reminder enqueue failed"},
+	}, records)
 	require.NotContains(t, output, `"error":`)
 	require.NotContains(t, output, lookupDetail)
 	require.NotContains(t, output, queueDetail)
