@@ -170,7 +170,7 @@ func TestHealthRunReset(t *testing.T) {
 	require.Equal(t, StateProbing, h2.View()[shortKey].State)
 	for range 3 {
 		require.NoError(t, h2.Sync(context.Background()))
-		require.Contains(t, h2.View(), shortKey, "never clear on same-run empty before probe")
+		require.Contains(t, h2.View(), shortKey, "same-run empty cannot clear a retained row")
 	}
 	_ = mr
 	_ = key
@@ -440,7 +440,7 @@ func TestHealthProbeStaleRevisionDoesNotReopen(t *testing.T) {
 	require.NoError(t, h.Sync(context.Background()))
 	_, err = c.ZScore(context.Background(), healthActiveZSet, field).Result()
 	require.Error(t, err, "stale health record must expire instead of being refreshed")
-	// 此后 PROBING 条目按保留语义留在视图（等真实探测结果），不得过期即清除。
+	// 同一 epoch 内 PROBING 仍留在视图，Redis 记录过期不等于恢复。
 	require.Contains(t, h.View(), key)
 	require.Equal(t, StateProbing, h.View()[key].State)
 }
@@ -655,10 +655,10 @@ func TestHealthCleanupErrorFreezes(t *testing.T) {
 	h.syncHook = nil
 }
 
-// TestHealthRunResetRepeatedEmptiesDeadlineProbe verifies repeated empty scans retain until deadline, explicit PROBING transition, never clear before probe.
-// Uses actual Redis run_id via hook, not test-mutated field.
+// Repeated empty scans retain old-run rows. Even after the deadline turns them
+// into PROBING, only a fresh record can make them eligible for a probe.
 func TestHealthRunResetRepeatedEmptiesDeadlineProbe(t *testing.T) {
-	_, c := newHealthTestRedis(t)
+	mr, c := newHealthTestRedis(t)
 	fakeNow := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
 	h := NewRuntimeHealth(c, "self-a", nil, nil)
 	h.now = func() time.Time { return fakeNow }
@@ -695,38 +695,52 @@ func TestHealthRunResetRepeatedEmptiesDeadlineProbe(t *testing.T) {
 	h.now = func() time.Time { return fakeNow }
 	require.NoError(t, h.Sync(context.Background()))
 	for _, k := range keys {
-		require.Contains(t, h.View(), k, "at deadline must retain until probe, not clear")
+		require.Contains(t, h.View(), k, "deadline alone cannot clear a retained row")
 		require.Equal(t, StateProbing, h.View()[k].State, "explicit transition to PROBING at deadline")
 	}
-	// Repeated same-run empty after deadline must retain PROBING until real probe, never clear
+	// Repeated empty scans after the deadline must retain PROBING.
 	for range 3 {
 		require.NoError(t, h.Sync(context.Background()))
 		for _, k := range keys {
-			require.Contains(t, h.View(), k, "never clear on same-run empty before probe")
+			require.Contains(t, h.View(), k, "same-run empty cannot clear a retained row")
 			require.Equal(t, StateProbing, h.View()[k].State)
 		}
 	}
-	// Probe outcome: simulate one successful probe cycle - view stays PROBING until two successes READY
-	// Inject probe that succeeds
-	var probeCalls atomic.Int64
-	h.probeFn = func(_ context.Context, _ HealthKey) error {
-		probeCalls.Add(1)
+	success, failure, retained := keys[0], keys[1], keys[2]
+	calls := make(map[HealthKey]int)
+	h.probeFn = func(_ context.Context, k HealthKey) error {
+		calls[k]++
+		if k == failure {
+			return context.DeadlineExceeded
+		}
 		return nil
 	}
-	// Count the first success against the retained record, not the new run.
-	h.probeTick(context.Background())
-	// One success keeps PROBING (needs two)
-	require.NoError(t, h.Sync(context.Background()))
-	for _, k := range keys {
-		require.Equal(t, StateProbing, h.EffectiveState(k.AccountID, k.Quality, testIdentity, k.IdentityRevision))
+	for range 2 {
+		before := mr.CommandCount()
+		h.probeTick(t.Context())
+		require.Empty(t, calls)
+		require.Equal(t, before, mr.CommandCount())
+		require.Empty(t, h.firstSuccess)
+		require.NoError(t, h.Sync(t.Context()))
+		for _, k := range keys {
+			require.Equal(t, StateProbing, h.EffectiveState(k.AccountID, k.Quality, testIdentity, k.IdentityRevision))
+			require.Equal(t, StateProbing, h.View()[k].State)
+		}
 	}
-	h.probeTick(context.Background())
-	// Even two successes cannot clear a missing backing record.
-	require.NoError(t, h.Sync(context.Background()))
-	require.EqualValues(t, 2*len(keys), probeCalls.Load())
-	for _, k := range keys {
-		require.Equal(t, StateProbing, h.View()[k].State)
+
+	// Restore only two records in this epoch; the third must stay ineligible.
+	for _, k := range []HealthKey{success, failure} {
+		_, err := h.Throttle(t.Context(), k, StateProbing, time.Minute)
+		require.NoError(t, err)
 	}
+	h.probeTick(t.Context())
+	require.Equal(t, map[HealthKey]int{success: 1, failure: 1}, calls)
+	require.Equal(t, StateProbing, h.View()[success].State)
+	require.Equal(t, StateOPEN, h.EffectiveState(failure.AccountID, failure.Quality, testIdentity, failure.IdentityRevision))
+	h.probeTick(t.Context())
+	require.Equal(t, map[HealthKey]int{success: 2, failure: 1}, calls)
+	require.NotContains(t, h.View(), success)
+	require.Equal(t, StateProbing, h.View()[retained].State)
 }
 
 // TestHealthCurGenInterleaving verifies progress at the start watermark under concurrent increments.
@@ -1002,10 +1016,10 @@ func TestHealthActualRunIDChangeRepeatedEmptyDeadline(t *testing.T) {
 	for range 2 {
 		require.NoError(t, h.Sync(context.Background()))
 		for _, k := range keys {
-			require.Equal(t, StateProbing, h.View()[k].State, "same-run repeated empty retains PROBING until probe")
+			require.Equal(t, StateProbing, h.View()[k].State, "same-run repeated empty retains PROBING")
 		}
 	}
-	require.NotEmpty(t, h.View(), "never clear to empty before real probe result")
+	require.NotEmpty(t, h.View(), "retained rows need a fresh record or explicit clear")
 }
 
 // TestHealthSameRunEmptyClears verifies same-run empty may clear READY/missing (no retention without run change).

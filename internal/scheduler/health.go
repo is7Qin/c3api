@@ -266,13 +266,10 @@ type ProbeFunc func(context.Context, HealthKey) error
 // account+quality+identity+revision. The serving path only loads this root.
 // Uses worker.GoLoop for loops; selfID/rendezvous injected at construction, probe
 // injected once at Start (loop spawn 前单次交接——循环启动后只读，无回填读写竞态）.
-// Two consecutive successes clear the observed PROBING record; failure reopens
-// that record. With no backing record, both outcomes leave retained rows PROBING.
-// 探针不变量：probeTick 只探测 StateProbing 条目；OPEN/RETRY_AFTER 在其窗口内永不
-// 被探测（窗口跑满 TTL，到期处理权在 Sync retention 转换逻辑，本循环不碰）；
-// PROBING 条目**只来自 Sync 保留转换**（重启丢失的 OPEN/RETRY_AFTER 到期）。任何同步写面都
-// 不直接创建 PROBING——这一点承重：PROBING 是唯一需要探针推进才能离开的状态，
-// 若某个同步写面（例如人工恢复）能造出它，账号的可选性就绑死在一个可选组件上。
+// Two consecutive successes clear a matching live PROBING record; failure reopens it.
+// OPEN/RETRY_AFTER 不探测，到期由 Sync 处理。重启丢失的记录即使转为 PROBING
+// 仍属旧 epoch，不探测、不放行，直到确认新记录或明确清除。
+// 同步写面（如人工恢复）不得直接创建 PROBING，避免账号可选性依赖可选的探针环。
 type RuntimeHealth struct {
 	client     *redis.Client
 	selfID     string
@@ -716,8 +713,8 @@ func (h *RuntimeHealth) AccountHealth(accountID int64) (AccountHealth, bool) {
 	return out, true
 }
 
-// probeTick only probes PROBING rows. One permit protects both the probe and
-// its history; keeping just this tick's first successes drops orphaned keys.
+// probeTick only probes current-epoch PROBING rows. One permit protects the
+// probe and its history; keeping only this tick's first successes drops orphaned keys.
 func (h *RuntimeHealth) probeTick(ctx context.Context) {
 	select {
 	case <-h.permit:
@@ -732,12 +729,14 @@ func (h *RuntimeHealth) probeTick(ctx context.Context) {
 	members := h.members()
 	var next map[HealthKey]healthStamp
 	for key, entry := range view.entries {
-		if entry.State != StateProbing || h.rendezvous(key.String(), members) != h.selfID {
+		if entry.State != StateProbing || entry.epoch != view.epoch || h.rendezvous(key.String(), members) != h.selfID {
 			continue
 		}
-		// An earlier probe can outlive the snapshot; CAS alone only fences the write.
-		current, ok := h.view.Load().lookup(key)
-		if !ok || current.State != StateProbing || current.epoch != entry.epoch || current.Generation != entry.Generation {
+		// Sync can change the root epoch during an earlier probe yet retain this row unchanged.
+		latest := h.view.Load()
+		current, ok := latest.lookup(key)
+		if latest.epoch != entry.epoch || !ok || current.State != StateProbing ||
+			current.epoch != entry.epoch || current.Generation != entry.Generation {
 			continue
 		}
 		stamp := healthStamp{entry.epoch, entry.Generation}

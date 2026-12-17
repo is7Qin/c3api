@@ -10,10 +10,10 @@ import (
 )
 
 func TestHealthProbeRechecksBeforeDial(t *testing.T) {
-	for _, change := range []string{"cooldown", "clear", "generation", "epoch", "unrelated"} {
+	for _, change := range []string{"cooldown", "clear", "generation", "epoch", "restart-lost", "token-only", "unrelated"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
-			_, c := newHealthTestRedis(t)
+			mr, c := newHealthTestRedis(t)
 			h, _ := newFixedClockHealth(t, c, "self")
 			run := "A"
 			h.runIDHook = func(context.Context) (string, error) { return run, nil }
@@ -22,11 +22,12 @@ func TestHealthProbeRechecksBeforeDial(t *testing.T) {
 				_, err := h.Throttle(ctx, k, StateProbing, time.Minute)
 				require.NoError(t, err)
 			}
+			before := h.view.Load().epoch
 			calls := 0
+			next := a
 			h.probeFn = func(ctx context.Context, k HealthKey) error {
 				calls++
 				if calls == 1 {
-					next := a
 					if k == a {
 						next = b
 					}
@@ -38,8 +39,15 @@ func TestHealthProbeRechecksBeforeDial(t *testing.T) {
 						_, err = h.ClearAccount(ctx, next.AccountID)
 					case "generation":
 						_, err = h.Throttle(ctx, next, StateProbing, time.Hour)
-					case "epoch":
+					case "epoch", "restart-lost":
 						run = "B"
+						if change == "restart-lost" {
+							// The scalar survives the restart but both records are lost.
+							require.NoError(t, c.Del(ctx, healthRecordPrefix+a.String(), healthRecordPrefix+b.String(), healthActiveZSet).Err())
+						}
+						err = h.Sync(ctx)
+					case "token-only":
+						require.NoError(t, c.FlushAll(ctx).Err())
 						err = h.Sync(ctx)
 					case "unrelated":
 						_, err = h.Throttle(ctx, healthKeyFor(3, "q", 1), StateOPEN, time.Hour)
@@ -54,6 +62,33 @@ func TestHealthProbeRechecksBeforeDial(t *testing.T) {
 			} else {
 				require.Equal(t, 1, calls, "never dial a stale candidate from the tick's initial snapshot")
 			}
+			if change != "restart-lost" && change != "token-only" {
+				return
+			}
+			after := h.view.Load()
+			if change == "token-only" {
+				require.Equal(t, before.runID, after.epoch.runID)
+				require.True(t, before.token != after.epoch.token)
+			} else {
+				require.NotEqual(t, before.runID, after.epoch.runID)
+				require.True(t, before.token == after.epoch.token)
+			}
+			for _, k := range []HealthKey{a, b} {
+				row, ok := after.lookup(k)
+				require.True(t, ok)
+				require.Equal(t, StateProbing, row.State)
+				require.True(t, row.epoch == before)
+			}
+			require.NotContains(t, h.firstSuccess, next)
+
+			selections := 0
+			h.rendezvous = func(string, []string) string { selections++; return "self" }
+			commands := mr.CommandCount()
+			h.probeTick(ctx)
+			require.Zero(t, selections)
+			require.Equal(t, 1, calls, "neither retained key may trigger another dial")
+			require.Equal(t, commands, mr.CommandCount())
+			require.Empty(t, h.firstSuccess)
 		})
 	}
 }

@@ -78,11 +78,11 @@
   门禁：`TestSelectionCredentialUsesFrozenPayloadDigest`、
   `TestCredentialDigestChangesOnATOnlyRotation`、`TestStaticReadClosureCoversEveryConsumerPath`。
 - **健康判决由 Redis 原子确认，唯一读面是 `RuntimeHealth.view`**。写成功返回前按记录版本发布（已被更新判决覆盖除外），不能按调用参数推算 Redis 实际截止/TTL；按账号分片 copy-modify-Store，发布锁内不做 IO。`Sync` 每 500ms 分批复核活动、墓碑和本地键，观察到缺失用批读代际排序，活记录只用自己的代际。`Stats.generation` 是完整成功一轮的**起始**水位，非最后写入版本；无关写入不阻断发布。`run_id` 与 `c3api:health:epoch` 一起区分重启和同进程重置，旧回执不能反向切换世代。
-- **健康面里 `PROBING` 只能由 Sync 的保留转换产出**。同一运行期的 OPEN/RETRY_AFTER 经 Redis 确认自然过期即清除，不靠本地墙钟提前放行；**重启丢失**的键才按原截止保留，到期转 PROBING，直至观察到新记录或明确清除。`ClearAccount` 即使命中零条也写 30s 账号墓碑；漏掉全部清除证据的旧运行期保留键仍需再次清除。任何同步写面都不得直接创建 PROBING。选号门要求 `EffectiveState == StateReady`，而
-  PROBING 的离开条件完全在探针环手里——探针环是**可选组件**（可能没 `Start`、
-  `rendezvous` 没选到本实例、`permit` 饥饿、或返回 `ErrProbeStaleRevision`）。
-  一旦某个同步写面能造出 PROBING，「该写面是否生效」就绑死在一个可选项上，形成
-  无界等待。人工恢复正是因为写了通配 PROBING 而把账号永久禁用过。
+- **探针只处理当前 epoch 的 `PROBING`**。同一运行期的 OPEN/RETRY_AFTER 经 Redis 确认自然过期即清除，不靠本地墙钟提前放行；**重启丢失**的键才按原截止保留，到期由 Sync 转 PROBING，直至观察到新记录或明确清除。`ClearAccount` 即使命中零条也写 30s 账号墓碑；漏掉全部清除证据的旧运行期保留键仍需再次清除。
+  选主前和拨号前都要核对发布视图的完整 epoch（`run_id` + token），在途写回仍走 Lua CAS。旧 epoch 的保留键不探测、不放行。
+  选号门要求 `EffectiveState == StateReady`。任何同步写面都不得直接创建 PROBING：
+  探针环是**可选组件**（可能没 `Start`、`rendezvous` 没选到本实例、`permit` 饥饿、或返回
+  `ErrProbeStaleRevision`）。人工恢复正是因为写了通配 PROBING 而把账号永久禁用过。
 - **「无记录」与「READY」在选号语义上等价**（`EffectiveState` 把查不到的键当
   READY）。恢复/清除类动作因此只需「清空」，不需要写一条"更好"的记录。
 - 健康键固定 `account:quality:identity:revision`：只有 quality 可取 `*`（同指纹 I、
