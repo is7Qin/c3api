@@ -23,8 +23,8 @@ func TestRuntimeHealthAccountHealthAggregatesWorstTier(t *testing.T) {
 	base := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
 	openEarly := HealthKey{AccountID: 7, Quality: "q1", Identity: "i1", IdentityRevision: 3}
 	openLate := HealthKey{AccountID: 7, Quality: "q2", Identity: "i2", IdentityRevision: 3}
-	retrySoon := HealthKey{AccountID: 7, Quality: "*", Identity: "*", IdentityRevision: 3}
-	probeOther := HealthKey{AccountID: 8, Quality: "*", Identity: "*", IdentityRevision: 1}
+	retrySoon := healthKeyFor(7, "*", 3)
+	probeOther := healthKeyFor(8, "*", 1)
 
 	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		openEarly:  {Key: openEarly, State: StateOPEN, ExpiresAt: base.Add(30 * time.Minute).UnixMilli()},
@@ -70,7 +70,7 @@ func TestSchedulerAccountHealthForwarding(t *testing.T) {
 
 	// 装配健康投影后转发到 RuntimeHealth（同账号多键 ⇒ 同一聚合口径）。
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	hk := HealthKey{AccountID: 5, Quality: "*", Identity: "*", IdentityRevision: 1}
+	hk := healthKeyFor(5, "*", 1)
 	exp := time.Date(2026, 11, 14, 13, 0, 0, 0, time.UTC)
 	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{
 		hk: {Key: hk, State: StateRetryAfter, ExpiresAt: exp.UnixMilli()},

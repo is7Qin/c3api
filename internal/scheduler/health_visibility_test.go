@@ -396,6 +396,7 @@ func TestHealthRejectNonRoundTripKeys(t *testing.T) {
 	h, now := newFixedClockHealth(t, c, "local")
 	for _, key := range []HealthKey{
 		{AccountID: 7, Quality: "q", IdentityRevision: 1},
+		{AccountID: 7, Quality: "q", Identity: "*", IdentityRevision: 1},
 		{AccountID: 7, Quality: "q", Identity: "a:b", IdentityRevision: 1},
 		healthKeyFor(7, "", 1), healthKeyFor(7, "a:b", 1),
 		healthKeyFor(-1, "q", 1), healthKeyFor(7, "q", -1),

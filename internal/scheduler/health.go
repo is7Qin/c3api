@@ -60,20 +60,10 @@ func (s HealthState) severity() int {
 	}
 }
 
-// identityAny 是质量类/身份指纹两个分量的通配值。EffectiveState 用它枚举
-// 通配组合（一条账号级判决对同账号所有候选生效）。
-//
-// 写入面：通配键**只由 Sync 的保留转换**产出（OPEN/RETRY_AFTER 到期转 PROBING
-// 时沿用原键，原键可能本就是通配），以及历史数据遗留。recover 链路**不写**通配
-// 键——人工恢复是纯清除动作（见 RuntimeHealth.ClearAccount）。它曾经写的通配
-// PROBING 让账号在「还没被探过」时就被选号门拒掉：可选组件（探针环）于是成了
-// 恢复生效的必要条件。规则引擎的 throttle 动作一律写具体指纹。
-const identityAny = "*"
-
-// HealthKey is the immutable composite key account+quality|*+identity|*+revision.
+// HealthKey is the immutable composite key account+quality+identity+revision.
 // quality is either a QualityClassID hex or "*" for wildcard (account scope).
 //
-// Identity 是**候选身份指纹 I**（CandidateFingerprint 的 hex），或通配 "*"。
+// Identity 是**候选身份指纹 I**（CandidateFingerprint 的 hex）。
 // 为什么 I 必须进键：模板侧改动（例如 strip_image_tools 翻转）会改变 I，却
 // **既不改变 K**（K 是账号的 identity_revision，模板写入不推进任何账号的 K），
 // **也不改变质量类**——只按 (account, quality, K) 落键的话，身份已经变了，旧
@@ -87,7 +77,7 @@ const identityAny = "*"
 type HealthKey struct {
 	AccountID        int64
 	Quality          string // hex or "*"
-	Identity         string // 候选身份指纹 hex，或 "*"（通配：仅 Sync 保留转换产出）
+	Identity         string // 候选身份指纹 hex
 	IdentityRevision int64
 }
 
@@ -100,7 +90,7 @@ func parseHealthKey(s string) (HealthKey, bool) {
 	quality, rest, _ := strings.Cut(rest, ":")
 	identity, version, _ := strings.Cut(rest, ":")
 	account, err := parseGenStrict(id)
-	if err != nil || identity == "" || quality == "" {
+	if err != nil || identity == "" || identity == "*" || quality == "" {
 		return HealthKey{}, false
 	}
 	rev, err := parseGenStrict(version)
@@ -115,15 +105,11 @@ type healthEntry struct {
 	Revision   int64       `json:"rev"`
 	UpdatedAt  int64       `json:"updated_at"` // unix milli
 	TTLms      int64       `json:"ttl_ms"`
-	// ExpiresAt 显式截止时刻（unix milli）：优先取记录 HASH 的绝对 until
-	// （写入时的业务截止，跨进程稳定）；S2 之前的旧记录没有该字段，回落
-	// UpdatedAt+TTLms。
-	ExpiresAt int64 `json:"expires_at"`
+	ExpiresAt  int64       `json:"expires_at"` // HASH 的绝对 until（unix milli，跨进程稳定）
 }
 
 const (
 	healthGenKey          = "c3api:health:generation"
-	healthRecordsHash     = "c3api:health:records"
 	healthActiveZSet      = "c3api:health:active"
 	healthTombstoneHash   = "c3api:health:tombstone"
 	healthTombstonePrefix = "c3api:health:tombstone:"
@@ -154,10 +140,8 @@ var (
 	// 不变量（由哪一行保证）：
 	//   - untilMs 是正数（过去/零抬到 now+1s）：由 untilMs 的两行夹取保证；读路径
 	//     把非正 until 当坏记录，故过去的 ResetAt 也必须落成合法记录。
-	//   - eff > 0：由上面「untilMs ≥ now+minTTL」直接保证。
-	//   - eff ≥ untilMs-nowMs：同样由上一条直接保证。
-	//   - TTL 只延长：oldTTL 参与 max。对带 until 的记录，until 的 max 已覆盖；
-	//     这条只对 S2 之前「有长 TTL、无 until」的旧记录起作用（N3）。
+	//   - eff ≥ untilMs-nowMs > 0：保留有效截止，两条路径都不缩短。
+	//   - TTL 也只延长：跨实例时钟有偏差时，PTTL 可能大于按本地时钟算的剩余时长。
 	//   - 硬上界 31d 双夹：本次 until 与历史 until/PTTL 都夹，旧坏值不得把新记录
 	//     带过 31d；与 Go 侧 healthMaxTTL 对齐（见该常量注释）。
 	//
@@ -184,13 +168,16 @@ if untilMs > nowPlusMax then untilMs = nowPlusMax end    -- 超长按 31d 上界
 local recKey = recPrefix .. field
 local oldTTL = redis.call('PTTL', recKey)                -- -1 无过期 / -2 不存在
 if oldTTL > maxTTL then oldTTL = maxTTL end              -- 旧坏值不得突破硬上界
-local oldUntilRaw = redis.call('HGET', recKey, 'until')
-local oldUntil = tonumber(oldUntilRaw) or 0              -- 坏值（非数字）按 0 处理，不得让整键写不进
-if oldUntil > nowPlusMax then oldUntil = nowPlusMax end  -- 同上：历史坏 until 也要夹
+local raw = redis.call('HGET', recKey, 'until')
+local oldUntil
+-- 与读面一致：只接受正的规范十进制 int64，先判界再转 Lua number。
+if raw and not less('9223372036854775807', raw) and string.match(raw, '^[1-9]%d*$') then
+  oldUntil = math.min(tonumber(raw), nowPlusMax)
+end
 `
-	cooldownFinishLua = `if oldUntil > untilMs then untilMs = oldUntil end        -- 业务截止也只延长
-local eff = untilMs - nowMs                            -- > 0：由上面 untilMs ≥ now+minTTL 保证
-if oldTTL > 0 and oldTTL > eff then eff = oldTTL end     -- TTL 只延长（legacy 无 until 记录唯一的受益者）
+	cooldownFinishLua = `if oldUntil and oldUntil > untilMs then untilMs = oldUntil end
+local eff = untilMs - nowMs
+if oldTTL > eff then eff = oldTTL end                   -- 跨实例时钟偏差也不得缩短 PTTL
 ` + healthAdvanceLua + `redis.call('HSET', recKey, 'state', state, 'gen', gen, 'rev', rev, 'ttl', eff, 'until', untilMs)
 redis.call('PEXPIRE', recKey, eff)
 redis.call('ZADD', activeKey, gen, field)
@@ -207,12 +194,12 @@ return {gen, run, epoch, state, untilMs, eff}
 	// 三闸是「一条冷却只能被它自己那条判决延长」的唯一边界：迟到的补拉不得新建
 	// 运维已清除的冷却、改写 5xx 的 OPEN、或复活自然到期的记录。
 	extendCooldownLua = cooldownStartLua + `-- 补拉三闸（相对 throttleLua 唯一的代码差异）：必须放在 INCR 之前——拒绝路径
--- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 是否已过截止」，
+-- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 截止是否有效且未过」，
 -- 正是补拉与运维恢复/其他失败类别/自然到期之间的边界；latch 面不做此检查（可建、可改）。
 -- EXISTS 与下一行的 state 闸门对「记录不存在」等价（HGET 返回 false）；保留它是把「不存在」显式化。
 if redis.call('EXISTS', recKey) == 0 then return 0 end
 if redis.call('HGET', recKey, 'state') ~= state then return 0 end
-if oldUntil > 0 and oldUntil <= nowMs then return 0 end
+if not oldUntil or oldUntil <= nowMs then return 0 end
 ` + healthPrepareLua + cooldownFinishLua
 
 	// A zero-count clear must still resolve old-run keys absent from the index.
@@ -478,9 +465,8 @@ func (h *RuntimeHealth) ThrottleUntil(ctx context.Context, key HealthKey, state 
 	return h.writeCooldown(ctx, key, state, until, throttleLua, nil)
 }
 
-// ExtendCooldown 补拉面：只延长**仍存在 + 同 state + 未过截止**的记录；拒绝
-// 返回 (0,nil)。这是 429 补拉写回面（与 latch 的 ThrottleUntil 相对）。不存在 /
-// 异状态 / 已过截止 ⇒ 不推进 generation、不写任何键，调用方按拒绝计数。
+// ExtendCooldown 补拉面：只延长**仍存在 + 同 state + 截止有效且未过**的记录；
+// 拒绝返回 (0,nil)，不推进 generation、不写任何键，调用方按拒绝计数。
 //
 // 这是 429 补拉与运维手动恢复（ClearAccount）、其他失败类别
 // （5xx 的 OPEN 判决）以及自然到期之间的唯一边界：迟到的补拉只能延长"它自己
@@ -599,28 +585,18 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 	return count, nil
 }
 
-// EffectiveState returns the severity-most health for the account at the given
-// identity: (quality, identity) exact, account-scope quality wildcard, and the
-// legacy identity wildcard. 身份指纹不匹配的记录**不参与**判决——
-// 这正是"模板侧身份变化必须作废在途工件"的落点：I 变了，旧记录即不可达，
-// 效果等同于无记录（READY）。
+// EffectiveState returns the worse of route and account-scope health for
+// this fingerprint and revision. A different identity has its own decisions.
 func (h *RuntimeHealth) EffectiveState(accountID int64, quality, identity string, identityRevision int64) HealthState {
 	view := h.view.Load()
 	if view == nil {
 		return StateReady
 	}
 	best := StateReady
-	bestSev := best.severity()
-	for _, q := range [2]string{quality, identityAny} {
-		for _, id := range [2]string{identity, identityAny} {
-			e, ok := view.lookup(HealthKey{AccountID: accountID, Quality: q, Identity: id, IdentityRevision: identityRevision})
-			if !ok {
-				continue
-			}
-			if e.State.severity() > bestSev {
-				best = e.State
-				bestSev = e.State.severity()
-			}
+	for _, q := range [2]string{quality, "*"} {
+		e, ok := view.lookup(HealthKey{AccountID: accountID, Quality: q, Identity: identity, IdentityRevision: identityRevision})
+		if ok && e.State.severity() > best.severity() {
+			best = e.State
 		}
 	}
 	return best

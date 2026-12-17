@@ -25,7 +25,7 @@ func newHealthTestRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 }
 
 // testIdentity 是健康测试用的候选身份指纹常量：健康键的身份分量在测试里只需
-// 写入与读取自洽，不必是真实指纹。测试要覆盖通配时显式用 identityAny。
+// 写入与读取自洽，不必是真实指纹。
 const testIdentity = "fp-test"
 
 func healthKeyFor(acc int64, quality string, rev int64) HealthKey {
@@ -525,6 +525,9 @@ func TestHealthEffectiveStateSeverity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 	require.Equal(t, StateOPEN, h.EffectiveState(1, "q1", testIdentity, 1), "wildcard OPEN must be more severe than specific RETRY_AFTER")
+	require.Equal(t, StateOPEN, h.EffectiveState(1, "q2", testIdentity, 1))
+	require.Equal(t, StateReady, h.EffectiveState(1, "q2", "another-fingerprint", 1))
+	require.Equal(t, StateReady, h.EffectiveState(1, "q2", testIdentity, 2))
 
 	h2 := NewRuntimeHealth(c, "self-a", nil, nil)
 	require.NoError(t, c.FlushAll(context.Background()).Err())
@@ -532,7 +535,10 @@ func TestHealthEffectiveStateSeverity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h2.Sync(context.Background()))
 	require.Equal(t, StateOPEN, h2.EffectiveState(1, "q1", testIdentity, 1))
-
+	_, err = h2.Throttle(t.Context(), wild, StateRetryAfter, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, StateOPEN, h2.EffectiveState(1, "q1", testIdentity, 1), "specific OPEN outranks account RETRY_AFTER")
+	require.Equal(t, StateRetryAfter, h2.EffectiveState(1, "q2", testIdentity, 1))
 	require.Equal(t, StateReady, h2.EffectiveState(99, "unknown", testIdentity, 1))
 }
 

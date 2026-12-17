@@ -20,9 +20,8 @@ local gen = generation()
 ensureEpoch(ARGV[4], gen, run)
 if run ~= ARGV[2] or epoch ~= ARGV[3] then error('health: unstable epoch') end
 local cleanup = ARGV[5]
-local last = 6 + tonumber(ARGV[6])
 local rows = {}
-for i = 7, last do
+for i = 6, #ARGV do
   local field = ARGV[i]
   local recKey = recPrefix .. field
   local row = redis.call('HMGET', recKey, 'state', 'gen', 'rev', 'ttl', 'until')
@@ -36,13 +35,7 @@ for i = 7, last do
   end
   if cleanup == 'tomb' and not marker then redis.call('HDEL', tombHash, field) end
   row[6], row[7], row[8] = tomb, marker, account
-  rows[i-6] = row
-end
--- Legacy members have no fingerprint. Check for expiry without decoding them.
-for i = last+1, #ARGV do
-  local field = ARGV[i]
-  if cleanup == 'active' and redis.call('EXISTS', recPrefix .. field) == 0 then redis.call('ZREM', activeKey, field) end
-  if cleanup == 'tomb' and redis.call('EXISTS', tombPrefix .. field) == 0 then redis.call('HDEL', tombHash, field) end
+  rows[i-5] = row
 end
 return {gen, run, epoch, rows}
 `
@@ -105,29 +98,25 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 	key := f.entry.Key
 	// A restored tomb hash is only a decimal. The expiring marker carries
 	// provenance so a fresh deletion can beat a higher pre-restart counter.
-	for _, value := range row[5:7] {
-		if value == nil {
-			continue
-		}
-		text, _ := value.(string)
-		if strings.Contains(text, ":") {
-			stamp, err := parseHealthTomb(text)
-			if err != nil {
-				return err
-			}
-			if stamp.healthEpoch == s.cursor.healthEpoch && stamp.gen > s.cursor.gen {
-				return errors.New("health: field tombstone above generation")
-			}
-			f.tomb = stamp
-			continue
-		}
-		n, err := parseGenStrict(text)
+	if row[5] != nil {
+		n, err := healthNumber(row[5])
 		if err != nil || n <= 0 {
 			return errors.New("health: invalid tombstone")
 		}
 		if f.tomb.token == "" {
 			f.tomb.gen = max(f.tomb.gen, n)
 		}
+	}
+	if row[6] != nil {
+		marker, _ := row[6].(string)
+		stamp, err := parseHealthTomb(marker)
+		if err != nil {
+			return err
+		}
+		if stamp.healthEpoch == s.cursor.healthEpoch && stamp.gen > s.cursor.gen {
+			return errors.New("health: field tombstone above generation")
+		}
+		f.tomb = stamp
 	}
 	if !cleanup && row[5] != nil && row[6] == nil && len(s.staleTomb) < healthCleanupBound {
 		s.staleTomb = append(s.staleTomb, i)
@@ -177,35 +166,26 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 	if err != nil || ttl <= 0 || s.now > math.MaxInt64-ttl {
 		return errors.New("health: invalid record TTL")
 	}
-	expires := s.now + ttl
-	if row[4] != nil {
-		expires, err = healthNumber(row[4])
-		if err != nil || expires <= 0 {
-			return errors.New("health: invalid record until")
-		}
+	expires, err := healthNumber(row[4])
+	if err != nil || expires <= 0 {
+		return errors.New("health: invalid record until")
 	}
 	f.entry = healthEntry{Key: key, State: state, Generation: gen, Revision: rev, TTLms: ttl, ExpiresAt: expires, UpdatedAt: s.now}
 	return nil
 }
 
-func (h *RuntimeHealth) readHealthBatch(ctx context.Context, s *healthSweep, ids []int, cleanup string, legacy []string) error {
-	if len(legacy) > 0 {
-		legacy = legacy[:min(len(legacy), healthCleanupBound-len(ids))]
-	}
-	if len(ids)+len(legacy) == 0 {
+func (h *RuntimeHealth) readHealthBatch(ctx context.Context, s *healthSweep, ids []int, cleanup string) error {
+	if len(ids) == 0 {
 		return nil
 	}
 	run, err := h.injectedRun(ctx)
 	if err != nil {
 		return err
 	}
-	args := make([]any, 6, 6+len(ids)+len(legacy))
-	args[0], args[1], args[2], args[3], args[4], args[5] = run, s.start.runID, s.start.token, h.sweepSeed(s), cleanup, len(ids)
+	args := make([]any, 5, 5+len(ids))
+	args[0], args[1], args[2], args[3], args[4] = run, s.start.runID, s.start.token, h.sweepSeed(s), cleanup
 	for _, i := range ids {
 		args = append(args, s.fields[i])
-	}
-	for _, field := range legacy {
-		args = append(args, field)
 	}
 	res, err := h.client.Eval(ctx, healthBatchLua, healthKeys, args...).Result()
 	if err != nil {
@@ -236,7 +216,7 @@ func (h *RuntimeHealth) readHealthRange(ctx context.Context, s *healthSweep, fro
 		ids[i] = from + i
 	}
 	for batch := range slices.Chunk(ids, healthBatchSize) {
-		if err := h.readHealthBatch(ctx, s, batch, "", nil); err != nil {
+		if err := h.readHealthBatch(ctx, s, batch, ""); err != nil {
 			return err
 		}
 	}
@@ -285,17 +265,11 @@ func (h *RuntimeHealth) Sync(ctx context.Context) error {
 	n := len(active) + len(tombs)
 	s := healthSweep{start: start, cursor: start, now: h.currentMs(),
 		index: make(map[HealthKey]int, n), fields: make([]string, 0, n), facts: make([]healthFact, 0, n), clears: make(map[int64]healthStamp)}
-	var legacy [2][]string
 	for i, index := range [][]string{active, tombs} {
 		for _, field := range index {
 			key, ok := parseHealthKey(field)
 			if !ok {
-				if strings.Count(field, ":") != 2 { // pre-fingerprint: account:quality:revision
-					return errors.New("health: malformed index field")
-				}
-				if len(legacy[i]) < healthCleanupBound {
-					legacy[i] = append(legacy[i], field)
-				}
+				// Outside the schema: neither read nor clean up the member.
 				continue
 			}
 			s.add(key, field)
@@ -319,10 +293,10 @@ func (h *RuntimeHealth) Sync(ctx context.Context) error {
 	if h.syncHook != nil {
 		h.syncHook("beforeCleanup")
 	}
-	if err := h.readHealthBatch(ctx, &s, s.staleActive, "active", legacy[0]); err != nil {
+	if err := h.readHealthBatch(ctx, &s, s.staleActive, "active"); err != nil {
 		return err
 	}
-	if err := h.readHealthBatch(ctx, &s, s.staleTomb, "tomb", legacy[1]); err != nil {
+	if err := h.readHealthBatch(ctx, &s, s.staleTomb, "tomb"); err != nil {
 		return err
 	}
 	if h.syncHook != nil {

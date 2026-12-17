@@ -210,7 +210,7 @@ func TestQuotaWorkerExtendsDeadline(t *testing.T) {
 // EffectiveState 把无记录判作 READY。这条断言同时钉住「迟到补拉不得复活运维
 // 已清除的判决」与「恢复后账号立即可选」两件事。
 func TestQuotaWorkerRejectsWhenRecoveryClearedRecord(t *testing.T) {
-	h, _, mr := newTestHealthWithLatch(t)
+	h, _, _ := newTestHealthWithLatch(t)
 	ctx := context.Background()
 	q := newQuotaQueueForSink()
 	sink := NewLatchSink(h, latch.NewLatchStore(), latch.NewHub(), q)
@@ -225,9 +225,7 @@ func TestQuotaWorkerRejectsWhenRecoveryClearedRecord(t *testing.T) {
 	cleared, err := h.ClearAccount(ctx, 1)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), cleared, "恢复必须清掉那条判决记录")
-	// 恢复不写任何新记录 ⇒ 该账号回到「无记录 = READY」。ClearAccount 已就地改写
-	// Redis 与墓碑，但**内存视图**由 Sync 周期（生产 500ms）收敛，故先同步一次再
-	// 断言——与选号热路径看到的状态是同一个。
+	require.Empty(t, h.View(), "ClearAccount 返回时即清空本地判决")
 	require.NoError(t, h.Sync(ctx))
 	require.Equal(t, StateReady, h.EffectiveState(1, "q1", testIdentity, 5),
 		"恢复后账号必须立即可选（无记录 = READY），不得被恢复自己制造的状态挡住")
@@ -248,11 +246,9 @@ func TestQuotaWorkerRejectsWhenRecoveryClearedRecord(t *testing.T) {
 	require.NoError(t, h.Sync(ctx))
 	require.Equal(t, StateReady, h.EffectiveState(1, "q1", testIdentity, 5),
 		"运维恢复后的无记录态不得被迟到的补拉改写")
-	taskField := HealthKey{AccountID: 1, Quality: "q1", Identity: testIdentity, IdentityRevision: 5}.String()
-	require.False(t, mr.Exists(healthRecordPrefix+taskField), "迟到的补拉不得重建已被清除的记录")
-	probingField := HealthKey{AccountID: 1, Quality: identityAny, Identity: identityAny, IdentityRevision: 5}.String()
-	require.False(t, mr.Exists(healthRecordPrefix+probingField),
-		"恢复不得留下任何通配 PROBING 记录（可选组件会成为恢复生效的必要条件）")
+	records, err := h.client.Keys(ctx, healthRecordPrefix+"*").Result()
+	require.NoError(t, err)
+	require.Empty(t, records, "恢复与迟到补拉均不得新建任何健康记录")
 }
 
 // TestQuotaWorkerSkipsWithoutWindow 门禁 6/21：补拉成功但无有效窗口 ⇒ 不写

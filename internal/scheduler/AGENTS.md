@@ -77,8 +77,11 @@
   无界等待。人工恢复正是因为写了通配 PROBING 而把账号永久禁用过。
 - **「无记录」与「READY」在选号语义上等价**（`EffectiveState` 把查不到的键当
   READY）。恢复/清除类动作因此只需「清空」，不需要写一条"更好"的记录。
-- `identityAny`（`"*"`）只是 `EffectiveState` 枚举通配组合用的常量；写入面仅剩
-  Sync 保留转换。规则引擎的 throttle 永远写具体指纹。
+- 健康键固定 `account:quality:identity:revision`：只有 quality 可取 `*`（同指纹 I、
+  同代际 K 的所有路由），身份必须具体。Sync 跳过无法解析的索引成员，不读其内容、
+  不回收，故无效索引可能残留。合法键的记录必须有规范正十进制的绝对截止 `until`，
+  坏记录冻结整轮；补拉不延长截止无效或已到期的记录。有效记录的截止与 Redis PTTL
+  分别取最大值，防止跨实例时钟偏差缩短冷却（上限 31d）。
 - **代际符号门禁（`generation_symbol_gate_test.go`）是「新增即失败」的相等断言**：全枚举面
   （`scanDirs`）任何一处新增 C 字段读取（`LifecycleRevision`/`ExpectedRevision`/
   `MaxLifecycleRevision`）都必须**有意**登记到 `cReadWhitelist`（`dir/file#func` +

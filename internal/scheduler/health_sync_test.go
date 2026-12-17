@@ -126,18 +126,21 @@ func TestHealthBatchProgress(t *testing.T) {
 	peer, _ := newFixedClockHealth(t, c, "peer")
 	// Three live batches, plus stale members and both live/expired tombstones.
 	p := c.Pipeline()
+	p.Set(ctx, healthEpochKey, "batch", 0)
+	until := fixedHealthNow.Add(time.Minute).UnixMilli()
 	for i := int64(1); i <= 905; i++ {
 		field := healthKeyFor(i, "q", 1).String()
 		switch {
 		case i <= 513:
-			p.HSet(ctx, healthRecordPrefix+field, "state", "OPEN", "ttl", 60000, "rev", 1, "gen", i)
+			p.HSet(ctx, healthRecordPrefix+field, "state", "OPEN", "ttl", 60000, "until", until, "rev", 1, "gen", i)
+			p.PExpire(ctx, healthRecordPrefix+field, time.Minute)
 			p.ZAdd(ctx, healthActiveZSet, redis.Z{Member: field, Score: float64(i)})
 		case i <= 635:
 			p.ZAdd(ctx, healthActiveZSet, redis.Z{Member: field, Score: float64(i)})
 		default:
 			p.HSet(ctx, healthTombstoneHash, field, i)
 			if i > 755 {
-				p.Set(ctx, healthTombstonePrefix+field, i, time.Minute)
+				p.Set(ctx, healthTombstonePrefix+field, ":batch:"+strconv.FormatInt(i, 10), time.Minute)
 			}
 		}
 	}
@@ -246,16 +249,17 @@ func TestHealthBatchExpiry(t *testing.T) {
 	ctx := t.Context()
 	mr, c := newHealthTestRedis(t)
 	h, now := newFixedClockHealth(t, c, "local")
-	key := healthKeyFor(7, "legacy", 1)
-	rec := healthRecordPrefix + key.String()
-	_, err := h.Throttle(ctx, key, StateOPEN, time.Minute)
+	key := healthKeyFor(7, "q", 1)
+	peer, _ := newFixedClockHealth(t, c, "peer")
+	_, err := peer.Throttle(ctx, key, StateOPEN, time.Minute)
 	require.NoError(t, err)
-	require.NoError(t, c.HDel(ctx, rec, "until").Err())
+	*now = now.Add(30 * time.Second)
 	require.NoError(t, h.Sync(ctx))
 	first := h.View()[key]
+	require.Equal(t, fixedHealthNow.Add(time.Minute).UnixMilli(), first.ExpiresAt)
 	*now = now.Add(time.Hour)
 	require.NoError(t, h.Sync(ctx))
-	require.Equal(t, first, h.View()[key], "no sliding legacy expiry or wall-clock early release")
+	require.Equal(t, first, h.View()[key], "no sliding expiry or wall-clock early release")
 	require.NoError(t, c.ZRem(ctx, healthActiveZSet, key.String()).Err())
 	require.NoError(t, h.Sync(ctx))
 	require.Equal(t, first, h.View()[key], "read local keys even without an index member")
@@ -265,66 +269,39 @@ func TestHealthBatchExpiry(t *testing.T) {
 	require.EqualValues(t, 1, h.Stats().(RuntimeHealthStats).Generation)
 }
 
-func TestHealthBatchLegacyIndexes(t *testing.T) {
+func TestHealthBatchSkipsUnroutableMembers(t *testing.T) {
 	ctx := t.Context()
 	mr, c := newHealthTestRedis(t)
-	h, _ := newFixedClockHealth(t, c, "local")
+	h, now := newFixedClockHealth(t, c, "local")
 	peer, _ := newFixedClockHealth(t, c, "peer")
 	key := healthKeyFor(7, "q", 1)
-	_, err := peer.Throttle(ctx, key, StateRetryAfter, time.Hour)
+	_, err := peer.Throttle(ctx, key, StateRetryAfter, time.Minute)
 	require.NoError(t, err)
-	for _, field := range []string{"7:q:1", "7:q:2", "7:q:3"} {
+	invalid := []string{"7:q:1", "7:q:*:1", "7:q::1", "07:q:fp-test:1", "8::fp:1", "8:q:fp:1:extra", "junk"}
+	for _, field := range invalid {
 		require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Member: field}).Err())
-		require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "1").Err())
+		require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "invalid").Err())
 	}
-	restore := func(field string) {
-		require.NoError(t, c.HSet(ctx, healthRecordPrefix+field, "legacy", "ignored").Err())
-		require.NoError(t, c.Expire(ctx, healthRecordPrefix+field, time.Minute).Err())
-		require.NoError(t, c.Set(ctx, healthTombstonePrefix+field, "1", time.Minute).Err())
-	}
-	restore("7:q:1")
-	h.syncHook = func(stage string) {
-		if stage == "beforeCleanup" {
-			restore("7:q:2")
-		}
-	}
+	// Neither a valid-looking decision for all identities nor unrelated wrong types may be read.
+	require.NoError(t, c.HSet(ctx, healthRecordPrefix+"7:q:*:1", "state", "OPEN", "ttl", 60000,
+		"until", now.Add(time.Minute).UnixMilli(), "rev", 1, "gen", 1).Err())
+	require.NoError(t, c.Set(ctx, healthRecordPrefix+"junk", "wrong type", 0).Err())
+	require.NoError(t, c.HSet(ctx, healthTombstonePrefix+"8::fp:1", "wrong", "type").Err())
+	before := mr.Dump()
 	require.NoError(t, h.Sync(ctx))
-	require.Equal(t, peer.View(), h.View(), "only fingerprinted rows are routable")
-	require.ElementsMatch(t, []string{key.String(), "7:q:1", "7:q:2"}, c.ZRange(ctx, healthActiveZSet, 0, -1).Val())
-	require.ElementsMatch(t, []string{"7:q:1", "7:q:2"}, c.HKeys(ctx, healthTombstoneHash).Val())
-	h.syncHook = nil
+	require.Equal(t, peer.View(), h.View())
+	require.Equal(t, StateRetryAfter, h.EffectiveState(7, "q", testIdentity, 1))
+	require.Equal(t, StateReady, h.EffectiveState(7, "q", "other", 1))
+	require.Nil(t, h.view.Load().shards[8], "no facts or fences for invalid members")
+	require.Equal(t, before, mr.Dump(), "unsupported members are not cleanup candidates")
+
 	mr.FastForward(time.Minute)
 	require.NoError(t, h.Sync(ctx))
-	require.Equal(t, []string{key.String()}, c.ZRange(ctx, healthActiveZSet, 0, -1).Val())
-	require.Zero(t, c.HLen(ctx, healthTombstoneHash).Val())
-}
-
-func TestHealthBatchLegacyCleanupBound(t *testing.T) {
-	ctx := t.Context()
-	_, c := newHealthTestRedis(t)
-	h, _ := newFixedClockHealth(t, c, "local")
-	p := c.Pipeline()
-	for i := range 101 {
-		field := "7:q:" + strconv.Itoa(i+1)
-		p.ZAdd(ctx, healthActiveZSet, redis.Z{Member: field})
-		p.HSet(ctx, healthTombstoneHash, field, "1")
-	}
-	key := healthKeyFor(7, "q", 1).String()
-	p.ZAdd(ctx, healthActiveZSet, redis.Z{Member: key})
-	p.HSet(ctx, healthTombstoneHash, key, "1")
-	_, err := p.Exec(ctx)
-	require.NoError(t, err)
-	calls := 0
-	c.AddHook(healthRedisHook(func(next redis.ProcessHook) redis.ProcessHook {
-		return func(ctx context.Context, cmd redis.Cmder) error {
-			calls++
-			return next(ctx, cmd)
-		}
-	}))
-	require.NoError(t, h.Sync(ctx))
-	require.LessOrEqual(t, calls, 10)
-	require.EqualValues(t, 2, c.ZCard(ctx, healthActiveZSet).Val())
-	require.EqualValues(t, 2, c.HLen(ctx, healthTombstoneHash).Val())
+	require.Empty(t, h.View())
+	require.ElementsMatch(t, invalid, c.ZRange(ctx, healthActiveZSet, 0, -1).Val())
+	require.ElementsMatch(t, invalid, c.HKeys(ctx, healthTombstoneHash).Val())
+	require.NoError(t, h.Sync(ctx), "neither index has any usable members")
+	require.Empty(t, h.View())
 }
 
 func TestHealthBatchStrict(t *testing.T) {
@@ -344,16 +321,43 @@ func TestHealthBatchStrict(t *testing.T) {
 			require.Error(t, h.Sync(ctx), "%s=%q must freeze", field, bad)
 			require.Same(t, before, h.view.Load())
 		}
-		if field != "until" {
-			require.NoError(t, c.HDel(ctx, rec, field).Err())
-			require.Error(t, h.Sync(ctx), "missing %s", field)
-		}
+		require.NoError(t, c.HDel(ctx, rec, field).Err())
+		require.Error(t, h.Sync(ctx), "missing %s", field)
+		require.Same(t, before, h.view.Load())
 		require.NoError(t, c.HSet(ctx, rec, field, orig).Err())
 	}
 	require.NoError(t, c.Del(ctx, rec).Err())
 	require.NoError(t, c.HSet(ctx, rec, "other", "partial").Err())
 	require.Error(t, h.Sync(ctx), "partial hash is not absence")
 	require.Same(t, before, h.view.Load())
+}
+
+func TestHealthBatchTombstoneFormats(t *testing.T) {
+	ctx := t.Context()
+	mr, c := newHealthTestRedis(t)
+	h, _ := newFixedClockHealth(t, c, "local")
+	peer, _ := newFixedClockHealth(t, c, "peer")
+	key := healthKeyFor(7, "q", 1)
+	gen, err := h.Throttle(ctx, key, StateProbing, time.Minute)
+	require.NoError(t, err)
+	_, err = peer.MarkReady(ctx, key, gen, time.Minute)
+	require.NoError(t, err)
+	field := key.String()
+	marker := healthTombstonePrefix + field
+	qualified, err := c.Get(ctx, marker).Result()
+	require.NoError(t, err)
+	before := h.view.Load()
+	require.NoError(t, c.Set(ctx, marker, "2", time.Minute).Err())
+	require.Error(t, h.Sync(ctx), "a marker must identify its epoch")
+	require.Same(t, before, h.view.Load())
+	require.NoError(t, c.Set(ctx, marker, qualified, time.Minute).Err())
+	require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, qualified).Err())
+	require.Error(t, h.Sync(ctx), "the HASH stores only a decimal generation")
+	require.Same(t, before, h.view.Load())
+	require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "2").Err())
+	mr.FastForward(time.Minute)
+	require.NoError(t, h.Sync(ctx))
+	require.Empty(t, h.View(), "a bare HASH still resolves a same-epoch PROBING record")
 }
 
 func TestHealthEpochRestartKeepsFreshClear(t *testing.T) {
