@@ -501,7 +501,7 @@ func (h *RuntimeHealth) writeCooldown(ctx context.Context, key HealthKey, state 
 		return 0, errors.New("health: invalid cooldown receipt")
 	}
 	entry := healthEntry{Key: key, State: state, Generation: stamp.gen, Revision: key.IdentityRevision, UpdatedAt: now, TTLms: ttl, ExpiresAt: expires}
-	if err := h.publishReceipt(ctx, stamp, healthFact{entry: entry}); err != nil {
+	if err := h.publishReceipt(ctx, stamp, healthFact{entry: entry}, nil); err != nil {
 		return 0, err
 	}
 	return stamp.gen, nil
@@ -551,7 +551,7 @@ func (h *RuntimeHealth) markReady(ctx context.Context, key HealthKey, expectedGe
 	if err != nil || stamp.gen <= expectedGen {
 		return 0, errors.New("health: invalid ready receipt")
 	}
-	if err := h.publishReceipt(ctx, stamp, healthFact{entry: healthEntry{Key: key}, observed: stamp.gen, tomb: stamp}); err != nil {
+	if err := h.publishReceipt(ctx, stamp, healthFact{entry: healthEntry{Key: key}, observed: stamp.gen, tomb: stamp}, nil); err != nil {
 		return 0, err
 	}
 	return stamp.gen, nil
@@ -567,6 +567,7 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 	if h.client == nil {
 		return 0, nil
 	}
+	beforeClear := h.view.Load().shards[uint8(accountID)]
 	res, err := h.healthMutation(ctx, clearAccountLua, strconv.FormatInt(accountID, 10), "", 0, 30000, 0, nil)
 	if err != nil {
 		return 0, fmt.Errorf("health: clear account %d: %w", accountID, err)
@@ -579,7 +580,8 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 	if !ok || count < 0 || stamp.gen == 0 {
 		return 0, errors.New("health: invalid clear receipt")
 	}
-	if err := h.publishReceipt(ctx, stamp, healthFact{entry: healthEntry{Key: HealthKey{AccountID: accountID}}, clear: true, tomb: stamp}); err != nil {
+	fact := healthFact{entry: healthEntry{Key: HealthKey{AccountID: accountID}}, clear: true, tomb: stamp}
+	if err := h.publishReceipt(ctx, stamp, fact, beforeClear); err != nil {
 		return 0, err
 	}
 	return count, nil

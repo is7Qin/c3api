@@ -192,7 +192,7 @@ func (e *healthEdit) prune() {
 	}
 }
 
-func (h *RuntimeHealth) publishReceipt(ctx context.Context, stamp healthStamp, f healthFact) error {
+func (h *RuntimeHealth) publishReceipt(ctx context.Context, stamp healthStamp, f healthFact, beforeClear *healthShard) error {
 	// Different does not imply newer. Revalidate outside the lock on a
 	// possible rebase; an old response must not resurrect a retired epoch.
 	before := h.view.Load().epoch
@@ -231,6 +231,20 @@ func (h *RuntimeHealth) publishReceipt(ctx context.Context, stamp healthStamp, f
 	}
 	e := v.edit(stamp)
 	e.merge(f, 0)
+	if retired && f.clear && beforeClear != nil {
+		// A clear in B may cover rows retained from A. After another restart
+		// the B tomb alone cannot prove that; this call's snapshot can, but
+		// only for the same incarnation (even if Sync advanced it to PROBING).
+		id := f.entry.Key.AccountID
+		for k, old := range beforeClear.entries {
+			if k.AccountID != id || old.epoch == f.tomb.healthEpoch {
+				continue // merge already ordered rows from B by generation
+			}
+			if row, ok := e.lookup(k); ok && row.epoch == old.epoch && row.Generation == old.Generation {
+				delete(e.touch(uint8(id)).entries, k)
+			}
+		}
+	}
 	h.view.Store(&e.healthView)
 	return nil
 }

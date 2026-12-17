@@ -276,6 +276,67 @@ func TestHealthReceiptDeleteAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestHealthReceiptZeroClearAcrossRestarts(t *testing.T) {
+	for _, retained := range []HealthState{StateOPEN, StateProbing} {
+		t.Run(retained.String(), func(t *testing.T) {
+			ctx := t.Context()
+			_, c := newHealthTestRedis(t)
+			h, now := newFixedClockHealth(t, c, "local")
+			run := "A"
+			h.runIDHook = func(context.Context) (string, error) { return run, nil }
+			key := healthKeyFor(4, "q", 1)
+			other := healthKeyFor(260, "q", 1) // same shard
+			laterB, laterC := healthKeyFor(4, "b", 1), healthKeyFor(4, "c", 1)
+			for _, k := range []HealthKey{laterC, laterB, key, other} {
+				_, err := h.Throttle(ctx, k, StateOPEN, time.Minute)
+				require.NoError(t, err)
+			}
+			run = "B"
+			require.NoError(t, c.FlushAll(ctx).Err())
+			require.NoError(t, h.Sync(ctx))
+			before := h.View()
+			require.Len(t, before, 4)
+			require.Equal(t, StateOPEN, before[key].State)
+			var pending *healthView
+			afterHealthEval(c, func(*redis.Cmd) {
+				// B:1 cleared an empty index. Both replacements reuse A's generations.
+				gen, err := h.Throttle(ctx, laterB, StateRetryAfter, time.Hour)
+				require.NoError(t, err)
+				require.Equal(t, before[laterB].Generation, gen)
+				run = "C"
+				require.NoError(t, c.FlushAll(ctx).Err())
+				if retained == StateProbing {
+					*now = now.Add(time.Minute)
+				}
+				require.NoError(t, h.Sync(ctx))
+				gen, err = h.Throttle(ctx, laterC, StateRetryAfter, time.Hour)
+				require.NoError(t, err)
+				require.Equal(t, before[laterC].Generation, gen)
+				pending = h.view.Load()
+			})
+			n, err := h.ClearAccount(ctx, key.AccountID)
+			require.NoError(t, err)
+			require.Zero(t, n)
+			old, ok := pending.lookup(key)
+			require.True(t, ok)
+			require.Equal(t, retained, old.State)
+			current := h.view.Load()
+			require.Equal(t, pending.epoch, current.epoch)
+			require.Equal(t, pending.high, current.high)
+			require.Equal(t, pending.gen, current.gen)
+			require.Empty(t, current.shards[uint8(key.AccountID)].cleared)
+			after := h.View()
+			require.Contains(t, after, other)
+			require.Equal(t, retained, after[other].State)
+			require.Equal(t, StateRetryAfter, after[laterB].State)
+			require.Equal(t, StateRetryAfter, after[laterC].State)
+			require.Equal(t, StateReady, h.EffectiveState(4, "q", testIdentity, 1))
+			require.NoError(t, h.Sync(ctx))
+			require.NotContains(t, h.View(), key)
+		})
+	}
+}
+
 func TestHealthReceiptOrderMidPass(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

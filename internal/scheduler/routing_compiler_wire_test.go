@@ -472,9 +472,10 @@ func TestRoutingCompilerWireResolvedModelQualityIdentity(t *testing.T) {
 	// v5-§5.1A: resolved-model OPEN health no longer excludes the mapped
 	// candidate from compilation; reserveOnView still skips it at serve time,
 	// so Select exhausts on the single gated candidate.
-	tpl := &domain.Template{SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat}, Models: []string{"req"}, ModelMapping: map[string]domain.ModelMappingEntry{"req": {MappedModel: "resolved", Mode: domain.ModelMappingModeExplicit}}}
+	tpl := tplWith(domain.FormatOpenAIChat, []string{"req"})
+	tpl.ModelMapping = map[string]domain.ModelMappingEntry{"req": {MappedModel: "resolved", Mode: domain.ModelMappingModeExplicit}}
 	acc := accWithEnabled(1, tpl, true, 10000)
-	acc.LifecycleRevision = 1
+	acc.IdentityRevision = 7
 	m := newMemLoader(map[int64][]*domain.Account{10: {acc}})
 	s := newSched(t, m)
 	logged := math.Log(100)
@@ -483,10 +484,8 @@ func TestRoutingCompilerWireResolvedModelQualityIdentity(t *testing.T) {
 	}, []*domain.Account{acc})
 	wireSources(s, q, map[string]domain.ResolvedPrices{"req": {InputPerM: new(int64(1000))}})
 
-	op := operationTagForFormat(string(domain.FormatOpenAIChat))
-	qcResolved, _ := domain.QualityClassID(callerKindForFormat(domain.FormatOpenAIChat), domain.FormatOpenAIChat, "resolved", op)
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	hk := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcResolved), IdentityRevision: 1}
+	hk := compilerHealthKeyFor(acc, domain.FormatOpenAIChat, "req")
 	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 	s.health = h
 
@@ -495,7 +494,20 @@ func TestRoutingCompilerWireResolvedModelQualityIdentity(t *testing.T) {
 	require.True(t, ok)
 	require.Contains(t, allLaneIDs(rd), int64(1), "resolved-model health must not exclude post-v5")
 	_, err := s.Select(10, domain.FormatOpenAIChat, "req")
-	require.Error(t, err, "reserve gate skips the only candidate at serve time")
+	require.ErrorIs(t, err, ErrAttemptsExhausted, "reserve gate skips the only candidate at serve time")
+
+	// The same compiled route must serve both without a row and with OPEN
+	// on the requested (not mapped) quality.
+	requested := hk
+	requested.Quality = qualityClassHexForWithOp(domain.FormatOpenAIChat, "req", domain.OpChatCompletions)
+	for _, entries := range []map[HealthKey]healthEntry{nil, {requested: {Key: requested, State: StateOPEN}}} {
+		h.view.Store(fixtureHealthView(0, entries))
+		sel, err := s.Select(10, domain.FormatOpenAIChat, "req")
+		require.NoError(t, err)
+		require.Equal(t, acc.ID, sel.AccountID)
+		require.Equal(t, "resolved", sel.Model)
+		sel.Handle.Release()
+	}
 }
 
 // --- full candidate union + overflow tail through wiring ---
