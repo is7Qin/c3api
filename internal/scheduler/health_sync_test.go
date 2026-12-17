@@ -332,6 +332,49 @@ func TestHealthBatchStrict(t *testing.T) {
 	require.Same(t, before, h.view.Load())
 }
 
+func TestHealthBatchOpaqueFieldMarker(t *testing.T) {
+	for _, opaque := range []string{"6", "opaque", ""} {
+		t.Run(opaque, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, _ := newFixedClockHealth(t, c, "local")
+			retained, _ := newFixedClockHealth(t, c, "retained")
+			peer, _ := newFixedClockHealth(t, c, "peer")
+			key, other := healthKeyFor(7, "q", 1), healthKeyFor(8, "q", 1)
+			require.NoError(t, c.Set(ctx, healthGenKey, 4, 0).Err())
+			gen, err := h.Throttle(ctx, key, StateProbing, time.Hour)
+			require.NoError(t, err)
+			require.NoError(t, retained.Sync(ctx))
+			retained.runIDHook = func(context.Context) (string, error) { return "new", nil }
+			_, err = peer.MarkReady(ctx, key, gen, time.Minute)
+			require.NoError(t, err)
+			_, err = peer.Throttle(ctx, other, StateRetryAfter, time.Hour)
+			require.NoError(t, err)
+			field := key.String()
+			require.NoError(t, c.Set(ctx, healthTombstonePrefix+field, opaque, time.Minute).Err())
+			require.NoError(t, retained.Sync(ctx))
+			require.Contains(t, retained.View(), key, "no cross-epoch evidence")
+			require.Equal(t, StateRetryAfter, retained.EffectiveState(8, "q", testIdentity, 1))
+			require.Equal(t, "6", c.HGet(ctx, healthTombstoneHash, field).Val())
+
+			// A marker alone cannot supply a generation, even for a local row.
+			require.NoError(t, c.HDel(ctx, healthTombstoneHash, field).Err())
+			require.NoError(t, h.Sync(ctx))
+			require.Contains(t, h.View(), key)
+			require.Equal(t, StateRetryAfter, h.EffectiveState(8, "q", testIdentity, 1))
+			require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "6").Err())
+			require.NoError(t, h.Sync(ctx))
+			require.NotContains(t, h.View(), key, "the HASH resolves a same-epoch row")
+			require.Equal(t, "6", c.HGet(ctx, healthTombstoneHash, field).Val())
+
+			mr.FastForward(time.Minute)
+			require.NoError(t, retained.Sync(ctx))
+			require.Contains(t, retained.View(), key)
+			require.ErrorIs(t, c.HGet(ctx, healthTombstoneHash, field).Err(), redis.Nil)
+		})
+	}
+}
+
 func TestHealthBatchTombstoneFormats(t *testing.T) {
 	ctx := t.Context()
 	mr, c := newHealthTestRedis(t)
@@ -347,10 +390,17 @@ func TestHealthBatchTombstoneFormats(t *testing.T) {
 	qualified, err := c.Get(ctx, marker).Result()
 	require.NoError(t, err)
 	before := h.view.Load()
-	require.NoError(t, c.Set(ctx, marker, "2", time.Minute).Err())
-	require.Error(t, h.Sync(ctx), "a marker must identify its epoch")
-	require.Same(t, before, h.view.Load())
+	for _, bad := range []string{"run:token", "run::2", "run:token:02", qualified + ":extra"} {
+		require.NoError(t, c.Set(ctx, marker, bad, time.Minute).Err())
+		require.Error(t, h.Sync(ctx), "malformed namespaced marker %q", bad)
+		require.Same(t, before, h.view.Load())
+	}
 	require.NoError(t, c.Set(ctx, marker, qualified, time.Minute).Err())
+	account := healthTombstonePrefix + "account:7"
+	require.NoError(t, c.Set(ctx, account, "2", time.Minute).Err())
+	require.Error(t, h.Sync(ctx), "an account marker must identify its epoch")
+	require.Same(t, before, h.view.Load())
+	require.NoError(t, c.Del(ctx, account).Err())
 	require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, qualified).Err())
 	require.Error(t, h.Sync(ctx), "the HASH stores only a decimal generation")
 	require.Same(t, before, h.view.Load())

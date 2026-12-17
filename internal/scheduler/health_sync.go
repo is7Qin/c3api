@@ -96,8 +96,7 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 	}
 	f := &s.facts[i]
 	key := f.entry.Key
-	// A restored tomb hash is only a decimal. The expiring marker carries
-	// provenance so a fresh deletion can beat a higher pre-restart counter.
+	// The decimal HASH can resolve a deletion within the current epoch.
 	if row[5] != nil {
 		n, err := healthNumber(row[5])
 		if err != nil || n <= 0 {
@@ -107,8 +106,9 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 			f.tomb.gen = max(f.tomb.gen, n)
 		}
 	}
-	if row[6] != nil {
-		marker, _ := row[6].(string)
+	// Any field marker protects the HASH from cleanup, but only a namespaced
+	// stamp can establish provenance across epochs.
+	if marker, ok := row[6].(string); ok && strings.Contains(marker, ":") {
 		stamp, err := parseHealthTomb(marker)
 		if err != nil {
 			return err
