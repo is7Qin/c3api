@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 订阅制前端判据（spec subscription-console D3）——**纯函数、无 React、无请求**，
+// 订阅制前端判据（spec subscription-console D3）——无 React 依赖，候选读页由调用方注入，
 // `node --test` 直接跑（见 subscription.test.ts）。页面只消费这里的判据，不复制。
 //
 // 事实源：
@@ -15,6 +15,7 @@
 //     绝不渲染/解析任意服务端文案。
 //   - 金额：API 边界已是 USD number（内部 1e-9 USD 单位只在 handler 换算）⇒ 页面用
 //     `fmtUSD` 展示、`parseUSDInput` 校验输入，前端**不做** USD→单位换算。
+import type { ApiClient } from './api/client'
 import type { components } from '@/lib/api/schema'
 
 type SubscriptionPlan = components['schemas']['SubscriptionPlan']
@@ -66,6 +67,40 @@ export function nominalDays(kind: PeriodKind, count: number): number {
 //   false/undefined → true：弹（新建、或从锁定价改成现价）
 export function shouldConfirmRenewPrice(prev: boolean | null | undefined, next: boolean): boolean {
   return next === true && prev !== true
+}
+
+// 开通和升级共享候选。首屏 total 限定请求次数；短页、重叠或总数变化都要整次重试。
+export async function fetchPlanChoices(list: ApiClient['listSubscriptionPlans']): Promise<SubscriptionPlan[]> {
+  const pageSize = 1000
+  const plans: SubscriptionPlan[] = []
+  const ids = new Set<number>()
+  let total = 0
+  for (let page = 1, last = 1; page <= last; page++) {
+    const result = await list({ page, page_size: pageSize, enabled: true, include_deleted: false })
+    if (page === 1) {
+      total = result.total
+      last = Math.ceil(total / pageSize)
+    }
+    if (!Number.isSafeInteger(total) || result.total !== total || result.items.length !== Math.min(pageSize, total - plans.length)) {
+      throw new Error('Incomplete subscription plan page')
+    }
+    for (const plan of result.items) {
+      if (ids.has(plan.id)) throw new Error('Duplicate subscription plan')
+      ids.add(plan.id)
+      plans.push(plan)
+    }
+  }
+  return plans
+}
+
+// 刷新中或失败时 React Query 仍可能保留旧 data，不能据此开通或升级。
+export function canSelectPlan(
+  query: { isSuccess: boolean; isFetching: boolean },
+  choices: readonly SubscriptionPlan[],
+  selected: string,
+): boolean {
+  const id = Number(selected)
+  return query.isSuccess && !query.isFetching && id > 0 && choices.some((p) => p.id === id)
 }
 
 // 套餐条款的归一化投影（升级判据的输入）。**订阅侧必须用订阅快照**

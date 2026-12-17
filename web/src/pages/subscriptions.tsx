@@ -26,9 +26,11 @@ import { useDebounced } from '@/lib/use-debounced'
 import {
   MAX_GRACE_DAYS,
   SUBSCRIPTION_STATUSES,
+  canSelectPlan,
   canUpgrade,
   downgradeHintFor,
   errorStatus,
+  fetchPlanChoices,
   parseUSDInput,
   periodCountMax,
   periodLabel,
@@ -63,6 +65,7 @@ type PostSubscriptionsRequest = components['schemas']['PostSubscriptionsRequest'
 
 const SUBSCRIPTION_QUERY_KEY = ['subscriptions'] as const
 const PLANS_QUERY_KEY = ['subscription-plans'] as const
+const choicesKey = [...PLANS_QUERY_KEY, 'upgrade-candidates'] as const
 const ALL = '__all'
 const FIRST_PAGE_SIZE = 20
 // 用户 id 输入防抖（数字筛选：避免每敲一位就打一次服务端）。
@@ -267,13 +270,17 @@ export default function Subscriptions() {
   const [targetPlanId, setTargetPlanId] = useState('')
 
   // 套餐候选（启用且未软删）：升级 Dialog 按 canUpgrade 过滤，后台开通 Dialog 直接选。
-  // 两处消费者 ⇒ 详情打开**或**开通对话框打开时取一次（别只在详情里取，否则开通时下拉为空）。
   const plansQ = useQuery({
-    queryKey: [...PLANS_QUERY_KEY, 'upgrade-candidates'],
-    queryFn: () => api.listSubscriptionPlans({ page: 1, page_size: 1000, enabled: true, include_deleted: false }),
-    enabled: detailId != null || createOpen,
+    queryKey: choicesKey,
+    queryFn: () => fetchPlanChoices(api.listSubscriptionPlans),
+    enabled: createOpen || changeOpen,
   })
-  const plans = plansQ.data?.items ?? []
+  const plans = plansQ.isEnabled ? plansQ.data ?? [] : []
+  // 缓存可能已开始刷新或换了候选，而按钮还没重渲染；提交时核对当前快照。
+  const choicesAreCurrent = () => {
+    const entry = qc.getQueryState(choicesKey)
+    return entry?.status === 'success' && entry.fetchStatus === 'idle' && entry.data === plansQ.data
+  }
 
   // 当前未收口周期（改本期只作用于它；已收口/0 额 ⇒ 服务端 409）。
   const openCycle = detail?.cycles.find((c) => c.settled_at == null)
@@ -366,7 +373,9 @@ export default function Subscriptions() {
     }
     cycleMut.mutate({ id: sub.id, index: openCycle.cycle_index, grantedUsd: amount })
   }
+  const canCreate = !createMut.isPending && canSelectPlan(plansQ, plans, createPlanId)
   const submitCreate = () => {
+    if (!canCreate || !choicesAreCurrent()) return
     const uid = parseIntInput(createUserId)
     const pid = parseIntInput(createPlanId)
     const startsAt = toRFC3339(createStartsAt)
@@ -388,6 +397,7 @@ export default function Subscriptions() {
   const upgradeTargets = sub
     ? plans.filter((p) => canUpgrade(termsOfSubscription(sub), termsOfPlan(p)))
     : []
+  const canChange = !changeMut.isPending && canSelectPlan(plansQ, upgradeTargets, targetPlanId)
   const changeHint = changeMut.isError ? downgradeHintFor(errorStatus(changeMut.error), changeMut.error) : null
   // 改本期的 409 = 已收口 / 0 额周期（专属文案比通用「状态冲突」有用）。
   const cycleErrorKey: 'subscriptions.patchCycle.rejected' | ReturnType<typeof subscriptionErrorKey> =
@@ -400,7 +410,7 @@ export default function Subscriptions() {
           <h1 className="text-2xl font-semibold tracking-tight">{t('subscriptions.title')}</h1>
           <p className="text-sm text-muted-foreground">{t('subscriptions.subtitle')}</p>
         </div>
-        <Button onClick={() => { createMut.reset(); setCreateErr(null); setCreateOpen(true) }}>
+        <Button onClick={() => { createMut.reset(); setCreateErr(null); setCreatePlanId(''); setCreateOpen(true) }}>
           <CalendarClock /> {t('subscriptions.actions.create')}
         </Button>
       </div>
@@ -658,7 +668,7 @@ export default function Subscriptions() {
               <Button variant="outline" size="sm" onClick={openCycleEditor} disabled={!sub || !openCycle}>
                 <Repeat /> {t('subscriptions.actions.patchCycle')}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => { changeMut.reset(); setChangeOpen(true) }} disabled={!sub}>
+              <Button variant="outline" size="sm" onClick={() => { changeMut.reset(); setTargetPlanId(''); setChangeOpen(true) }} disabled={!sub}>
                 <CalendarClock /> {t('subscriptions.actions.change')}
               </Button>
               <Button variant="destructive" size="sm" onClick={openRevoke} disabled={!sub}>
@@ -714,7 +724,7 @@ export default function Subscriptions() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)} disabled={createMut.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={submitCreate} disabled={createMut.isPending}>{createMut.isPending ? t('common.creating') : t('common.create')}</Button>
+            <Button onClick={submitCreate} disabled={!canCreate}>{createMut.isPending ? t('common.creating') : t('common.create')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -873,8 +883,8 @@ export default function Subscriptions() {
           <DialogFooter>
             <Button variant="outline" onClick={() => { setChangeOpen(false); changeMut.reset() }} disabled={changeMut.isPending}>{t('common.cancel')}</Button>
             <Button
-              onClick={() => sub && targetPlanId !== '' && changeMut.mutate({ id: sub.id, targetPlanId: Number(targetPlanId) })}
-              disabled={changeMut.isPending || targetPlanId === '' || upgradeTargets.length === 0}
+              onClick={() => sub && canChange && choicesAreCurrent() && changeMut.mutate({ id: sub.id, targetPlanId: Number(targetPlanId) })}
+              disabled={!canChange}
             >
               {changeMut.isPending ? t('common.saving') : t('subscriptions.actions.change')}
             </Button>

@@ -20,10 +20,12 @@ import {
   SUBSCRIPTION_STATUSES,
   USER_SUBSCRIPTION_MAX_PAGE_SIZE,
   USER_SUBSCRIPTION_PAGE_SIZES,
+  canSelectPlan,
   canUpgrade,
   checkoutErrorKey,
   downgradeHintFor,
   errorStatus,
+  fetchPlanChoices,
   isSubscriptionActiveStatus,
   nominalDays,
   parseUSDInput,
@@ -258,7 +260,7 @@ describe('userSubscriptionListParams（用户面 page/page_size，上限 20）',
   })
 })
 
-describe('planInputFromRow（整行投影，10 个 required 键）', () => {
+describe('管理面套餐候选与 planInputFromRow（整行投影，10 个 required 键）', () => {
   // 一份最小的 SubscriptionPlan 行（其余字段是只读面：id/deleted_at/created_at/updated_at）。
   const row = {
     id: 7,
@@ -278,6 +280,52 @@ describe('planInputFromRow（整行投影，10 个 required 键）', () => {
     created_at: '2026-12-16T00:00:00Z',
     updated_at: '2026-12-16T00:00:00Z',
   }
+
+  const first = Array.from({ length: 1000 }, (_, i) => ({ ...row, id: i + 1 }))
+  const last = { ...row, id: 1001 }
+
+  it('空目录和整页只取一次，上架未删的候选按页序取全', async () => {
+    for (const plans of [[], first, [...first, last]]) {
+      const calls: unknown[] = []
+      const got = await fetchPlanChoices(async (q) => {
+        calls.push(q)
+        return { items: q?.page === 1 ? plans.slice(0, 1000) : [last], total: plans.length }
+      })
+      assert.deepEqual(got, plans)
+      const pages = plans.length > 1000 ? [1, 2] : [1]
+      assert.deepEqual(calls, pages.map((page) => ({ page, page_size: 1000, enabled: true, include_deleted: false })))
+    }
+  })
+
+  it('短页、重复 ID 或页间总数漂移都不得返回部分候选', async () => {
+    for (const bad of [{ items: [], total: 1001 }, { items: [row], total: 1001 }, { items: [last], total: 1002 }]) {
+      const pages = [{ items: first, total: 1001 }, bad]
+      let calls = 0
+      await assert.rejects(fetchPlanChoices(async () => pages[calls++]))
+      assert.equal(calls, 2, '不得在空页、重复页或 total 增大后继续取页')
+    }
+    await assert.rejects(fetchPlanChoices(async () => ({ items: [row, row], total: 2 })))
+    await assert.rejects(fetchPlanChoices(async () => ({ items: [row], total: 2 })))
+  })
+
+  it('次页失败后可从第一页重试，缓存旧选择、刷新中和已移除的目标都不能提交', async () => {
+    const pages: number[] = []
+    let fail = true
+    const load = () => fetchPlanChoices(async (q) => {
+      const page = q?.page ?? 0
+      pages.push(page)
+      if (page === 2 && fail) throw new Error('page failed')
+      return { items: page === 1 ? first : [last], total: 1001 }
+    })
+    await assert.rejects(load(), /page failed/)
+    const ready = { isSuccess: true, isFetching: false }
+    assert.equal(canSelectPlan({ ...ready, isSuccess: false }, [last], '1001'), false)
+    assert.equal(canSelectPlan({ ...ready, isFetching: true }, [last], '1001'), false)
+    assert.equal(canSelectPlan(ready, [row], '1001'), false)
+    fail = false
+    assert.equal(canSelectPlan(ready, await load(), '1001'), true)
+    assert.deepEqual(pages, [1, 2, 1, 2])
+  })
 
   it('10 个 required 键（D2b 要求「在场且非 null」）全部带上', () => {
     const input = planInputFromRow(row)

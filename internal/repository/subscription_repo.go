@@ -79,11 +79,11 @@ const (
 		actor_id, detail, created_at`
 )
 
-// 分页上限（与既有列表同一口径：默认 20、上限 100）。
-const subscriptionListLimitMax = 100
+// 与管理面 page_size 上限一致，否则按请求页宽计算的 offset 会跳行。
+const subscriptionListLimitMax = 1000
 
-// clampListWindow 把 Limit/Offset 钳成列表窗口（Limit<=0 → 20，>100 → 100，
-// Offset<0 → 0）。三张表的列表共用（分页规则只有一份）。
+// clampListWindow 套餐和订阅列表共用（Limit<=0 → 20，Offset<0 → 0）。
+// 用户面各自更小的上限由 handler 校验。
 func clampListWindow(limit, offset int) (int, int) {
 	if limit <= 0 {
 		limit = 20

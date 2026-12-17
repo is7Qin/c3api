@@ -158,6 +158,52 @@ func TestSubscriptionPlanCRUD_PG(t *testing.T) {
 	})
 }
 
+func TestSubscriptionAdminPages_PG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := t.Context()
+	u := pgSubUser(t, repos, "pages@example.invalid", 0)
+	start := time.Date(2026, 8, 15, 0, 0, 0, 0, time.UTC)
+	conn := pgSharedConn(t)
+	seed := func(from, to int) {
+		t.Helper()
+		_, err := conn.Exec(ctx, `WITH plans AS (
+			INSERT INTO subscription_plans (name, period_kind, period_count, price, allowance, sort)
+			SELECT 'page-' || i, 'days', 30, 150, 100, i % 2 FROM generate_series($1::int, $2::int) i
+			RETURNING id
+		) INSERT INTO subscriptions (user_id, plan_id, period_kind, period_count, price, allowance,
+			status, source, started_at, period_start, period_end, anchor_day)
+		SELECT $3, id, 'days', 30, 150, 100, 'expired', 'admin', $4, $4, $4::timestamptz + interval '30 days', 15
+		FROM plans`, from, to, u.ID, start)
+		require.NoError(t, err)
+	}
+	list := func(limit, offset, want, wantTotal int) ([]*domain.SubscriptionPlan, []*domain.Subscription) {
+		t.Helper()
+		plans, total, err := repos.ListPlans(ctx, inputmodel.PlanListQuery{Limit: limit, Offset: offset})
+		require.NoError(t, err)
+		require.EqualValues(t, wantTotal, total)
+		require.Equal(t, want, len(plans))
+		subs, total, err := repos.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{Limit: limit, Offset: offset})
+		require.NoError(t, err)
+		require.EqualValues(t, wantTotal, total)
+		require.Equal(t, want, len(subs))
+		return plans, subs
+	}
+
+	seed(1, 250)
+	firstPlans, firstSubs := list(200, 0, 200, 250)
+	lastPlans, lastSubs := list(200, 200, 50, 250)
+	plans, subs := list(1000, 0, 250, 250)
+	require.Equal(t, plans, append(firstPlans, lastPlans...))
+	require.Equal(t, subs, append(firstSubs, lastSubs...))
+	defaultPlans, defaultSubs := list(0, -1, 20, 250)
+	require.Equal(t, plans[:20], defaultPlans)
+	require.Equal(t, subs[:20], defaultSubs)
+
+	// 多放一行，直接从两个仓储入口验证超限只返回 1000 行，total 不截断。
+	seed(251, 1001)
+	list(1001, 0, 1000, 1001)
+}
+
 func TestSubscriptionLookupMissing_PG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := t.Context()

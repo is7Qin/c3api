@@ -124,6 +124,10 @@ func TestUserSubscriptionListAndPaging(t *testing.T) {
 	require.Len(t, plans.Items, 1, "只卖 enabled 且未软删")
 	require.Equal(t, plan.ID, plans.Items[0].Id)
 	require.Equal(t, 10.0, plans.Items[0].PriceUsd)
+	rec = do(http.MethodGet, "/api/user/subscription-plans?page_size=100", "", tok1)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	rec = do(http.MethodGet, "/api/user/subscription-plans?page_size=101", "", tok1)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
 	now := time.Now().UTC()
 	for _, uid := range []int64{uid1, uid2} {

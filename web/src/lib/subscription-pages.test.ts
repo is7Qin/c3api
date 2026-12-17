@@ -411,6 +411,31 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
     assert.ok(SUBS.includes('!plansQ.isError && !plansQ.isPending && plans.length === 0'), '空列表措辞必须在错误/加载之外')
   })
 
+  it('开通和升级只在开框时共享完整候选；每次开框都清空上次选择', () => {
+    assert.equal(count(SUBS, 'fetchPlanChoices(api.listSubscriptionPlans)'), 1)
+    assert.ok(SUBS.includes('enabled: createOpen || changeOpen'))
+    assert.equal(count(SUBS, 'plansQ.refetch()'), 2, '两个对话框都能重试整份候选')
+    assert.ok(SUBS.includes("setCreatePlanId(''); setCreateOpen(true)"))
+    assert.ok(SUBS.includes("setTargetPlanId(''); setChangeOpen(true)"))
+  })
+
+  it('按钮和提交共用各自的候选资格，升级不能只判断目标列表非空', () => {
+    assert.ok(SUBS.includes('const canCreate = !createMut.isPending && canSelectPlan(plansQ, plans, createPlanId)'))
+    assert.ok(SUBS.includes('if (!canCreate || !choicesAreCurrent()) return'))
+    assert.ok(SUBS.includes('onClick={submitCreate} disabled={!canCreate}'))
+    assert.ok(SUBS.includes('const canChange = !changeMut.isPending && canSelectPlan(plansQ, upgradeTargets, targetPlanId)'))
+    assert.ok(SUBS.includes('sub && canChange && choicesAreCurrent() && changeMut.mutate('))
+    assert.ok(SUBS.includes('disabled={!canChange}'))
+  })
+
+  it('候选刷新或换代可能先于重渲染，提交时须同步核对同一查询的状态和数据引用', () => {
+    assert.ok(SUBS.includes("const choicesKey = [...PLANS_QUERY_KEY, 'upgrade-candidates']"))
+    assert.ok(blockOf(SUBS, 'fetchPlanChoices(api.listSubscriptionPlans)').includes('queryKey: choicesKey'))
+    const flat = SUBS.replace(/\s+/g, ' ')
+    assert.ok(flat.includes('const choicesAreCurrent = () => { const entry = qc.getQueryState(choicesKey)'))
+    assert.ok(flat.includes("return entry?.status === 'success' && entry.fetchStatus === 'idle' && entry.data === plansQ.data"))
+  })
+
   it('m3：九个开框入口先 reset（重开不带上一次的失败）', () => {
     // 每个入口恰一次：多一处是「同一入口清两遍」，少一处就是某个入口会把上一次的失败带进来。
     for (const needle of ['createMut.reset()', 'grantMut.reset()', 'revokeMut.reset()', 'termsMut.reset()', 'cycleMut.reset()']) {
