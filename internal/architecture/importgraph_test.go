@@ -366,9 +366,11 @@ var allowRules = []allowRule{
 	// 方向是"实现 → 契约"：loadport 只依赖 domain + credential，绝不反向 import 本包，
 	// 故这条边不构成环。这是本单新增的第 1 条 allow 边。
 	//
-	// R1-a 起多一条 internal/storeerr：4 枚存储错误哨兵的 canonical 搬到叶子包，
-	// 本包保留同值别名（var ErrX = storeerr.ErrX）。同属"实现 → 契约"方向，storeerr
-	// 只依赖 stdlib，结构上不可能反向 import 本包。
+	// R1-a 起多一条 internal/storeerr：存储错误哨兵的 canonical 搬到叶子包（现为 **5 枚**：
+	// `credential-rotation-propagation` 新增 `ErrStaleCredential`——同一身份下凭据被别的
+	// 写者换代，仍然 `%w` 到 `ErrConflict`），本包保留同值别名
+	// （var ErrX = storeerr.ErrX）。同属"实现 → 契约"方向，storeerr 只依赖 stdlib，
+	// 结构上不可能反向 import 本包。
 	//
 	// R1-b 起多一条 internal/qualitymodel：quality 域行契约（RoutingQualityRow /
 	// RoutingFlowRow）与保留期哨兵的 canonical 搬过去，本包保留类型别名
@@ -704,8 +706,8 @@ const (
 	//   边从「寄生在 handler 子树里」变成「顶层中立包 + 显式白名单」。搬包不是删依赖，
 	//   所以指纹必变；反过来若这里不动指纹，门禁就说不出这条边从哪来。
 	// 债 r1a-storeerr 变更（3 条 to: 白名单加宽 + 1 条新增裸叶子规则，没有新增 all: true）：
-	//   4 枚存储错误哨兵的 canonical 搬到新叶子包 internal/storeerr（只依赖 stdlib），
-	//   repository 保留同值别名。矩阵改动如下：
+	//   5 枚存储错误哨兵的 canonical 在叶子包 internal/storeerr（只依赖 stdlib；r1a 起搬家，
+	//   `ErrStaleCredential` 为后续切片新增），repository 保留同值别名。矩阵改动如下：
 	//   1. repository 的 to 加 internal/storeerr（实现 → 哨兵契约；别名主语）
 	//   2. rule 的 to 加 internal/storeerr（规则引擎判 ErrConflict）
 	//   3. sdkbridge 的 to 加 internal/storeerr（失效链判 ErrStaleIdentityRevision）
