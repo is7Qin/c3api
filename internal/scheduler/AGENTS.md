@@ -73,16 +73,19 @@
   `$S.payload.payloadDigest`（derived：读的是已折叠的摘要，不是凭据原文）。
   门禁：`TestSelectionCredentialUsesFrozenPayloadDigest`、
   `TestCredentialDigestChangesOnATOnlyRotation`、`TestStaticReadClosureCoversEveryConsumerPath`。
-- **健康面里 `PROBING` 只能由 Sync 的保留转换产出**（OPEN/RETRY_AFTER 自然到期），
-  任何同步写面都不得直接创建它。选号门要求 `EffectiveState == StateReady`，而
+- **健康判决由 Redis 原子确认，唯一读面是 `RuntimeHealth.view`**。写成功返回前按记录版本发布（已被更新判决覆盖除外），不能按调用参数推算 Redis 实际截止/TTL；按账号分片 copy-modify-Store，发布锁内不做 IO。`Sync` 每 500ms 分批复核活动、墓碑和本地键，观察到缺失用批读代际排序，活记录只用自己的代际。`Stats.generation` 是完整成功一轮的**起始**水位，非最后写入版本；无关写入不阻断发布。`run_id` 与 `c3api:health:epoch` 一起区分重启和同进程重置，旧回执不能反向切换世代。
+- **健康面里 `PROBING` 只能由 Sync 的保留转换产出**。同一运行期的 OPEN/RETRY_AFTER 经 Redis 确认自然过期即清除，不靠本地墙钟提前放行；**重启丢失**的键才按原截止保留，到期转 PROBING，直至观察到新记录或明确清除。`ClearAccount` 即使命中零条也写 30s 账号墓碑；漏掉全部清除证据的旧运行期保留键仍需再次清除。任何同步写面都不得直接创建 PROBING。选号门要求 `EffectiveState == StateReady`，而
   PROBING 的离开条件完全在探针环手里——探针环是**可选组件**（可能没 `Start`、
   `rendezvous` 没选到本实例、`permit` 饥饿、或返回 `ErrProbeStaleRevision`）。
   一旦某个同步写面能造出 PROBING，「该写面是否生效」就绑死在一个可选项上，形成
   无界等待。人工恢复正是因为写了通配 PROBING 而把账号永久禁用过。
 - **「无记录」与「READY」在选号语义上等价**（`EffectiveState` 把查不到的键当
   READY）。恢复/清除类动作因此只需「清空」，不需要写一条"更好"的记录。
-- `identityAny`（`"*"`）只是 `EffectiveState` 枚举通配组合用的常量；写入面仅剩
-  Sync 保留转换。规则引擎的 throttle 永远写具体指纹。
+- 健康键固定 `account:quality:identity:revision`：只有 quality 可取 `*`（同指纹 I、
+  同代际 K 的所有路由），身份必须具体。Sync 跳过无法解析的索引成员，不读其内容、
+  不回收，故无效索引可能残留。合法键的记录必须有规范正十进制的绝对截止 `until`，
+  坏记录冻结整轮；补拉不延长截止无效或已到期的记录。有效记录的截止与 Redis PTTL
+  分别取最大值，防止跨实例时钟偏差缩短冷却（上限 31d）。
 - **代际符号门禁（`generation_symbol_gate_test.go`）是「新增即失败」的相等断言**：全枚举面
   （`scanDirs`）任何一处新增 C 字段读取（`LifecycleRevision`/`ExpectedRevision`/
   `MaxLifecycleRevision`）都必须**有意**登记到 `cReadWhitelist`（`dir/file#func` +

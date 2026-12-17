@@ -106,9 +106,11 @@ func TestThrottleUntilRecordInvariants(t *testing.T) {
 	field := key.String()
 	ctx := context.Background()
 
-	// 预置该字段的墓碑（写路径必须把它清掉，否则 Sync 会把旧记录装回来）。
-	require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "1").Err())
-	require.NoError(t, c.Set(ctx, healthTombstonePrefix+field, "1", 0).Err())
+	// 用真实 READY 产生字段墓碑和带世代的过期标记；后续写入必须清掉两者。
+	gen, err := h.Throttle(ctx, key, StateOPEN, time.Minute)
+	require.NoError(t, err)
+	_, err = h.MarkReady(ctx, key, gen, time.Minute)
+	require.NoError(t, err)
 
 	gen1, err := h.Throttle(ctx, key, StateOPEN, 5*time.Minute)
 	require.NoError(t, err)
@@ -161,16 +163,20 @@ func TestThrottleUntilAbsoluteUntil(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, sevenDays.UnixMilli(), health.Until.UnixMilli())
 
-	// 旧记录（S2 之前写的：HASH 里没有 until）→ 回落 now+ttl，且不 panic。
-	legacy := healthKeyFor(52, "q1", 1)
-	legacyField := legacy.String()
-	require.NoError(t, c.HSet(ctx, healthRecordPrefix+legacyField,
-		"state", "OPEN", "gen", "1", "rev", "1", "ttl", "60000").Err())
-	require.NoError(t, c.PExpire(ctx, healthRecordPrefix+legacyField, time.Minute).Err())
-	require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Score: 1, Member: legacyField}).Err())
-
+	// 另一实例时钟快 1h：新截止推迟 30min，但按该时钟算出的剩余时长短于 PTTL。
+	peer, later := newFixedClockHealth(t, c, "peer")
+	*later = now.Add(time.Hour)
+	deadline := sevenDays.Add(30 * time.Minute)
+	gen, err := peer.ExtendCooldown(ctx, key, StateOPEN, deadline)
+	require.NoError(t, err)
+	require.Positive(t, gen)
+	require.Equal(t, 7*24*time.Hour, c.PTTL(ctx, healthRecordPrefix+key.String()).Val())
 	require.NoError(t, h.Sync(ctx))
-	require.Equal(t, now.UnixMilli()+60000, h.View()[legacy].ExpiresAt, "缺 until 的旧记录回落 now+ttl")
+	for _, view := range []*RuntimeHealth{peer, h} {
+		record := view.View()[key]
+		require.Equal(t, deadline.UnixMilli(), record.ExpiresAt)
+		require.Equal(t, (7 * 24 * time.Hour).Milliseconds(), record.TTLms)
+	}
 }
 
 // TestThrottleUntilKeepsTTLAlignedWithUntil 手工坏记录（until 7 天后但 TTL 只剩
@@ -198,10 +204,10 @@ func TestThrottleUntilKeepsTTLAlignedWithUntil(t *testing.T) {
 	require.Equal(t, 7*24*time.Hour, pttl, "TTL 必须补齐到 until 之后")
 }
 
-// TestThrottleUntilCapsLegacyOverlongUntil 历史坏记录（until/TTL 都是 60d）被再次
+// TestThrottleUntilCapsOverlongUntil 历史坏记录（until/TTL 都是 60d）被再次
 // 写入时，旧值参与 max 之后仍必须被 31d 上界夹住——否则「只延长」会把坏值永久
 // 传播下去，冷却记录再也无法过期。
-func TestThrottleUntilCapsLegacyOverlongUntil(t *testing.T) {
+func TestThrottleUntilCapsOverlongUntil(t *testing.T) {
 	_, c := newHealthTestRedis(t)
 	h, now := newFixedClockHealth(t, c, "self-a")
 	ctx := context.Background()
@@ -221,11 +227,11 @@ func TestThrottleUntilCapsLegacyOverlongUntil(t *testing.T) {
 
 	pttl, err := c.PTTL(ctx, healthRecordPrefix+field).Result()
 	require.NoError(t, err)
-	require.LessOrEqual(t, pttl, healthMaxTTL, "旧坏 TTL 不得把新记录带过 31d")
+	require.Equal(t, healthMaxTTL, pttl, "旧坏 TTL 不得把新记录带过 31d")
 
 	storedUntil, err := strconv.ParseInt(c.HGet(ctx, healthRecordPrefix+field, "until").Val(), 10, 64)
 	require.NoError(t, err)
-	require.LessOrEqual(t, storedUntil, now.Add(healthMaxTTL).UnixMilli(), "旧坏 until 必须被夹回 31d")
+	require.Equal(t, now.Add(healthMaxTTL).UnixMilli(), storedUntil, "旧坏 until 必须被夹回 31d")
 }
 
 // TestThrottleUntilPastDeadlineStaysReadable 过去的截止时刻必须被规范化成

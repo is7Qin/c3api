@@ -14,10 +14,8 @@ import (
 
 // 本文件钉住「拆成 throttleLua / extendCooldownLua 之后两侧仍然同源」。
 //
-// 拆脚本把共享核心抄成两份。只要没有红点，某一侧的保护（31d 上界、坏 until
-// 兜底、历史坏 oldUntil 夹取、过去 until 规范化、只延长、oldTTL>eff、六步写入
-// 顺序、拒绝/成功返回值）就会静默死掉——spec §1.1 的「只有单侧红点」表就是在
-// 量这个。三件武器：
+// 两个脚本共用 Lua 核心。覆盖 31d 上界、过去 until 规范化、截止与 PTTL
+// 分别只延长、六步写入顺序、拒绝/成功返回值。三道检查：
 //
 //  1. TestCooldownWriteMirror —— 同一张表跑两遍（latch / extend 各一列），覆盖
 //     spec §1.1 的 8 条共享不变量；确实只属于一列的行用 only + why 显式标注，
@@ -26,9 +24,8 @@ import (
 //     且 extend 唯一的代码差异就是补拉三闸。
 //  3. TestCooldownScriptsWriteStepOrder —— 六步写入的相对顺序。
 //
-// 第 2/3 条是**结构**钉：它钉的不是行为（行为归第 1 条与既有用例），而是「两份
-// 手抄必须一致」「顺序不许重排」这类行为上不可观察、但分叉即安全不变量被破的
-// 事实。这不是把行为断言换成文本断言——理由见 health_throttle_until_test.go 文件头。
+// 第 2/3 条是**结构**钉：两侧共用相同代码且写入顺序不许重排。
+// 行为归第 1 条与既有用例，见 health_throttle_until_test.go 文件头。
 
 const (
 	cooldownColLatch  = "latch"
@@ -66,21 +63,15 @@ func cooldownColumns() []cooldownColumn {
 	}
 }
 
-// cooldownSeed 是写入前的「旧记录卫生」。两列共用同一份输入，否则同一行的两列就
-// 不是在测同一件事。extend 列的前置记录必须是 state=RETRY_AFTER 且未过截止，
-// 否则三闸先拒绝、共享核心根本跑不到（这一点由 harness 机械校验）。
+// 两列共用 RETRY_AFTER 记录。截止与 Redis 寿命独立，以覆盖跨实例时钟偏差。
 type cooldownSeed struct {
-	state    string
-	rev      string
-	gen      string
-	until    *time.Duration // nil = 旧记录没有 until 字段（S2 之前的 legacy）
-	untilRaw string         // 非空则逐字写进 until（坏值用例）
-	ttlField time.Duration  // HASH 里的 ttl 字段
-	pttl     time.Duration  // 记录自身的过期时间
-	active   bool           // 写活动 ZSET（score = gen 字段）
-	tombHash bool           // 预置墓碑哈希条目（六步写入的 HDEL 断言用）
-	tombKey  bool           // 预置墓碑前缀键（六步写入的 DEL 断言用）
-	genKey   string         // 非空则预置全局 generation 键
+	until, pttl time.Duration
+	rev, genKey string
+	tomb        bool
+}
+
+func retryAfterSeed(until, ttl time.Duration) *cooldownSeed {
+	return &cooldownSeed{until: until, pttl: ttl, rev: "1", genKey: "1"}
 }
 
 func (s *cooldownSeed) apply(t *testing.T, ctx context.Context, c *redis.Client, field string, now time.Time) {
@@ -88,72 +79,15 @@ func (s *cooldownSeed) apply(t *testing.T, ctx context.Context, c *redis.Client,
 	if s == nil {
 		return
 	}
-	kv := make([]string, 0, 10)
-	add := func(k, v string) { kv = append(kv, k, v) }
-	if s.state != "" {
-		add("state", s.state)
-	}
-	if s.gen != "" {
-		add("gen", s.gen)
-	}
-	if s.rev != "" {
-		add("rev", s.rev)
-	}
-	if s.ttlField != 0 {
-		add("ttl", strconv.FormatInt(s.ttlField.Milliseconds(), 10))
-	}
-	switch {
-	case s.untilRaw != "":
-		add("until", s.untilRaw)
-	case s.until != nil:
-		add("until", strconv.FormatInt(now.Add(*s.until).UnixMilli(), 10))
-	}
-	require.NoError(t, c.HSet(ctx, healthRecordPrefix+field, kv).Err())
-	if s.pttl != 0 {
-		require.NoError(t, c.PExpire(ctx, healthRecordPrefix+field, s.pttl).Err())
-	}
-	if s.active {
-		score, err := strconv.ParseInt(s.gen, 10, 64)
-		require.NoError(t, err)
-		require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Score: float64(score), Member: field}).Err())
-	}
-	if s.tombHash {
+	require.NoError(t, c.Set(ctx, healthGenKey, s.genKey, 0).Err())
+	require.NoError(t, c.HSet(ctx, healthRecordPrefix+field, "state", "RETRY_AFTER", "gen", 1,
+		"rev", s.rev, "ttl", s.pttl.Milliseconds(), "until", now.Add(s.until).UnixMilli()).Err())
+	require.NoError(t, c.PExpire(ctx, healthRecordPrefix+field, s.pttl).Err())
+	require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Score: 1, Member: field}).Err())
+	if s.tomb {
+		require.NoError(t, c.Set(ctx, healthEpochKey, "seed", 0).Err())
 		require.NoError(t, c.HSet(ctx, healthTombstoneHash, field, "1").Err())
-	}
-	if s.tombKey {
-		require.NoError(t, c.Set(ctx, healthTombstonePrefix+field, "1", 0).Err())
-	}
-	if s.genKey != "" {
-		require.NoError(t, c.Set(ctx, healthGenKey, s.genKey, 0).Err())
-	}
-}
-
-// retryAfterSeed 是一条正常的补拉面前置记录：state 与两列写入的 state 相同
-// （异状态会被 extend 闸门拒绝），until 与 TTL 都是确定值。
-func retryAfterSeed(until, ttl time.Duration) *cooldownSeed {
-	u := until
-	return &cooldownSeed{
-		state:    "RETRY_AFTER",
-		rev:      "1",
-		gen:      "1",
-		until:    &u,
-		ttlField: ttl,
-		pttl:     ttl,
-		active:   true,
-	}
-}
-
-// malformedUntilSeed 是「字段存在但不是数字」的旧记录（N7）：Lua 的 tonumber 得
-// nil，必须靠 `or 0` 兜底，否则整键在记录 TTL 内永久写不进。
-func malformedUntilSeed() *cooldownSeed {
-	return &cooldownSeed{
-		state:    "RETRY_AFTER",
-		rev:      "1",
-		gen:      "1",
-		untilRaw: "garbage",
-		ttlField: time.Minute,
-		pttl:     time.Minute,
-		active:   true,
+		require.NoError(t, c.Set(ctx, healthTombstonePrefix+field, ":seed:1", time.Minute).Err())
 	}
 }
 
@@ -167,7 +101,6 @@ type cooldownFixture struct {
 	key   HealthKey
 	field string
 	now   time.Time
-	seed  *cooldownSeed
 	gen   int64  // 本次写入返回的 generation（拒绝时 0）
 	gen0  string // 写入前的全局 generation 键（不存在 = ""）
 	err   error
@@ -249,15 +182,13 @@ func TestCooldownWriteMirror(t *testing.T) {
 			},
 		},
 		{
-			// spec 行 2：坏 until 的 tonumber(...) or 0。原本只有 extend 侧有红点。
-			name:  "坏until兜底",
-			seed:  func(string) *cooldownSeed { return malformedUntilSeed() },
+			name:  "PTTL不足时补齐到截止",
+			seed:  func(string) *cooldownSeed { return retryAfterSeed(time.Hour, time.Minute) },
 			until: 10 * time.Minute,
 			check: func(fx cooldownFixture) {
-				require.NoError(fx.t, fx.err, "坏 until 不得让整键写不进（Lua 报错）")
 				fx.mustSucceed()
-				fx.wantUntil(10*time.Minute, "坏 until 按 0 处理，本次截止正常落盘")
-				fx.wantPTTL(10*time.Minute, "eff 取自本次截止")
+				fx.wantUntil(time.Hour, "保留更晚的截止")
+				fx.wantPTTL(time.Hour, "寿命必须覆盖完整截止窗口")
 			},
 		},
 		{
@@ -272,18 +203,13 @@ func TestCooldownWriteMirror(t *testing.T) {
 			},
 		},
 		{
-			// spec 行 4：过去 until ⇒ now+1s。补拉面要看见这条规范化，旧 until 必须
-			// 是坏值（oldUntil=0），否则三闸会以「已过截止」拒绝、或 oldUntil>untilMs
-			// 保留旧值把它盖住；记录自身给 500ms 寿命，好让 eff 仍由 1s 决定。
+			// 仍有效的亚秒截止不会遮住本次规范化的 now+1s。
 			name: "过去until规范化",
 			seed: func(col string) *cooldownSeed {
 				if col == cooldownColLatch {
 					return nil
 				}
-				s := malformedUntilSeed()
-				s.ttlField = 500 * time.Millisecond
-				s.pttl = 500 * time.Millisecond
-				return s
+				return retryAfterSeed(500*time.Millisecond, 500*time.Millisecond)
 			},
 			until: -time.Hour,
 			check: func(fx cooldownFixture) {
@@ -304,20 +230,9 @@ func TestCooldownWriteMirror(t *testing.T) {
 			},
 		},
 		{
-			// spec 行 6：eff = until-now 与 oldTTL > eff。legacy 记录（没有 until 字段）
-			// 是 oldTTL 分支唯一的受益者：本次 10m 短于旧 24m TTL，记录寿命必须留 24m，
-			// 而落盘的 until 仍是本次的 now+10m（两条独立的 max）。
-			name: "oldTTL大于eff",
-			seed: func(string) *cooldownSeed {
-				return &cooldownSeed{
-					state:    "RETRY_AFTER",
-					rev:      "1",
-					gen:      "1",
-					ttlField: 24 * time.Minute,
-					pttl:     24 * time.Minute,
-					active:   true,
-				}
-			},
+			// 跨实例时钟偏差：已有截止还剩 5m，Redis 寿命却有 24m。两者独立取 max。
+			name:  "oldTTL大于eff",
+			seed:  func(string) *cooldownSeed { return retryAfterSeed(5*time.Minute, 24*time.Minute) },
 			until: 10 * time.Minute,
 			check: func(fx cooldownFixture) {
 				fx.mustSucceed()
@@ -335,8 +250,7 @@ func TestCooldownWriteMirror(t *testing.T) {
 				s := retryAfterSeed(10*time.Minute, 10*time.Minute)
 				s.rev = "9"
 				s.genKey = "40"
-				s.tombHash = true
-				s.tombKey = true
+				s.tomb = true
 				return s
 			},
 			until: 20 * time.Minute,
@@ -441,13 +355,8 @@ func runCooldownWriteCase(t *testing.T, tc cooldownWriteCase, col cooldownColumn
 
 	seed := tc.seed(col.name)
 	if col.name == cooldownColExtend && seed != nil {
-		// 「extend 列的前置记录必须是 RETRY_AFTER 且未过截止」——写成机械校验，
-		// 否则某行悄悄被三闸拒绝，共享核心一行都没跑，断言照样绿。
-		require.Equal(t, "RETRY_AFTER", seed.state, "extend 列的前置记录必须是 RETRY_AFTER")
 		require.Greater(t, seed.pttl, time.Duration(0), "extend 列的前置记录不能已过期")
-		if seed.until != nil && seed.untilRaw == "" {
-			require.Greater(t, *seed.until, time.Duration(0), "extend 列的前置截止不能已过")
-		}
+		require.Greater(t, seed.until, time.Duration(0), "extend 列的前置截止不能已过")
 	}
 	seed.apply(t, ctx, c, field, *now)
 
@@ -466,7 +375,6 @@ func runCooldownWriteCase(t *testing.T, tc cooldownWriteCase, col cooldownColumn
 		key:   key,
 		field: field,
 		now:   *now,
-		seed:  seed,
 		gen:   gen,
 		gen0:  gen0,
 		err:   err,
@@ -476,16 +384,16 @@ func runCooldownWriteCase(t *testing.T, tc cooldownWriteCase, col cooldownColumn
 // extendOnlyGate 是 extendCooldownLua 相对 throttleLua 的**唯一**代码差异。它被
 // 逐字抄在这里，于是「三闸之外还有没有别的分叉」不需要靠人眼比对。
 const extendOnlyGate = `-- 补拉三闸（相对 throttleLua 唯一的代码差异）：必须放在 INCR 之前——拒绝路径
--- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 是否已过截止」，
+-- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 截止是否有效且未过」，
 -- 正是补拉与运维恢复/其他失败类别/自然到期之间的边界；latch 面不做此检查（可建、可改）。
 -- EXISTS 与下一行的 state 闸门对「记录不存在」等价（HGET 返回 false）；保留它是把「不存在」显式化。
 if redis.call('EXISTS', recKey) == 0 then return 0 end
 if redis.call('HGET', recKey, 'state') ~= state then return 0 end
-if oldUntil > 0 and oldUntil <= nowMs then return 0 end
+if not oldUntil or oldUntil <= nowMs then return 0 end
 `
 
 // TestCooldownScriptsShareVerbatimCore 机械证明「共享核心逐字相同」：从 ARGV 契约
-// 行开始（含 KEYS/ARGV 绑定、31d 双夹、until 规范化、只延长、六步写入、return gen），
+// 行开始（含 KEYS/ARGV 绑定、31d 双夹、until 规范化、只延长、六步写入、回执），
 // 把 extend 侧那一段三闸摘掉之后，必须与 latch 侧全文一个字都不差。
 //
 // 为什么这条必须是文本断言：momus Q3 的清单里，「ARGV 绑定顺序」「注释里的口径」
@@ -520,7 +428,7 @@ func TestCooldownScriptsWriteStepOrder(t *testing.T) {
 		"redis.call('ZADD', activeKey, gen, field)",
 		"redis.call('HDEL', tombHash, field)",
 		"redis.call('DEL', tombPrefix .. field)",
-		"return gen",
+		"return {gen, run, epoch, state, untilMs, eff}",
 	}
 	scripts := []struct {
 		name string
@@ -539,9 +447,12 @@ func TestCooldownScriptsWriteStepOrder(t *testing.T) {
 				require.Greater(t, at, prev, "%s 的写入顺序被改动：%s 必须在上一步之后", s.name, step)
 				prev = at
 			}
-			// 三闸（若存在）必须整体早于 INCR：拒绝路径不得产生写副作用。
-			if gateAt := strings.Index(s.body, "if redis.call('EXISTS', recKey) == 0 then return 0 end"); gateAt >= 0 {
-				require.Less(t, gateAt, strings.Index(s.body, steps[0]), "闸门必须在 INCR 之前")
+			// 拒绝路径连 epoch 也不能写；三闸必须早于 ensureEpoch 和 INCR。
+			if s.name == "extendCooldownLua" {
+				gateAt := strings.Index(s.body, extendOnlyGate)
+				require.NotEqual(t, -1, gateAt)
+				require.Less(t, gateAt, strings.Index(s.body, healthPrepareLua))
+				require.Less(t, gateAt, strings.Index(s.body, steps[0]))
 			}
 		})
 	}

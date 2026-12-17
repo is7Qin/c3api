@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,20 +60,10 @@ func (s HealthState) severity() int {
 	}
 }
 
-// identityAny 是质量类/身份指纹两个分量的通配值。EffectiveState 用它枚举
-// 通配组合（一条账号级判决对同账号所有候选生效）。
-//
-// 写入面：通配键**只由 Sync 的保留转换**产出（OPEN/RETRY_AFTER 到期转 PROBING
-// 时沿用原键，原键可能本就是通配），以及历史数据遗留。recover 链路**不写**通配
-// 键——人工恢复是纯清除动作（见 RuntimeHealth.ClearAccount）。它曾经写的通配
-// PROBING 让账号在「还没被探过」时就被选号门拒掉：可选组件（探针环）于是成了
-// 恢复生效的必要条件。规则引擎的 throttle 动作一律写具体指纹。
-const identityAny = "*"
-
-// HealthKey is the immutable composite key account+quality|*+identity|*+revision.
+// HealthKey is the immutable composite key account+quality+identity+revision.
 // quality is either a QualityClassID hex or "*" for wildcard (account scope).
 //
-// Identity 是**候选身份指纹 I**（CandidateFingerprint 的 hex），或通配 "*"。
+// Identity 是**候选身份指纹 I**（CandidateFingerprint 的 hex）。
 // 为什么 I 必须进键：模板侧改动（例如 strip_image_tools 翻转）会改变 I，却
 // **既不改变 K**（K 是账号的 identity_revision，模板写入不推进任何账号的 K），
 // **也不改变质量类**——只按 (account, quality, K) 落键的话，身份已经变了，旧
@@ -88,7 +77,7 @@ const identityAny = "*"
 type HealthKey struct {
 	AccountID        int64
 	Quality          string // hex or "*"
-	Identity         string // 候选身份指纹 hex，或 "*"（通配：仅 Sync 保留转换产出）
+	Identity         string // 候选身份指纹 hex
 	IdentityRevision int64
 }
 
@@ -97,23 +86,15 @@ func (k HealthKey) String() string {
 }
 
 func parseHealthKey(s string) (HealthKey, bool) {
-	parts := strings.Split(s, ":")
-	if len(parts) != 4 {
+	id, rest, _ := strings.Cut(s, ":")
+	quality, rest, _ := strings.Cut(rest, ":")
+	identity, version, _ := strings.Cut(rest, ":")
+	account, err := parseGenStrict(id)
+	if err != nil || identity == "" || identity == "*" || quality == "" {
 		return HealthKey{}, false
 	}
-	if parts[2] == "" {
-		return HealthKey{}, false // 身份分量必填（通配写作 "*"；空串是坏记录）
-	}
-	var acc, rev int64
-	_, err := fmt.Sscanf(parts[0], "%d", &acc)
-	if err != nil {
-		return HealthKey{}, false
-	}
-	_, err = fmt.Sscanf(parts[3], "%d", &rev)
-	if err != nil {
-		return HealthKey{}, false
-	}
-	return HealthKey{AccountID: acc, Quality: parts[1], Identity: parts[2], IdentityRevision: rev}, true
+	rev, err := parseGenStrict(version)
+	return HealthKey{AccountID: account, Quality: quality, Identity: identity, IdentityRevision: rev}, err == nil
 }
 
 // healthEntry is the immutable per-key record stored in Redis HASH and view.
@@ -124,55 +105,11 @@ type healthEntry struct {
 	Revision   int64       `json:"rev"`
 	UpdatedAt  int64       `json:"updated_at"` // unix milli
 	TTLms      int64       `json:"ttl_ms"`
-	// ExpiresAt 显式截止时刻（unix milli）：优先取记录 HASH 的绝对 until
-	// （写入时的业务截止，跨进程稳定）；S2 之前的旧记录没有该字段，回落
-	// UpdatedAt+TTLms。
-	ExpiresAt int64 `json:"expires_at"`
-}
-
-// healthView is the single immutable view published via atomic.Pointer.
-// One immutable atomic.Pointer view; whole map replaced on sync. Stores runID and per-entry expiry.
-type healthView struct {
-	entries map[HealthKey]healthEntry
-	gen     int64
-	runID   string
-}
-
-func parseGenStrict(s string) (int64, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("health: empty generation")
-	}
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("health: malformed generation %q: %w", s, err)
-	}
-	if v < 0 {
-		return 0, fmt.Errorf("health: negative generation %d", v)
-	}
-	return v, nil
-}
-
-// redisInt64 normalizes a Redis integer reply to int64. go-redis decodes Lua
-// number replies as int64; int/int32 cover other backends and test fakes; any
-// other type (or nil) maps to 0. Single helper so the three eval-reply
-// conversions (Throttle/MarkReady/fence) cannot drift apart.
-func redisInt64(v any) int64 {
-	switch n := v.(type) {
-	case int64:
-		return n
-	case int:
-		return int64(n)
-	case int32:
-		return int64(n)
-	default:
-		return 0
-	}
+	ExpiresAt  int64       `json:"expires_at"` // HASH 的绝对 until（unix milli，跨进程稳定）
 }
 
 const (
 	healthGenKey          = "c3api:health:generation"
-	healthRecordsHash     = "c3api:health:records"
 	healthActiveZSet      = "c3api:health:active"
 	healthTombstoneHash   = "c3api:health:tombstone"
 	healthTombstonePrefix = "c3api:health:tombstone:"
@@ -194,19 +131,17 @@ var (
 	// throttleLua latch 面（Throttle / ThrottleUntil）：原子写健康记录——generation /
 	// revision / 记录 HASH / 活动 ZSET / tombstone / TTL，**可建、可改**。补拉面见
 	// extendCooldownLua：两脚本的共享核心**逐字相同**（KEYS/ARGV 绑定、31d 双夹、
-	// until 规范化、只延长、六步写入、return gen），分叉即安全不变量被破；唯一的
+	// until 规范化、只延长、六步写入、回执），分叉即安全不变量被破；唯一的
 	// 代码差异是对方多出的补拉三闸。
 	//
-	// ARGV 逐位同义契约见脚本首行（ARGV[1]=field … ARGV[7]=nowMs）；Go 侧只有
-	// writeCooldown 一处构造实参，两脚本共用同一份 KEYS/ARGV 顺序。
+	// ARGV 逐位同义契约见脚本 ARGV 注释（ARGV[1]=field … ARGV[7]=nowMs）；Go 侧只有
+	// healthMutation 一处构造实参，两脚本共用同一份 KEYS/ARGV 顺序。
 	//
 	// 不变量（由哪一行保证）：
 	//   - untilMs 是正数（过去/零抬到 now+1s）：由 untilMs 的两行夹取保证；读路径
 	//     把非正 until 当坏记录，故过去的 ResetAt 也必须落成合法记录。
-	//   - eff > 0：由上面「untilMs ≥ now+minTTL」直接保证。
-	//   - eff ≥ untilMs-nowMs：同样由上一条直接保证。
-	//   - TTL 只延长：oldTTL 参与 max。对带 until 的记录，until 的 max 已覆盖；
-	//     这条只对 S2 之前「有长 TTL、无 until」的旧记录起作用（N3）。
+	//   - eff ≥ untilMs-nowMs > 0：保留有效截止，两条路径都不缩短。
+	//   - TTL 也只延长：跨实例时钟有偏差时，PTTL 可能大于按本地时钟算的剩余时长。
 	//   - 硬上界 31d 双夹：本次 until 与历史 until/PTTL 都夹，旧坏值不得把新记录
 	//     带过 31d；与 Go 侧 healthMaxTTL 对齐（见该常量注释）。
 	//
@@ -215,17 +150,12 @@ var (
 	// 变成提前/延后过期。now_ms 由调用方传入。
 	//
 	// 四个既有不变量保持原顺序：gen 递增 → 记录 HASH → 活动 ZSET → tombstone 清理。
-	throttleLua = `
--- ARGV[1]=field ARGV[2]=state ARGV[3]=rev ARGV[4]=untilMs ARGV[5]=recPrefix ARGV[6]=tombPrefix ARGV[7]=nowMs
-local genKey = KEYS[1]
-local activeKey = KEYS[2]
-local tombHash = KEYS[3]
+	cooldownStartLua = healthEpochLua + `
+-- ARGV[1]=field ARGV[2]=state ARGV[3]=rev ARGV[4]=untilMs ARGV[5]=epochSeed ARGV[6]=testRun ARGV[7]=nowMs
 local field = ARGV[1]
 local state = ARGV[2]
 local rev = ARGV[3]
 local untilMs = tonumber(ARGV[4])
-local recPrefix = ARGV[5]
-local tombPrefix = ARGV[6]
 local nowMs = tonumber(ARGV[7])
 local minTTL = 1000
 local maxTTL = 2678400000
@@ -238,87 +168,45 @@ if untilMs > nowPlusMax then untilMs = nowPlusMax end    -- 超长按 31d 上界
 local recKey = recPrefix .. field
 local oldTTL = redis.call('PTTL', recKey)                -- -1 无过期 / -2 不存在
 if oldTTL > maxTTL then oldTTL = maxTTL end              -- 旧坏值不得突破硬上界
-local oldUntilRaw = redis.call('HGET', recKey, 'until')
-local oldUntil = tonumber(oldUntilRaw) or 0              -- 坏值（非数字）按 0 处理，不得让整键写不进
-if oldUntil > nowPlusMax then oldUntil = nowPlusMax end  -- 同上：历史坏 until 也要夹
-if oldUntil > untilMs then untilMs = oldUntil end        -- 业务截止也只延长
-local eff = untilMs - nowMs                            -- > 0：由上面 untilMs ≥ now+minTTL 保证
-if oldTTL > 0 and oldTTL > eff then eff = oldTTL end     -- TTL 只延长（legacy 无 until 记录唯一的受益者）
-local gen = redis.call('INCR', genKey)
-redis.call('HSET', recKey, 'state', state, 'gen', gen, 'rev', rev, 'ttl', eff, 'until', untilMs)
+local raw = redis.call('HGET', recKey, 'until')
+local oldUntil
+-- 与读面一致：只接受正的规范十进制 int64，先判界再转 Lua number。
+if raw and not less('9223372036854775807', raw) and string.match(raw, '^[1-9]%d*$') then
+  oldUntil = math.min(tonumber(raw), nowPlusMax)
+end
+`
+	cooldownFinishLua = `if oldUntil and oldUntil > untilMs then untilMs = oldUntil end
+local eff = untilMs - nowMs
+if oldTTL > eff then eff = oldTTL end                   -- 跨实例时钟偏差也不得缩短 PTTL
+` + healthAdvanceLua + `redis.call('HSET', recKey, 'state', state, 'gen', gen, 'rev', rev, 'ttl', eff, 'until', untilMs)
 redis.call('PEXPIRE', recKey, eff)
 redis.call('ZADD', activeKey, gen, field)
 redis.call('HDEL', tombHash, field)
 redis.call('DEL', tombPrefix .. field)
-return gen
+return {gen, run, epoch, state, untilMs, eff}
 `
+	throttleLua = cooldownStartLua + healthPrepareLua + cooldownFinishLua
+
 	// extendCooldownLua 补拉面（ExtendCooldown）：只延长一条**仍然存在、状态相同、
 	// 未过截止**的记录；拒绝（返回 0）不 INCR、不写任何键。latch 面见 throttleLua：
 	// 共享核心**逐字相同**，本脚本只多下面三道闸——那是两脚本唯一的代码差异。
 	//
 	// 三闸是「一条冷却只能被它自己那条判决延长」的唯一边界：迟到的补拉不得新建
 	// 运维已清除的冷却、改写 5xx 的 OPEN、或复活自然到期的记录。
-	extendCooldownLua = `
--- ARGV[1]=field ARGV[2]=state ARGV[3]=rev ARGV[4]=untilMs ARGV[5]=recPrefix ARGV[6]=tombPrefix ARGV[7]=nowMs
-local genKey = KEYS[1]
-local activeKey = KEYS[2]
-local tombHash = KEYS[3]
-local field = ARGV[1]
-local state = ARGV[2]
-local rev = ARGV[3]
-local untilMs = tonumber(ARGV[4])
-local recPrefix = ARGV[5]
-local tombPrefix = ARGV[6]
-local nowMs = tonumber(ARGV[7])
-local minTTL = 1000
-local maxTTL = 2678400000
-local nowPlusMax = nowMs + maxTTL
--- 业务截止必须是**正数**：读路径把非正 until 当坏记录（冻结视图），所以过去/零值
--- 统一抬到 now+1s（与旧实现「过去 ResetAt ⇒ 1s」等价）。正的亚秒截止是合法输入，
--- 不做下夹——调用方/测试用它模拟快速到期，抬到 1s 会改变既有语义。
-if untilMs <= nowMs then untilMs = nowMs + minTTL end
-if untilMs > nowPlusMax then untilMs = nowPlusMax end    -- 超长按 31d 上界截
-local recKey = recPrefix .. field
-local oldTTL = redis.call('PTTL', recKey)                -- -1 无过期 / -2 不存在
-if oldTTL > maxTTL then oldTTL = maxTTL end              -- 旧坏值不得突破硬上界
-local oldUntilRaw = redis.call('HGET', recKey, 'until')
-local oldUntil = tonumber(oldUntilRaw) or 0              -- 坏值（非数字）按 0 处理，不得让整键写不进
-if oldUntil > nowPlusMax then oldUntil = nowPlusMax end  -- 同上：历史坏 until 也要夹
--- 补拉三闸（相对 throttleLua 唯一的代码差异）：必须放在 INCR 之前——拒绝路径
--- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 是否已过截止」，
+	extendCooldownLua = cooldownStartLua + `-- 补拉三闸（相对 throttleLua 唯一的代码差异）：必须放在 INCR 之前——拒绝路径
+-- （返回 0）不得产生任何写副作用。只看「是否存在 + 状态是否相同 + 截止是否有效且未过」，
 -- 正是补拉与运维恢复/其他失败类别/自然到期之间的边界；latch 面不做此检查（可建、可改）。
 -- EXISTS 与下一行的 state 闸门对「记录不存在」等价（HGET 返回 false）；保留它是把「不存在」显式化。
 if redis.call('EXISTS', recKey) == 0 then return 0 end
 if redis.call('HGET', recKey, 'state') ~= state then return 0 end
-if oldUntil > 0 and oldUntil <= nowMs then return 0 end
-if oldUntil > untilMs then untilMs = oldUntil end        -- 业务截止也只延长
-local eff = untilMs - nowMs                            -- > 0：由上面 untilMs ≥ now+minTTL 保证
-if oldTTL > 0 and oldTTL > eff then eff = oldTTL end     -- TTL 只延长（legacy 无 until 记录唯一的受益者）
-local gen = redis.call('INCR', genKey)
-redis.call('HSET', recKey, 'state', state, 'gen', gen, 'rev', rev, 'ttl', eff, 'until', untilMs)
-redis.call('PEXPIRE', recKey, eff)
-redis.call('ZADD', activeKey, gen, field)
-redis.call('HDEL', tombHash, field)
-redis.call('DEL', tombPrefix .. field)
-return gen
-`
-	// clearAccountLua 原子清掉**一个账号全部 quality 字段**的健康记录，与
-	// readyLua 同一 4 段纪律（逐字段：DEL 记录 + ZREM 活动 ZSET + HSET 墓碑
-	// 哈希 + SET 墓碑前缀）。逐字段墓碑是**强制**的而非可选：Sync 按活动 ZSET
-	// 重建（health.go Sync 的 ZRANGE），未过期的 OPEN 记录**只有被墓碑标注**才
-	// 会被丢弃——只清内存视图而不写 Redis 侧墓碑，Sync 会把记录原样装回来。
-	//
-	// 字段格式为 accountID:quality:revision，故按 accId .. ":" 前缀匹配，
-	// 结构上不可能清到别的账号（不做子串/数字前缀匹配）。
-	clearAccountLua = `
-local genKey = KEYS[1]
-local activeKey = KEYS[2]
-local tombHash = KEYS[3]
+if not oldUntil or oldUntil <= nowMs then return 0 end
+` + healthPrepareLua + cooldownFinishLua
+
+	// A zero-count clear must still resolve old-run keys absent from the index.
+	clearAccountLua = healthEpochLua + healthPrepareLua + healthAdvanceLua + `
 local accId = ARGV[1]
-local recPrefix = ARGV[2]
-local tombPrefix = ARGV[3]
 local ttl = ARGV[4]
-local gen = redis.call('INCR', genKey)
+redis.call('SET', tombPrefix .. 'account:' .. accId, run .. ':' .. epoch .. ':' .. gen, 'PX', ttl)
 local prefix = accId .. ':'
 local plen = string.len(prefix)
 local cleared = 0
@@ -329,80 +217,44 @@ for i = 1, #members do
     redis.call('DEL', recPrefix .. field)
     redis.call('ZREM', activeKey, field)
     redis.call('HSET', tombHash, field, gen)
-    redis.call('SET', tombPrefix .. field, gen, 'PX', ttl)
+    redis.call('SET', tombPrefix .. field, run .. ':' .. epoch .. ':' .. gen, 'PX', ttl)
     cleared = cleared + 1
   end
 end
-return cleared
+return {gen, run, epoch, cleared}
 `
-	// readyLua atomically validates HASH record exists and matches expected account/revision/current generation before READY.
-	readyLua = `
-local genKey = KEYS[1]
-local activeKey = KEYS[2]
-local tombHash = KEYS[3]
-local field = ARGV[1]
-local expectedGen = ARGV[2]
-local expectedRev = ARGV[3]
-local ttl = ARGV[4]
-local recPrefix = ARGV[5]
-local tombPrefix = ARGV[6]
-local curGen = redis.call('GET', genKey)
-if not curGen then curGen = 0 else curGen = tonumber(curGen) end
-if tonumber(expectedGen) ~= curGen then
-  return 0
-end
+	// Public MarkReady accepts any live state. Probes additionally require
+	// their original epoch and PROBING, for both deletion and reopen.
+	readyStartLua = healthEpochLua + `
+local field, ttl = ARGV[1], ARGV[4]
 local recKey = recPrefix .. field
-if redis.call('EXISTS', recKey) == 0 then
-  return 0
-end
-local recGen = redis.call('HGET', recKey, 'gen')
-if not recGen or tonumber(recGen) ~= tonumber(expectedGen) then
-  return 0
-end
-local recRev = redis.call('HGET', recKey, 'rev')
-if not recRev or tonumber(recRev) ~= tonumber(expectedRev) then
-  return 0
-end
-local gen = redis.call('INCR', genKey)
-redis.call('DEL', recKey)
+`
+	recordGuardLua = `
+if redis.call('HGET', recKey, 'gen') ~= expectedGen or redis.call('HGET', recKey, 'rev') ~= ARGV[3] then return 0 end
+`
+	readyFinishLua = healthAdvanceLua + `redis.call('DEL', recKey)
 redis.call('ZREM', activeKey, field)
 redis.call('HSET', tombHash, field, gen)
-redis.call('SET', tombPrefix .. field, gen, 'PX', ttl)
-return gen
+redis.call('SET', tombPrefix .. field, run .. ':' .. epoch .. ':' .. gen, 'PX', ttl)
+return {gen, run, epoch}
 `
-	// cleanupLua is one Lua script for expiry cleanup: re-reads global generation and per-record generation/revision before each ZREM/HDEL.
-	// Mode "active": validates global gen unchanged and per-record HASH still absent before ZREM; Mode "tomb": validates global gen and per-key tomb still absent before HDEL.
-	// Errors propagate via EVAL error; stale generation or recreated record returns 0 (no delete) without error.
-	cleanupLua = `
-local genKey = KEYS[1]
-local activeKey = KEYS[2]
-local tombHash = KEYS[3]
-local mode = ARGV[1]
-local field = ARGV[2]
-local expectedGen = ARGV[3]
-local recPrefix = ARGV[4]
-local tombPrefix = ARGV[5]
-local curGen = redis.call('GET', genKey)
-if not curGen then curGen = 0 else curGen = tonumber(curGen) end
-if tonumber(curGen) ~= tonumber(expectedGen) then return 0 end
-if mode == "active" then
-  local recKey = recPrefix .. field
-  if redis.call('EXISTS', recKey) == 1 then return 0 end
-  return redis.call('ZREM', activeKey, field)
-else
-  local tombKey = tombPrefix .. field
-  if redis.call('EXISTS', tombKey) == 1 then return 0 end
-  return redis.call('HDEL', tombHash, field)
-end
-`
-	fenceLua = `
-local genKey = KEYS[1]
-local expected = ARGV[1]
-local cur = redis.call('GET', genKey)
-if not cur then cur = 0 else cur = tonumber(cur) end
-if tonumber(cur) ~= tonumber(expected) then return 0 end
-return 1
-`
+	readyLua = readyStartLua + `local expectedGen = ARGV[2]` + recordGuardLua + `
+local global = generation()
+if less(global, expectedGen) then return 0 end
+local run = serverRun(ARGV[6])
+ensureEpoch(ARGV[5], global, run)
+` + readyFinishLua
+
+	// ARGV[5] replaces the epoch seed with the observed record gen. A newer
+	// global counter is fine; a rewind may reuse this gen and must not write.
+	probeGuardLua = `
+local expectedGen = ARGV[5]
+local run = serverRun(ARGV[6])
+if epoch ~= ARGV[8] or run ~= ARGV[9] or less(generation(), ARGV[10]) then return 0 end
+if redis.call('HGET', recKey, 'state') ~= 'PROBING' then return 0 end
+` + recordGuardLua
+	probeReadyLua = readyStartLua + probeGuardLua + readyFinishLua
+	probeOpenLua  = cooldownStartLua + probeGuardLua + cooldownFinishLua
 )
 
 // ProbeFunc is injected probe function for a single health key.
@@ -410,15 +262,15 @@ return 1
 type ProbeFunc func(context.Context, HealthKey) error
 
 // RuntimeHealth is the atomic RuntimeHealth Redis/view/probe core; no Rule/SDK integration.
-// One immutable atomic.Pointer view; key account+quality|*+revision; states OPEN>RETRY_AFTER>PROBING>READY.
-// Lua throttle/READY atomic generation/revision/record HASH/active ZSET/tombstone/TTL.
-// Sync INFO run_id + gen-before/records/gen-after; run_id/expiry stored in immutable view, explicit OPEN->until->PROBING->probe retention.
+// Confirmed writes and validated sweeps merge into one immutable view by
+// account+quality+identity+revision. The serving path only loads this root.
 // Uses worker.GoLoop for loops; selfID/rendezvous injected at construction, probe
-// injected once at Start (loop spawn 前单次交接——循环启动后只读，无回填读写竞态）;
-// one permit, two current-gen successes READY, failure reopen.
+// injected once at Start (loop spawn 前单次交接——循环启动后只读，无回填读写竞态）.
+// Two consecutive successes clear the observed PROBING record; failure reopens
+// that record. With no backing record, both outcomes leave retained rows PROBING.
 // 探针不变量：probeTick 只探测 StateProbing 条目；OPEN/RETRY_AFTER 在其窗口内永不
 // 被探测（窗口跑满 TTL，到期处理权在 Sync retention 转换逻辑，本循环不碰）；
-// PROBING 条目**只来自 Sync 保留转换**（OPEN/RETRY_AFTER 到期）。任何同步写面都
+// PROBING 条目**只来自 Sync 保留转换**（重启丢失的 OPEN/RETRY_AFTER 到期）。任何同步写面都
 // 不直接创建 PROBING——这一点承重：PROBING 是唯一需要探针推进才能离开的状态，
 // 若某个同步写面（例如人工恢复）能造出它，账号的可选性就绑死在一个可选组件上。
 type RuntimeHealth struct {
@@ -429,17 +281,12 @@ type RuntimeHealth struct {
 	probeFn    ProbeFunc
 	log        *logx.Logger
 
-	view atomic.Pointer[healthView]
+	view      atomic.Pointer[healthView]
+	publishMu sync.Mutex
+	syncMu    sync.Mutex
 
-	mu           sync.Mutex
-	successCount map[string]int
-	successGen   map[string]int64
-
-	permit chan struct{}
-
-	runID   string
-	curGen  atomic.Int64
-	lastGen atomic.Int64
+	permit       chan struct{}
+	firstSuccess map[HealthKey]healthStamp // owned by the tick holding permit
 
 	now       func() time.Time
 	syncHook  func(stage string)
@@ -469,14 +316,12 @@ type RuntimeHealth struct {
 // Start 前 nil probe fail-closed（doProbe 恒失败，记录停在 OPEN/PROBING，绝不 READY）。
 func NewRuntimeHealth(client *redis.Client, selfID string, members func() []string, log *logx.Logger) *RuntimeHealth {
 	h := &RuntimeHealth{
-		client:       client,
-		selfID:       selfID,
-		members:      members,
-		log:          log,
-		permit:       make(chan struct{}, 1),
-		successCount: make(map[string]int),
-		successGen:   make(map[string]int64),
-		now:          time.Now,
+		client:  client,
+		selfID:  selfID,
+		members: members,
+		log:     log,
+		permit:  make(chan struct{}, 1),
+		now:     time.Now,
 	}
 	if h.members == nil {
 		h.members = func() []string { return []string{selfID} }
@@ -484,8 +329,7 @@ func NewRuntimeHealth(client *redis.Client, selfID string, members func() []stri
 	if h.rendezvous == nil {
 		h.rendezvous = rendezvousOwner
 	}
-	empty := &healthView{entries: make(map[HealthKey]healthEntry)}
-	h.view.Store(empty)
+	h.view.Store(&healthView{})
 	h.permit <- struct{}{}
 	return h
 }
@@ -618,41 +462,49 @@ func (h *RuntimeHealth) probeLoop(ctx context.Context) {
 //
 // now 取自 h.currentMs（与 ExpiresAt 记账同一个时钟），不读 Redis TIME。
 func (h *RuntimeHealth) ThrottleUntil(ctx context.Context, key HealthKey, state HealthState, until time.Time) (int64, error) {
-	return h.writeCooldown(ctx, key, state, until, throttleLua)
+	return h.writeCooldown(ctx, key, state, until, throttleLua, nil)
 }
 
-// ExtendCooldown 补拉面：只延长**仍存在 + 同 state + 未过截止**的记录；拒绝
-// 返回 (0,nil)。这是 429 补拉写回面（与 latch 的 ThrottleUntil 相对）。不存在 /
-// 异状态 / 已过截止 ⇒ 不推进 generation、不写任何键，调用方按拒绝计数。
+// ExtendCooldown 补拉面：只延长**仍存在 + 同 state + 截止有效且未过**的记录；
+// 拒绝返回 (0,nil)，不推进 generation、不写任何键，调用方按拒绝计数。
 //
 // 这是 429 补拉与运维手动恢复（ClearAccount）、其他失败类别
 // （5xx 的 OPEN 判决）以及自然到期之间的唯一边界：迟到的补拉只能延长"它自己
 // 那条判决"，绝不能把已被清除/改写/过期的冷却复活。
 func (h *RuntimeHealth) ExtendCooldown(ctx context.Context, key HealthKey, state HealthState, until time.Time) (int64, error) {
-	return h.writeCooldown(ctx, key, state, until, extendCooldownLua)
+	return h.writeCooldown(ctx, key, state, until, extendCooldownLua, nil)
 }
 
-// writeCooldown 是两个写入面的唯一实现，也是**唯一实参构造点**：两方法只差脚本
-// 字符串，KEYS/ARGV 逐位相同（契约见两脚本首行）。闸门在 extendCooldownLua 内部，
-// Go 侧不参与判定。
-func (h *RuntimeHealth) writeCooldown(ctx context.Context, key HealthKey, state HealthState, until time.Time, script string) (int64, error) {
+// writeCooldown publishes only the values Redis chose, including both maxima.
+func (h *RuntimeHealth) writeCooldown(ctx context.Context, key HealthKey, state HealthState, until time.Time, script string, probe *healthStamp) (int64, error) {
 	if h.client == nil {
 		return 0, fmt.Errorf("health: no redis")
 	}
-	field := key.String()
-	nowMs := h.currentMs()
-	res, err := h.client.Eval(ctx, script, []string{healthGenKey, healthActiveZSet, healthTombstoneHash},
-		field, state.String(), fmt.Sprintf("%d", key.IdentityRevision),
-		fmt.Sprintf("%d", until.UnixMilli()), healthRecordPrefix, healthTombstonePrefix,
-		fmt.Sprintf("%d", nowMs)).Result()
+	if state < StateOPEN || state > StateProbing {
+		return 0, errors.New("health: invalid cooldown state")
+	}
+	now := h.currentMs()
+	res, err := h.healthMutation(ctx, script, key.String(), state.String(), key.IdentityRevision, until.UnixMilli(), now, probe)
 	if err != nil {
 		return 0, err
 	}
-	gen := redisInt64(res)
-	if gen > 0 { // 拒绝（extend 三闸）返回 0：不得把已知世代打回 0
-		h.lastGen.Store(gen)
+	if res == int64(0) && (script == extendCooldownLua || probe != nil) {
+		return 0, nil
 	}
-	return gen, nil
+	stamp, vals, err := decodeHealthStamp(res, 6)
+	if err != nil {
+		return 0, err
+	}
+	expires, _ := vals[1].(int64)
+	ttl, _ := vals[2].(int64)
+	if stamp.gen == 0 || vals[0] != state.String() || expires <= now || ttl <= 0 || ttl > healthMaxTTL.Milliseconds() || ttl < expires-now {
+		return 0, errors.New("health: invalid cooldown receipt")
+	}
+	entry := healthEntry{Key: key, State: state, Generation: stamp.gen, Revision: key.IdentityRevision, UpdatedAt: now, TTLms: ttl, ExpiresAt: expires}
+	if err := h.publishReceipt(ctx, stamp, healthFact{entry: entry}, nil); err != nil {
+		return 0, err
+	}
+	return stamp.gen, nil
 }
 
 // Throttle latch 面：相对 TTL，**可建可改**（保留既有调用点语义）。
@@ -667,29 +519,47 @@ func (h *RuntimeHealth) Throttle(ctx context.Context, key HealthKey, state Healt
 
 // MarkReady attempts Lua READY atomic generation/revision/record HASH/active ZSET/tombstone/TTL
 func (h *RuntimeHealth) MarkReady(ctx context.Context, key HealthKey, expectedGen int64, ttl time.Duration) (int64, error) {
+	return h.markReady(ctx, key, expectedGen, ttl, nil)
+}
+
+func (h *RuntimeHealth) markReady(ctx context.Context, key HealthKey, expectedGen int64, ttl time.Duration, probe *healthStamp) (int64, error) {
 	if h.client == nil {
 		return 0, fmt.Errorf("health: no redis")
 	}
-	field := key.String()
+	if expectedGen <= 0 {
+		return 0, errors.New("health: stale generation")
+	}
 	ttlMs := ttl.Milliseconds()
 	if ttlMs <= 0 {
 		ttlMs = 30000
 	}
-	res, err := h.client.Eval(ctx, readyLua, []string{healthGenKey, healthActiveZSet, healthTombstoneHash}, field, fmt.Sprintf("%d", expectedGen), fmt.Sprintf("%d", key.IdentityRevision), fmt.Sprintf("%d", ttlMs), healthRecordPrefix, healthTombstonePrefix).Result()
+	script := readyLua
+	if probe != nil {
+		script = probeReadyLua
+	}
+	res, err := h.healthMutation(ctx, script, key.String(), strconv.FormatInt(expectedGen, 10), key.IdentityRevision, ttlMs, 0, probe)
 	if err != nil {
 		return 0, err
 	}
-	gen := redisInt64(res)
-	if gen == 0 {
-		return 0, fmt.Errorf("health: stale generation")
+	if res == int64(0) {
+		if probe != nil {
+			return 0, nil
+		}
+		return 0, errors.New("health: stale generation")
 	}
-	h.lastGen.Store(gen)
-	return gen, nil
+	stamp, _, err := decodeHealthStamp(res, 3)
+	if err != nil || stamp.gen <= expectedGen {
+		return 0, errors.New("health: invalid ready receipt")
+	}
+	if err := h.publishReceipt(ctx, stamp, healthFact{entry: healthEntry{Key: key}, observed: stamp.gen, tomb: stamp}, nil); err != nil {
+		return 0, err
+	}
+	return stamp.gen, nil
 }
 
 // ClearAccount 原子清掉该账号**全部**健康记录（所有 quality / 所有代际），返回
 // 清掉的字段数。用于**身份代际 K 推进**之后：旧 K 下的记录对新 K 不可达，但
-// Sync 会按活动 ZSET 把它们重新装回视图（未过期 OPEN 仅在被墓碑标注时才丢弃），
+// Sync 会按活动 ZSET 把它们重新装回视图，
 // 故必须连 Redis 侧一并清（见 clearAccountLua 的 4 段纪律）。
 //
 // client 未装配（测试/降级）时 no-op 返回 0：健康面本就不可用，无记录可清。
@@ -697,38 +567,38 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 	if h.client == nil {
 		return 0, nil
 	}
-	res, err := h.client.Eval(ctx, clearAccountLua,
-		[]string{healthGenKey, healthActiveZSet, healthTombstoneHash},
-		strconv.FormatInt(accountID, 10), healthRecordPrefix, healthTombstonePrefix,
-		strconv.FormatInt((30*time.Second).Milliseconds(), 10)).Int64()
+	beforeClear := h.view.Load().shards[uint8(accountID)]
+	res, err := h.healthMutation(ctx, clearAccountLua, strconv.FormatInt(accountID, 10), "", 0, 30000, 0, nil)
 	if err != nil {
 		return 0, fmt.Errorf("health: clear account %d: %w", accountID, err)
 	}
-	return res, nil
+	stamp, vals, err := decodeHealthStamp(res, 4)
+	if err != nil {
+		return 0, err
+	}
+	count, ok := vals[0].(int64)
+	if !ok || count < 0 || stamp.gen == 0 {
+		return 0, errors.New("health: invalid clear receipt")
+	}
+	fact := healthFact{entry: healthEntry{Key: HealthKey{AccountID: accountID}}, clear: true, tomb: stamp}
+	if err := h.publishReceipt(ctx, stamp, fact, beforeClear); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
-// EffectiveState returns the severity-most health for the account at the given
-// identity: (quality, identity) exact, account-scope quality wildcard, and the
-// recover-written identity wildcard. 身份指纹不匹配的记录**不参与**判决——
-// 这正是"模板侧身份变化必须作废在途工件"的落点：I 变了，旧记录即不可达，
-// 效果等同于无记录（READY）。
+// EffectiveState returns the worse of route and account-scope health for
+// this fingerprint and revision. A different identity has its own decisions.
 func (h *RuntimeHealth) EffectiveState(accountID int64, quality, identity string, identityRevision int64) HealthState {
 	view := h.view.Load()
 	if view == nil {
 		return StateReady
 	}
 	best := StateReady
-	bestSev := best.severity()
-	for _, q := range [2]string{quality, identityAny} {
-		for _, id := range [2]string{identity, identityAny} {
-			e, ok := view.entries[HealthKey{AccountID: accountID, Quality: q, Identity: id, IdentityRevision: identityRevision}]
-			if !ok {
-				continue
-			}
-			if e.State.severity() > bestSev {
-				best = e.State
-				bestSev = e.State.severity()
-			}
+	for _, q := range [2]string{quality, "*"} {
+		e, ok := view.lookup(HealthKey{AccountID: accountID, Quality: q, Identity: identity, IdentityRevision: identityRevision})
+		if ok && e.State.severity() > best.severity() {
+			best = e.State
 		}
 	}
 	return best
@@ -740,8 +610,10 @@ func (h *RuntimeHealth) View() map[HealthKey]healthEntry {
 	if v == nil {
 		return nil
 	}
-	out := make(map[HealthKey]healthEntry, len(v.entries))
-	maps.Copy(out, v.entries)
+	out := make(map[HealthKey]healthEntry)
+	for k, e := range v.entries {
+		out[k] = e.healthEntry
+	}
 	return out
 }
 
@@ -751,7 +623,18 @@ func (h *RuntimeHealth) ViewRunID() string {
 	if v == nil {
 		return ""
 	}
-	return v.runID
+	// Preserve the old diagnostic when the entire view is retained.
+	var run string
+	for _, row := range v.entries {
+		if row.epoch == v.epoch || (run != "" && run != row.epoch.runID) {
+			return v.epoch.runID
+		}
+		run = row.epoch.runID
+	}
+	if run != "" {
+		return run
+	}
+	return v.epoch.runID
 }
 
 // AccountHealth 账号级冷却聚合（spec 2026-11-14 §3.1）：该账号**所有** HealthKey
@@ -805,7 +688,11 @@ func (h *RuntimeHealth) AccountHealth(accountID int64) (AccountHealth, bool) {
 		untilMs int64
 		routes  int
 	)
-	for k, e := range v.entries {
+	s := v.shards[uint8(accountID)]
+	if s == nil {
+		return AccountHealth{}, false
+	}
+	for k, e := range s.entries {
 		if k.AccountID != accountID {
 			continue
 		}
@@ -829,438 +716,54 @@ func (h *RuntimeHealth) AccountHealth(accountID int64) (AccountHealth, bool) {
 	return out, true
 }
 
-// Sync performs INFO run_id + gen-before/records/gen-after atomic read.
-// Fail-closed on INFO/global-generation/record errors and never treats error as empty.
-// Expiry cleanup uses one Lua script that re-reads global generation and per-record generation/revision before each ZREM/HDEL; errors propagate and freeze view.
-// Generation strings parsed strictly; malformed/overflow/negative returns error and freezes, never become zero.
-// Candidate generation stored only after all cleanup and view publication succeed; cleanup failure leaves old curGen/view unchanged.
-// Read actual Redis run_id and compare with previous immutable view runID; retention/probe transition based on run-change event, not test-mutated field.
-// Same-run empty may clear READY/missing; run-change repeated empty retains OPEN/RETRY until original ExpiresAt then PROBING until real probe result.
-//
-// Sync 只做「命名阶段编排」：各阶段抽取为未导出方法，调用顺序、返回值、Redis
-// 往返、锁边界与 syncHook/runIDHook 调用时机与次数逐字保持拆分前行为。
-func (h *RuntimeHealth) Sync(ctx context.Context) error {
-	if h.client == nil {
-		return nil
-	}
-	genBefore, err := h.syncReadGen(ctx)
-	if err != nil {
-		return err
-	}
-	runID, err := h.syncResolveRunID(ctx)
-	if err != nil {
-		return err
-	}
-	members, err := h.syncReadActiveZSet(ctx)
-	if err != nil {
-		return err
-	}
-	nowMs := h.currentMs()
-	prevForExpiry := h.view.Load()
-	records, staleActive, err := h.syncBuildRecords(ctx, members, nowMs, prevForExpiry)
-	if err != nil {
-		return err
-	}
-	tombMembers, staleTomb, err := h.syncReadTombstones(ctx)
-	if err != nil {
-		return err
-	}
-	if h.syncHook != nil {
-		h.syncHook("beforeGenAfter")
-	}
-	genAfter, err := h.syncReadGen(ctx)
-	if err != nil {
-		return err
-	}
-	if genBefore != genAfter {
-		return fmt.Errorf("health: stale generation %d != %d", genBefore, genAfter)
-	}
-	candidateGen := genAfter
-
-	if h.syncHook != nil {
-		h.syncHook("beforeCleanup")
-	}
-	if err := h.syncCleanup(ctx, staleActive, staleTomb, candidateGen); err != nil {
-		return err
-	}
-
-	if h.syncHook != nil {
-		h.syncHook("beforePublish")
-	}
-	if err := h.syncFence(ctx, candidateGen); err != nil {
-		return err
-	}
-
-	h.syncPublish(records, candidateGen, runID, nowMs, tombMembers, staleTomb)
-	return nil
-}
-
-// syncReadGen reads the global health generation key, normalizing a missing key
-// (redis.Nil) to 0 and strictly parsing any present value.
-func (h *RuntimeHealth) syncReadGen(ctx context.Context) (int64, error) {
-	genStr, err := h.client.Get(ctx, healthGenKey).Result()
-	if err != nil {
-		if err == redis.Nil {
-			return 0, nil
-		}
-		return 0, err
-	}
-	return parseGenStrict(genStr)
-}
-
-// syncResolveRunID resolves the current Redis run_id, preferring the injected
-// runIDHook and otherwise parsing INFO (replication, fallback plain INFO).
-func (h *RuntimeHealth) syncResolveRunID(ctx context.Context) (string, error) {
-	if h.runIDHook != nil {
-		return h.runIDHook(ctx)
-	}
-	infoStr, err := h.client.Info(ctx, "replication").Result()
-	if err != nil {
-		fallback, ferr := h.client.Info(ctx).Result()
-		if ferr != nil {
-			return "", err
-		}
-		infoStr = fallback
-	}
-	var runID string
-	for line := range strings.SplitSeq(infoStr, "\n") {
-		line = strings.TrimSpace(line)
-		if after, ok := strings.CutPrefix(line, "run_id:"); ok {
-			runID = strings.TrimSpace(after)
-			break
-		}
-		if strings.HasPrefix(line, "master_replid:") && runID == "" {
-			runID = strings.TrimSpace(strings.TrimPrefix(line, "master_replid:"))
-		}
-	}
-	return runID, nil
-}
-
-// syncReadActiveZSet reads the active health ZSET membership.
-func (h *RuntimeHealth) syncReadActiveZSet(ctx context.Context) ([]string, error) {
-	return h.client.ZRange(ctx, healthActiveZSet, 0, -1).Result()
-}
-
-// syncBuildRecords loads every active record HASH into the immutable view map,
-// collecting stale members (missing HASH or unparsable field). prevForExpiry
-// carries prior expiry for generation-stable entries; nowMs fixes the expiry
-// clock for the whole pass.
-func (h *RuntimeHealth) syncBuildRecords(ctx context.Context, members []string, nowMs int64, prevForExpiry *healthView) (map[HealthKey]healthEntry, []string, error) {
-	records := make(map[HealthKey]healthEntry)
-	var staleActive []string
-	for _, field := range members {
-		recKey := healthRecordPrefix + field
-		m, err := h.client.HGetAll(ctx, recKey).Result()
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(m) == 0 {
-			staleActive = append(staleActive, field)
-			continue
-		}
-		k, ok := parseHealthKey(field)
-		if !ok {
-			staleActive = append(staleActive, field)
-			continue
-		}
-		var st HealthState
-		switch m["state"] {
-		case "OPEN":
-			st = StateOPEN
-		case "RETRY_AFTER":
-			st = StateRetryAfter
-		case "PROBING":
-			st = StateProbing
-		case "READY":
-			st = StateReady
-		default:
-			st = StateOPEN
-		}
-		genStr := m["gen"]
-		if genStr == "" {
-			return nil, nil, fmt.Errorf("health: missing generation for %s", field)
-		}
-		gen, err := parseGenStrict(genStr)
-		if err != nil {
-			return nil, nil, err
-		}
-		revStr := strings.TrimSpace(m["rev"])
-		if revStr == "" {
-			return nil, nil, fmt.Errorf("health: missing rev for %s", field)
-		}
-		rev, err := parseGenStrict(revStr)
-		if err != nil {
-			return nil, nil, fmt.Errorf("health: malformed rev for %s: %w", field, err)
-		}
-		ttlStr := strings.TrimSpace(m["ttl"])
-		if ttlStr == "" {
-			return nil, nil, fmt.Errorf("health: missing ttl for %s", field)
-		}
-		ttlMs, err := parseGenStrict(ttlStr)
-		if err != nil {
-			return nil, nil, fmt.Errorf("health: malformed ttl for %s: %w", field, err)
-		}
-		if ttlMs <= 0 {
-			return nil, nil, fmt.Errorf("health: invalid ttl %d for %s", ttlMs, field)
-		}
-		untilStr := strings.TrimSpace(m["until"])
-		hasUntil := untilStr != ""
-		untilMs := int64(0)
-		if hasUntil {
-			untilMs, err = parseGenStrict(untilStr)
-			if err != nil {
-				return nil, nil, fmt.Errorf("health: malformed until for %s: %w", field, err)
-			}
-			if untilMs <= 0 {
-				return nil, nil, fmt.Errorf("health: invalid until %d for %s", untilMs, field)
-			}
-		}
-		expiresAt := nowMs + ttlMs
-		if hasUntil {
-			// 绝对 until 是写入时的业务截止，跨进程稳定，优先于本地推算。
-			expiresAt = untilMs
-		}
-		updatedAt := nowMs
-		if prevForExpiry != nil {
-			if prevEntry, ok := prevForExpiry.entries[k]; ok && prevEntry.Generation == gen {
-				// 同一代记录没被重写过：沿用上次发布的值，避免视图随每次 Sync 漂移。
-				// 旧记录（无 until）的 ExpiresAt 也只能靠这条 carry-over 稳定。
-				if !hasUntil {
-					expiresAt = prevEntry.ExpiresAt
-				}
-				updatedAt = prevEntry.UpdatedAt
-				ttlMs = prevEntry.TTLms
-			}
-		}
-		records[k] = healthEntry{Key: k, State: st, Generation: gen, Revision: rev, UpdatedAt: updatedAt, TTLms: ttlMs, ExpiresAt: expiresAt}
-	}
-	return records, staleActive, nil
-}
-
-// syncReadTombstones reads the tombstone HASH and collects tomb entries whose
-// per-key marker key is already gone (stale).
-func (h *RuntimeHealth) syncReadTombstones(ctx context.Context) (map[string]string, []string, error) {
-	tombMembers, err := h.client.HGetAll(ctx, healthTombstoneHash).Result()
-	if err != nil && err != redis.Nil {
-		return nil, nil, err
-	}
-	var staleTomb []string
-	for field := range tombMembers {
-		tombKey := healthTombstonePrefix + field
-		exists, err := h.client.Exists(ctx, tombKey).Result()
-		if err != nil {
-			return nil, nil, err
-		}
-		if exists == 0 {
-			staleTomb = append(staleTomb, field)
-		}
-	}
-	return tombMembers, staleTomb, nil
-}
-
-// syncCleanup removes stale active/tombstone members via cleanupLua, bounded by
-// healthCleanupBound per category; both categories use the same candidateGen fence.
-func (h *RuntimeHealth) syncCleanup(ctx context.Context, staleActive, staleTomb []string, candidateGen int64) error {
-	if len(staleActive) > 0 {
-		if len(staleActive) > healthCleanupBound {
-			staleActive = staleActive[:healthCleanupBound]
-		}
-		for _, field := range staleActive {
-			_, err := h.client.Eval(ctx, cleanupLua, []string{healthGenKey, healthActiveZSet, healthTombstoneHash}, "active", field, fmt.Sprintf("%d", candidateGen), healthRecordPrefix, healthTombstonePrefix).Result()
-			if err != nil && err != redis.Nil {
-				return err
-			}
-		}
-	}
-	if len(staleTomb) > 0 {
-		if len(staleTomb) > healthCleanupBound {
-			staleTomb = staleTomb[:healthCleanupBound]
-		}
-		for _, field := range staleTomb {
-			_, err := h.client.Eval(ctx, cleanupLua, []string{healthGenKey, healthActiveZSet, healthTombstoneHash}, "tomb", field, fmt.Sprintf("%d", candidateGen), healthRecordPrefix, healthTombstonePrefix).Result()
-			if err != nil && err != redis.Nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// syncFence verifies the candidate generation is still current via fenceLua.
-func (h *RuntimeHealth) syncFence(ctx context.Context, candidateGen int64) error {
-	fenceRes, err := h.client.Eval(ctx, fenceLua, []string{healthGenKey}, fmt.Sprintf("%d", candidateGen)).Result()
-	if err != nil {
-		if err == redis.Nil {
-			fenceRes = int64(0)
-		} else {
-			return err
-		}
-	}
-	fenceOk := redisInt64(fenceRes)
-	if fenceOk != 1 {
-		return fmt.Errorf("health: stale generation fence %d", candidateGen)
-	}
-	return nil
-}
-
-// syncPublish performs the run-change/retention/probe transition and stores the
-// new immutable view plus curGen/runID. It never fails; every branch stores a
-// view (empty, retained, or the fresh records map).
-func (h *RuntimeHealth) syncPublish(records map[HealthKey]healthEntry, candidateGen int64, runID string, nowMs int64, tombMembers map[string]string, staleTomb []string) {
-	prevView := h.view.Load()
-	prevRunID := ""
-	if prevView != nil {
-		prevRunID = prevView.runID
-	}
-	isRunChange := prevRunID != "" && runID != "" && runID != prevRunID
-	if len(records) == 0 {
-		if prevView != nil && len(prevView.entries) > 0 {
-			if !isRunChange {
-				hasProbing := false
-				for _, e := range prevView.entries {
-					if e.State == StateProbing {
-						hasProbing = true
-						break
-					}
-				}
-				if !hasProbing {
-					newView := &healthView{entries: make(map[HealthKey]healthEntry), gen: candidateGen, runID: runID}
-					h.view.Store(newView)
-					h.curGen.Store(candidateGen)
-					if runID != "" {
-						h.runID = runID
-					}
-					return
-				}
-			}
-			staleTombSet := make(map[string]struct{}, len(staleTomb))
-			for _, f := range staleTomb {
-				staleTombSet[f] = struct{}{}
-			}
-			retained := make(map[HealthKey]healthEntry)
-			for k, e := range prevView.entries {
-				fieldStr := k.String()
-				if _, ok := tombMembers[fieldStr]; ok {
-					if _, isStale := staleTombSet[fieldStr]; isStale {
-						continue
-					}
-					continue
-				}
-				if e.State == StateOPEN || e.State == StateRetryAfter {
-					until := e.ExpiresAt
-					if until == 0 {
-						until = e.UpdatedAt + e.TTLms
-					}
-					if until == 0 {
-						until = nowMs + 30000
-					}
-					if nowMs < until {
-						retained[k] = e
-					} else {
-						e.State = StateProbing
-						retained[k] = e
-					}
-				} else if e.State == StateProbing {
-					retained[k] = e
-				}
-			}
-			if len(retained) > 0 {
-				viewRunID := prevRunID
-				if viewRunID == "" {
-					viewRunID = runID
-				}
-				newView := &healthView{entries: retained, gen: candidateGen, runID: viewRunID}
-				h.view.Store(newView)
-				h.curGen.Store(candidateGen)
-				if runID != "" {
-					h.runID = runID
-				}
-				return
-			}
-		}
-		newView := &healthView{entries: make(map[HealthKey]healthEntry), gen: candidateGen, runID: runID}
-		h.view.Store(newView)
-		h.curGen.Store(candidateGen)
-		if runID != "" {
-			h.runID = runID
-		}
+// probeTick only probes PROBING rows. One permit protects both the probe and
+// its history; keeping just this tick's first successes drops orphaned keys.
+func (h *RuntimeHealth) probeTick(ctx context.Context) {
+	select {
+	case <-h.permit:
+		defer func() { h.permit <- struct{}{} }()
+	default:
 		return
 	}
-	newView := &healthView{entries: records, gen: candidateGen, runID: runID}
-	h.view.Store(newView)
-	h.curGen.Store(candidateGen)
-	if runID != "" {
-		h.runID = runID
-	}
-}
-
-// probeTick performs one probe cycle: owner check via rendezvous, one permit, two current-gen successes READY, failure reopen.
-// 只探测 StateProbing（OPEN/RETRY_AFTER 窗口内永不探测——跑满 TTL，到期由 Sync 转换；本函数不做到期处理）。
-func (h *RuntimeHealth) probeTick(ctx context.Context) {
 	view := h.view.Load()
 	if view == nil {
 		return
 	}
 	members := h.members()
+	var next map[HealthKey]healthStamp
 	for key, entry := range view.entries {
-		// 窗口 honored：OPEN/RETRY_AFTER 跑满 TTL，不经探针提前清除。
-		if entry.State != StateProbing {
+		if entry.State != StateProbing || h.rendezvous(key.String(), members) != h.selfID {
 			continue
 		}
-		field := key.String()
-		owner := h.rendezvous(field, members)
-		if owner != h.selfID {
+		// An earlier probe can outlive the snapshot; CAS alone only fences the write.
+		current, ok := h.view.Load().lookup(key)
+		if !ok || current.State != StateProbing || current.epoch != entry.epoch || current.Generation != entry.Generation {
 			continue
 		}
-		select {
-		case <-h.permit:
-		default:
-			continue
-		}
-		curGen := h.curGen.Load()
-		if h.client != nil {
-			if gStr, err := h.client.Get(ctx, healthGenKey).Result(); err == nil {
-				if v, err := parseGenStrict(gStr); err == nil {
-					curGen = v
-				}
-			}
-		}
+		stamp := healthStamp{entry.epoch, entry.Generation}
 		err := h.doProbe(ctx, key)
-		if err == nil {
-			h.mu.Lock()
-			gen0, ok := h.successGen[field]
-			if !ok || gen0 != curGen {
-				h.successGen[field] = curGen
-				h.successCount[field] = 1
-			} else {
-				h.successCount[field]++
-			}
-			cnt := h.successCount[field]
-			h.mu.Unlock()
-			if cnt >= 2 {
-				if _, err := h.MarkReady(ctx, key, curGen, 30*time.Second); err != nil {
-					h.probeErrors.Add(1)
-					h.log.Warn("health probe MarkReady failed", logx.Int64("account_id", key.AccountID), logx.Error(err))
+		switch {
+		case err == nil:
+			if prev, ok := h.firstSuccess[key]; !ok || prev != stamp {
+				if next == nil {
+					next = make(map[HealthKey]healthStamp)
 				}
-				h.mu.Lock()
-				delete(h.successCount, field)
-				delete(h.successGen, field)
-				h.mu.Unlock()
+				next[key] = stamp
+				continue
 			}
-		} else {
-			h.mu.Lock()
-			delete(h.successCount, field)
-			delete(h.successGen, field)
-			h.mu.Unlock()
-			if !errors.Is(err, ErrProbeStaleRevision) {
-				if _, terr := h.Throttle(ctx, key, StateOPEN, 30*time.Second); terr != nil {
-					h.probeErrors.Add(1)
-					h.log.Warn("health probe reopen throttle failed", logx.Int64("account_id", key.AccountID), logx.Error(terr))
-				}
-			}
+			_, err = h.markReady(ctx, key, stamp.gen, 30*time.Second, &stamp)
+		case errors.Is(err, ErrProbeStaleRevision):
+			continue
+		default:
+			until := time.UnixMilli(h.currentMs()).Add(30 * time.Second)
+			_, err = h.writeCooldown(ctx, key, StateOPEN, until, probeOpenLua, &stamp)
 		}
-		h.permit <- struct{}{}
+		if err != nil {
+			h.probeErrors.Add(1)
+			h.log.Warn("health probe apply failed", logx.Int64("account_id", key.AccountID), logx.Error(err))
+		}
 	}
+	h.firstSuccess = next
 }
 
 func (h *RuntimeHealth) doProbe(ctx context.Context, key HealthKey) error {

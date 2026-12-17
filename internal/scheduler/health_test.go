@@ -25,7 +25,7 @@ func newHealthTestRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 }
 
 // testIdentity 是健康测试用的候选身份指纹常量：健康键的身份分量在测试里只需
-// 写入与读取自洽，不必是真实指纹。测试要覆盖通配时显式用 identityAny。
+// 写入与读取自洽，不必是真实指纹。
 const testIdentity = "fp-test"
 
 func healthKeyFor(acc int64, quality string, rev int64) HealthKey {
@@ -39,7 +39,7 @@ func TestHealthViewImmutableAtomicPointer(t *testing.T) {
 	h := NewRuntimeHealth(c, "self-a", nil, nil)
 	view1 := h.view.Load()
 	require.NotNil(t, view1)
-	require.Empty(t, view1.entries)
+	require.Empty(t, view1.shards)
 
 	_, err := h.Throttle(context.Background(), healthKeyFor(1, "abc", 1), StateOPEN, 10*time.Second)
 	require.NoError(t, err)
@@ -47,8 +47,9 @@ func TestHealthViewImmutableAtomicPointer(t *testing.T) {
 	view2 := h.view.Load()
 	require.NotNil(t, view2)
 	require.NotSame(t, view1, view2, "immutable view must be replaced, not mutated")
-	require.Contains(t, view2.entries, healthKeyFor(1, "abc", 1))
-	require.Empty(t, view1.entries, "old view must remain immutable")
+	_, ok := view2.lookup(healthKeyFor(1, "abc", 1))
+	require.True(t, ok)
+	require.Empty(t, view1.shards, "old view must remain immutable")
 }
 
 // TestHealthThrottleAtomicStaleNoPartial verifies Lua throttle/READY atomic generation/revision/record HASH/active ZSET/tombstone/TTL
@@ -81,7 +82,7 @@ func TestHealthThrottleAtomicStaleNoPartial(t *testing.T) {
 
 	_, err = c.Incr(context.Background(), healthGenKey).Result()
 	require.NoError(t, err)
-	staleGen := gen1
+	staleGen := gen1 + 1 // global generation is not the record generation
 	_, err = h.MarkReady(context.Background(), key, staleGen, 5*time.Second)
 	require.Error(t, err, "stale generation must fail")
 
@@ -96,6 +97,10 @@ func TestHealthThrottleAtomicStaleNoPartial(t *testing.T) {
 
 	_, err = c.HGet(context.Background(), healthTombstoneHash, field).Result()
 	require.Error(t, err, "tombstone must not appear on stale")
+
+	_, err = h.MarkReady(context.Background(), key, gen1, 5*time.Second)
+	require.NoError(t, err, "the actual record generation still succeeds after unrelated writes")
+	require.NotContains(t, h.View(), key)
 
 	_ = mr
 }
@@ -153,7 +158,7 @@ func TestHealthRunReset(t *testing.T) {
 	require.Equal(t, StateOPEN, v[shortKey].State, "retained entry must stay OPEN until deadline")
 	require.Equal(t, fakeNow.UnixMilli()+40, v[shortKey].ExpiresAt, "expiry stored in immutable view")
 	require.Equal(t, "run-1", h2.ViewRunID(), "view runID stays old during retention")
-	require.Equal(t, "run-2", h2.runID, "h.runID tracks actual Redis run_id")
+	require.Equal(t, "run-2", h2.view.Load().epoch.runID, "the epoch tracks actual Redis run_id")
 	fakeNow = fakeNow.Add(50 * time.Millisecond)
 	h2.now = func() time.Time { return fakeNow }
 	require.NoError(t, h2.Sync(context.Background()))
@@ -425,10 +430,10 @@ func TestHealthProbeStaleRevisionDoesNotReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	field := key.String()
 	h.probeTick(context.Background())
-	require.Equal(t, genBefore, h.curGen.Load(), "stale probe must not rearm the old revision")
+	require.Equal(t, genBefore, h.view.Load().gen, "stale probe must not rearm the old revision")
 	require.NoError(t, h.Sync(context.Background()))
 
 	mr.FastForward(200 * time.Millisecond)
@@ -520,6 +525,9 @@ func TestHealthEffectiveStateSeverity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 	require.Equal(t, StateOPEN, h.EffectiveState(1, "q1", testIdentity, 1), "wildcard OPEN must be more severe than specific RETRY_AFTER")
+	require.Equal(t, StateOPEN, h.EffectiveState(1, "q2", testIdentity, 1))
+	require.Equal(t, StateReady, h.EffectiveState(1, "q2", "another-fingerprint", 1))
+	require.Equal(t, StateReady, h.EffectiveState(1, "q2", testIdentity, 2))
 
 	h2 := NewRuntimeHealth(c, "self-a", nil, nil)
 	require.NoError(t, c.FlushAll(context.Background()).Err())
@@ -527,7 +535,10 @@ func TestHealthEffectiveStateSeverity(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h2.Sync(context.Background()))
 	require.Equal(t, StateOPEN, h2.EffectiveState(1, "q1", testIdentity, 1))
-
+	_, err = h2.Throttle(t.Context(), wild, StateRetryAfter, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, StateOPEN, h2.EffectiveState(1, "q1", testIdentity, 1), "specific OPEN outranks account RETRY_AFTER")
+	require.Equal(t, StateRetryAfter, h2.EffectiveState(1, "q2", testIdentity, 1))
 	require.Equal(t, StateReady, h2.EffectiveState(99, "unknown", testIdentity, 1))
 }
 
@@ -549,8 +560,7 @@ func TestHealthKeyRevisionIsolation(t *testing.T) {
 	require.Equal(t, StateRetryAfter, h.EffectiveState(1, "q1", testIdentity, 2))
 }
 
-// TestHealthCleanupRaceRetainsRecreated verifies Lua cleanup re-validates global gen and per-record before ZREM/HDEL; concurrent recreate never deleted.
-// With final fence at beforePublish, stale generation after cleanup must freeze old view/curGen.
+// TestHealthCleanupRaceRetainsRecreated verifies that cleanup rechecks the record and a local recreation survives the pass.
 func TestHealthCleanupRaceRetainsRecreated(t *testing.T) {
 	_, c := newHealthTestRedis(t)
 	h := NewRuntimeHealth(c, "self-a", nil, nil)
@@ -560,7 +570,7 @@ func TestHealthCleanupRaceRetainsRecreated(t *testing.T) {
 	require.NoError(t, h.Sync(context.Background()))
 	require.Contains(t, h.View(), key)
 	snapBefore := h.View()[key]
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 
 	field := key.String()
 	recKey := healthRecordPrefix + field
@@ -597,24 +607,24 @@ func TestHealthCleanupRaceRetainsRecreated(t *testing.T) {
 	close(proceed)
 	select {
 	case err := <-syncErr:
-		require.Error(t, err, "fence must detect stale generation after cleanup race and freeze")
-		require.Contains(t, err.Error(), "stale generation")
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "watchdog: Sync after race timeout")
 	}
-	require.Equal(t, genBefore, h.curGen.Load(), "curGen must freeze on fence stale")
-	require.Contains(t, h.View(), key, "view must freeze, not publish stale empty")
-	require.Equal(t, snapBefore.Generation, h.View()[key].Generation, "view entry must be frozen old generation")
+	require.Equal(t, genBefore, h.view.Load().gen, "coverage stops at the start generation")
+	require.Contains(t, h.View(), key, "never publish stale empty")
+	require.Greater(t, gen2, snapBefore.Generation)
+	require.Equal(t, gen2, h.View()[key].Generation)
 	m, err := c.HGetAll(context.Background(), recKey).Result()
 	require.NoError(t, err)
 	require.NotEmpty(t, m, "concurrently recreated record must not be deleted")
 	require.Equal(t, "RETRY_AFTER", m["state"])
 	_, err = c.ZScore(context.Background(), healthActiveZSet, field).Result()
-	require.NoError(t, err, "ZSET must retain recreated field after Lua validation and fence")
+	require.NoError(t, err, "ZSET must retain recreated field after Lua validation")
+	h.syncHook = nil
 	require.NoError(t, h.Sync(context.Background()))
 	require.Contains(t, h.View(), key)
 	require.Equal(t, StateRetryAfter, h.View()[key].State)
-	h.syncHook = nil
 }
 
 // TestHealthCleanupErrorFreezes verifies cleanup Lua errors propagate and freeze view, never silently delete.
@@ -670,7 +680,7 @@ func TestHealthRunResetRepeatedEmptiesDeadlineProbe(t *testing.T) {
 	require.NoError(t, c.FlushAll(context.Background()).Err())
 	require.NoError(t, h.Sync(context.Background()))
 	require.Equal(t, "run-1", h.ViewRunID(), "view stays old during retention")
-	require.Equal(t, "run-2", h.runID)
+	require.Equal(t, "run-2", h.view.Load().epoch.runID)
 	// Repeated empty at same fakeNow before deadline: retain all OPEN
 	for range 3 {
 		require.NoError(t, h.Sync(context.Background()))
@@ -703,7 +713,7 @@ func TestHealthRunResetRepeatedEmptiesDeadlineProbe(t *testing.T) {
 		probeCalls.Add(1)
 		return nil
 	}
-	// probeTick on PROBING entries needs current gen; curGen is stored, probe will count success per field
+	// Count the first success against the retained record, not the new run.
 	h.probeTick(context.Background())
 	// One success keeps PROBING (needs two)
 	require.NoError(t, h.Sync(context.Background()))
@@ -711,14 +721,15 @@ func TestHealthRunResetRepeatedEmptiesDeadlineProbe(t *testing.T) {
 		require.Equal(t, StateProbing, h.EffectiveState(k.AccountID, k.Quality, testIdentity, k.IdentityRevision))
 	}
 	h.probeTick(context.Background())
-	// After two successes, MarkReady tries but will fail because Redis empty (no record), so generation check fails and stays PROBING
-	// That's expected when Redis is empty - failure reopen would throttle new OPEN; we verify PROBING not cleared prematurely
+	// Even two successes cannot clear a missing backing record.
 	require.NoError(t, h.Sync(context.Background()))
-	// View may still be PROBING or may have been reopened to OPEN via Throttle failure path; either way not empty before probe outcome
-	require.NotEmpty(t, h.View(), "must retain until real probe outcome, never clear to empty on same-run empty")
+	require.EqualValues(t, 2*len(keys), probeCalls.Load())
+	for _, k := range keys {
+		require.Equal(t, StateProbing, h.View()[k].State)
+	}
 }
 
-// TestHealthCurGenInterleaving verifies curGen atomic interleaving: concurrent Sync increments cause stale detection and frozen view.
+// TestHealthCurGenInterleaving verifies progress at the start watermark under concurrent increments.
 func TestHealthCurGenInterleaving(t *testing.T) {
 	_, c := newHealthTestRedis(t)
 	h := NewRuntimeHealth(c, "self-a", nil, nil)
@@ -728,10 +739,10 @@ func TestHealthCurGenInterleaving(t *testing.T) {
 	require.NoError(t, h.Sync(context.Background()))
 	snapBefore := h.View()
 	require.Contains(t, snapBefore, key)
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	require.Greater(t, genBefore, int64(0))
 
-	// Deterministic interleaving via syncHook: block Sync after reading genBefore, bump generation concurrently, then verify stale error.
+	// Deterministic interleaving via syncHook: block Sync after reading genBefore, bump generation concurrently, then verify coverage.
 	blocked := make(chan struct{})
 	release := make(chan struct{})
 	h.syncHook = func(stage string) {
@@ -761,26 +772,24 @@ func TestHealthCurGenInterleaving(t *testing.T) {
 	close(release)
 	select {
 	case err := <-errCh:
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "stale generation")
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "watchdog: Sync curGen interleaving timeout")
 	}
-	// View must be frozen (not overwritten with partial/stale data)
-	require.Equal(t, snapBefore[key].Generation, h.View()[key].Generation, "view must freeze on curGen stale error")
-	require.Equal(t, genBefore, h.curGen.Load(), "curGen must not advance on stale read")
+	// An unrelated advance does not erase older live rows or certify the later generation.
+	require.Equal(t, snapBefore[key].Generation, h.View()[key].Generation, "older live record survives")
+	require.Equal(t, genBefore, h.view.Load().gen, "coverage is the start generation")
 	h.syncHook = nil
 
 	// Verify next Sync without interleaving succeeds and updates curGen
 	newGen := genBefore + 1
 	require.NoError(t, h.Sync(context.Background()))
-	require.Equal(t, newGen, h.curGen.Load())
+	require.Equal(t, newGen, h.view.Load().gen)
 	require.Contains(t, h.View(), key)
 
-	// Probe curGen check interleaving: probeTick must read current gen atomically via Load and re-validate with GET
+	// Probe the captured view while concurrent writes publish new rows.
 	h2 := NewRuntimeHealth(c, "self-a", func() []string { return []string{"self-a"} }, nil)
 	require.NoError(t, h2.Sync(context.Background()))
-	// Concurrent increments while probe collects curGen
 	var wg sync.WaitGroup
 	wg.Add(2)
 	probeFields := make(chan HealthKey, 10)
@@ -803,7 +812,7 @@ func TestHealthCurGenInterleaving(t *testing.T) {
 		require.FailNow(t, "watchdog: probe curGen interleaving timeout")
 	}
 	// No panic, curGen remains consistent
-	require.GreaterOrEqual(t, h2.curGen.Load(), newGen)
+	require.GreaterOrEqual(t, h2.view.Load().gen, newGen)
 }
 
 // TestHealthMalformedGenerationStrict verifies strict parsing: malformed/overflow/negative generation strings return error and freeze view/curGen.
@@ -817,7 +826,7 @@ func TestHealthMalformedGenerationStrict(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 	snapBefore := h.View()
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	require.Contains(t, snapBefore, key)
 	require.Greater(t, genBefore, int64(0))
 
@@ -826,12 +835,12 @@ func TestHealthMalformedGenerationStrict(t *testing.T) {
 		require.NoError(t, c.Set(context.Background(), healthGenKey, bad, 0).Err())
 		err = h.Sync(context.Background())
 		require.Error(t, err, "bad gen %q must error", bad)
-		require.Equal(t, genBefore, h.curGen.Load(), "curGen must freeze on malformed global gen %q", bad)
+		require.Equal(t, genBefore, h.view.Load().gen, "curGen must freeze on malformed global gen %q", bad)
 		require.Equal(t, snapBefore[key].Generation, h.View()[key].Generation, "view must freeze on malformed global gen %q", bad)
 	}
 	require.NoError(t, c.Set(context.Background(), healthGenKey, "2", 0).Err())
 	_ = h.Sync(context.Background())
-	genReset := h.curGen.Load()
+	genReset := h.view.Load().gen
 	require.Equal(t, int64(2), genReset)
 
 	// record generation malformed via barrier injected clock
@@ -841,13 +850,13 @@ func TestHealthMalformedGenerationStrict(t *testing.T) {
 	_, err = h2.Throttle(context.Background(), k2, StateOPEN, 5*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, h2.Sync(context.Background()))
-	genBefore2 := h2.curGen.Load()
+	genBefore2 := h2.view.Load().gen
 	snapBefore2 := h2.View()
 	recKey := healthRecordPrefix + k2.String()
 	require.NoError(t, c.HSet(context.Background(), recKey, "gen", "bad-gen").Err())
 	err = h2.Sync(context.Background())
 	require.Error(t, err)
-	require.Equal(t, genBefore2, h2.curGen.Load(), "curGen freeze on malformed record gen")
+	require.Equal(t, genBefore2, h2.view.Load().gen, "curGen freeze on malformed record gen")
 	require.Equal(t, snapBefore2[k2].Generation, h2.View()[k2].Generation)
 	require.NoError(t, c.Del(context.Background(), recKey).Err())
 	require.NoError(t, c.ZRem(context.Background(), healthActiveZSet, k2.String()).Err())
@@ -861,7 +870,7 @@ func TestHealthMalformedGenerationStrict(t *testing.T) {
 	_, err = h3.Throttle(context.Background(), k3, StateOPEN, 5*time.Second)
 	require.NoError(t, err)
 	require.NoError(t, h3.Sync(context.Background()))
-	genBefore3 := h3.curGen.Load()
+	genBefore3 := h3.view.Load().gen
 	blocked := make(chan struct{})
 	release := make(chan struct{})
 	h3.syncHook = func(stage string) {
@@ -888,7 +897,7 @@ func TestHealthMalformedGenerationStrict(t *testing.T) {
 	select {
 	case err := <-errCh:
 		require.Error(t, err)
-		require.Equal(t, genBefore3, h3.curGen.Load(), "curGen must not advance when genAfter malformed via barrier")
+		require.Equal(t, genBefore3, h3.view.Load().gen, "curGen must not advance when genAfter malformed via barrier")
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "watchdog: malformed barrier timeout")
 	}
@@ -905,7 +914,7 @@ func TestHealthCleanupFailureCurGenUnchanged(t *testing.T) {
 	_, err := h.Throttle(context.Background(), key, StateOPEN, 40*time.Millisecond)
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	viewBefore := h.View()
 	require.Contains(t, viewBefore, key)
 	field := key.String()
@@ -919,7 +928,7 @@ func TestHealthCleanupFailureCurGenUnchanged(t *testing.T) {
 	}
 	err = h.Sync(context.Background())
 	require.Error(t, err, "cleanup error must propagate")
-	require.Equal(t, genBefore, h.curGen.Load(), "curGen must not advance on cleanup failure")
+	require.Equal(t, genBefore, h.view.Load().gen, "curGen must not advance on cleanup failure")
 	require.Contains(t, h.View(), key, "view must freeze on cleanup failure")
 	require.Equal(t, viewBefore[key].Generation, h.View()[key].Generation)
 	h.syncHook = nil
@@ -973,7 +982,7 @@ func TestHealthActualRunIDChangeRepeatedEmptyDeadline(t *testing.T) {
 	}
 	h.syncHook = nil
 	require.Equal(t, "run-1", h.ViewRunID(), "view stays old during retention")
-	require.Equal(t, "run-2", h.runID)
+	require.Equal(t, "run-2", h.view.Load().epoch.runID)
 	for _, k := range keys {
 		require.Contains(t, h.View(), k, "run-change repeated empty must retain OPEN before deadline")
 		require.Equal(t, StateOPEN, h.View()[k].State)
@@ -1020,7 +1029,7 @@ func TestHealthSameRunEmptyClears(t *testing.T) {
 	require.Equal(t, runBefore, h.ViewRunID(), "same-run keeps same runID")
 }
 
-// TestHealthFenceBeforePublishFreezes verifies final fence immediately after cleanup and before publish freezes stale view.
+// A late write must neither invalidate coverage nor be dropped by an older enumeration.
 func TestHealthFenceBeforePublishFreezes(t *testing.T) {
 	_, c := newHealthTestRedis(t)
 	h := NewRuntimeHealth(c, "self-a", nil, nil)
@@ -1030,7 +1039,7 @@ func TestHealthFenceBeforePublishFreezes(t *testing.T) {
 	require.NoError(t, h.Sync(context.Background()))
 	require.Contains(t, h.View(), initialKey)
 	snapBefore := h.View()[initialKey]
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	viewPtrBefore := h.view.Load()
 
 	otherKey := healthKeyFor(61, "q-fence-other", 1)
@@ -1060,15 +1069,16 @@ func TestHealthFenceBeforePublishFreezes(t *testing.T) {
 	close(proceed)
 	select {
 	case err := <-syncErr:
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "stale generation")
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		require.FailNow(t, "watchdog: fence Sync timeout")
 	}
-	require.Equal(t, genBefore, h.curGen.Load(), "curGen must freeze on final fence")
-	require.Same(t, viewPtrBefore, h.view.Load(), "view pointer must not be replaced on fence stale")
-	require.Equal(t, snapBefore.ExpiresAt, h.View()[initialKey].ExpiresAt, "frozen view entry must retain original ExpiresAt")
-	require.NotContains(t, h.View(), otherKey, "stale view must not contain concurrently added key")
+	require.Equal(t, genBefore, h.view.Load().gen, "coverage is the start generation")
+	require.NotSame(t, viewPtrBefore, h.view.Load())
+	_, presentBefore := viewPtrBefore.lookup(otherKey)
+	require.False(t, presentBefore, "the old snapshot remains immutable")
+	require.Equal(t, snapBefore.ExpiresAt, h.View()[initialKey].ExpiresAt, "existing entry keeps original ExpiresAt")
+	require.Contains(t, h.View(), otherKey, "local publication survives the older sweep")
 	h.syncHook = nil
 	require.NoError(t, h.Sync(context.Background()))
 	require.Contains(t, h.View(), initialKey)

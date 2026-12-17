@@ -68,7 +68,8 @@ func TestRed_Blocker1_ImagesDistinct(t *testing.T) {
 }
 
 func TestRed_Blocker2_HealthResolvedMappedModel(t *testing.T) {
-	tpl := &domain.Template{SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat}, Models: []string{"req"}, ModelMapping: map[string]domain.ModelMappingEntry{"req": {MappedModel: "resolved", Mode: domain.ModelMappingModeExplicit}}}
+	tpl := tplWith(domain.FormatOpenAIChat, []string{"req"})
+	tpl.ModelMapping = map[string]domain.ModelMappingEntry{"req": {MappedModel: "resolved", Mode: domain.ModelMappingModeExplicit}}
 	acc := accWithEnabled(1, tpl, true, 10000)
 	acc.LifecycleRevision = 1
 	m := newMemLoader(map[int64][]*domain.Account{10: {acc}})
@@ -89,14 +90,13 @@ func TestRed_Blocker2_HealthResolvedMappedModel(t *testing.T) {
 	// v5-§5.1A: health maps are deleted from inputs — the resolved-model
 	// candidate compiles regardless of live OPEN health; serving gates live in
 	// reserveOnView.
-	callerKind := callerKindForFormat(domain.FormatOpenAIChat)
-	op := operationTagForFormat(string(domain.FormatOpenAIChat))
-	qcResolved, _ := domain.QualityClassID(callerKind, domain.FormatOpenAIChat, "resolved", op)
-	qcRequested, _ := domain.QualityClassID(callerKind, domain.FormatOpenAIChat, "req", op)
-	require.NotEqual(t, domain.QualityClassIDHex(qcResolved), domain.QualityClassIDHex(qcRequested))
-	hkResolved := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcResolved), IdentityRevision: 1}
+	hkResolved := compilerHealthKeyFor(acc, domain.FormatOpenAIChat, "req")
+	require.NotEmpty(t, hkResolved.Identity)
+	hkRequested := hkResolved
+	hkRequested.Quality = qualityClassHexForWithOp(domain.FormatOpenAIChat, "req", domain.OpChatCompletions)
+	require.NotEqual(t, hkResolved.Quality, hkRequested.Quality)
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkResolved: {Key: hkResolved, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkResolved: {Key: hkResolved, State: StateOPEN}}))
 	s.health = h
 	view, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)
@@ -107,8 +107,7 @@ func TestRed_Blocker2_HealthResolvedMappedModel(t *testing.T) {
 	all = append(all, compiledAccountIDs(rd.Degraded)...)
 	require.Contains(t, all, int64(1), "resolved-model OPEN health must not exclude post-v5")
 	// Requested-quality OPEN likewise inert.
-	hkRequested := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcRequested), IdentityRevision: 1}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkRequested: {Key: hkRequested, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkRequested: {Key: hkRequested, State: StateOPEN}}))
 	view2, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)
 	rd2, ok := view2.Routes()[rr]
@@ -137,16 +136,13 @@ func TestRed_Blocker3_UnrelatedQualityNotExclude(t *testing.T) {
 		{RouteClassID: routeRC, Fingerprint: fpVal}: {Counts: Counts{Attempts: 30, Successes: 29, TTFTCount: 30, SumLog: logged * 30, SumSq: logged * logged * 30}, InputTokens: 2900},
 	}
 	c := NewRoutingCompiler()
-	callerKind := callerKindForFormat(domain.FormatOpenAIChat)
-	op := operationTagForFormat(string(domain.FormatOpenAIChat))
-	qcM1, _ := domain.QualityClassID(callerKind, domain.FormatOpenAIChat, "m1", op)
-	qcM2, _ := domain.QualityClassID(callerKind, domain.FormatOpenAIChat, "m2", op)
-	require.NotEqual(t, domain.QualityClassIDHex(qcM1), domain.QualityClassIDHex(qcM2))
 	// v5-§5.1A: unrelated-quality OPEN is inert (health deleted from inputs);
 	// inclusion holds with or without the live entry.
-	hkOther := HealthKey{AccountID: 1, Quality: domain.QualityClassIDHex(qcM2), IdentityRevision: 1}
+	hkOther := compilerHealthKeyFor(acc, domain.FormatOpenAIChat, "m2")
+	require.NotEmpty(t, hkOther.Identity)
+	require.NotEqual(t, compilerHealthKeyFor(acc, domain.FormatOpenAIChat, "m1").Quality, hkOther.Quality)
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hkOther: {Key: hkOther, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hkOther: {Key: hkOther, State: StateOPEN}}))
 	s.health = h
 	view, err := c.Compile(CompilerInputs{Static: s.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)

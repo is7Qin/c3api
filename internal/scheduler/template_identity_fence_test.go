@@ -60,7 +60,7 @@ func TestTemplateIdentityChangeVoidsHealthVerdict(t *testing.T) {
 
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	oldKey := HealthKey{AccountID: 1, Quality: qc, Identity: fpOld, IdentityRevision: 1}
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{oldKey: {Key: oldKey, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{oldKey: {Key: oldKey, State: StateOPEN}}))
 	s.health = h
 	require.Equal(t, StateOPEN, h.EffectiveState(1, qc, fpOld, 1), "前提：该判决对当前身份生效")
 

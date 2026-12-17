@@ -27,7 +27,7 @@ func TestRoutingCompilerEmptyAndAllIneligible(t *testing.T) {
 	// disabled account 1 stays out. Serving gates live in reserveOnView.
 	hk := compilerHealthKeyFor(accs2[1], domain.FormatOpenAIChat, "m")
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 	s2.health = h
 	view, err = c.Compile(CompilerInputs{Static: s2.View().StaticView(), Quality: q, Prices: prices})
 	require.NoError(t, err)
@@ -55,7 +55,7 @@ func TestRoutingCompilerHealthLatchExclusion(t *testing.T) {
 	c := NewRoutingCompiler()
 	hk := compilerHealthKeyFor(accs[1], domain.FormatOpenAIChat, "m")
 	h := NewRuntimeHealth(nil, "self", nil, nil)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 	s.health = h
 	lk := compilerLatchKeyFor(accs[2])
 	require.True(t, s.TryLatch(accs[2].ID, lk.Fingerprint, lk.IdentityRevision))

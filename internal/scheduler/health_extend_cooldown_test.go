@@ -7,13 +7,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
 // 本文件钉住 ExtendCooldown（429 补拉写回面）的闸门：只延长一条仍然存在、
 // 状态相同、未过截止的冷却记录；拒绝（返回 0）不得产生任何写副作用。同时钉住
-// latch 面 Throttle 的「可建」与 legacy 无 until 记录的「TTL 只延长」分支。
+// latch 面在空库及坏截止下仍可写入有效记录。
 // 全部用注入时钟 + miniredis，断言 PTTL/until 都是确定值，不依赖墙钟。
 
 // TestExtendCooldownRejectsMissingRecord 空库 extend ⇒ (0,nil)：不得新建记录、
@@ -115,57 +114,43 @@ func TestExtendCooldownExtendsSameState(t *testing.T) {
 	require.Equal(t, 7*24*time.Hour, pttl, "PTTL 必须与 until 对齐到 168h")
 }
 
-// TestExtendCooldownLegacyRecordNoUntil（N3）S2 之前的旧记录只有 ttl、没有
-// until：`oldTTL > eff` 这条「TTL 只延长」分支是它唯一的受益者。补 10m 不得把
-// 24m 的旧 TTL 打回 10m。
-func TestExtendCooldownLegacyRecordNoUntil(t *testing.T) {
-	_, c := newHealthTestRedis(t)
-	h, now := newFixedClockHealth(t, c, "self-a")
-	ctx := context.Background()
-	key := healthKeyFor(75, "q1", 1)
-	field := healthRecordPrefix + key.String()
+func TestExtendCooldownRejectsInvalidDeadline(t *testing.T) {
+	future := strconv.FormatInt(fixedHealthNow.Add(time.Hour).UnixMilli(), 10)
+	for _, raw := range []string{
+		"missing", "", "garbage", "0", "-1", "0" + future, "+" + future, " " + future,
+		future + ".0", "1e13", "9223372036854775808", strconv.FormatInt(fixedHealthNow.UnixMilli(), 10),
+	} {
+		t.Run(raw, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, now := newFixedClockHealth(t, c, "self-a")
+			key := healthKeyFor(75, "q1", 1)
+			field := healthRecordPrefix + key.String()
+			_, err := h.Throttle(ctx, key, StateRetryAfter, time.Minute)
+			require.NoError(t, err)
+			if raw == "missing" {
+				require.NoError(t, c.HDel(ctx, field, "until").Err())
+			} else {
+				require.NoError(t, c.HSet(ctx, field, "until", raw).Err())
+			}
+			before, view := mr.Dump(), h.view.Load()
+			deadline := now.Add(10 * time.Minute)
+			gen, err := h.ExtendCooldown(ctx, key, StateRetryAfter, deadline)
+			require.NoError(t, err)
+			require.Zero(t, gen)
+			require.Equal(t, before, mr.Dump())
+			require.Equal(t, time.Minute, c.PTTL(ctx, field).Val())
+			require.Same(t, view, h.view.Load())
 
-	require.NoError(t, c.HSet(ctx, field,
-		"state", "RETRY_AFTER", "gen", "1", "rev", "1",
-		"ttl", strconv.FormatInt((24*time.Minute).Milliseconds(), 10)).Err())
-	require.NoError(t, c.PExpire(ctx, field, 24*time.Minute).Err())
-	require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Score: 1, Member: key.String()}).Err())
-
-	gen, err := h.ExtendCooldown(ctx, key, StateRetryAfter, now.Add(10*time.Minute))
-	require.NoError(t, err)
-	require.Greater(t, gen, int64(0))
-
-	pttl, err := c.PTTL(ctx, field).Result()
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, pttl, 24*time.Minute, "旧记录的长 TTL 必须被保留（只延长）")
-}
-
-// TestExtendCooldownToleratesMalformedUntil（N7）字段存在但非数字时
-// `tonumber` 得 nil，旧实现会在 `nil > number` 处抛 Lua 错、整键在记录 TTL 内
-// 永久写不进。坏值必须按 0 处理，让本次写入正常落盘。
-func TestExtendCooldownToleratesMalformedUntil(t *testing.T) {
-	_, c := newHealthTestRedis(t)
-	h, now := newFixedClockHealth(t, c, "self-a")
-	ctx := context.Background()
-	key := healthKeyFor(76, "q1", 1)
-	field := healthRecordPrefix + key.String()
-
-	require.NoError(t, c.HSet(ctx, field,
-		"state", "RETRY_AFTER", "gen", "1", "rev", "1",
-		"ttl", "60000", "until", "garbage").Err())
-	require.NoError(t, c.PExpire(ctx, field, time.Minute).Err())
-	require.NoError(t, c.ZAdd(ctx, healthActiveZSet, redis.Z{Score: 1, Member: key.String()}).Err())
-
-	gen, err := h.ExtendCooldown(ctx, key, StateRetryAfter, now.Add(10*time.Minute))
-	require.NoError(t, err, "坏 until 不得让整键写不进")
-	require.Greater(t, gen, int64(0))
-
-	until, err := strconv.ParseInt(c.HGet(ctx, field, "until").Val(), 10, 64)
-	require.NoError(t, err)
-	require.Equal(t, now.Add(10*time.Minute).UnixMilli(), until, "坏 until 按 0 处理，本次截止正常落盘")
-	pttl, err := c.PTTL(ctx, field).Result()
-	require.NoError(t, err)
-	require.Equal(t, 10*time.Minute, pttl)
+			// Only the authoritative latch may replace this record.
+			gen, err = h.ThrottleUntil(ctx, key, StateRetryAfter, deadline)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, gen)
+			require.Equal(t, deadline.UnixMilli(), h.View()[key].ExpiresAt)
+			require.Equal(t, 10*time.Minute, c.PTTL(ctx, field).Val())
+			require.NoError(t, h.Sync(ctx))
+		})
+	}
 }
 
 // TestThrottleCreatesRecord（N8）latch 面 Throttle 在空库上必须能建记录：单独

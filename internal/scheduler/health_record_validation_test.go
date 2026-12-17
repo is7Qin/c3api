@@ -19,7 +19,7 @@ func TestSyncStrictRevMalformedFreezes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 	snapBefore := h.View()
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	require.Contains(t, snapBefore, key)
 	cases := []string{"12abc", "1.5", "9223372036854775808", "-1", ""}
 	for _, bad := range cases {
@@ -32,7 +32,7 @@ func TestSyncStrictRevMalformedFreezes(t *testing.T) {
 		}
 		err = h.Sync(context.Background())
 		require.Error(t, err, "malformed rev %q must error", bad)
-		require.Equal(t, genBefore, h.curGen.Load(), "curGen freeze on rev %q", bad)
+		require.Equal(t, genBefore, h.view.Load().gen, "curGen freeze on rev %q", bad)
 		require.Equal(t, snapBefore[key].Generation, h.View()[key].Generation, "view freeze on rev %q", bad)
 		// restore valid rev for next case
 		require.NoError(t, c.HSet(context.Background(), recKey, "rev", "1").Err())
@@ -53,7 +53,7 @@ func TestSyncStrictTTLMalformedFreezes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, h.Sync(context.Background()))
 	snapBefore := h.View()
-	genBefore := h.curGen.Load()
+	genBefore := h.view.Load().gen
 	require.Contains(t, snapBefore, key)
 	cases := []string{"12abc", "1.5", "9223372036854775808", "-5", "0", ""}
 	for _, bad := range cases {
@@ -65,7 +65,7 @@ func TestSyncStrictTTLMalformedFreezes(t *testing.T) {
 		}
 		err = h.Sync(context.Background())
 		require.Error(t, err, "malformed ttl %q must error", bad)
-		require.Equal(t, genBefore, h.curGen.Load(), "curGen freeze on ttl %q", bad)
+		require.Equal(t, genBefore, h.view.Load().gen, "curGen freeze on ttl %q", bad)
 		require.Equal(t, snapBefore[key].Generation, h.View()[key].Generation, "view freeze on ttl %q", bad)
 		require.NoError(t, c.HSet(context.Background(), recKey, "ttl", "5000").Err())
 	}

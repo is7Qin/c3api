@@ -59,9 +59,11 @@ func TestSchedulerNewAttemptPlanReservesExactCompiledRoute(t *testing.T) {
 
 func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	tplx := tpl(1, domain.FormatOpenAIChat, []string{"m"})
-	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 1), acc(2, tplx, 1), acc(3, tplx, 1), acc(4, tplx, 1)})
+	gated := acc(5, tplx, 2)
+	gated.IdentityRevision = 7
+	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 1), acc(2, tplx, 1), acc(3, tplx, 1), gated, acc(4, tplx, 1)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3, 4)})
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3, 5, 4)})
 
 	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-2"}, route)
 	require.NoError(t, err)
@@ -74,16 +76,23 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	av2 := acc2.static.Load()
 	fp2, err := candidateFingerprint(&av2.acc)
 	require.NoError(t, err)
-	s.latch.TryAcquire(2, fp2, 1)
-	s.health = &RuntimeHealth{}
-	s.health.view.Store(&healthView{entries: map[HealthKey]healthEntry{
-		{AccountID: 1, Quality: "*", IdentityRevision: 1}: {State: StateOPEN},
-	}})
+	require.True(t, s.latch.TryAcquire(2, fp2, av2.acc.IdentityRevision))
 	acc3, ok := s.View().Account(3)
 	require.True(t, ok)
 	st3 := *acc3.statePtr()
 	st3.status = domain.StatusDisabled
 	acc3.runtime.state.Store(&st3)
+
+	// Account 5 is blocked only by live health, not concurrency, latch or status.
+	s.health = NewRuntimeHealth(nil, "self", nil, nil)
+	control := plan
+	sel, _, err := s.ReserveAttempt(&control)
+	require.NoError(t, err)
+	require.Equal(t, gated.ID, sel.AccountID)
+	sel.Handle.Release()
+	hk := compilerHealthKeyFor(gated, domain.FormatOpenAIChat, "m")
+	hk.Quality = "*"
+	s.health.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
 
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)

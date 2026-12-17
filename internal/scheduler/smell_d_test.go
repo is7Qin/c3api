@@ -52,7 +52,7 @@ func TestRendezvousOwnerStandardFNV(t *testing.T) {
 func TestHealthProbeCountsApplyFailures(t *testing.T) {
 	h := NewRuntimeHealth(nil, "self", nil, nil)
 	key := healthKeyFor(1, "q1", 1)
-	h.view.Store(&healthView{entries: map[HealthKey]healthEntry{key: {Key: key, State: StateProbing}}})
+	h.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{key: {Key: key, State: StateProbing}}))
 
 	// Two probe successes reach MarkReady, whose write fails (no redis client).
 	h.probeFn = func(context.Context, HealthKey) error { return nil }
