@@ -344,6 +344,10 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		// （Handle.Credential）与由此产生的一切凭据事件都以它们作来源版本（§3.3b-2 /
 		// spec 2026-11-28 §4.7），不再回读"当前"。
 		lease: &leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision, failureEpoch: curAv.acc.FailureEpoch},
+		// 载荷摘要与 K/E **同一次视图读取**冻结（spec credential-rotation-propagation
+		// §N2）：SDK 侧据此判"凭据材料换代了"（AT 换代也换条目）。绝不在 Credential()
+		// 里再读快照——认领之后叶可能被替换，那会让内容与版本分属两代。
+		payloadDigest: curAv.payload.payloadDigest,
 	}
 	// 认领会话（reserve 并发 CAS 已通过、Selection 装配点——**不在 predicate
 	// 内**，避免后置校验异常路径泄漏会话）。仅 codex 凭据认领（claimCodexSession

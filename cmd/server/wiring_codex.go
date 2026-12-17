@@ -175,10 +175,18 @@ func newCodexFace(d codexDeps) *codexFace {
 		Latch:       latchStore,
 		Publisher:   schedGroupPub{pub},
 	})
+	// 轮转面（spec credential-rotation-propagation §N1/§N3/§N4）：写面走**带旧 AT
+	// 围栏**的 CAS（并发轮转只有一个写者成功，失败方按陈旧事件采纳 DB、不判死）；
+	// 成功后经既有的 `Change{Groups}` 链广播（schedGroupPub，与失效链同一个
+	// notify.Publisher），其他实例由既有 Dispatcher → Debouncer → 组重载收敛。
+	// ReadPersistedCredential 是刷新终态的一次性裁决面（每条目最多一次 DB 读）。
 	codexAdapter := sdkbridge.NewCodex(failureHandler, egressPool, codexClients, sdkbridge.RotationDeps{
-		Store:              repos.AccountExts,
-		InvalidateSnapshot: sched.InvalidateAccount,
-		Log:                log,
+		Store:                   repos.AccountExts,
+		InvalidateSnapshot:      sched.InvalidateAccount,
+		Log:                     log,
+		GroupSource:             repos.Accounts,
+		Publisher:               schedGroupPub{pub},
+		ReadPersistedCredential: repos.AccountExts.GetOwnedAccountCredential,
 	}, sdkbridge.Options{WarnGate: warnGate})
 	f.codex = codexAdapter
 	// quality-sync lane（intelligent-routing）：500ms Redis 当前分钟绝对

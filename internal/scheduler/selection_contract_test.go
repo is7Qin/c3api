@@ -27,8 +27,12 @@ func TestSelectionWrapperSize(t *testing.T) {
 		t.Skip("64 位布局门禁")
 	}
 	require.Equal(t, uintptr(264), unsafe.Sizeof(Selection{}), "契约结构尺寸（见 internal/api 的尺寸门禁）")
-	require.Equal(t, uintptr(288), unsafe.Sizeof(selection{}),
-		"包装尺寸漂移：264(契约) + 24(lease/session/pool) = 288，与旧 272B 同一个分配档；越过就掉进 320B 档")
+	// 288 → 320：selection 包装多了一枚随租借冻结的 [32]byte 载荷摘要
+	// （spec credential-rotation-propagation §N2）。这是设计成本，不是漂移：包装
+	// 从 288B 档升到 320B 档，选号基准随之从 336B 升到 368B（见下一条断言），
+	// 换来"AT 换代（哪怕 RT 不变）也换 codexEntry"，不再依赖 RT 变化这一个信号。
+	require.Equal(t, uintptr(320), unsafe.Sizeof(selection{}),
+		"包装尺寸漂移：264(契约) + 24(lease/session/pool) + 32(冻结的载荷摘要) = 320；越过就掉进下一个分配档")
 }
 
 // TestSelectAllocationBudget 是 P2 的绝对门：稳态 Select + 两个纯投影 + Release
@@ -59,13 +63,13 @@ func TestSelectAllocationBudget(t *testing.T) {
 	if racetest.Enabled {
 		t.Logf("race 模式：跳过精确 B/op 判据（实测 %d B/op），尺寸档仍由 TestSelectionWrapperSize 的 Sizeof 门禁兜住", cost.bytesPerOp)
 	} else {
-		// 328 → 336：leaseToken 因冻结判决代际 E（spec 2026-11-28 §4.7，与 K 同批
-		// 冻结）从 24B 长到 32B——它没有可用的对齐空洞（acc 8 + released 4 + pad 4 +
-		// K 8 已用满 24B）。selection 包装仍是 288B（Selection 264 + 三个指针），
-		// 分配次数与 Selection 的尺寸档都没变；多出的 8B 正是"每个在途请求多带一个
-		// int64"的直接价格，换来 recover 之后到达的旧判决能被围栏拒绝。
-		require.Equal(t, int64(336), cost.bytesPerOp,
-			"B/op 是尺寸档的读数：328 基线 + 8（leaseToken 冻结 E）；再涨说明又多了字段")
+		// 328 → 336（leaseToken 冻结判决代际 E，spec 2026-11-28 §4.7）→ 368
+		// （selection 冻结载荷摘要 [32]byte，spec credential-rotation-propagation §N2）。
+		// 两次增长都是"每个在途请求多带一个定长标量/摘要"的直接价格：前一次让 recover
+		// 之后到达的旧判决能被围栏拒绝，后一次让 AT 换代也能重建 codexEntry。
+		// 分配**次数**不变（仍是 3），说明这是同一个堆对象长大，不是多了一次分配。
+		require.Equal(t, int64(368), cost.bytesPerOp,
+			"B/op 是尺寸档的读数：336 基线 + 32（selection 冻结 payloadDigest）；再涨说明又多了字段")
 	}
 	require.Empty(t, usageModel)
 	require.Empty(t, responseModel)

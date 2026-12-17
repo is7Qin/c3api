@@ -26,25 +26,37 @@ import (
 // ---------------------------------------------------------------------------
 
 // fakeRotationStore 轮转回写替身：记录 (accountID, at, rt, expiresAt) 调用序
-// 列；err 注入失败（链接管测试）。
+// 列；err 注入失败（链接管测试）；delay 模拟一次**慢回写**（V18：写耗时接近/超过
+// 回写预算，用来证明广播不吃回写的余量）。
 type fakeRotationStore struct {
 	mu    sync.Mutex
 	calls []rotationCall
 	err   error
+	delay time.Duration
 }
 
 type rotationCall struct {
 	accountID      int64
 	sourceRevision int64
-	at, rt         string
-	expiresAt      *time.Time
+	// expectedAT 是 CAS 谓词里的**旧 AT**（spec credential-rotation-propagation §N3）：
+	// 用当前轮转材料里的 AT，不是新 AT。
+	expectedAT string
+	at, rt     string
+	expiresAt  *time.Time
 }
 
-func (f *fakeRotationStore) WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error {
+func (f *fakeRotationStore) WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error {
+	// 慢回写**在锁外**睡：模拟"语句已经发出去了，本地只是等结果"——ctx 到期也不
+	// 中断（真实 PG 连接会返回超时，但那份差异与本用例要钉的预算隔离无关）。
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, rotationCall{
-		accountID: accountID, sourceRevision: expectedIdentityRevision, at: at, rt: rt, expiresAt: expiresAt,
+		accountID: w.AccountID, sourceRevision: w.ExpectedIdentityRevision,
+		expectedAT: w.ExpectedAccessToken, at: w.AccessToken, rt: w.RefreshToken,
+		expiresAt: w.ExpiresAt,
 	})
 	return f.err
 }

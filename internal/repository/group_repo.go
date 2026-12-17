@@ -328,10 +328,23 @@ func (r *GroupRepo) loadGroupsAccounts(ctx context.Context, withUniverse bool, s
 // is an ent m2m edge table (no schema file, no time columns; edge rows are
 // immutable (account_id, group_id) pairs — insert/delete only, so COUNT is
 // complete and every move additionally rides NOTIFY → InvalidateGroup in-app);
-// account_exts carries no time columns at all (account_ext.go:23-44) and every
-// service ext write co-bumps the parent account's lifecycle_revision in the
-// same transaction (ext_codex_repo.go), so ext content edits are rev-covered
-// and COUNT covers ext insert/delete. COALESCE pins empty tables to epoch
+// account_exts carries no time columns at all (account_ext.go:23-44); COUNT
+// covers ext insert/delete, and **service (admin) ext writes** co-bump the
+// parent account's lifecycle_revision in the same transaction
+// (ext_codex_repo.go), so those content edits are rev-covered. The one
+// deliberate exception is the **SDK self-refresh** (WriteOAuthRotationCAS):
+// rotation is identity-neutral by design (docs/admin-api.md: advancing K would
+// make admin If-Match/failure fences misread and turn the backstop into a
+// per-tick full scan), it only locks the parent row and never advances C/K —
+// so the probe tuple **cannot see a rotation**, and every rotation is
+// invisible to this SQL. Credential convergence therefore rides NOTIFY only:
+// the writer publishes `Change{Groups}` (sdkbridge rotateWriteback →
+// GetAccountGroups → PublishGroups), other instances reload the group, and a
+// lost notification is bounded by the listener's reconnect FullRefresh — not
+// by this backstop. Do NOT claim here that "every ext write bumps the parent
+// lifecycle_revision": that is false for rotation, and believing it is exactly
+// how a stale credential becomes permanent.
+// COALESCE pins empty tables to epoch
 // (never NULL — the tuple must compare exact).
 const compileStalenessSQL = `SELECT` +
 	` (SELECT COUNT(*) FROM accounts WHERE deleted_at IS NULL),` +

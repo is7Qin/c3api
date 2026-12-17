@@ -17,7 +17,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// SDK 接入：轮转回写（WriteOAuthRotation 部分更新 upsert）真实 PG 测试 +
+// SDK 接入：轮转回写（WriteOAuthRotationCAS 部分更新 upsert）真实 PG 测试 +
 // 失效恢复（status→active 隐含清 failed_at + last_error）。基座见
 // pg_account_groups_test.go 的 newPGRepos（DROP SCHEMA 重建）。
 // ---------------------------------------------------------------------------
@@ -48,19 +48,19 @@ func seedPGOAuthExt(t *testing.T, repos *repository.Repository, name string, at,
 	return acc, ext
 }
 
-// TestWriteOAuthRotationPG 轮转回写 roundtrip：部分更新 upsert 仅动
+// TestWriteOAuthRotationCASRoundtripPG 轮转回写 roundtrip：部分更新 upsert 仅动
 // codex_oauth_* 三列（codex_oauth_token/codex_oauth_refresh_token/
 // codex_oauth_expires_at 保旧），其余列（codex_identity/codex_pat_key/
 // codex_email）原样保留（防 UpsertAccountExt 全量 upsert 的 ClearX 清空
 // 回归——expiry 保旧断言）；幂等（重复回调收敛）；行缺失 → 报错。
-func TestWriteOAuthRotationPG(t *testing.T) {
+func TestWriteOAuthRotationCASRoundtripPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
 	acc, ext := seedPGOAuthExt(t, repos, "rot1", "at-old", "rt-old", &expires)
 
-	// 回写（携带旧 expiry 保旧）
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "at-new", "rt-new", &expires))
+	// 回写（携带旧 expiry 保旧；CAS 谓词 = 库里当前那一版 AT）
+	rotateFromCurrent(t, repos, acc.ID, 1, "at-new", "rt-new", &expires)
 
 	got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 	require.NoError(t, err)
@@ -72,8 +72,9 @@ func TestWriteOAuthRotationPG(t *testing.T) {
 	require.Equal(t, ext.CodexIdentity.InstallationID, got.CodexIdentity.InstallationID)
 	require.Equal(t, *ext.CodexEmail, *got.CodexEmail)
 
-	// 幂等：重复回调（重试投递同一 (at, rt)）→ 收敛不报错
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "at-new", "rt-new", &expires))
+	// 幂等：重复回调（重试投递同一 (at, rt)）→ 收敛不报错（第二次 CAS 的期望 AT
+	// 就是第一次写入的新 AT——同一份凭据重复写同值）
+	rotateFromCurrent(t, repos, acc.ID, 1, "at-new", "rt-new", &expires)
 	got2, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, "at-new", *got2.CodexOAuthToken)
@@ -81,24 +82,24 @@ func TestWriteOAuthRotationPG(t *testing.T) {
 	require.True(t, got2.CodexOAuthExpiresAt.Equal(expires))
 }
 
-// TestWriteOAuthRotationNilExpiryPG 保旧语义的 nil 形态：携带 nil expiry 回写
+// TestWriteOAuthRotationCASNilExpiryPG 保旧语义的 nil 形态：携带 nil expiry 回写
 // → codex_oauth_expires_at 写 NULL（与"未知过期"语义一致）。
-func TestWriteOAuthRotationNilExpiryPG(t *testing.T) {
+func TestWriteOAuthRotationCASNilExpiryPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
 	acc, _ := seedPGOAuthExt(t, repos, "rot2", "at-old", "rt-old", &expires)
 
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "at-new", "rt-new", nil))
+	rotateFromCurrent(t, repos, acc.ID, 1, "at-new", "rt-new", nil)
 	got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Nil(t, got.CodexOAuthExpiresAt, "nil expiry → 写 NULL（保旧携带值语义）")
 	require.Equal(t, "at-new", *got.CodexOAuthToken)
 }
 
-// TestWriteOAuthRotationMissingRowPG 行缺失（配置损坏——codex 账号必有 ext
+// TestWriteOAuthRotationCASMissingExtPG 行缺失（配置损坏——codex 账号必有 ext
 // 行）→ 报错（INSERT 路径缺必填列）——回调重试链接管（fail-closed）。
-func TestWriteOAuthRotationMissingRowPG(t *testing.T) {
+func TestWriteOAuthRotationCASMissingExtPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
@@ -110,6 +111,7 @@ func TestWriteOAuthRotationMissingRowPG(t *testing.T) {
 		Name: "rot3", TemplateID: tpl.ID, UpstreamKey: "sk-rot3", MaxConcurrency: 8, Enabled: true})
 	require.NoError(t, err)
 	// 无 ext 行
-	require.Error(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "at", "rt", nil),
-		"行缺失必须报错——令牌无法持久化 = 失败信号")
+	err = repos.AccountExts.WriteOAuthRotationCAS(ctx, rotationWrite(acc.ID, 1, "", "at", "rt", nil))
+	require.ErrorIs(t, err, repository.ErrNotFound,
+		"行缺失必须报错——令牌无法持久化 = 失败信号（不做以空身份建行的 INSERT 路径）")
 }

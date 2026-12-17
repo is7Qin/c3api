@@ -63,13 +63,36 @@
   **上游 Body 逐字段丢弃**（它会带 code/verifier 等凭据材料）。未知状态字符串 = 错误
   （绝不默认成某个终态）。pending 逐字段显式翻译，不做结构体转换——SDK 加字段时
   漏翻译是编译期可见的。
-- **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotation` 的 nil 语义是
+- **expiry 槽不许传 nil**：`RotationStore.WriteOAuthRotationCAS` 的 nil 语义是
   `ClearCodexOauthExpiresAt()`，而探测面把本地过期列当唯一过期判据 ⇒ 传 nil = 让账号
   立刻被判过期。槽只在"从未有过过期信息"时才为 nil；
   `storeRotatedExpiry`（零值 = 不覆盖）。
-- **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id）：
-  `siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/单飞/轮转状态必须连续），
-  重登靠 oauth refresh 列换代。门禁：`TestCodexSIWCEntryReuseFollowsCredSigOnly`。
+- **条目换代判据只有 `credSig`**（oauth refresh / pat key / codex account id /
+  **`credentialDigest`**）：`siwc` 子树变化或 K 前进都**不**换代（Auth 的 at 缓存/
+  单飞/轮转状态必须连续），重登靠 oauth refresh 列换代。门禁：
+  `TestCodexSIWCEntryReuseFollowsCredSigOnly`。
+  `credentialDigest` 是调度器随租借冻结的载荷摘要（`CredentialDigest`）。它的唯一
+  职责是让**AT 换代**（哪怕 RT 逐字不变）也换条目——改前只看 RT，一旦上游不下发新
+  RT，库里的新 AT 就会被旧 Auth 的 at 缓存永久盖住（生产 2026-12-17 的 403 长尾）。
+  **零值 = 未知维度**（spec `credential-rotation-propagation` §D4），比较语义不在
+  `credKey ==` 而在 `clients.go` 的两个判据：`credSigReusable`（条目非零 + 入参零 ⇒
+  复用，保留权威摘要；条目零 + 入参非零 ⇒ 允许**一次**升级重建）与 `credSigDistinct`
+  （任一侧为零 ⇒ 不判"不同"，来源门不得把零摘要判成更新）。成因：额度快照/健康探测/
+  管理台这些**没有租借**的调用面摘要恒零，若当成"另一个签名"，同账号会在两个面之间
+  反复重建条目，且旧条目上的轮转回写会被 `isCurrent` 静默丢弃（DB 停在旧 AT 上）。
+  **性能**（`BenchmarkCodexOwnerPrepare`，A/B 裁的实测口径）：BASE ~20.2–21.9ns →
+  HEAD ~22.3–23.7ns，两侧都是 **0 B/op、0 allocs/op**；本轮同机复测（BASE
+  16.8–17.0ns → HEAD 22.2–22.5ns）结论一致。**32B 摘要比较本身≈免费**（定长数组按
+  值比较，无分配），增量来自函数层多出的字段写入/传参，不是摘要算法——所以"摘要入键"
+  不构成热路径预算变化，别为它引入指针/原子或惰性计算。
+  门禁：`TestATOnlyRotationRebuildsCodexEntry`（换条目 + 换 client 桶）、
+  `TestATOnlyRotationWithoutDigestKeepsEntry`、`TestIdentityMatrixATRotationReusesEntry`
+  （同为零摘要 ⇒ 复用）、`TestZeroDigestSurfaceReusesDataPlaneEntry`（两向：复用 /
+  一次升级后稳定）、`TestRotationWritebackSurvivesZeroDigestSurface`（零摘要面调用后
+  旧条目轮转仍落库）、`TestZeroDigestSurfaceDoesNotShieldConfigFailure`（**双向**：
+  零摘要条目不放行数据面真失败 / 数据面条目不放行零摘要面构造失败——只钉单向时
+  `credSigDistinct` 的单边实现仍全绿）、`TestCredentialDigestChangesOnATOnlyRotation`
+  （调度器侧）。
 - **条目复用同时抬 K 与 E**（spec `upstream-error-attribution` B2，用户裁决）：
   `ClientTable.Entry` 在**同签名复用**分支按 `>` 单调抬升 `codexEntry.srcRev`（来源身份
   代际 K）与 `codexEntry.failureEpoch`（判决代际 E，`atomic.Int64`）。两者的语义都是
@@ -93,6 +116,41 @@
   三条入口的覆盖由源码门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 负责：
   `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
   实参必须是 `p.failureEpoch`，出现任何 `*.failureEpoch.Load(...)` 即红。
+- **轮转回写：CAS(K + 旧 AT) → 本地失效 → 组级广播 → 其他实例组重载**
+  （spec `credential-rotation-propagation` §N1/§N3/§N4）：
+  - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词
+    `account_id AND identity_revision = K AND COALESCE(codex_oauth_token,'') = 旧 AT`。
+    CAS **用旧 AT、不用旧 RT**（RT 每轮都换，用它作谓词会把合法轮转判陈旧）；命中
+    0 行 ⇒ 仓储侧**窄读**（`AccountExtRepo.readRotationState`：**只取
+    `identity_revision`**——AT/RT 在分类上没有读者，取来只会变成第二个真相来源；
+    **不 JOIN templates**，§D6）区分 `ErrStaleIdentityRevision`（管理面推进了 K）与
+    `storeerr.ErrStaleCredential`（同身份下别的实例已轮转）。窄读是硬
+    要求：`GetOwnedAccountCredential` 依赖模板行，模板缺失时会把"陈旧轮转"升级成
+    SDK 侧的 panic/重试/判死。**语句字面量必须留在 `readRotationState` 函数体内**
+    （外提成包级 const ⇒ `repository` 的 `pg_scope_fence_test` 扫不到谓词，删谓词也
+    不红）：站点 `ext_codex_repo.readRotationState/sql` 已登记，行为行经导出面
+    `WriteOAuthRotationCAS` 驱动（越域/不存在 ⇒ `ErrNotFound`，**不是**任何一枚
+    陈旧哨兵）。两枚都是**陈旧事件**：不 panic、不判死、不广播，只做
+    本地失效采纳（reason `rotation_superseded_identity` /
+    `rotation_superseded_credential`）。
+  - 成功后**两条动作按序**：更新条目轮转材料槽（`rotation atomic.Pointer[rotationMaterial]`，
+    AT+RT **一起**换代——它是 §N4 的判据另一半）→ `InvalidateSnapshot` →
+    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（**两段独立预算**：
+    回写 2s、广播 1s，各自 `context.Background()+WithTimeout`，单飞内最坏阻塞 3s。
+    共用一份 ctx 时慢回写把广播压到只剩余量 ⇒ 组查询超时 ⇒ 广播被饿死，其他实例
+    继续用旧 AT 出网（V18 的回归面 `TestRotateWritebackSlowWriteStillBroadcasts`）；
+    空组静默、组查询错误在本层 Warn、发布错误由 `notify.Publisher` **内部**
+    Warn（`GroupPublisher` 无返回值，本层没有第二处日志）；两者都不回滚已落库的轮转）。
+    接收端**没有新代码路径**：`cmd/server` 现有 `Change{Groups}` →
+    `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`。
+  - **刷新终态每条目一次裁决**（`decideCredentialVerdict`，在 `reported` CAS **之前**）：
+    只对 `*codexsdk.RefreshOAuthError` / `*codexsdk.AuthPermanentlyRevokedError` 生效；
+    `rotationVerdict` 0/1/2/3 原子单飞，DB 的 (K, AT, RT) 任一异于本地 ⇒ 置 2 + evict
+    + 本地失效（reason `credential_superseded`，**不判死、不消耗 `reported`**）；三值
+    全同 ⇒ 置 3 走现有判死链；读失败/缺失 ⇒ 置 3 + reason `credential_verdict_unavailable`
+    （fail-closed）。`ReadPersistedCredential == nil` ⇒ 不触碰裁决位（旧行为）。
+    并发约束：state=1 的 owner 用 `defer` 兜底推进到 2/3，**不得**留下永久 1（那会让
+    该条目此后所有 fatal 被静默丢弃 = fail-open）。
 - **失效链的两个可选当面**（`failure.go` / `warngate.go`）：
   - `FailureDeps.Invalidator AccountInvalidator`：K 陈旧或 `FailAccountCAS` 命中 0 行时
     **先失效调度快照再上抛** `ErrStaleFailureRevision`，让下一轮选号读到库里的真值；
@@ -107,7 +165,7 @@
     `NewCodex` 在未注入时自建 `NewWarnGate(credentialWarnInterval, nil)`，既有调用点
     行为不变。判死观测（`platform_generic_400`）与丢弃留痕（`dropped_*`）共用这门，
     **reason 进键**所以互不抑制。
-- **判决丢弃点的日志契约**（B3，七个落点各一条 Warn，文案固定 `credential failure dropped`）：
+- **判决丢弃点的日志契约**（B3，每个丢弃落点一条 Warn，文案固定 `credential failure dropped`）：
   字段集固定 `account_id` / `source_identity_revision` / `source_failure_epoch` / `reason`
   ——K 与 E 都要打（它们合起来才是这条判决的身份），不打上游原文/凭据文本。reason 取值
   与落点：
@@ -121,11 +179,16 @@
   | `dropped_entry_superseded` | `codex.go` `FatalPrepared` | 判死帧来自旧条目（`isCurrent` 门） |
   | `dropped_entry_superseded` | `codex.go` `reportConfigFailure` | 表里已有更新的身份/另一份构造成功凭据（`supersededBy`） |
   | `dropped_stale_retry` | `failure_retry.go` | 重试车道的冻结 K 与库里当前 K 不等 |
+  | `rotation_superseded_identity` | `codex.go` `rotateWriteback` | 回写被**身份**围栏拒（`storeerr.ErrStaleIdentityRevision`：K 已被管理面推进）——陈旧事件，采纳 DB 真值 |
+  | `rotation_superseded_credential` | `codex.go` `rotateWriteback` | 回写被**凭据**围栏拒（`storeerr.ErrStaleCredential`：同身份下别的实例已轮转出新的 AT）——同上 |
+  | `credential_superseded` | `codex.go` `decideCredentialVerdict` | 刷新终态裁决发现 DB 凭据已换代 ⇒ 采纳 DB、不判死（不消耗 `reported`） |
+  | `credential_verdict_unavailable` | `codex.go` `decideCredentialVerdict` | 裁决读不到 DB 凭据 ⇒ fail-closed 走判死链 |
 
   统一实现是 `warnCredentialFailureDropped`（限频 + 字段 + 文案唯一），
   **不改变控制流/返回值**；日志走 `logger.Warn(...)`（`logx` nil 接收者本就静默），
   **不得**新增任何小写 log 判空守卫（`cmd/server` 的 `TestLogGuardManifest` 会打红）。
-  门禁：`TestCredentialFailureDroppedWarns`（七落点/五 reason + 限频与 reason 键隔离）。
+  门禁：`TestCredentialFailureDroppedWarns`（逐落点/逐 reason 驱动子用例 + 限频与 reason
+  键隔离；新增丢弃落点必须补子用例）。
 - 诊断/探测 seam（`stream_body_once.go` / `one_shot.go`）——全部只做一次临时
   **静态凭据** client + `WithTransport`（不传 `WithTimeout`；期限只由 ctx 决定），
   **不取** ClientTable/Auth 缓存、**不装** fatal 回调、**不轮转**、**不写日志**；
@@ -212,6 +275,23 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation`）：
+  - **轮转传播**：`rotateWriteback` 成功后走既有 `Change{Groups}` 广播（新增
+    `RotationDeps.GroupSource` / `Publisher`，任一 nil ⇒ 不广播），其他实例由
+    `cmd/server` 的现成 dispatcher 链收敛。`group_repo.go` 的探针注释同步改真：
+    SDK 轮转**不**推进 C/K，探针看不见轮转，凭据收敛只走 NOTIFY。
+  - **回写 CAS 加旧 AT 维**（`WriteOAuthRotationCAS` + `domain.RotationWrite`）与
+    新哨兵 `storeerr.ErrStaleCredential`；**轮转写面只有一个入口**——收口时删除了不带
+    旧 AT 谓词的历史变体与 `Repository`/`service.AccountExtStore` 门面转发（行为未变，
+    契约面只是少了一条更宽的路）。
+  - **AT 换代入重建签名**：`credKey.credentialDigest` ← `domain.AccountCredential.CredentialDigest`
+    （调度器 `selection.payloadDigest` 随租借冻结）。
+  - **刷新终态陈旧凭据采纳**：每条目一次 DB 裁决（见上方不变量）；新增丢弃 reason
+    `credential_superseded` / `credential_verdict_unavailable` 与回写陈旧 reason
+    `rotation_superseded_identity` / `rotation_superseded_credential`（仍复用
+    `warnCredentialFailureDropped`，未新增 Warn 实现）。
+  - 门禁：`TestRotateWritebackPublishesGroups` / `TestRotateWritebackStaleAdopts` /
+    `TestFatalVerdict*` / `TestATOnlyRotation*` / `TestTwoCodexInstancesConvergeAfterRotation`。
 - 2026-12（`siwc-platform-normalization` 的 c3api 重钉片，SDK pin → `fcb18446`）：
   - **平台体归一化全家桶落在 SDK**：`platformBody` 按冻结顺序做 N1 字符串 `input`
     包装（用原 token 拼接，不解码重编码；空串同样包装）、N2 剥 item 顶层 `id`
@@ -267,12 +347,12 @@
     `e.failureEpoch.Load()`——**条目当前**值，`reportFatal` 形参仍是 `int64`，
     请求级传 `Prepared.failureEpoch` 冻结值。`siwc_cred_test.go` 的条目字面量因此改为
     原子初始化（`newSIWCEntry`）。
-  - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + 五个 drop reason
+  - **WarnGate + 丢弃留痕（B3）**：新增 `warngate.go`（`WarnGate` + drop reason 常量
     + 唯一 Warn 实现 `warnCredentialFailureDropped`）；`Codex` 删除内部的
     `warnGate sync.Map` 与 `warnNow`，改由 `Options.WarnGate` 接收**同一实例**
     （nil ⇒ 自建 `NewWarnGate(credentialWarnInterval, nil)`），
     `credentialWarnAllowed` 退役（改走 `WarnGate.Allow`，reason `platform_generic_400`）。
-    七个丢弃落点见「职责 / 入口」的 reason 表。
+    各丢弃落点见「职责 / 入口」的 reason 表。
   - **装配（B4）**：`cmd/server/wiring_codex.go` 构造一次 `warnGate :=
     sdkbridge.NewWarnGate(time.Minute, nil)`，`Invalidator: sched` + `WarnGate: warnGate`
     进 `FailureDeps`，同一 `warnGate` 进 `NewCodex(..., Options{WarnGate: warnGate})`。
@@ -426,9 +506,10 @@
 - 判死 WARN 的字段是日志面契约：固定文案 + `trigger` 值由测试**字面量**断言（不从
   常量取）；限频门是**一个** `WarnGate` 实例（组装点注入同一实例给失效链与适配层），
   键含 reason，绝不跨实例共享、也绝不退化成包级可变全局。
-- 判决丢弃留痕：七个落点各一条 `credential failure dropped`，reason 取值只有
-  `dropped_already_failed` / `dropped_not_responses_provider` / `dropped_duplicate` /
-  `dropped_entry_superseded` / `dropped_stale_retry` 五个；字段集固定（含来源 K **与** E）。
+- 判决丢弃留痕：每个丢弃落点一条 `credential failure dropped`，reason 取值以
+  `warngate.go` 的 `warnReason*` 常量表为唯一权威，落点见「职责 / 入口」的 reason 表
+  （`dropped_*` 与 `rotation_superseded_*` / `credential_superseded` /
+  `credential_verdict_unavailable`）；字段集固定（含来源 K **与** E）。
   实现只有 `warnCredentialFailureDropped` 一处，日志只走 `logger.Warn`——新增落点必须
   复用它，不得复制文案/限频口径，也不得为此新增 log 判空守卫。
 - 条目上的 E 与 K 一样**只单调抬升**（`ClientTable.Entry` 的同签名复用分支，

@@ -100,7 +100,7 @@ func TestHandleFailureVoidedWhenIdentityMovedSinceObservation(t *testing.T) {
 }
 
 // TestSDKRefreshDoesNotVoidFailureVerdict 钉住 K 中性的那一侧：SDK 自动刷新
-// （WriteOAuthRotation，不触 accounts 行）不改 K，故它之后同一账号的失效判决
+// （WriteOAuthRotationCAS，不触 accounts 行）不改 K，故它之后同一账号的失效判决
 // 仍然有效——"刷新令牌"不是身份写入。
 func TestSDKRefreshDoesNotVoidFailureVerdict(t *testing.T) {
 	acct := newCodexAccountForRetry(7, 2)

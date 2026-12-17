@@ -17,7 +17,21 @@
 | `ErrNotFound` | ✅ | 任何存储都有 |
 | `ErrConflict` | ✅ | 任何存储都有（唯一冲突） |
 | `ErrStaleRevision` / `ErrStaleIdentityRevision` | ✅ | 任何存储都有（并发代际陈旧） |
+| `ErrStaleCredential` | ✅ | 任何存储都有（**同一身份下** CAS 谓词里的令牌列已被另一个写者换代）——删掉"账号/轮转"语境后仍是纯 CAS 分类，且必须 `%w` 到 `ErrConflict` 才能让调用方按 409 族分支 |
 | `ErrInvalidArgument` 类 | ✅ | 删掉业务语境仍成立 |
+
+**`ErrStaleCredential` 的契约**（逐字固定；`storeerr_alias_gate_test.go` 钉 canonical 形状、
+文案与 `errors.Is` 链）：
+
+- canonical 文案：`repository: conflict: stale oauth credential`；
+- **`%w` 派生自 `ErrConflict`** ⇒ `errors.Is(err, ErrConflict)` 成立（与两枚 stale 同族：
+  `ErrStaleRevision` 生命周期、`ErrStaleIdentityRevision` 身份代际、`ErrStaleCredential`
+  同身份下的凭据换代）；
+- 消费方：**生产者** `internal/repository` 的 `WriteOAuthRotationCAS` 0 行分支（K 未变、
+  旧 AT 谓词落空 = 同一身份下凭据已被别的实例轮转），本包同值别名
+  `repository.ErrStaleCredential`；**消费者** `internal/sdkbridge` 的 `rotateWriteback`
+  与 `ErrStaleIdentityRevision` 同分支处理（不 panic、不判死、不广播，只本地失效以采纳
+  DB 真值）。
 
 **不在这里的**（带业务策略含义，即使只有一个消费者也留域内包）：
 - `qualitymodel.ErrRoutingSnapshotBeyondRetention` —— 编码**保留期策略**，且无 `repository:` 前缀

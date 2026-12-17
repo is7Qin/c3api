@@ -33,4 +33,14 @@ var (
 	// 搬动时必须与 ErrConflict 同包，否则语义链断裂。
 	ErrStaleRevision         = fmt.Errorf("%w: stale lifecycle_revision", ErrConflict)
 	ErrStaleIdentityRevision = fmt.Errorf("%w: stale identity_revision", ErrConflict)
+	// ErrStaleCredential 与上面两枚同族（%w 派生自 ErrConflict）：身份代际 K 没变，
+	// 但**这一版凭据**已经被换掉了。SDK 轮转回写以旧 AT 作 CAS 谓词（spec
+	// credential-rotation-propagation §N3）：命中 0 行且 K 仍相同 ⇒ 另一个实例已经
+	// 轮转出新的 AT。
+	//
+	// 与 ErrStaleIdentityRevision **刻意不合并**：两者行为分支一致（丢弃陈旧事件、
+	// 不判死、不改账号状态），但语义不同——前者说"身份被管理面替换"，后者说"同一身份
+	// 下凭据被别的实例换代"。合并会让日志/审计把两类完全不同的运维事实混成一条，
+	// 也会改掉既有哨兵的契约（已有外部测试与仓储别名指向它）。
+	ErrStaleCredential = fmt.Errorf("%w: stale oauth credential", ErrConflict)
 )

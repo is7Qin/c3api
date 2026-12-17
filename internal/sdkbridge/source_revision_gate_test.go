@@ -187,7 +187,8 @@ func TestRotationWritebackCarriesSourceRevision(t *testing.T) {
 
 // TestRotationFencedByStorageDoesNotDisableAccount 存储提交围栏拒绝（K 已被管理面推进）
 // 属于**陈旧事件**：不 panic（否则 SDK 会重试到 CallbackDeliveryError 并摘账号）、
-// 不回写快照、不反过来禁用账号。
+// 不广播、不反过来禁用账号；唯一动作是**本地失效快照**（采纳 DB 真值，spec
+// credential-rotation-propagation §N3）。
 func TestRotationFencedByStorageDoesNotDisableAccount(t *testing.T) {
 	store := &fakeRotationStore{err: storeerr.ErrStaleIdentityRevision}
 	handler := &recordingHandler{}
@@ -203,9 +204,9 @@ func TestRotationFencedByStorageDoesNotDisableAccount(t *testing.T) {
 	require.NotPanics(t, func() { a.rotateWriteback(e, "at-rotated", "rt-rotated") },
 		"围栏拒绝是陈旧事件、不是投递失败：不得 panic 触发 SDK 重试链")
 	require.Len(t, store.snapshot(), 1, "尝试过一次（由存储评判）")
-	require.Zero(t, invals, "被拒的轮转不得回写快照")
+	require.Equal(t, 1, invals, "陈旧轮转只做本地失效（采纳 DB 真值），不重写轮转材料槽")
 	require.Empty(t, handler.snapshot(), "也不得升级为账号级失效")
-	require.Same(t, e, a.clients.Get(7), "条目不被摘除")
+	require.Same(t, e, a.clients.Get(7), "条目不被摘除（失效只动调度快照，不摘适配层条目）")
 }
 
 // TestRotationWritebackStillFailsClosedOnStoreError 非围栏错误仍是投递失败

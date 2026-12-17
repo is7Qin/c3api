@@ -38,15 +38,15 @@ func seedCodexAccountWithExt(t *testing.T, repos *repository.Repository, name st
 
 // TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange 钉住 spec §3.5 的
 // ext 写面语义：管理面凭据写入**无条件**推进 C，K 只在凭据面**按值变更**时推进
-// （幂等重写不推进）；SDK 自动刷新（WriteOAuthRotation）两个计数器都不动——
+// （幂等重写不推进）；SDK 自动刷新（WriteOAuthRotationCAS）两个计数器都不动——
 // "刷新同一账号的令牌"不是身份写入。
 func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	repos := newPGRepos(t)
 	ctx := context.Background()
 	acc, ext := seedCodexAccountWithExt(t, repos, "ext-identity")
 
-	// 1) SDK 自动刷新：不触 accounts 行 ⇒ C/K 均不动。
-	require.NoError(t, repos.AccountExts.WriteOAuthRotation(ctx, acc.ID, 1, "tok-sdk", "rt-sdk", nil))
+	// 1) SDK 自动刷新：不触 accounts 行 ⇒ C/K 均不动（CAS 谓词 = 库里当前 AT）。
+	rotateFromCurrent(t, repos, acc.ID, 1, "tok-sdk", "rt-sdk", nil)
 	afterSDK, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), afterSDK.LifecycleRevision, "SDK refresh must not advance C")
@@ -132,7 +132,7 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 }
 
 // 管理写只改过期时刻。等 PG 确认旧 K 回写已阻塞，再提交管理写，不能用旧语句快照越过新 K。
-func TestWriteOAuthRotationWaitsForReimportPG(t *testing.T) {
+func TestWriteOAuthRotationCASWaitsForReimportPG(t *testing.T) {
 	r, monitor := newPGRepos(t), pgSharedConn(t)
 	acc, ext := seedCodexAccountWithExt(t, r, "rotation-order")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -140,7 +140,10 @@ func TestWriteOAuthRotationWaitsForReimportPG(t *testing.T) {
 	expiry := time.Date(2026, 8, 20, 6, 0, 0, 0, time.UTC)
 	ext.CodexOAuthExpiresAt = &expiry
 	rotate := func(k int64) error {
-		return r.WriteOAuthRotation(ctx, acc.ID, k, *ext.CodexOAuthToken, *ext.CodexOAuthRefreshToken, nil)
+		// 这里 AT 不换代（期望值 = 新值 = 夹具里那一版），围栏只由 K 决定——
+		// 正是本用例要证明的顺序：写要等管理写提交、再撞新 K。
+		return r.AccountExts.WriteOAuthRotationCAS(ctx,
+			rotationWrite(acc.ID, k, *ext.CodexOAuthToken, *ext.CodexOAuthToken, *ext.CodexOAuthRefreshToken, nil))
 	}
 	done := make(chan error, 1)
 	err := r.WithTx(ctx, func(tx repository.TxStore) error {

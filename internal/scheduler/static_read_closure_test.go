@@ -192,6 +192,12 @@ var staticReadPaths = map[string]staticReadSpec{
 	// --- 派生缓存位点（写目标 + 读回；非源字段） ---
 	"$S.key":     {staticPathDerived, "canonical digest 复用位点：newSnapshotStatic 单次 av.key=k 写入、planKeyOf 读回；源字段读经 $S.acc.*/$S.tpl.*/$S.groupIDs 完整登记"},
 	"$S.payload": {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
+	// 单字段读回（spec credential-rotation-propagation §N2）：reserveOnView 在装配
+	// selection 时把摘要**随租借冻结**（`payloadDigest: curAv.payload.payloadDigest`）。
+	// 它是派生位（不是凭据原文），所以归 derived：④ 的"原文只许构造函数读"仍成立，
+	// 消费期读的是已经折叠好的摘要。为什么必须登记而不是放宽扫描：不登记时 ② 的
+	// 「路径集相等」会红——这正是"新增一个静态读点必须说明它读的是哪一枚派生位"。
+	"$S.payload.payloadDigest": {staticPathDerived, "冻结的载荷摘要单字段读回（selection 包装随租借持有）：消费期只读摘要，不读凭据原文"},
 
 	// --- planKey 的**逐字段**消费（buildRoutes 的路由事实去重键） ---
 	//

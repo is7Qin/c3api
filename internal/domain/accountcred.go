@@ -54,6 +54,47 @@ type AccountCredential struct {
 	// **同一次快照读**。凭据事件必须与 K 一起带上它：失效链以 (K, E) 围栏，E 缺失会让
 	// guard 恒假（该失效的账号永远失效不了）。0 = 来源未知（无快照调用面），消费方拒绝。
 	FailureEpoch int64
+	// CredentialDigest 是**派生**字段（不落库、不序列化）：调度器在认领租借时随凭据快照
+	// **冻结**的 OAuth 载荷摘要（`scheduler.payloadDigest`：AT/RT/expires 三元组的
+	// SHA-256）。它回答的问题只有一个——"这份凭据材料还是不是同一版"——因此被
+	// sdkbridge 的 credSig 吸收（`credKey.credentialDigest`）：
+	//
+	//   - AT 换代（哪怕 RT 不变）⇒ 摘要变 ⇒ codexEntry 重建，新 Auth 用 DB 新 AT 起步
+	//     （改前 AT 不入键，刷新后的新 AT 会被旧条目复用）；
+	//   - 摘要只在**快照重载**时变化，所以它不会退化成"每个请求重建一次"；
+	//   - 零值 = 未由租借填充（无 Selection 的调用面，如同步额度快照 / 测试）：这些路径
+	//     不参与换代判定，语义与改动前一致。
+	//
+	// **不得**把它写进 DB/HTTP 响应/日志：它只是内存缓存键的一维。
+	CredentialDigest [32]byte
+}
+
+// RotationWrite 是一次 OAuth 轮转回写（SDK 自刷新成功后落库）的**值对象**。
+//
+// 为什么要值对象而不是六个位置参数：CAS 的两个期望值（身份代际 K、旧 AT）与三个
+// 新值在同一次写入里缺一不可，位置参数让"少传一个期望值"在调用点读不出来，也让
+// 新旧 AT 相邻的两个 string 容易被调换（编译器不会说话）。
+//
+// 语义（与仓储实现的谓词逐字对应）：
+//   - 谓词 = `account_id = AccountID AND identity_revision = ExpectedIdentityRevision
+//     AND COALESCE(codex_oauth_token,”) = ExpectedAccessToken`（ExpectedAccessToken
+//     为空串时谓词退化为"AT 为空或 NULL"，即 legacy 行也算命中）；落库面只有
+//     `AccountExtRepo.WriteOAuthRotationCAS` 这一个入口，**没有**不带旧 AT 谓词的
+//     变体可以给它喂空期望值以外的语义；
+//   - 命中 0 行 ⇒ 仓储侧**窄读**（只取 `identity_revision` + 两列令牌，不 JOIN
+//     模板行）区分 `ErrStaleIdentityRevision`（K 已被管理面推进）与
+//     `storeerr.ErrStaleCredential`（同身份 AT 已被别的实例轮转）——两者都是**陈旧
+//     事件**，调用方丢弃即可，不得禁用账号；
+//   - `ExpiresAt == nil` ⇒ 写 NULL（"未知过期"），不得发明新值。
+type RotationWrite struct {
+	AccountID                int64
+	ExpectedIdentityRevision int64
+	// ExpectedAccessToken 是**产生这次轮转的**那一版 AT（CAS 谓词）。它不参与身份
+	// 语义，只判"这一版凭据是不是已经被别人换掉了"。
+	ExpectedAccessToken string
+	AccessToken         string
+	RefreshToken        string
+	ExpiresAt           *time.Time
 }
 
 // CredentialFromExt 从账号扩展行派生每次调用必传的凭据（投影语义：按类型取

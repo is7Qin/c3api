@@ -363,6 +363,41 @@
 
 ## 最近变更
 
+- 2026-12（`credential-rotation-propagation`，spec §N3）：
+  - **轮转回写只有一个入口**：`AccountExtRepo.WriteOAuthRotationCAS(ctx,
+    domain.RotationWrite)`（K + **旧 AT** 双围栏，`COALESCE(codex_oauth_token,'')`
+    与调度器 `derefString` 的 nil→"" 投影逐字对齐；0 行**窄读** `readRotationState`
+    ——**只取 `identity_revision`**、**不 JOIN templates**（AT/RT 在分类上没有读者：
+    CAS 已用旧 AT 作谓词，回读再取令牌只会变成第二个真相来源）——区分身份陈旧/凭据
+    陈旧）。结构性收口时删掉了**不带旧 AT
+    谓词**的历史变体、以及 `Repository` 与 `service.AccountExtStore` 上的门面转发——
+    轮转写面不再有第二条更宽的门可走；`write_surface_gate_test.go` 的 `AccountExtRepo`
+    方法面只登记这一个名字，`TestWritePATKeyRemoved` 的"必须保持删除"名单钉住那条旧
+    签名不复活。私有实现层也一并删除：CAS 方法自身就是唯一实现。
+  - **0 行分类不依赖模板行**（spec §D6）：`GetOwnedAccountCredential` 为投影凭据类型
+    必须 `LEFT JOIN templates`，模板行缺失时它会报错——把它放在 0 行分支上就把一次
+    **陈旧轮转**翻译成 DB 故障（SDK panic → 重试 → 判死摘账号）。故 CAS 的回读面是
+    窄读（只取 K），N4 的采纳读面（`ReadPersistedCredential`）另走宽读，
+    两条读面刻意分开。**窄读语句的字面量必须留在 `readRotationState` 函数体内**：
+    `pg_scope_fence_test.go` 的 rawSQL 站点判据只扫 FuncDecl 体内的字符串字面量，语句
+    外提成包级 const 会让作用域谓词脱离门禁见证面（删谓词也不红）。门禁：
+    `TestWriteOAuthRotationCASWithoutTemplateRow`（真 PG，关掉 RI 触发器构造模板行
+    缺失）+ `TestScopeFence*`（站点 `ext_codex_repo.readRotationState/sql` 已登记：
+    admin/owner/foreign/nonexistent 四行经导出面 `WriteOAuthRotationCAS` 驱动，越域/
+    不存在 ⇒ `ErrNotFound` 而非任何一枚陈旧哨兵）。
+  - **新哨兵 `storeerr.ErrStaleCredential`**（`%w: stale oauth credential`，`ErrConflict`
+    派生）+ 本包同值别名 `repository.ErrStaleCredential`（登记在
+    `storeerr_alias_gate_test.go` 的名字表、canonical 形状表与文案/`errors.Is` 链）。
+    与 `ErrStaleIdentityRevision` **不合并**：一个是"身份被管理面替换"，一个是"同身份
+    下凭据被别的实例换代"，行为一致但运维语义不同。
+  - **探针注释改真**（`group_repo.go` 的 `compileStalenessSQL`）：SDK 自刷新不推进 C/K，
+    `account_exts` 无时间列 ⇒ 探针元组**看不见轮转**；凭据收敛只走 NOTIFY（写者
+    `Change{Groups}`，接收端组重载），丢通知由监听器重连 FullRefresh 兜底，**不是**这个
+    探针。不要再声称"每次 ext 写都 co-bump 父行 lifecycle_revision"。
+  - 门禁：`TestWriteOAuthRotationCAS` / `TestWriteOAuthRotationCASLegacyNullAT` /
+    `TestWriteOAuthRotationCASMissingRow` / `TestWriteOAuthRotationCASWithoutTemplateRow`
+    （真 PG）、`TestRepositoryAliasesStoreerrSentinels`、
+    `TestStoreerrHoldsCanonicalSentinels`、`TestWritePATKeyRemoved`。
 - 2026-12（`subscription-contract` 0024，spec §1.1 + 复核轮 F1/L1/L6/L8）：
   `CancelAbandonedPurchasePendings` 改数据修改 CTE（判定 + 取消订阅行 + **关掉那张过期单**
   + **关掉挂在终态订阅上/无订阅的孤儿未决单**）；`ClosePendingSubscriptionOrders` 支持

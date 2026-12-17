@@ -312,6 +312,11 @@ type TemplateExtReadStore interface {
 // 写入面只暴露**围栏动词**：管理面全量写走 AdminUpsertAccountExtCAS（CAS +
 // 推进 C，按值推进 K），同键重导走 AdminReimportAccountExtCAS；无围栏的 UpsertAccountExt
 // 只作为事务内动词存在（TxStore，批量导入在单事务里建行），不投给 service。
+//
+// **轮转回写不在这张接口上**：SDK 自刷新的落库面是
+// `repository.AccountExtRepo.WriteOAuthRotationCAS`（K + 旧 AT 双围栏），由组合根
+// 直接投给 `sdkbridge.RotationDeps.Store`。service 侧没有轮转写调用点，因此这里
+// 也不提供（更宽的、不带旧 AT 谓词的写法已从仓储删除）。
 type AccountExtStore interface {
 	AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error)
 	TryInsertAccountExt(ctx context.Context, e *domain.AccountExt) (bool, error)
@@ -327,9 +332,6 @@ type AccountExtStore interface {
 	// codex_account_id) + 凭据身份组；GetAccountExt 仅按 account_id，查重面不
 	// 存在）；缺行 → ErrNotFound。
 	FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error)
-	// WriteOAuthRotation oauth 凭据三列部分更新（SDK 轮转回写）：带来源身份代际
-	// 围栏（不增任何代际；K 已被管理面推进 ⇒ ErrStaleIdentityRevision）。
-	WriteOAuthRotation(ctx context.Context, accountID int64, expectedIdentityRevision int64, at, rt string, expiresAt *time.Time) error
 	// 同键重导：按首次读取的 C 和删除标记，原子更新凭据并清软删，不恢复失效。
 	AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error
 }
