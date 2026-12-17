@@ -284,7 +284,6 @@ func TestQueryStatsTTFT_whenExactBranch_thenWhitelistSpanAndID(t *testing.T) {
 func TestUserKeyUsageWindowOverflow(t *testing.T) {
 	ctx := t.Context()
 	s, f := reportTestService(t, 30)
-	s.statsNow = func() time.Time { return statsTestFrom.AddDate(0, 0, 2) }
 	// 不同日且不同 key，逐日、逐 key 都可表示，只有全窗口下溢。
 	f.keys = map[int64]*domain.Key{1: {ID: 1, UserID: 1}, 2: {ID: 2, UserID: 1}}
 	f.entityStats = []*domain.EntityStatBucket{

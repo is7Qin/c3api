@@ -37,7 +37,10 @@ func reportTestService(t *testing.T, retentionStats int) (*Service, *fakeStore) 
 	f := newFakeStore()
 	f.ensure()
 	f.orgs[1] = &domain.Organization{ID: 1, Name: "report-org", Status: domain.OrgStatusActive}
-	return &Service{store: f, retention: domain.Retention{Stats: retentionStats}}, f
+	return &Service{
+		store: f, retention: domain.Retention{Stats: retentionStats},
+		statsNow: func() time.Time { return statsTestFrom.AddDate(0, 0, 2) },
+	}, f
 }
 
 // seedOrgBucket 种一条组织桶事实（entity_type='org'；小时桶，读时折日）。
@@ -120,7 +123,7 @@ func TestOrgUsageReportRetentionDisabled(t *testing.T) {
 func TestOrgUsageReportSumsBuckets(t *testing.T) {
 	ctx := context.Background()
 	s, f := reportTestService(t, 30)
-	day := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	day := statsTestFrom.Add(9 * time.Hour)
 	seedOrgBucket(f, 1, day, "gpt-5", domain.OrgUsageMeasures{Requests: 2, InputTokens: 100, OutputTokens: 50, TotalTokens: 150, Cost: 7})
 	seedOrgBucket(f, 1, day.Add(time.Hour), "gpt-5", domain.OrgUsageMeasures{Requests: 1, Errors: 1, InputTokens: 60, OutputTokens: 10, TotalTokens: 70, Cost: 4})
 	seedOrgBucket(f, 1, day.AddDate(0, 0, 1), "claude-x", domain.OrgUsageMeasures{Requests: 3, InputTokens: 200, OutputTokens: 60, TotalTokens: 260, Cost: 11})
@@ -139,7 +142,7 @@ func TestOrgUsageReportSumsBuckets(t *testing.T) {
 	require.Equal(t, int64(480), rep.TotalTokens)
 	require.Equal(t, int64(22), rep.Cost)
 	require.Len(t, rep.Daily, 2, "两个 UTC 日各一行（同日小时桶已折算；别组织/别实体不进）")
-	require.Equal(t, int64(3), rep.Daily[0].Requests, "12-10 的两个小时桶折成 3")
+	require.Equal(t, int64(3), rep.Daily[0].Requests, "首日的两个小时桶折成 3")
 	require.Len(t, rep.Models, 2, "按模型分组恒回带")
 	require.Equal(t, "claude-x", rep.Models[0].Model, "模型名升序")
 	require.Equal(t, int64(11), rep.Models[0].Cost)
@@ -155,7 +158,6 @@ func TestOrgUsageReportSumsBuckets(t *testing.T) {
 func TestOrgUsageReportWindowOverflow(t *testing.T) {
 	ctx := t.Context()
 	s, f := reportTestService(t, 30)
-	s.statsNow = func() time.Time { return statsTestFrom.AddDate(0, 0, 2) }
 	// 不同日且不同模型，只有 service 的全窗口汇总会越界。
 	seedOrgBucket(f, 1, statsTestFrom, "a", domain.OrgUsageMeasures{Cost: math.MaxInt64})
 	seedOrgBucket(f, 1, statsTestFrom.AddDate(0, 0, 1), "b", domain.OrgUsageMeasures{Cost: 1})
@@ -193,7 +195,7 @@ func TestOrgUsageReportEmpty(t *testing.T) {
 func TestOrgUsageReportGroups(t *testing.T) {
 	ctx := context.Background()
 	s, f := reportTestService(t, 30)
-	day := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	day := statsTestFrom
 	f.orgGroupHourly = []*domain.OrgGroupHourlyBucket{
 		{OrgID: 1, BucketTime: day, GroupID: 2, RequestCount: 4, TotalTokens: 40, Cost: 12},
 		{OrgID: 1, BucketTime: day, GroupID: 3, RequestCount: 1, TotalTokens: 10, Cost: 3},
