@@ -607,8 +607,8 @@ func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.C
 // + 签名比对，同账号并发请求单飞构造——对齐 SDK OAuth 单飞 refresh 语义）：
 //   - 同账号复用（Auth 内 at 缓存/轮转状态保持；sig 相同直接返回）
 //   - 仅外部凭据变更（管理面导入/更新——token/rt/pat 任一变化 → sig
-//     不同）后重建；**轮转回调写回不重建**（回调写回的是本 Auth 内部已更新
-//     的状态，重建丢 at 缓存破坏轮转连续性——写回走管理面通道，不经缓存）
+//     不同）后重建；**回调本身不重建**；下一次 Prepare 因冻结摘要换代而重建
+//     （见 credKey 矩阵）
 //   - 失效剔除（联动）：fatal 上报后 evict，恢复后重建
 //   - 空 rt 防护：codex-oauth 缺 refresh_token → 按失效上报（账号凭据
 //     不完整）不 panic（OAuthWithRotation 空 rt 构造 panic）；PAT 走 PAT(key)

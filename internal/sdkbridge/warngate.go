@@ -130,7 +130,7 @@ const (
 	warnReasonVerdictUnavailable = "credential_verdict_unavailable"
 )
 
-// warnCredentialFailureDropped 失效判决**被丢弃**的唯一 Warn 实现（七个落点共用）。
+// warnCredentialFailureDropped 失效判决**被丢弃**的唯一 Warn 实现（各丢弃落点共用）。
 //
 // 字段集固定：`account_id` / `source_identity_revision` / `source_failure_epoch` /
 // `reason`。K 与 E 都必须打——它们合起来才是这条判决的身份（"哪一代身份、哪一代判决
