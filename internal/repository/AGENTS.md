@@ -727,15 +727,17 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
 
 ## sweep 候选集与指标（spec `subscription-sweep` 切片 E2）
 
-- **三条候选集 + 一条弃单候选**（`ListSweepActivationIDs` / `ListSweepRenewalIDs` /
+- **三条候选集 + 一条弃单候选**（`ListSweepActivationIDs` / `ListSweepRenewals` /
   `ListSweepExpiryIDs` / `ListSweepAbandonedUserIDs`）：单趟 `LIMIT`（`clampSweepLimit`
-  把 ≤0 落成 200、超大钳到 1000），**不靠 cursor loop**。它们只是「这一轮该看哪些 id」，
+  把 ≤0 落成 200、超大钳到 1000），**轮内不循环翻页**。它们只决定「这一轮该看哪些 id」，
   真正的判据在 service 的**每订阅事务**里复核一次——跨实例并发的防线是行锁 + 事务内复核
   + 周期唯一键，不是这些 SELECT。**改谓词必须同时改 service 的事务内复核**
   （`sweepActivationCandidate` / `sweepRenewalCandidate` / `sweepExpiryCandidate`），
   两处分叉会让候选集与复核互相打架。
-- **`sweepRenewalIDsSQL` 的 `ORDER BY (status='grace'), period_end, id`**：active 优先。
-  去掉它会让大批 grace 行把已到期的 active 行挤出批次（grace 饥饿），续费推进不了。
+- **B/C 分工**：`sweepDue` 下，`sweepRenewalOwner` 把有周期（含已结清）的 active/grace
+  自动续费行交给 B；C 排除同一谓词，不抢未扫到或续费失败的行。
+  `sweepRenewalsSQL` 按 `(status='grace', period_end, id)` 返回 `SweepRenewalKey`：首批 active
+  优先，后续从上轮末键之后取，不足时回卷补齐，不依赖末行仍在；C 保持 `period_end, id` 顺序。
 - **弃单谓词是单源常量** `subscriptionAbandonedPendingPredicate`：`CancelAbandonedPurchasePendings`
   与 `ListSweepAbandonedUserIDs` 共用。**禁止**再抄一份 `NOT EXISTS(orders …)`——
   两份谓词分叉时，sweep 会一直选中一个清理语句认为「不需要清理」的用户，形成空转。
@@ -754,6 +756,9 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     （同用户多余 ⇒ `double_pay`、跨用户 ⇒ `late_payment_manual(user_mismatch)`）。
     **不要**在仓储里加用户过滤，也**不要**在这里合并多张单的金额（那会把两张单的实收
     算到一张周期行上）。
+- **`TryLockForeignPendingForSlot`** 仅用于零宽限同槽唯一冲突回滚后的复核。持订阅锁时，
+  `EXISTS` 内对该槽他人未决单 `FOR UPDATE SKIP LOCKED`，不返回他人订单；忙则留给下轮，
+  取到则持锁至收口事务结束，防止不锁订阅的 `CloseOrder` 在复核后抢先关单。
 - **`ClosePendingSubscriptionOrders(subID, cycle, segment)` 是终止收口的关单口**（整支评审
   L9-2，`SubscriptionTxStore`）：`UPDATE orders SET status='closed' WHERE subscription_id=$1
   AND kind='subscription' AND status='pending' AND ($2 < 0 OR cycle_index = $2)
@@ -774,7 +779,7 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   - 只改 `status`，**不写** `fail_reason`——那是通知失败面的字段（付款回调对 closed 单走
     fail+closed），终止是业务决定，混用会让对账把两类单算在一起。
   `closed` 是 `domain.OrderStatus` 的终态：之后的通知一律 `ErrOrderClosed`（fail+closed，
-  不复活、不入账）。调用点全在 service 的显式终止路径（C / B-lag / proration / A-lag），
+  不复活、不入账）。sweep 在 B/C 自然到期或 lag、折算不足终止时关全槽，
   余额不足那一轮留下的 pending 单**不**关（宽限内用户还能外部渠道补付）。
 - **`orders` 的订阅索引/唯一（0024 之后，`0024_subscription_contract` 落地）**：
   - `orders_subscription_slot` `(subscription_id, cycle_index, segment, status) WHERE

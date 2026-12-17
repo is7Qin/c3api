@@ -544,6 +544,8 @@ type SubscriptionTxStore interface {
 	//     永久挡住本用户的已付单。
 	// 两者都必须是**事务面**方法（与锁订阅行同连接）。
 	GetPendingOrderForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (*domain.Order, error)
+	// TryLockForeignPendingForSlot 建单冲突回滚后，持订阅锁复核并锁住他人的同槽未决单；忙则跳过。
+	TryLockForeignPendingForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (bool, error)
 	ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error)
 	// ClosePendingSubscriptionOrders 终止收口时关闭该订阅的未决订阅单
 	// （`status='pending' → 'closed'`，条件迁移、重放安全）。

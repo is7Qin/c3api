@@ -843,9 +843,7 @@ func TestSweepRenewSlotOrders_PG(t *testing.T) {
 	//   - 别人的单**原样保留**（它是别人的付款授权），本用户没有新单；
 	//   - 用户余额与流水都不动。
 	//
-	// 宽限 `grace_days=3` 是**必要的**：`grace_days=0` 时动作 C（到期）会在同一轮里把
-	// 订阅收口成终态并按「全槽」关掉那张别人的 pending 单（0024 的终止语义），本用例
-	// 就看不到「B 建单失败、单还在」这个中间态了。带宽限时 B 失败后 C 不命中，终态不出场。
+	// 宽限内的阻塞只 Warn。零宽限时 B 会在回滚后复核同槽阻塞，确认仍在才自然收口。
 	t.Run("同槽 pending 属他人 ⇒ 不复用、不扣本用户、不建单（Warn）", func(t *testing.T) {
 		svc, repos, _ := pgSweepSvc(t)
 		plan := pgSubPlanRow(t, repos, "sweep-slot-pending", domain.PeriodKindDays, 30, 2_000, 1_000)

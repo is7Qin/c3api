@@ -53,6 +53,7 @@ import (
 	"time"
 
 	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
@@ -185,6 +186,12 @@ func (e *conflictError) Unwrap() []error { return []error{ErrConflict, e.cause} 
 // 到 `*pgconn.PgError` 后比 `Code == "23505"`），不另造一份 SQLSTATE 表。
 func IsUniqueViolation(err error) bool {
 	return isUniqueViolation(err)
+}
+
+// IsPendingSegmentConflict 只认同槽未决单唯一约束，排除订单号和用户级唯一冲突。
+func IsPendingSegmentConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.ConstraintName == "orders_one_pending_segment" && isUniqueViolation(pgErr)
 }
 
 // --- 套餐目录 ---
@@ -1364,30 +1371,28 @@ const sweepActivationIDsSQL = `SELECT s.id FROM public.subscriptions s
  ORDER BY s.id
  LIMIT $2`
 
-// sweepRenewalIDsSQL 动作 B 的候选：自动续费且到期的存量订阅。
-//
-//   - `EXISTS(cycle)`：必须有已发放周期（没有周期的行走动作 A）；
-//   - `ORDER BY (status='grace'), period_end, id`：**active 优先**——否则大批 grace 行
-//     会把已到期的 active 行挤出批次（grace 饥饿），续费/宽限因此永远推进不了。
-//
-// 宽限界与同槽订单分支在 Go 内判（同槽 paid 单查询在事务里做）。
-const sweepRenewalIDsSQL = `SELECT s.id FROM public.subscriptions s
- WHERE s.auto_renew AND s.canceled_at IS NULL AND s.period_end <= $1
-   AND s.status IN ('active', 'grace')
-   AND EXISTS (SELECT 1 FROM public.subscription_cycles c WHERE c.subscription_id = s.id)
- ORDER BY (s.status = 'grace'), s.period_end, s.id
+// B 独占已有周期的自动续费（含已结清周期、宽限用尽和本轮未扫到的行）；C 只收其余到期行。
+const sweepDue = `s.canceled_at IS NULL AND s.period_end <= $1`
+const sweepRenewalOwner = `(s.auto_renew AND s.status IN ('active', 'grace')
+   AND EXISTS (SELECT 1 FROM public.subscription_cycles c WHERE c.subscription_id = s.id))`
+
+// 先取上轮末键之后的行，再回卷到 active 队首。排序键随候选返回，不依赖原行仍在。
+const sweepRenewalsSQL = `SELECT (s.status = 'grace'), s.period_end, s.id FROM public.subscriptions s
+ WHERE ` + sweepDue + ` AND ` + sweepRenewalOwner + `
+ ORDER BY ($5::bigint <> 0 AND ((s.status = 'grace'), s.period_end, s.id) <= ($3, $4, $5)),
+          (s.status = 'grace'), s.period_end, s.id
  LIMIT $2`
 
 // sweepExpiryIDsSQL 动作 C 的候选：到期 / 宽限用尽（终态收口）。
 //
-//   - `status <> 'expired'`：已终态不再命中（幂等：C 自己会把状态落成 expired）；
+//   - 已终态和归动作 B 处理的行不命中；
 //   - `NOT (source='purchase' AND status='pending')`：**待支付**的采购行不是到期，
 //     由订单驱动（弃单清理负责），不得被收口；
 //   - `auto_renew=false OR now >= period_end + grace_days`：关掉自动续费 = 期末即到期
 //     （不白拿宽限）；开着则要等宽限用尽。
 const sweepExpiryIDsSQL = `SELECT s.id FROM public.subscriptions s
- WHERE s.canceled_at IS NULL AND s.period_end <= $1
-   AND s.status <> 'expired'
+ WHERE ` + sweepDue + ` AND NOT ` + sweepRenewalOwner + `
+   AND s.status NOT IN ('expired', 'canceled')
    AND NOT (s.source = 'purchase' AND s.status = 'pending')
    AND (NOT s.auto_renew OR $1 >= s.period_end + make_interval(days => s.grace_days))
  ORDER BY s.period_end, s.id
@@ -1431,13 +1436,34 @@ func (r *Repository) ListSweepActivationIDs(ctx context.Context, now time.Time, 
 	return scanSweepIDs(rows, "list sweep activation ids")
 }
 
-// ListSweepRenewalIDs 动作 B 的候选 id（有界单趟，active 优先）。
-func (r *Repository) ListSweepRenewalIDs(ctx context.Context, now time.Time, limit int) ([]int64, error) {
-	rows, err := r.subQuery(ctx, sweepRenewalIDsSQL, now.UTC(), clampSweepLimit(limit))
+// SweepRenewalKey 续费候选的扫描键；零值从 active 队首开始。
+type SweepRenewalKey struct {
+	IsGrace   bool
+	PeriodEnd time.Time
+	ID        int64
+}
+
+// ListSweepRenewals 动作 B 每轮只取一个有界批。
+func (r *Repository) ListSweepRenewals(ctx context.Context, now time.Time, limit int, after SweepRenewalKey) ([]SweepRenewalKey, error) {
+	limit = clampSweepLimit(limit)
+	rows, err := r.subQuery(ctx, sweepRenewalsSQL, now.UTC(), limit, after.IsGrace, after.PeriodEnd.UTC(), after.ID)
 	if err != nil {
-		return nil, fmt.Errorf("list sweep renewal ids: %w", err)
+		return nil, fmt.Errorf("list sweep renewals: %w", err)
 	}
-	return scanSweepIDs(rows, "list sweep renewal ids")
+	defer rows.Close()
+	keys := make([]SweepRenewalKey, 0, limit)
+	for rows.Next() {
+		var key SweepRenewalKey
+		if err := rows.Scan(&key.IsGrace, &key.PeriodEnd, &key.ID); err != nil {
+			return nil, fmt.Errorf("scan sweep renewal: %w", err)
+		}
+		key.PeriodEnd = key.PeriodEnd.UTC()
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list sweep renewals: %w", err)
+	}
+	return keys, nil
 }
 
 // ListSweepExpiryIDs 动作 C 的候选 id（有界单趟，`ORDER BY period_end, id`）。

@@ -347,11 +347,11 @@
      新单仍可能与付款回调争锁，由 `withSubscriptionWriteRetry` 对 40P01/55P03 有界重试。
   3. **sweep 遇槽级唯一 ⇒ Warn 不失败**：`renewWithBalanceTx` 建续费单的 **23505** 打成
      哨兵 `errPendingSlotConflict`（事务仍必须回滚——PG 在语句报错后不能再 COMMIT），
-     `renewOne` 在**事务外**翻成 `Warn(reason=pending_slot_conflict)` + `sweepRenewNone`：
-     不计 `Failures`、不污染 `/ops` 的 `last_error`、不计 money 错（一行都没写）、
-     也不关别人的单（别人的未决单是别人的付款授权）。改动对应
-     `internal/service/subscription_sweep_pg_test.go` 的同槽子用例（0024 之前的
-     「2 张 pending」语义已不可能：DB 拒绝同槽第二张 pending），并新增 warn 日志断言。
+     `renewOne` 在**事务外** `Warn(reason=pending_slot_conflict)`，冲突本身不计 `Failures`。
+     只有零宽限且 `repository.IsPendingSegmentConflict` 命中才另起事务复核：锁订阅后仍为
+     原期原槽、未跨整期、无本用户已付单，且能锁住同槽他人未决单，才走自然到期。
+     宽限内或阻塞消失、订单忙、其他唯一冲突均跳过；复核事务失败仍上报。
+     见 `TestSweepRenewalSlotConflict_PG` / `TestSweepRenewalBlockerAtomicity_PG`。
      **复核轮 L8**：判定用 `repository.IsUniqueViolation`（SQLSTATE 23505），**不是**
      `errors.Is(err, ErrConflict)`——仓储把 23505 与 23503 都归一成 `ErrConflict`，外键
      竞态若被误标成 `pending_slot_conflict` 就会被吞成 Warn、`/ops` 永远绿。判据单测
@@ -575,6 +575,9 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
 - **每 tick 四动作各一趟有界批**（`subscriptionSweepBatchLimit = 200`，**不循环到 0**）：
   A 排期/已付首单开通 → B 自动续费 → C 到期/宽限收口 → D 弃单清理。单轮时长因此有界；
   积压留给下个 tick（否则 `/ops` 的 `last_success_unix_ms` 会变成谎言，停机预算也会失效）。
+  B 独占已到期且已有周期的 active/grace 自动续费行；C 在订阅锁内对可能重叠的行用
+  `NextCycleIndex` 复核，已结清周期也算。每个 worker 串行调用 `SweepOnce`；B 满批记住
+  扫描时的末键 `renewAfter`，短批清空，查询失败不动，避免余额不足的队首长期挡住队尾。
 - **动态间隔**：每轮结束按 settings **现读** `subscription.sweep_interval_seconds`
   （默认 60、下限 10）重臂 timer（照 `pricing/worker.go` 的 cronLoop）。**不要**换成固定
   Ticker——那是构造期常量，改设置必须重启进程才能生效。首轮立即执行，不等第一个 tick。
@@ -599,13 +602,11 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
     `terminateSkippedSlotTx`；**事件词不变**（`expired(reason=*_lag)` 表达「到此为止」，
     状态列表达「权益是否算数」）。PG 判据 `TestSweepLagTerminalReclaimsEntitlement_PG`
     （A/B 两条路径各：两列成对 ②派生 canceled+不授予 ③重跑无新增事件 ④回调不复活）。
-  - **动作 C 的到期/宽限用尽仍落 `expired`**（`recomputeStatusTx` 的派生）：宽限窗口内 C
-    不会跑（候选是 `now >= period_end + grace`），`grace_days=0`/`auto_renew=false` 时派生
-    本身就是 `expired` ⇒ 不存在「宽限内仍授予」的窗口。**别把 C 也改成 `canceled`**：
-    那是「自然到期」，与「发不出授信而终止」是两个报表事实。
+  - **B/C 自然到期仍落 `expired`**：`sweepExpiryCandidate` 按有效状态确认到期，
+    `expireSubscriptionTx` 执行收口。与发不出授信而终止的 `canceled` 是两个报表事实。
 - **动作 B 的分支顺序（spec §1.5 钉死）**：先判 lag → ① 同槽 **paid 未发放**单 ⇒ **无条件补发**
   （不扣款/不建单，`charged=订单 credit_milli`）→ ② `grace_days>0 && now >= period_end+grace`
-  ⇒ 不尝试（由 C 收口）→ ③ 尝试续费：`source='admin'` 免单（`charged=0`、不建单）；`purchase`
+  ⇒ B 在同一事务中自然到期（不扣款）→ ③ 尝试续费：`source='admin'` 免单（`charged=0`、不建单）；`purchase`
   复用/新建 pending 单后 `DebitUserBalanceIfEnough`。
   **`grace_days=0` 必须照常尝试**（否则「默认套餐 grace=0」会把自动续费整体关掉——这是
   spec 的 C 修复）。因此**不要**在 B 里要求派生状态 ∈ {active, grace}：`grace_days=0` 的
@@ -659,9 +660,9 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   PG 判据见 `TestSweepProratedTerminalReclaimsEntitlement_PG`（①权益消失 ②两列成对
   ③重跑无新增事件 ④付款回调不复活；变异：改回 `UpdateSubscriptionStatus(expired)`
   ⇒ ①/④ 必红）。
-- **终止必须关闭未决续费单（整支评审 L9-2；0024 起关全槽）**：四条终止路径（动作 C 的
-  `expireOne`、动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/
-  `terminateSkippedSlotTx`、动作 A 的 `activationLagTx`）在收口/落终态之后都要调
+- **终止必须关闭未决续费单（整支评审 L9-2；0024 起关全槽）**：四条终止路径（动作 B/C 的
+  `expireSubscriptionTx`、动作 B 的 `renewalLagTx`、折算为 0 的 `skipProratedCycleTx`/
+  `terminateSkippedSlotTx`、动作 A 的 `activationLagTx`）都在同一收口事务中调
   `ClosePendingSubscriptionOrders(subID, -1, -1)`（`-1` = 全槽哨兵；`status='pending' →
   'closed'`，进 `SubscriptionTxStore`）。**为什么是全槽**（spec `subscription-contract`
   §1.1）：落终态之后**任何**槽的单都不可能再被发放，按槽关单会漏掉别的槽（余额不足分支
@@ -669,8 +670,8 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   走全槽，在订阅锁前后各关一次（先锁既有订单，再收口并发新单；见
   `internal/repository/AGENTS.md` 的锁序残留一节）。
   **落哪个终态**：三条「发不出授信 ⇒ 终止」的路径（A/B 两条 lag + 折算不足）走
-  `terminateSkippedSlotTx` 落 `canceled` + `canceled_at`（权益回收，见上两条）；动作 C 的
-  自然到期/宽限用尽落 `expired`（宽限窗口内 C 不跑，不存在权益残留窗口）——**别把两者合并**。
+  `terminateSkippedSlotTx` 落 `canceled` + `canceled_at`（权益回收，见上两条）；动作 B/C 的
+  自然到期/宽限用尽落 `expired`——**别把两者合并**。
   为什么必须关单：订阅落终态后那一槽永远不会再发放（履约分支对 expired/canceled 只写
   `late_payment_manual`），不关单就是用户订单列表里永久挂着一张「待支付」，付了钱什么也
   拿不到。`closed` 是终态：付款回调对 closed 单走既有 **fail + closed**（`CompleteOrder`
@@ -693,9 +694,9 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   最终价**（`renew_at_current_price && plan 未软删` ⇒ `plan.price`，否则 `subscriptions.price`；
   plan 行消失 ⇒ 用锁定价继续），**再**判最终价 `<= 0`。判据落在最终价上而不是 `sub.Price` 上：
   否则 `renew_at_current_price` + `subscriptions.price=0` 的存量行会被误杀。最终价 `<= 0`
-  ⇒ 返回 `errRenewalPriceSkipped` 哨兵（**不是** `ErrInternal`）：本轮跳过、不建单、不扣款、
-  不写 `renewal_failed`、不计 `Failures`，只记一条 Debug（每 tick 都会走到，Warn 会把日志
-  刷成噪音）。反过来，`sub.Price=0 && plan.price>0 && renew_at_current_price` 必须按现价续费。
+  ⇒ 返回 `errRenewalPriceSkipped` 哨兵（**不是** `ErrInternal`）。和复用未决单金额 `<= 0` 一样，
+  不建单、不扣款、不写 `renewal_failed`、不计 `Failures`；宽限内跳过，确已到期则由 B 自然收口。
+  反过来，`sub.Price=0 && plan.price>0 && renew_at_current_price` 必须按现价续费。
 - **余额不足的终态必须留 `expired` 事件（评审 A 的 F2）**：扣款失败后用 `recomputeStatusTx`
   的**返回值**判终态——只有「写前不是 expired、写后是 expired」的那一轮才写
   `expired(reason=insufficient_balance, order_id, amount_units)`。判据必须是**状态迁移**而

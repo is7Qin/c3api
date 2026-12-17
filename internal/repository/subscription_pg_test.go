@@ -1099,10 +1099,28 @@ func TestSweepRenewalCandidates_PG(t *testing.T) {
 		pastStart, pastStart, now.Add(-2*time.Hour))
 	pgSweepCycle(t, repos, offRenew, 0, pastStart, now.Add(-2*time.Hour), 500)
 
-	ids, err := repos.ListSweepRenewalIDs(ctx, now, 100)
+	active := repository.SweepRenewalKey{PeriodEnd: activeDue.PeriodEnd, ID: activeDue.ID}
+	grace := repository.SweepRenewalKey{IsGrace: true, PeriodEnd: graceDue.PeriodEnd, ID: graceDue.ID}
+	keys, err := repos.ListSweepRenewals(ctx, now, 100, repository.SweepRenewalKey{})
 	require.NoError(t, err)
-	require.Equal(t, []int64{activeDue.ID, graceDue.ID}, ids,
+	require.Equal(t, []repository.SweepRenewalKey{active, grace}, keys,
 		"B = auto_renew 到期 + 有周期；active 排在 grace 之前（grace 饥饿防护）")
+	keys, err = repos.ListSweepRenewals(ctx, now, 2, active)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SweepRenewalKey{grace, active}, keys)
+
+	// The cursor key must survive deleting the row. The older active row belongs after wrap.
+	older := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-ren-older@example.invalid", 0), plan,
+		domain.SubscriptionStatusActive, domain.SubscriptionSourcePurchase, true, 0,
+		pastStart, pastStart, now.Add(-2*time.Hour))
+	pgSweepCycle(t, repos, older, 0, pastStart, older.PeriodEnd, 500)
+	pgSweepExec(t, `DELETE FROM subscriptions WHERE id=$1`, active.ID)
+	keys, err = repos.ListSweepRenewals(ctx, now, 1, active)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SweepRenewalKey{grace}, keys)
+	keys, err = repos.ListSweepRenewals(ctx, now, 1, grace)
+	require.NoError(t, err)
+	require.Equal(t, []repository.SweepRenewalKey{{PeriodEnd: older.PeriodEnd, ID: older.ID}}, keys)
 }
 
 // TestSweepExpiryCandidates_PG 动作 C 的谓词与 `ORDER BY period_end, id`。
@@ -1139,10 +1157,15 @@ func TestSweepExpiryCandidates_PG(t *testing.T) {
 		pastStart, pastStart, now.AddDate(0, 0, -7))
 	require.NoError(t, repos.SetCanceledAt(ctx, canceled.ID, now.Add(-time.Hour)))
 
+	// Even after grace ends, B alone decides renewal when a cycle exists.
+	renew := pgSweepSub(t, repos, pgSubUser(t, repos, "sw-exp-auto@example.invalid", 0), plan,
+		domain.SubscriptionStatusGrace, domain.SubscriptionSourcePurchase, true, 1,
+		pastStart, pastStart, now.AddDate(0, 0, -3))
+	pgSweepCycle(t, repos, renew, 0, pastStart, renew.PeriodEnd, 500)
 	ids, err := repos.ListSweepExpiryIDs(ctx, now, 100)
 	require.NoError(t, err)
 	require.Equal(t, []int64{autoOffOlder.ID, graceOver.ID}, ids,
-		"C = 到期或宽限用尽；按 period_end 升序；宽限未用尽/待支付/已终态/已吊销都不命中")
+		"C = 手动到期或无周期且宽限用尽；按 period_end 升序；B 的续费行/待支付/已终态/已吊销都不命中")
 }
 
 // TestSweepAbandonedCandidates_PG 动作 D 的候选用户（弃单谓词与清理语句单源）。

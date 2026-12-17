@@ -42,6 +42,11 @@ func NextCycleIndex(cycles map[int64]*domain.SubscriptionCycle, subID int64) int
 	return next
 }
 
+// HasForeignOrder checks the user boundary on a prefiltered slot.
+func HasForeignOrder(orders []*domain.Order, userID int64) bool {
+	return slices.ContainsFunc(orders, func(o *domain.Order) bool { return o.UserID != userID })
+}
+
 // ClosePendingSubscriptionOrders mirrors subscriptionClosePendingOrdersSQL in place.
 // A negative cycle or segment disables just that filter; zero is a real slot.
 func ClosePendingSubscriptionOrders(orders map[int64]*domain.Order, subID int64, cycle, segment int) {

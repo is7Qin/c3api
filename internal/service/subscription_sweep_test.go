@@ -35,6 +35,7 @@ type sweepUnitStore struct {
 	calls      map[string]int
 	activation [][]int64
 	renewal    [][]int64
+	renewalErr error
 	expiry     [][]int64
 	abandoned  [][]int64
 	metricErr  error
@@ -72,8 +73,13 @@ func (s *sweepUnitStore) ListSweepActivationIDs(context.Context, time.Time, int)
 	return s.next("activation", &s.activation), nil
 }
 
-func (s *sweepUnitStore) ListSweepRenewalIDs(context.Context, time.Time, int) ([]int64, error) {
-	return s.next("renewal", &s.renewal), nil
+func (s *sweepUnitStore) ListSweepRenewals(context.Context, time.Time, int, repository.SweepRenewalKey) ([]repository.SweepRenewalKey, error) {
+	ids := s.next("renewal", &s.renewal)
+	keys := make([]repository.SweepRenewalKey, len(ids))
+	for i, id := range ids {
+		keys[i].ID = id
+	}
+	return keys, s.renewalErr
 }
 
 func (s *sweepUnitStore) ListSweepExpiryIDs(context.Context, time.Time, int) ([]int64, error) {
@@ -182,9 +188,10 @@ func TestSubscriptionSweepWorkerLifecycle(t *testing.T) {
 	require.NoError(t, w.Start(ctx))
 	require.Error(t, w.Start(ctx), "运行中重复 Start 必须报错")
 
-	// 等首轮跑完（候选集被查询过一次）再停机。
-	require.Eventually(t, func() bool { return store.callCount("activation") >= 1 },
+	// 首个候选查询不代表整轮成功；等记账完成再停机。
+	require.Eventually(t, func() bool { return w.Stats().(SubscriptionSweepStats).Runs >= 1 },
 		time.Second, time.Millisecond, "首轮必须立即执行（不等第一个 tick）")
+	require.GreaterOrEqual(t, store.callCount("activation"), 1)
 	cancel()
 	require.NoError(t, w.Close(context.Background()), "Close 必须等 loop 退出且可重复调用")
 
@@ -250,15 +257,35 @@ func TestSweepOnceBoundedSinglePass(t *testing.T) {
 	}
 	store := newSweepUnitStore()
 	store.activation = [][]int64{ids} // 满批：必须仍然只查一次
+	store.renewal = [][]int64{ids, nil, {ids[0]}}
 	w := NewSubscriptionSweepWorker(svc, store, sweepTestLogger(t))
 
-	res, err := w.SweepOnce(context.Background(), time.Now().UTC())
+	now := time.Date(2026, 8, 15, 9, 0, 0, 0, time.UTC)
+	res, err := w.SweepOnce(t.Context(), now)
 	require.NoError(t, err, "候选行在事务里消失不是失败（幂等跳过）")
 	require.Zero(t, res.Failures)
 	require.Zero(t, res.Activated)
 	for _, name := range []string{"activation", "renewal", "expiry", "abandoned"} {
 		require.Equal(t, 1, store.callCount(name), "%s 单趟有界：满批也只查一次", name)
 	}
+	require.Equal(t, ids[len(ids)-1], w.renewAfter.ID, "事务跳过也按扫描键推进")
+	store.renewalErr = errors.New("scan failed")
+	res, err = w.SweepOnce(t.Context(), now)
+	require.ErrorIs(t, err, store.renewalErr)
+	require.EqualValues(t, 1, res.Failures)
+	require.Equal(t, ids[len(ids)-1], w.renewAfter.ID, "扫描失败不改变游标")
+	store.renewalErr = nil
+	_, err = w.SweepOnce(t.Context(), now)
+	require.NoError(t, err)
+	require.Zero(t, w.renewAfter, "短批后重新从 active 队首开始")
+
+	before := store.callCount("activation")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	res, err = w.SweepOnce(ctx, now)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, res)
+	require.Equal(t, before, store.callCount("activation"), "已取消的轮不再查候选集")
 }
 
 // TestSweepPublishBatch 每批**合并**一次失效（changed==0 时什么也不发）。

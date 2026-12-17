@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/handler"
+	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/internal/worker"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -36,7 +37,7 @@ type sweepOpsFakeStore struct{}
 func (sweepOpsFakeStore) ListSweepActivationIDs(context.Context, time.Time, int) ([]int64, error) {
 	return nil, nil
 }
-func (sweepOpsFakeStore) ListSweepRenewalIDs(context.Context, time.Time, int) ([]int64, error) {
+func (sweepOpsFakeStore) ListSweepRenewals(context.Context, time.Time, int, repository.SweepRenewalKey) ([]repository.SweepRenewalKey, error) {
 	return nil, nil
 }
 func (sweepOpsFakeStore) ListSweepExpiryIDs(context.Context, time.Time, int) ([]int64, error) {

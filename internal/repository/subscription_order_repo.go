@@ -240,11 +240,13 @@ const (
 	   AND kind = 'subscription' AND status = 'paid'
 	 ORDER BY id`
 
-	// subscriptionPendingOrderForSlotSQL 同槽同段**属于该用户**的最早一张未决订阅单。
-	subscriptionPendingOrderForSlotSQL = `SELECT ` + orderRawColumns + ` FROM public.orders
+	subscriptionPendingSlot = ` FROM public.orders
 	 WHERE subscription_id = $1 AND cycle_index = $2 AND segment = $3
-	   AND kind = 'subscription' AND status = 'pending' AND user_id = $4
-	 ORDER BY id LIMIT 1`
+	   AND kind = 'subscription' AND status = 'pending'`
+
+	// subscriptionPendingOrderForSlotSQL 同槽同段**属于该用户**的最早一张未决订阅单。
+	subscriptionPendingOrderForSlotSQL = `SELECT ` + orderRawColumns + subscriptionPendingSlot + `
+	   AND user_id = $4 ORDER BY id LIMIT 1`
 
 	// subscriptionClosePendingOrdersSQL 终止收口时关闭该订阅的未决订阅单。
 	//
@@ -330,6 +332,22 @@ func (r *Repository) GetPendingOrderForSlot(ctx context.Context, subID, userID i
 		return nil, nil // nolint:nilnil // 「该槽没有本用户的未决单」是正常状态（sweep 据此新建）
 	}
 	return scanSubscriptionOrder(rows)
+}
+
+// TryLockForeignPendingForSlot 只锁同槽的他人未决单，防止独立关单在复核后抢先提交。
+// 付款回调先锁订单再锁订阅；本事务已持订阅锁，遇忙必须跳过，不能反向等待。
+func (r *Repository) TryLockForeignPendingForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (bool, error) {
+	rows, err := r.subQuery(ctx, `SELECT EXISTS (SELECT 1`+subscriptionPendingSlot+` AND user_id <> $4 FOR UPDATE SKIP LOCKED)`,
+		subID, cycle, segment, userID)
+	if err != nil {
+		return false, fmt.Errorf("check pending subscription slot: %w", err)
+	}
+	defer rows.Close()
+	var blocked bool
+	if err := entsql.ScanOne(rows, &blocked); err != nil {
+		return false, fmt.Errorf("check pending subscription slot: %w", err)
+	}
+	return blocked, nil
 }
 
 // ClosePendingSubscriptionOrders 把该订阅的**未决**订阅单置 `closed`

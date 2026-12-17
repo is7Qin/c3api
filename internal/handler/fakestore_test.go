@@ -4306,6 +4306,11 @@ func (t *fakeTx) GetPendingOrderForSlot(ctx context.Context, subID, userID int64
 	return subPendingOrderForSlot(t.orders, subID, userID, cycle, segment), nil
 }
 
+func (t *fakeTx) TryLockForeignPendingForSlot(ctx context.Context, subID, userID int64, cycle, segment int) (bool, error) {
+	orders := subOrdersForSlot(t.orders, subID, cycle, segment, domain.OrderStatusPending)
+	return repotest.HasForeignOrder(orders, userID), nil
+}
+
 func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, segment int) ([]*domain.Order, error) {
 	return subOrdersForSlot(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
 }
