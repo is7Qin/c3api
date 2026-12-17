@@ -26,9 +26,9 @@ end
 // Cleanup is a second observation of just the bounded stale candidates. Use
 // its rows too: a recreation seen here supersedes the first observed absence.
 const healthBatchLua = healthBatchStartLua + `
-local cleanup, indexed = ARGV[5], tonumber(ARGV[6])
+local cleanup = ARGV[5]
 local rows = {}
-for i = 7, #ARGV do
+for i = 6, #ARGV do
   local field = ARGV[i]
   local recKey = recPrefix .. field
   local row = record(recKey)
@@ -36,11 +36,11 @@ for i = 7, #ARGV do
   local marker = redis.call('GET', tombPrefix .. field)
   local account = false
   if not row[1] and redis.call('EXISTS', recKey) ~= 0 then error('health: partial record') end
-  if not row[1] or i-6 > indexed then account = accountMarker(field) end
+  if not row[1] or not redis.call('ZSCORE', activeKey, field) then account = accountMarker(field) end
   if cleanup == 'active' and not row[1] then redis.call('ZREM', activeKey, field) end
   if cleanup == 'tomb' and not marker then redis.call('HDEL', tombHash, field) end
   row[6], row[7], row[8] = tomb, marker, account
-  rows[i-6] = row
+  rows[i-5] = row
 end
 return {gen, run, epoch, rows}
 `
@@ -231,16 +231,11 @@ func (h *RuntimeHealth) readHealthBatch(ctx context.Context, s *healthSweep, ids
 	if len(ids) == 0 {
 		return nil
 	}
-	// IDs retain sweep order, so the known indexed members form a prefix.
-	args := make([]any, 6, 6+len(ids))
-	indexed := 0
+	args := make([]any, 5, 5+len(ids))
+	args[4] = cleanup
 	for _, i := range ids {
-		if i < s.activeCount {
-			indexed++
-		}
 		args = append(args, s.fields[i])
 	}
-	args[4], args[5] = cleanup, indexed
 	vals, err := h.evalHealthBatch(ctx, s, healthBatchLua, args, 4)
 	if err != nil {
 		return err
@@ -376,7 +371,8 @@ func (h *RuntimeHealth) clearHealthOrphans(ctx context.Context, s *healthSweep) 
 			}
 			equal[entry.Key.AccountID] = i
 		}
-		if i >= s.activeCount && entry.Generation < clear.gen {
+		// Even a live batch member can lose its index before a sibling proves a clear.
+		if entry.Generation < clear.gen {
 			ids = append(ids, i)
 		}
 	}

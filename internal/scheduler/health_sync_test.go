@@ -447,6 +447,89 @@ func TestHealthOrphanMarkerScope(t *testing.T) {
 	}
 }
 
+func TestHealthOrphanDuringSweep(t *testing.T) {
+	for _, when := range []string{"after list", "after first batch", "replacement", "no clear"} {
+		t.Run(when, func(t *testing.T) {
+			ctx := t.Context()
+			mr, c := newHealthTestRedis(t)
+			h, now := newFixedClockHealth(t, c, "reader")
+			cold, _ := newFixedClockHealth(t, c, "cold")
+			key := healthKeyFor(7, "early", 1)
+			rec := healthRecordPrefix + key.String()
+			_, err := h.Throttle(ctx, key, StateOPEN, time.Hour)
+			require.NoError(t, err)
+			var siblings int64
+			if when == "after first batch" {
+				// Only the missing sibling in the second batch can supply the proof.
+				for i := 1; i < healthBatchSize; i++ {
+					_, err := h.Throttle(ctx, healthKeyFor(8, strconv.Itoa(i), 1), StateOPEN, time.Hour)
+					require.NoError(t, err)
+				}
+				_, err := h.Throttle(ctx, healthKeyFor(7, "late", 1), StateOPEN, time.Hour)
+				require.NoError(t, err)
+				siblings = 1
+			}
+			removed := false
+			c.AddHook(healthRedisHook(func(next redis.ProcessHook) redis.ProcessHook {
+				return func(ctx context.Context, cmd redis.Cmder) error {
+					err := next(ctx, cmd)
+					trigger := cmd.Name() == "zrange"
+					if when == "after first batch" {
+						trigger = cmd.Name() == "eval" && cmd.Args()[1] == healthBatchLua
+					}
+					if err != nil || removed || !trigger {
+						return err
+					}
+					removed = true
+					n, err := c.ZRem(ctx, healthActiveZSet, key.String()).Result()
+					require.NoError(t, err)
+					require.EqualValues(t, 1, n)
+					if when != "no clear" {
+						n, err = cold.ClearAccount(ctx, key.AccountID)
+						require.NoError(t, err)
+						require.Equal(t, siblings, n)
+					}
+					return nil
+				}
+			}))
+			h.syncHook = func(stage string) {
+				if when == "replacement" && stage == "beforePublish" {
+					_, err := cold.Throttle(ctx, key, StateRetryAfter, time.Minute)
+					require.NoError(t, err)
+				}
+			}
+			before := h.view.Load()
+			err = h.Sync(ctx)
+			require.True(t, removed)
+			switch when {
+			case "no clear":
+				require.NoError(t, err)
+				require.Equal(t, StateOPEN, h.EffectiveState(7, "early", testIdentity, 1))
+				require.Equal(t, time.Hour, mr.TTL(rec))
+				return
+			case "replacement":
+				require.ErrorContains(t, err, "orphan reindexed")
+				require.Same(t, before, h.view.Load())
+				h.syncHook = nil
+			default:
+				require.NoError(t, err)
+				require.NotContains(t, h.View(), key)
+				require.False(t, mr.Exists(rec))
+				mr.FastForward(31 * time.Second)
+				gen, err := h.ExtendCooldown(ctx, key, StateOPEN, now.Add(2*time.Hour))
+				require.NoError(t, err)
+				require.Zero(t, gen)
+				_, err = cold.Throttle(ctx, key, StateRetryAfter, time.Minute)
+				require.NoError(t, err)
+			}
+			require.NoError(t, h.Sync(ctx))
+			require.Equal(t, StateRetryAfter, h.View()[key].State)
+			require.Equal(t, now.Add(time.Minute).UnixMilli(), h.View()[key].ExpiresAt)
+			require.Equal(t, time.Minute, mr.TTL(rec))
+		})
+	}
+}
+
 func TestHealthOrphanCrossBatchClear(t *testing.T) {
 	ctx := t.Context()
 	mr, c := newHealthTestRedis(t)
