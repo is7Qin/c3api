@@ -289,20 +289,8 @@ func handleRetryOnce(ctx context.Context, task failureRetryTask) bool {
 		if task.deps.Latch != nil {
 			task.deps.Latch.Clear(task.accountID)
 		}
-		if task.deps.Publisher != nil {
-			if gg, ok := task.deps.Store.(groupGetter); ok {
-				gids, gerr := gg.GetAccountGroups(context.WithoutCancel(ctx), task.accountID)
-				if gerr != nil {
-					// 组失效是 best-effort：取组失败不阻断失效链（CAS 已成功），
-					// 但不得静默吞错——记一条 Warn 供排查。
-					if task.deps.Log != nil {
-						task.deps.Log.Warn("account groups lookup failed", logx.Int64("account_id", task.accountID), logx.Error(gerr))
-					}
-				} else if len(gids) > 0 {
-					task.deps.Publisher.PublishGroups(context.WithoutCancel(ctx), gids)
-				}
-			}
-		}
+		detached := context.WithoutCancel(ctx)
+		task.deps.publishGroups(detached, detached, task.accountID)
 		return false
 	}
 	if errors.Is(err, storeerr.ErrStaleIdentityRevision) {

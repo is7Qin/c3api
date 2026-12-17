@@ -98,18 +98,31 @@ func ensureTemplate(ctx context.Context, cs casStore, acct *domain.Account, acco
 	return withTpl.GetAccountWithTemplate(ctx, accountID)
 }
 
-type groupGetter interface {
-	GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error)
-}
-
 type Latcher interface {
 	TryAcquire(accountID int64, fingerprint string, identityRevision int64) bool
 	Clear(accountID int64)
 	IsLatched(accountID int64, fingerprint string, identityRevision int64) bool
 }
 
+// GroupSource 和 GroupPublisher 是轮转与失效共用的组级 NOTIFY 端口。
+type GroupSource interface {
+	GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error)
+}
+
 type GroupPublisher interface {
 	PublishGroups(ctx context.Context, gids []int64)
+}
+
+// 查询失败交回各自的调用方记录；发布本身由 notify.Publisher 记录错误。
+func publishAccountGroups(lookupCtx, publishCtx context.Context, source GroupSource, publisher GroupPublisher, accountID int64) error {
+	if source == nil || publisher == nil {
+		return nil
+	}
+	gids, err := source.GetAccountGroups(lookupCtx, accountID)
+	if err == nil && len(gids) > 0 {
+		publisher.PublishGroups(publishCtx, gids)
+	}
+	return err
 }
 
 // AccountFailer 调度摘除面（*scheduler.Scheduler 满足；接口化供测试注入）。
@@ -120,14 +133,8 @@ type AccountFailer interface {
 	FailAccount(accountID int64)
 }
 
-// AccountInvalidator 调度快照失效面（*scheduler.Scheduler 满足；接口化供测试
-// 注入与装配侧解耦）。
-//
-// 与 `RotationDeps.InvalidateSnapshot func(accountID int64)` 是**同一接缝的两个
-// 消费者**（轮转回写后失效快照 / 陈旧判决后失效快照），各自持有一份形态而**不合并**：
-// 合并会把 RotationDeps 的构造期依赖拖进 FailureDeps，让失效链被迫知道轮转面。
+// AccountInvalidator 陈旧失效判决返回前同步重载所属组；区别于轮转回调的异步标记。
 type AccountInvalidator interface {
-	// InvalidateAccount 失效该账号在调度快照里的条目（下个会话按库里真值重载）。
 	InvalidateAccount(accountID int64)
 }
 
@@ -146,6 +153,14 @@ type FailureDeps struct {
 	WarnGate  *WarnGate
 	Latch     Latcher
 	Publisher GroupPublisher
+}
+
+// 主链与重试的 CAS 均已提交；组查询是可选能力，失败只告警、不重试判决。
+func (d FailureDeps) publishGroups(lookupCtx, publishCtx context.Context, accountID int64) {
+	source, _ := d.Store.(GroupSource)
+	if err := publishAccountGroups(lookupCtx, publishCtx, source, d.Publisher, accountID); err != nil {
+		d.Log.Warn("account groups lookup failed", logx.Int64("account_id", accountID), logx.Error(err))
+	}
 }
 
 // invalidateSnapshot 陈旧判决的收敛动作（B1）：把账号从调度快照里失效，使 K 与
@@ -319,20 +334,7 @@ func HandleFailure(ctx context.Context, deps FailureDeps, event CredentialFailur
 			deps.Latch.TryAcquire(accountID, fp, expectedRev)
 			deps.Failer.FailAccount(accountID)
 			deps.Latch.Clear(accountID)
-			if deps.Publisher != nil {
-				if gg, ok := deps.Store.(groupGetter); ok {
-					gids, gerr := gg.GetAccountGroups(ctx, accountID)
-					if gerr != nil {
-						// 组失效是 best-effort：取组失败不阻断失效链（账号已判死），
-						// 但不得静默吞错——记一条 Warn 供排查。
-						if deps.Log != nil {
-							deps.Log.Warn("account groups lookup failed", logx.Int64("account_id", accountID), logx.Error(gerr))
-						}
-					} else if len(gids) > 0 {
-						deps.Publisher.PublishGroups(context.WithoutCancel(ctx), gids)
-					}
-				}
-			}
+			deps.publishGroups(ctx, context.WithoutCancel(ctx), accountID)
 			return nil
 		}
 	}

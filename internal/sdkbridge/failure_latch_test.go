@@ -43,9 +43,10 @@ func (f *fakeLatch2) IsLatched(id int64, fp string, rev int64) bool {
 }
 
 type fakeCASStore2 struct {
-	accounts map[int64]*domain.Account
-	casErr   error
-	groups   map[int64][]int64
+	accounts  map[int64]*domain.Account
+	casErr    error
+	groups    map[int64][]int64
+	lookupCtx context.Context
 }
 
 func (f *fakeCASStore2) SetAccountFailed(_ context.Context, id int64, _ time.Time, _ string) error {
@@ -72,8 +73,33 @@ func (f *fakeCASStore2) FailAccountCAS(_ context.Context, id int64, expected, ex
 	a.LifecycleRevision++
 	return nil
 }
-func (f *fakeCASStore2) GetAccountGroups(_ context.Context, id int64) ([]int64, error) {
+func (f *fakeCASStore2) GetAccountGroups(ctx context.Context, id int64) ([]int64, error) {
+	f.lookupCtx = ctx
 	return f.groups[id], nil
+}
+
+func TestFailureGroupContexts(t *testing.T) {
+	acct := &domain.Account{ID: 7, IdentityRevision: 1, Template: &domain.Template{CredentialType: credential.TypeCodexOAuth}}
+	store := &fakeCASStore2{accounts: map[int64]*domain.Account{7: acct}, groups: map[int64][]int64{7: {20}}}
+	pub := &fakeGroupPublisher{}
+	deps := FailureDeps{Store: store, Latch: newFakeLatch2(), Failer: &fakeFailer2{}, Publisher: pub}
+	type key struct{}
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), key{}, 1))
+	defer cancel()
+	require.NoError(t, HandleFailure(ctx, deps, failEvent(7, 1, fmt.Errorf("fatal"))))
+	require.Same(t, ctx, store.lookupCtx)
+	require.Nil(t, pub.publishCtx.Done())
+	require.Equal(t, 1, pub.publishCtx.Value(key{}))
+	fp, err := canonicalFingerprint(acct)
+	require.NoError(t, err)
+	cancel()
+	require.False(t, handleRetryOnce(ctx, failureRetryTask{accountID: 7, identityRevision: 1, failureEpoch: 1,
+		fingerprint: fp, source: domain.FailureSourceSDK, deps: deps}))
+	require.Equal(t, [][]int64{{20}, {20}}, pub.snapshot())
+	for _, detached := range []context.Context{store.lookupCtx, pub.publishCtx} {
+		require.Nil(t, detached.Done())
+		require.Equal(t, 1, detached.Value(key{}))
+	}
 }
 
 type fakeFailer2 struct{ failed []int64 }

@@ -67,11 +67,7 @@ type codexFace struct {
 	qualitySync *quality.SyncWorker
 }
 
-// newCodexFace 装配阶段 5（依赖 infra / health / billing）。
-// codexDeps 是阶段 5 实际读到的前四阶段字段（窄化，spec §7.2）。
-//
-// 18 个字段看着仍然宽，但它跨 infra/health/billing 三个来源：宽面时代这里是
-// 「三个 Face 的并集」（约 40 个可触达字段），现在每一行都是本阶段真读到的。
+// codexDeps 只接阶段 5 用到的 infra / health / billing 产物。
 type codexDeps struct {
 	cfg           *config.Config
 	bps           *sdkbridge.BPS
@@ -95,6 +91,7 @@ type codexDeps struct {
 	clients       *aiclient.Factory
 	svc           *service.Service
 	billHooks     *proxy.BillingHooks
+	rotation      func(accountID int64) // 仅本地失效标记，不持有整个去抖器
 }
 
 // newCodexFace 装配阶段 5（只依赖 codexDeps）。
@@ -154,8 +151,6 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 自动压缩副本，与 HTTP 面同规格、各自一份连接池）；池的底座是 httpx 网关
 	// 同形态的 client（SDK 默认 MaxIdleConnsPerHost=2 有压测连接风暴史；
 	// Proxy=nil 直连防劫持），直连出口即那份底座。
-	// rotation Upsert 部分更新（codex_oauth_token/refresh/expires_at 保旧）+
-	// 回写后失效调度器 AccountExt 快照条目（下个会话重载新凭据）。
 	// Latch/Publisher 必须装配：SDK 失效链据此走**围栏路径**（先锁存 → 以身份
 	// 代际 K 为 guard 的 CAS 落库 → 组级 NOTIFY）；缺任一项即退化为只写 failed_at
 	// 的简化路径——判决不再与"身份是否被授权变更"对齐，且对端只能靠周期兜底收敛。
@@ -177,12 +172,12 @@ func newCodexFace(d codexDeps) *codexFace {
 	})
 	// 轮转面（spec credential-rotation-propagation §N1/§N3/§N4）：写面走**带旧 AT
 	// 围栏**的 CAS（并发轮转只有一个写者成功，失败方按陈旧事件采纳 DB、不判死）；
-	// 成功后经既有的 `Change{Groups}` 链广播（schedGroupPub，与失效链同一个
+	// 本地只标记账号，组加载留给去抖器；成功后经 `Change{Groups}` 链广播（schedGroupPub，与失效链同一个
 	// notify.Publisher），其他实例由既有 Dispatcher → Debouncer → 组重载收敛。
 	// ReadPersistedCredential 是刷新终态的一次性裁决面（每条目最多一次 DB 读）。
 	codexAdapter := sdkbridge.NewCodex(failureHandler, egressPool, codexClients, sdkbridge.RotationDeps{
 		Store:                   repos.AccountExts,
-		InvalidateSnapshot:      sched.InvalidateAccount,
+		InvalidateSnapshot:      d.rotation,
 		Log:                     log,
 		GroupSource:             repos.Accounts,
 		Publisher:               schedGroupPub{pub},

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -31,40 +32,38 @@ type fakeGroupSource struct {
 	mu         sync.Mutex
 	gids       []int64
 	err        error
-	calls      int
+	lookupCtx  context.Context
 	accountIDs []int64
 }
 
 func (f *fakeGroupSource) GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error) {
-	if err := ctx.Err(); err != nil {
-		f.mu.Lock()
-		f.calls++
-		f.accountIDs = append(f.accountIDs, accountID)
-		f.mu.Unlock()
-		return nil, err
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls++
+	f.lookupCtx = ctx
 	f.accountIDs = append(f.accountIDs, accountID)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return append([]int64(nil), f.gids...), f.err
 }
 
-func (f *fakeGroupSource) snapshot() (int, []int64, []int64) {
+func (f *fakeGroupSource) snapshot() []int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.calls, append([]int64(nil), f.gids...), append([]int64(nil), f.accountIDs...)
+	return append([]int64(nil), f.accountIDs...)
 }
 
 // fakeGroupPublisher 广播替身：记录每次发布的组集。
 type fakeGroupPublisher struct {
-	mu    sync.Mutex
-	calls [][]int64
+	mu         sync.Mutex
+	calls      [][]int64
+	publishCtx context.Context
 }
 
 func (f *fakeGroupPublisher) PublishGroups(ctx context.Context, gids []int64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.publishCtx = ctx
 	f.calls = append(f.calls, append([]int64(nil), gids...))
 }
 
@@ -78,17 +77,14 @@ func (f *fakeGroupPublisher) snapshot() [][]int64 {
 
 // rotationRig 轮转回写的测试装配（替身 + 计数器）。
 type rotationRig struct {
-	codex        *Codex
-	store        *fakeRotationStore
-	groups       *fakeGroupSource
-	publisher    *fakeGroupPublisher
-	failures     *recordingHandler
-	invals       int
-	invalMu      sync.Mutex
-	logPath      string
-	entry        *codexEntry
-	entryErr     error
-	rotationDeps RotationDeps
+	codex     *Codex
+	store     *fakeRotationStore
+	groups    *fakeGroupSource
+	publisher *fakeGroupPublisher
+	failures  *recordingHandler
+	invals    []int64
+	logPath   string
+	entry     *codexEntry
 }
 
 func newRotationRig(t *testing.T, storeErr error, groups []int64, groupErr error) *rotationRig {
@@ -102,27 +98,19 @@ func newRotationRig(t *testing.T, storeErr error, groups []int64, groupErr error
 	log, logPath := newEpochTestLogger(t)
 	r.logPath = logPath
 	r.codex = NewCodex(r.failures.add, testEgressPool(nil), nil, RotationDeps{
-		Store:              r.store,
-		InvalidateSnapshot: r.noteInvalidate,
-		Log:                log,
-		GroupSource:        r.groups,
-		Publisher:          r.publisher,
+		Store: r.store,
+		InvalidateSnapshot: func(id int64) {
+			require.Empty(t, r.groups.snapshot(), "local mark must precede remote lookup")
+			r.invals = append(r.invals, id)
+		},
+		Log:         log,
+		GroupSource: r.groups,
+		Publisher:   r.publisher,
 	})
-	r.entry, r.entryErr = r.codex.entryFor(oauthCredWithRev(7, "at-old", "rt-old", 1))
-	require.NoError(t, r.entryErr)
+	var err error
+	r.entry, err = r.codex.entryFor(oauthCredWithRev(7, "at-old", "rt-old", 1))
+	require.NoError(t, err)
 	return r
-}
-
-func (r *rotationRig) noteInvalidate(int64) {
-	r.invalMu.Lock()
-	r.invals++
-	r.invalMu.Unlock()
-}
-
-func (r *rotationRig) invalCalls() int {
-	r.invalMu.Lock()
-	defer r.invalMu.Unlock()
-	return r.invals
 }
 
 // TestRotateWritebackPublishesGroups V3：成功回写 ⇒ 本地失效 + 组解析 + 广播，
@@ -140,11 +128,9 @@ func TestRotateWritebackPublishesGroups(t *testing.T) {
 		"CAS 谓词用**产生这次轮转的**旧 AT（不是新 AT）：写进去的新值不能当自己的期望值")
 	require.Equal(t, "at-new", calls[0].at)
 	require.Equal(t, "rt-new", calls[0].rt)
-	require.Equal(t, 1, r.invalCalls(), "成功后失效本地快照（下个会话重载新凭据）")
+	require.Equal(t, []int64{7}, r.invals, "成功后标记本地快照待重载")
 
-	gotCalls, _, accountIDs := r.groups.snapshot()
-	require.Equal(t, 1, gotCalls, "组解析恰一次")
-	require.Equal(t, []int64{7}, accountIDs)
+	require.Equal(t, []int64{7}, r.groups.snapshot(), "组解析恰一次")
 	require.Equal(t, [][]int64{{20}}, r.publisher.snapshot(),
 		"广播载荷 = 受影响组（走既有 Change{Groups} 链）")
 
@@ -161,9 +147,8 @@ func TestRotateWritebackEmptyGroupsStaysSilent(t *testing.T) {
 
 	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
 
-	require.Equal(t, 1, r.invalCalls())
-	_, _, accountIDs := r.groups.snapshot()
-	require.Equal(t, []int64{7}, accountIDs, "仍然查询了组（只是结果为空）")
+	require.Equal(t, []int64{7}, r.invals)
+	require.Equal(t, []int64{7}, r.groups.snapshot(), "仍然查询了组（只是结果为空）")
 	require.Empty(t, r.publisher.snapshot(), "空组不发布")
 	require.Empty(t, droppedWarns(t, r.logPath), "空组不是错误，不得留丢弃 Warn")
 }
@@ -176,7 +161,7 @@ func TestRotateWritebackGroupLookupFailureOnlyWarns(t *testing.T) {
 	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") },
 		"组查询失败不得把已落库的轮转升级成投递失败（那会让 SDK 重试到摘账号）")
 
-	require.Equal(t, 1, r.invalCalls(), "本地失效仍然发生")
+	require.Equal(t, []int64{7}, r.invals, "本地失效仍然发生")
 	require.Empty(t, r.publisher.snapshot(), "查询失败不发布")
 	require.Contains(t, readEpochLog(t, r.logPath), "codex rotation group lookup failed",
 		"组查询失败必须留可见痕迹")
@@ -193,10 +178,19 @@ func TestRotateWritebackWithoutGroupWiring(t *testing.T) {
 		"group_source_nil": {Store: &fakeRotationStore{}, Publisher: &fakeGroupPublisher{}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			var local []int64
+			deps.InvalidateSnapshot = func(id int64) { local = append(local, id) }
 			a := NewCodex(nil, testEgressPool(nil), nil, deps)
 			e, err := a.entryFor(oauthCredWithRev(7, "at-old", "rt-old", 1))
 			require.NoError(t, err)
 			require.NotPanics(t, func() { a.rotateWriteback(e, "at-new", "rt-new") })
+			require.Equal(t, []int64{7}, local)
+			if deps.GroupSource != nil {
+				require.Empty(t, deps.GroupSource.(*fakeGroupSource).snapshot())
+			}
+			if deps.Publisher != nil {
+				require.Empty(t, deps.Publisher.(*fakeGroupPublisher).snapshot())
+			}
 		})
 	}
 }
@@ -220,8 +214,9 @@ func TestRotateWritebackStaleAdopts(t *testing.T) {
 				"围栏拒绝是**陈旧事件**、不是投递失败：panic 会触发 SDK 重试链直到摘账号")
 
 			require.Empty(t, r.failures.snapshot(), "陈旧轮转不得升级为账号级失效（账号仍然可用）")
+			require.Empty(t, r.groups.snapshot(), "陈旧轮转不得查询远端组")
 			require.Empty(t, r.publisher.snapshot(), "陈旧轮转不得广播（其他实例不该被叫去重载旧结论）")
-			require.Equal(t, 1, r.invalCalls(), "唯一动作：本地失效快照（采纳 DB 真值）")
+			require.Equal(t, []int64{7}, r.invals, "唯一动作：本地失效快照（采纳 DB 真值）")
 
 			at, rt := r.entry.rotationTokens()
 			require.Equal(t, "at-old", at, "被拒的轮转不得改写材料槽 AT")
@@ -239,21 +234,25 @@ func TestRotateWritebackStaleAdopts(t *testing.T) {
 // 被静默吞掉，其他实例继续拿旧 AT 出网：正是生产 2026-12-17 403 长尾的收敛失败形状。
 // 独立 1s 预算下，广播照常发生。
 func TestRotateWritebackSlowWriteStillBroadcasts(t *testing.T) {
-	r := newRotationRig(t, nil, []int64{20}, nil)
-	// 写耗时**略超**回写预算：fake store 不因 ctx 到期而中断（锁外 sleep，模拟"语句
-	// 已经发出去了，本地只是等结果"），于是走的是**成功**路径——差别只在广播拿到
-	// 哪一份 ctx。取 +100ms 而不是刚好等于预算，避免落在计时边界上抖动。
-	r.store.delay = rotateWritebackTimeout + 100*time.Millisecond
-
-	require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
-
-	require.Equal(t, [][]int64{{20}}, r.publisher.snapshot(),
-		"慢回写之后广播仍必须发生一次（广播预算独立于回写，不是它的余量）")
-	gotCalls, _, accountIDs := r.groups.snapshot()
-	require.Equal(t, 1, gotCalls, "组解析恰一次")
-	require.Equal(t, []int64{7}, accountIDs)
-	require.Equal(t, 1, r.invalCalls(), "本地失效照常发生")
-	require.Empty(t, droppedWarns(t, r.logPath), "慢回写不是丢弃事件，不得留 Warn")
+	synctest.Test(t, func(t *testing.T) {
+		r := newRotationRig(t, nil, []int64{20}, nil)
+		r.store.beforeWrite = func(ctx context.Context) {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, 2*time.Second, time.Until(deadline))
+			<-ctx.Done() // 虚拟时间到期，模拟此刻才收到写入成功的确认。
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		}
+		require.NotPanics(t, func() { r.codex.rotateWriteback(r.entry, "at-new", "rt-new") })
+		require.Equal(t, [][]int64{{20}}, r.publisher.snapshot())
+		require.Equal(t, []int64{7}, r.groups.snapshot(), "组解析恰一次")
+		require.Equal(t, []int64{7}, r.invals, "本地失效照常发生")
+		require.Empty(t, droppedWarns(t, r.logPath), "慢回写不是丢弃事件，不得留 Warn")
+		deadline, ok := r.groups.lookupCtx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, time.Second, time.Until(deadline))
+		require.Same(t, r.groups.lookupCtx, r.publisher.publishCtx, "查询和发布共享一份独立预算")
+	})
 }
 
 // TestRotateWritebackOtherStoreErrorStillPanics 非围栏错误保持 fail-closed：

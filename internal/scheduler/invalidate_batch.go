@@ -84,7 +84,27 @@ func (s *Scheduler) loadGroupAccountsInBatch(ctx context.Context, gid int64, st 
 // 失败序列下，其最终 canonical decision bytes 与静态拓扑 == 按同一排序去重
 // ids 顺序执行单组路径并最终编译的结果（允许合并中间 generation/发布序列）。
 func (s *Scheduler) InvalidateGroups(ids []int64) {
+	s.InvalidateTargets(ids, nil)
+}
+
+// InvalidateTargets 在同一发布锁内解析账号所属组并与显式组一起重载。
+// pending 整体优先：其中已删除的账号不能再从已发布的旧视图里找回来。
+func (s *Scheduler) InvalidateTargets(groupIDs, accountIDs []int64) {
 	s.withPublisherLock(func(reclaim *poolReclaim) {
+		ids := slices.Clip(groupIDs) // 追加时不能覆盖调用方的备用容量
+		if len(accountIDs) > 0 {
+			var byID map[int64]*accountSnapshot
+			if pending := s.publisher.pending; pending != nil {
+				byID = pending.byID
+			} else {
+				byID = s.View().byIDReadOnly()
+			}
+			for _, id := range accountIDs {
+				if a := byID[id]; a != nil {
+					ids = append(ids, a.static.Load().groupIDs...)
+				}
+			}
+		}
 		s.invalidateGroupsLocked(ids, reclaim)
 	})
 }

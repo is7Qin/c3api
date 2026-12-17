@@ -21,7 +21,6 @@ import (
 	"github.com/is7qin/c3api/internal/codexproto"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
-	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/egress"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -35,20 +34,9 @@ type Codex struct {
 	// 共享组件**：同一个实例也交给调度器（线程退役 / 账号移除），所以两侧不互相
 	// 持有、构造顺序单向（AGENTS.md「禁止事后回填」）。nil = 本适配层自建（无调度器
 	// 共享的用法，如纯单位用例；生产装配必须显式传同一个实例）。
-	clients *ClientTable
-	failure FailureHandler        // 统一失效回调；nil = no-op（测试/未装配）
-	rotate  RotationStore         // 轮转回写落库面；nil = 不落库（测试/未装配）
-	inval   func(accountID int64) // 回写后失效账号快照条目（下个会话重载新凭据）；nil = 不失效
-	log     *logx.Logger          // 回写/失效错误日志；nil = 不记
-	// groups/publisher 轮转成功后的**组级广播**面（spec credential-rotation-propagation
-	// §N1）：轮转是账号变更的一种，必须走既有的"账号变更 → Change{Groups} → 各实例
-	// Debouncer 组重载"链，否则别的实例会一直用旧 AT 出网（生产 2026-12-17 的 403 长尾）。
-	// 两者任一为 nil ⇒ 不广播（测试/旧装配语义：只失效本实例快照）。
-	groups    GroupSource
-	publisher GroupPublisher
-	// readCred 刷新终态时的 DB 凭据读面（§N4 的陈旧凭据采纳）。nil = 不采纳（旧行为：
-	// 每条 fatal 都走判死链）。**每条目最多一次**——由条目上的 rotationVerdict 单飞。
-	readCred func(ctx context.Context, accountID int64) (*domain.AccountCredential, error)
+	clients  *ClientTable
+	failure  FailureHandler // 统一失效回调；nil = no-op（测试/未装配）
+	rotation RotationDeps
 	// wsCache 每个 client 的 WS 空闲连接上限（构造期参数；见 Options.WSConnCache）。
 	wsCache int
 	// egress 出口池（构造期注入；M3 取代旧的单个 http.RoundTripper 字段）。
@@ -96,74 +84,6 @@ type Codex struct {
 // (The transport field itself became egress *egress.Pool in M3: the transport is
 // no longer one process-wide dependency but a property of the account's egress.
 // spec-proxy-pool §4.6.)
-
-// RotationStore 轮转回写落库面（`repository.AccountExtRepo` 直接满足，装配点传的就是
-// 它；接口化供测试注入与装配侧解耦——接口方法名与仓储同名 `WriteOAuthRotationCAS`，
-// 仓储侧也只有这一个写入口，没有更宽的变体可以绕行）。部分更新
-// upsert——仅 codex_oauth_token / codex_oauth_refresh_token /
-// codex_oauth_expires_at（expiresAt 为调用方携带的旧值，保旧语义），其余列不动。
-//
-// **围栏（§3.3b-2 的轮转回写半边 + spec credential-rotation-propagation §N3）**：
-// 写入必须带两个期望值，且与更新在同一条 SQL 里提交：
-//   - `ExpectedIdentityRevision` = 产生这次轮转的那版身份代际 K
-//     （`WHERE … AND account.identity_revision = $K`）；
-//   - `ExpectedAccessToken` = 产生这次轮转的那版 AT
-//     （`AND COALESCE(codex_oauth_token,”) = $oldAT`）。
-//
-// 命中 0 行 = 这一版凭据已被别人换掉 ⇒ 回读一次区分两枚陈旧哨兵：
-// `storeerr.ErrStaleIdentityRevision`（管理面推进了 K）与
-// `storeerr.ErrStaleCredential`（同身份下别的实例已经轮转出新的 AT）。两者都
-// **不是**重试信号：陈旧轮转不得覆盖新凭据，也不得反过来禁用账号。
-//
-// SDK 自刷新不推进 K，RT 也可能不变；用旧 AT 区分同身份下的轮转。
-// CAS 未命中时只窄读 K 分类，不回读令牌。
-type RotationStore interface {
-	// WriteOAuthRotationCAS 落库一次轮转（值对象 `domain.RotationWrite`）。
-	//
-	// 名字带 CAS 后缀是**语义**（K + 旧 AT 双围栏），不是因为仓储另有一个同名变体：
-	// 轮转写面在仓储与接口两侧都只有这一个名字。Go 不允许同名重载，所以接口与
-	// `*repository.AccountExtRepo` 必须逐字同名——装配点直接传仓库实现（proxy 的
-	// 端到端用例同样直接传它）。
-	WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error
-}
-
-// GroupSource 账号 → 所属分组 id（轮转广播的组解析面）。
-//
-// 刻意**不与** failure.go 的未导出 `groupGetter` 合并：两者形状相同但归属不同
-// （失效链 / 轮转链），各面持有同形接口是本包既有先例（`AccountInvalidator` 与
-// `RotationDeps.InvalidateSnapshot` 同款：形态相同、构造期依赖各归各的链）。
-// 合并会把两条链的构造期依赖绑在一起，任何一侧要换来源都得动另一侧。
-//
-// 账号不存在/无 ext ⇒ 空集而非错误（生产实现 `repository.AccountRepo.GetAccountGroups`
-// 的既有语义）：空组 = 不发布，不是失败。
-type GroupSource interface {
-	GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error)
-}
-
-// RotationDeps 轮转回写依赖（§1——main 装配：repository.AccountExts +
-// repository.Accounts + scheduler）。
-type RotationDeps struct {
-	Store RotationStore
-	// InvalidateSnapshot 回写成功后失效调度器 AccountExt 内存快照对应条目
-	// （下个会话重载新凭据）；nil = 不失效（测试/未装配）。
-	InvalidateSnapshot func(accountID int64)
-	// Log 回写/失效错误日志（旋转低频事件，错误恒 Warn 记一条）；nil = 不记。
-	Log *logx.Logger
-	// GroupSource 轮转成功后解析受影响组（spec credential-rotation-propagation §N1）。
-	// 与 Publisher 任一为 nil ⇒ 不广播（旧装配语义：只有本实例失效）。
-	GroupSource GroupSource
-	// Publisher 组级 NOTIFY 发布面（生产 = `schedGroupPub{pub}`，与失效链同一个
-	// `notify.Publisher`：账号变更 → 组级 NOTIFY → 各实例 Debouncer 组重载）。
-	Publisher GroupPublisher
-	// ReadPersistedCredential 刷新终态时的 DB 凭据读面（§N4 的"陈旧凭据采纳"）：
-	// 生产 = `repository.AccountExtRepo.GetOwnedAccountCredential`（凭据列与父行
-	// (K,E) 同一条 SQL）。nil = 不做采纳，保持旧行为（每条 fatal 都走判死链）。
-	//
-	// **每条目最多一次**：调用方用条目上的原子裁决位单飞，绝不每请求读 DB。
-	ReadPersistedCredential func(ctx context.Context, accountID int64) (*domain.AccountCredential, error)
-}
-
-// (SetRotationDeps setter deleted by hygiene: same reason — see NewCodex.)
 
 // codexWSConnCacheCapacity 是每个 HTTPClient（即每个账号 × 出口）的空闲 WS 连接
 // **总数上限**（仅上限、不预分配；SDK 的 connCache 按需 append，满则淘汰最旧）。
@@ -314,38 +234,6 @@ type codexEntry struct {
 	usageMu sync.Mutex
 }
 
-// rotationMaterial 只记最近一次已提交的材料与当时的 CAS 身份围栏。
-type rotationMaterial struct {
-	accessToken  string
-	refreshToken string
-	revision     int64
-}
-
-// rotationTokens 回写和裁决使用当前材料；首次成功提交前回退到构造时的那一版。
-func (e *codexEntry) rotationTokens() (at, rt string) {
-	if e == nil {
-		return "", ""
-	}
-	if m := e.rotation.Load(); m != nil {
-		return m.accessToken, m.refreshToken
-	}
-	return e.initialAT, e.sig.oauthRefresh
-}
-
-// 条目级陈旧凭据裁决位取值（§N4）。数值本身是契约（atomic.Uint32），常量只给名字。
-const (
-	// credentialVerdictUnknown 尚未裁决（零值）——下一条刷新终态事件可以单飞消费它。
-	credentialVerdictUnknown uint32 = 0
-	// credentialVerdictChecking 有且只有一条 goroutine 正在做那次 DB 读。
-	credentialVerdictChecking uint32 = 1
-	// credentialVerdictSuperseded DB 里的凭据已经换代 ⇒ 本地材料作废，事件丢弃
-	// （不判死、不消耗 reported）。
-	credentialVerdictSuperseded uint32 = 2
-	// credentialVerdictTerminal DB 与本地一致（或裁决不可得，fail-closed）⇒ 走
-	// 现有判死链。
-	credentialVerdictTerminal uint32 = 3
-)
-
 // Options 构造期开关（零值 = 生产默认）。
 type Options struct {
 	// WSConnCache 每个 HTTPClient 的 WS 空闲连接上限；0 = 生产默认
@@ -393,12 +281,7 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		clients:       clients,
 		failure:       failure,
 		egress:        egressPool,
-		rotate:        rotation.Store,
-		inval:         rotation.InvalidateSnapshot,
-		log:           rotation.Log,
-		groups:        rotation.GroupSource,
-		publisher:     rotation.Publisher,
-		readCred:      rotation.ReadPersistedCredential,
+		rotation:      rotation,
 		wsCache:       wsCache,
 		usageSem:      make(chan struct{}, usageFetchConcurrency),
 		usageTTL:      defaultUsageSnapshotTTL,
@@ -476,7 +359,7 @@ func (a *Codex) GenerateImageStream(ctx context.Context, cred *domain.AccountCre
 		// （不静默透传——未知类型落入网关 default 静默分支则落账 0 张零告警）。
 		t, ok := mapStreamEventType(ev.Type)
 		if !ok {
-			a.log.Warn("codex image stream: unknown event type skipped", logx.String("type", ev.Type))
+			a.rotation.Log.Warn("codex image stream: unknown event type skipped", logx.String("type", ev.Type))
 			return nil
 		}
 		var usage *domain.ImageUsage
@@ -1359,12 +1242,10 @@ func (a *Codex) translateDialError(e *codexEntry, p Prepared, err error) error {
 //     WithOnTokenRotated)——平台面 profile、登录材料映射与 expiry 槽的说明见
 //     siwc_cred.go（本函数只做类型分发）
 //   - codex-oauth：OAuthWithRotation(rt, WithOnAuthFatal(统一回调) [,
-//     WithInitialAccessToken(at)])——过期判定在网关侧构造前：OAuthExpiresAt 已
-//     过期 → 不传 WithInitialAccessToken（SDK 走初始 at 缺省路径，首请求前用
-//     rt 换取——auth_oauth.go:106-109 只判非空不判过期，401 自愈）；未过期/
-//     未知（nil）→ 预置单参 at 避免首调用强制 refresh
-//   - WithOnTokenRotated（§1）：每次 refresh 成功产出新 at+rt → account_ext
-//     部分更新回写（幂等；回调在 SDK 单飞内串行——同账号并发轮转不重复回写）。
+//     WithInitialAccessToken(at)])——预置可用 AT；若到期时刻已过，只有
+//     hasRotationEvidence 能证明它属于旧 AT 时才预置，否则首请求前刷新。
+//   - WithOnTokenRotated（§1）：每次刷新成功经 rotateWriteback 回写，
+//     在 SDK 单飞内标记本地快照并按组通知其它实例，不等待本地组重载。
 //     codex 面的轮转**没有** expires_in（上游不下发），所以这里不装 expiry 回调，
 //     条目槽保持构造期值（回写保旧）；SIWC 面才装
 //     WithOnTokenRotatedExpiry（见 buildSIWCAuth）
@@ -1439,20 +1320,6 @@ func (e *codexEntry) sameOAuth(c *domain.AccountCredential) bool {
 func (e *codexEntry) sameExpiry(c *domain.AccountCredential) bool {
 	old, next := e.expiresAt.Load(), c.OAuthExpiresAt
 	return old == next || old != nil && next != nil && old.Equal(*next)
-}
-
-// hasRotationEvidence 仅在表锁内重建 Auth 时调用。普通 OAuth 刷新不返回到期时间，
-// 同一 K 的本地提交或有序快照换代才能证明保留的过期时间属于旧 AT。
-func (e *codexEntry) hasRotationEvidence(c *domain.AccountCredential, gen uint64) bool {
-	if !e.sameOAuth(c) || c.IdentityRevision <= 0 || c.IdentityRevision != e.srcRev.Load() ||
-		c.OAuthToken == "" || c.OAuthToken == e.initialAT || c.OAuthExpiresAt == nil || !e.sameExpiry(c) {
-		return false
-	}
-	if m := e.rotation.Load(); m != nil && m.revision == c.IdentityRevision &&
-		m.accessToken == c.OAuthToken && m.refreshToken == c.OAuthRefreshToken {
-		return true
-	}
-	return e.credentialGeneration != 0 && gen > e.credentialGeneration && c.CredentialDigest != e.sig.credentialDigest
 }
 
 // atUsable 初始 at 预置判定（过期判定在网关侧构造前）：at 非空且未过期（nil
@@ -1598,7 +1465,7 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 	}
 	if !e.reported.CompareAndSwap(false, true) {
 		// 同一条目的同一 fatal 已经上报过（回调路径与 errors.As 补报路径共享这个门）。
-		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonDuplicate)
+		warnCredentialFailureDropped(a.rotation.Log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonDuplicate)
 		return
 	}
 	// 判死观测（spec siwc-expired-token-refresh §3.2.3）：CAS 胜者分支 = 判死路径
@@ -1609,95 +1476,11 @@ func (a *Codex) reportCredentialEvent(e *codexEntry, srcRev, failureEpoch int64,
 	if !a.clients.isCurrent(e) {
 		// 来源条目已被换掉：这条事件属于旧版本，不发账号级动作。留痕而不是静默
 		// ——否则"判决为什么没落地"在日志里完全不可见。
-		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonEntrySuperseded)
+		warnCredentialFailureDropped(a.rotation.Log, a.warnGate, e.accountID, srcRev, failureEpoch, warnReasonEntrySuperseded)
 	} else if a.failure != nil {
 		a.failure(CredentialFailure{AccountID: e.accountID, SourceRevision: srcRev, SourceFailureEpoch: failureEpoch, Cause: fatal})
 	}
 	a.clients.evictIfCurrent(e)
-}
-
-// decideCredentialVerdict 是刷新终态的**每条目一次**陈旧凭据裁决（§N4）。
-//
-// 背景：多实例可能同时用同一 RT 刷新。先到者轮转成功并把 DB 写成新 AT/RT；后到者
-// 拿到 `invalid_grant`，SDK 把它归成 RefreshOAuthError（判死类）——真相却是"另一
-// 实例已经轮转"。不做裁决就会把可用账号判死（生产 2026-12-17 的成因之一）。
-//
-// 判据（只对刷新/鉴权终态类错误生效，其余 fatal 直接放行）：
-//   - `ReadPersistedCredential == nil`（未装配）⇒ 不触碰裁决位，旧行为；
-//   - 裁决位 1/2/3 ⇒ **直接丢弃**本事件（不读 DB、不上报）。2 = 已知换代（继续等
-//     快照重载），3 = 已判过终止（同一版凭据的重复终止没有新信息），1 = 别人正在判；
-//   - 0 ⇒ CAS 0→1 的胜者独占一次 DB 读（有界 background ctx）：
-//   - DB 的 K/AT/RT 任一异于本地 ⇒ 置 2，摘条目不判死，记 `credential_superseded`；
-//   - 三者全同 ⇒ 置 3，走现有判死链；
-//   - 读失败/条目缺失 ⇒ 置 3 并记一条 Warn，**fail-closed** 走现有判死链（不因读
-//     故障放过真死账号）。
-//
-// 返回值 true = 调用方必须丢弃本事件（已换代或裁决位非 0）。
-//
-// 并发：裁决位是条目级 atomic。state=1 期间不会 panic（defer 兜底把任何提前返回
-// 推进到 3），所以结构上不存在"永久 1"——那会让该条目此后所有 fatal 被静默丢弃
-// （fail-open）。
-func (a *Codex) decideCredentialVerdict(e *codexEntry, fatal error) bool {
-	if a.readCred == nil || e == nil || fatal == nil {
-		return false // 未装配/无对象：旧行为（不裁决、不丢事件）
-	}
-	if !isRefreshTerminal(fatal) {
-		return false // 只裁决刷新/鉴权终态类；其它 fatal 不触碰裁决位
-	}
-	if !e.rotationVerdict.CompareAndSwap(credentialVerdictUnknown, credentialVerdictChecking) {
-		// 见到 1/2/3：本事件没有新信息（判过终止 / 已知换代 / 别人正在判）。
-		return true
-	}
-	settled := false
-	defer func() {
-		if !settled { // 兜底：任何提前返回都不得把条目留在 state=1（fail-open）
-			e.rotationVerdict.Store(credentialVerdictTerminal)
-		}
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), rotationVerdictReadTimeout)
-	defer cancel()
-	cred, err := a.readCred(ctx, e.accountID)
-	if err != nil || cred == nil {
-		// 读失败/缺失 ⇒ fail-closed：置 3 继续走判死链，但留一条限频 Warn 让
-		// "这次裁决不可得"在日志里可见（否则运维无法区分"DB 说没换代"与"没读到 DB"）。
-		settled = true
-		e.rotationVerdict.Store(credentialVerdictTerminal)
-		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID,
-			e.srcRev.Load(), e.failureEpoch.Load(), warnReasonVerdictUnavailable)
-		return false
-	}
-	at, rt := e.rotationTokens()
-	if cred.IdentityRevision != e.srcRev.Load() || cred.OAuthToken != at || cred.OAuthRefreshToken != rt {
-		// DB 已经换代：本地这份材料（及其 Auth）作废。**不判死、不消耗 reported**。
-		settled = true
-		e.rotationVerdict.Store(credentialVerdictSuperseded)
-		a.clients.evictIfCurrent(e)
-		if a.inval != nil {
-			a.inval(e.accountID)
-		}
-		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID,
-			e.srcRev.Load(), e.failureEpoch.Load(), warnReasonCredentialSuperseded)
-		return true
-	}
-	settled = true
-	e.rotationVerdict.Store(credentialVerdictTerminal)
-	return false
-}
-
-// isRefreshTerminal 判定一条 fatal 是否属于"刷新/鉴权终态"——只有这两类才值得做
-// 陈旧凭据裁决（§N4）：它们既可能是真终止，也可能是"同一 RT 被别的实例抢先轮转"
-// 的假象。判据是 SDK 的**类型**（`*RefreshOAuthError` / `*AuthPermanentlyRevokedError`），
-// 不解析任何码字符串（码表/形状判据在 SDK）。
-func isRefreshTerminal(fatal error) bool {
-	if fatal == nil {
-		return false
-	}
-	var refresh *codexsdk.RefreshOAuthError
-	if errors.As(fatal, &refresh) && refresh != nil {
-		return true
-	}
-	var revoked *codexsdk.AuthPermanentlyRevokedError
-	return errors.As(fatal, &revoked) && revoked != nil
 }
 
 // 平台面通用 400 判死的 WARN 面（spec siwc-expired-token-refresh §3.2.3）。文案与
@@ -1725,7 +1508,7 @@ const (
 // 终态，同账号重复上报没有新信息；不同账号各自计数，且与 `dropped_*` 的键互不干扰
 // （reason 进键）。
 func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
-	if a == nil || a.log == nil || e == nil || fatal == nil {
+	if a == nil || a.rotation.Log == nil || e == nil || fatal == nil {
 		return
 	}
 	var revoked *codexsdk.AuthPermanentlyRevokedError
@@ -1736,7 +1519,7 @@ func (a *Codex) warnPlatformGenericRevoked(e *codexEntry, fatal error) {
 		return
 	}
 	expiresAt := e.expiresAt.Load()
-	a.log.Warn(platformGeneric400WarnMessage,
+	a.rotation.Log.Warn(platformGeneric400WarnMessage,
 		logx.Int64("account_id", e.accountID),
 		logx.String("credential_type", string(e.credType)),
 		logx.Any("expires_at", expiresAt),
@@ -1763,7 +1546,7 @@ func (a *Codex) reportConfigFailure(cred *domain.AccountCredential, fatal error)
 	if supersededBy(a.clients.Get(cred.AccountID), cred.IdentityRevision, sig) {
 		// 陈旧凭据快照的构造失败：当前条目保留，错误照常上抛给调用方——留一条
 		// 限频 Warn 让"这条判决被版本门丢掉"在日志里可见。
-		warnCredentialFailureDropped(a.log, a.warnGate, cred.AccountID,
+		warnCredentialFailureDropped(a.rotation.Log, a.warnGate, cred.AccountID,
 			cred.IdentityRevision, cred.FailureEpoch, warnReasonEntrySuperseded)
 		return
 	}
@@ -1785,7 +1568,7 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	if !a.clients.isCurrent(e) {
 		// 旧版本的判死帧：不毒化当前 Auth、不升级为账号级事件。留痕（限频）而不是
 		// 静默——这条帧承载的是一次真实的判死观测。
-		warnCredentialFailureDropped(a.log, a.warnGate, e.accountID,
+		warnCredentialFailureDropped(a.rotation.Log, a.warnGate, e.accountID,
 			p.srcRev, p.failureEpoch, warnReasonEntrySuperseded)
 		return
 	}
@@ -1794,167 +1577,6 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	}
 	a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal)
 }
-
-// rotateWriteback 轮转回写（§1——SDK OnTokenRotated 回调；在 SDK 单飞内
-// 串行执行——同账号并发轮转天然单飞，无需额外互斥）：
-//   - **来源门（本地）**：条目已不是当前版本 ⇒ 这次轮转属于旧凭据，直接丢弃
-//     （写进去就是"旧 Auth 覆盖管理员刚换上的新凭据"）
-//   - account_ext 部分更新 upsert（codex_oauth_token + codex_oauth_refresh_token +
-//     codex_oauth_expires_at——携带条目槽值：codex 面是构造期旧值（保旧），SIWC 面
-//     是最近一次 `WithOnTokenRotatedExpiry` 写入的**真实**到期时刻），**带存储围栏**
-//     （spec credential-rotation-propagation §N3）：
-//     `identity_revision = e.srcRev AND COALESCE(codex_oauth_token,”) = 本地旧 AT`。
-//     CAS **用旧 AT，不用旧 RT**（同一 RT 下也可能换 AT）。命中 0 行 ⇒ 窄读 K 区分
-//     storeerr.ErrStaleIdentityRevision（K 被管理面推进）与
-//     storeerr.ErrStaleCredential（同身份下别的实例已经轮转）。
-//
-// 为什么这里可以（也必须）用当前 K：轮转换的是**这个条目自己的** AT/RT，不是某一次
-// 请求的证据。K 只在身份类字段（base_url / template_id / installation）变更时推进
-// ——凭据内容（RT/PAT/上游账号）可以完全不变，于是条目按签名复用、Auth 不重建；若
-// 回写还带"构造这条 Auth 时的 K"，K 前进之后该条目的**每一次**轮转都会被判陈旧、
-// 永不落库（重启后 DB 停在已被轮换掉的旧 RT）。K 前进是管理面对同一份凭据内容的
-// 重新授权，写入自然落在新 K 上。旧条目的迟到轮转由上面的 `isCurrent` 门挡住。
-//   - 陈旧围栏（两枚陈旧哨兵）：这是**被拒的陈旧事件**，不是投递失败——记一条限频
-//     Warn（reason 区分身份/凭据）、**不 panic、不判死、不广播**、不回写快照；
-//     唯一动作是本地失效快照（采纳 DB 真值）
-//   - 其余失败 → panic（SDK 契约：回调失败 = 令牌持久化中断信号——callRotate
-//     recover 后记 pending 下次 refresh 前重试，连续达阈值 →
-//     CallbackDeliveryError fatal → 统一回调摘除；fail-closed）
-//   - 成功：更新条目轮转材料槽（AT+RT **一起**换代——N4 的"已换代"判定要它）→
-//     失效调度器 AccountExt 内存快照条目（下个会话重载新凭据）→ 组级 NOTIFY 广播
-//     （§N1：其他实例经既有 Debouncer 组重载重建 SDK 客户端）
-//   - **回调本身不重建缓存**：回调写回的是本 Auth 内部已更新的状态（at 缓存/rt
-//     轮换已在 SDK 内生效）。下一次 Prepare 会因 `credentialDigest` 换代而重建 Auth
-//     （凭据材料变了，见 credKey 的矩阵）：新 Auth 用刚落库的 AT/RT 起步，不丢轮转
-//     结果。ts 不因此清空——owner 不含 AT/RT，同一条上游对话的会话继续复用。
-//
-// 回调在 SDK 单飞内阻塞并发等待者——必须快速返回（本地 upsert 毫秒级）；
-// 用固定短超时兜底 PG 故障（超时 → 重试链接管）。
-//
-// **两段独立预算**（§N1 / V18）：回写 2s、广播 1s（各自 `context.Background()` +
-// `WithTimeout`），最坏 3s。早前两段共用一个 ctx，慢回写会把广播的余量吃光——广播
-// 是"其他实例别再拿旧 AT 出网"的唯一手段，不能被回写的抖动饿死；分开之后单飞内的
-// 最坏阻塞仍是"2s + 1s"，与共用一份 3s 预算同量级。
-func (a *Codex) rotateWriteback(e *codexEntry, at, rt string) {
-	if a.rotate == nil {
-		return // 未装配（测试形态）：no-op
-	}
-	if e == nil {
-		return
-	}
-	if at == "" || rt == "" {
-		return // 盲写防御：SDK 已保证非空（响应缺 refresh 时回调收旧 rt），双保险
-	}
-	if !a.clients.isCurrent(e) {
-		return // 旧凭据的轮转：当前条目已换，写进去就是覆盖新凭据
-	}
-	// 围栏取**条目当前** K（不是构造这条 Auth 时的 K）：见上方"为什么这里可以用
-	// 当前 K"。isCurrent 之后读，拿到的是这条活条目此刻被授权的那一代。
-	srcRev := e.srcRev.Load()
-	// 回写预算（2s）：**只覆盖这次 CAS**。写完之后立刻 cancel——广播要用自己的
-	// 预算（见函数尾），共用一份 ctx 会让慢回写把广播的余量吃光。
-	writeCtx, cancelWrite := context.WithTimeout(context.Background(), rotateWritebackTimeout)
-	// expiry 从条目槽读（**不是**构造期捕获的局部变量）：SIWC 每次轮转的
-	// expires_in 经 WithOnTokenRotatedExpiry 先写进槽，这里才能把真实值落库；
-	// codex 面槽恒为构造期旧值（回写保旧）。nil 只可能出现在"从未有过过期信息"
-	// 的账号上——**不得**为了"清列"而发明 nil（nil ⇒ ClearCodexOauthExpiresAt ⇒
-	// 探测面按本地过期列立刻判过期）。
-	expiresAt := e.expiresAt.Load()
-	// CAS 用**旧 AT**（§N3）：当前轮转材料里的 AT 就是这条 Auth 内存里正在用的那一版
-	// ——库里若已被别的实例换成新 AT，这次写必须落空（0 行 ⇒ ErrStaleCredential），
-	// 否则后到者会把先写者刚落地的新 RT 覆盖成自己那一版。
-	prev, _ := e.rotationTokens()
-	err := a.rotate.WriteOAuthRotationCAS(writeCtx, domain.RotationWrite{
-		AccountID:                e.accountID,
-		ExpectedIdentityRevision: srcRev,
-		ExpectedAccessToken:      prev,
-		AccessToken:              at,
-		RefreshToken:             rt,
-		ExpiresAt:                expiresAt,
-	})
-	cancelWrite() // 释放回写计时器：广播的预算是**独立**的一份
-	if err != nil {
-		if errors.Is(err, storeerr.ErrStaleIdentityRevision) || errors.Is(err, storeerr.ErrStaleCredential) {
-			// 存储围栏拒绝（两枚陈旧哨兵）：**不 panic、不判死、不广播**。
-			//   - ErrStaleIdentityRevision：这一版身份已被管理面替换；
-			//   - ErrStaleCredential：同身份下别的实例已经轮转出新的 AT（§N3）。
-			// 两条都是"被拒的陈旧事件"，新凭据由它自己的条目维护。本地只做一件事：
-			// 失效快照，让下一次请求按库里的真值重载（采纳）。
-			reason := warnReasonRotationSupersededIdentity
-			if errors.Is(err, storeerr.ErrStaleCredential) {
-				reason = warnReasonRotationSupersededCredential
-			}
-			warnCredentialFailureDropped(a.log, a.warnGate, e.accountID, srcRev, e.failureEpoch.Load(), reason)
-			if a.inval != nil {
-				a.inval(e.accountID)
-			}
-			return
-		}
-		// 运维信号即时留痕（重试至多 3 次各记一条——DB 故障持续期的
-		// 真实告警；fatal 上报后账号摘除，告警自停）
-		a.log.Warn("codex rotation writeback failed", logx.Int64("account_id", e.accountID), logx.Error(err))
-		// 契约：回调失败 → panic → SDK recover → pending 重试 → 达阈值
-		// CallbackDeliveryError fatal（令牌无法持久化 = 账号失效信号）
-		panic(err)
-	}
-	// 用 CAS 实际提交的 K，而非提交返回后可能已被抬升的条目 K。
-	e.rotation.Store(&rotationMaterial{accessToken: at, refreshToken: rt, revision: srcRev})
-	if a.inval != nil {
-		a.inval(e.accountID)
-	}
-	// 组级广播（§N1）：轮转是账号变更，必须让其他实例也重载（否则它们的快照一直
-	// 拿着旧 AT 出网，上游 403 不会自愈）。空组静默、错误只 Warn——都已落库，不回滚。
-	// **独立 1s 预算**（不是回写 ctx 的余量）：回写慢到接近 2s 时，共用预算会让广播
-	// 拿着一个即将到期的 ctx 去查组——查询直接失败、广播被饿死，其他实例永远停在旧
-	// AT 上（V18 的回归面）。两段各自计时，最坏阻塞 = 2s + 1s = 3s。
-	broadcastCtx, cancelBroadcast := context.WithTimeout(context.Background(), rotateBroadcastTimeout)
-	defer cancelBroadcast()
-	a.publishRotationGroups(broadcastCtx, e.accountID)
-}
-
-// publishRotationGroups 轮转成功后把受影响组经既有的 `Change{Groups}` 链广播出去
-// （§N1）。接收端**不新增代码路径**：`cmd/server` 的 dispatcher 现有
-// `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups` 组重载。
-//
-// 边界：
-//   - GroupSource/Publisher 任一未装配 ⇒ no-op（测试/旧装配形态）；
-//   - ctx 由**回写方**给：一份**独立于回写**的有界 background 预算（见
-//     `rotateWriteback`，`rotateBroadcastTimeout`），不是回写 ctx 的余量；
-//   - 空组（账号不在本地快照/无组）⇒ 静默返回（`GetAccountGroups` 的既有语义是空集
-//     而非错误）；只有查询错误才 Warn。发布错误由 `notify.Publisher` **内部** Warn
-//     （`GroupPublisher` 无返回值，本层也没有第二处日志）；
-//   - 失败**不回滚**已落库的轮转：令牌已经生效，组广播只是收敛加速。
-func (a *Codex) publishRotationGroups(ctx context.Context, accountID int64) {
-	if a.groups == nil || a.publisher == nil {
-		return
-	}
-	gids, err := a.groups.GetAccountGroups(ctx, accountID)
-	if err != nil {
-		a.log.Warn("codex rotation group lookup failed",
-			logx.Int64("account_id", accountID), logx.Error(err))
-		return
-	}
-	if len(gids) == 0 {
-		return
-	}
-	a.publisher.PublishGroups(ctx, gids)
-}
-
-// rotateWritebackTimeout 轮转**回写**预算（回调在 SDK 单飞内阻塞并发等待者——本地
-// upsert 毫秒级，2s 兜底 PG 故障；超时 → 重试链接管）。**只覆盖 CAS 本身**：组解析与
-// 广播走下面那份独立预算（§N1 / V18）。
-const rotateWritebackTimeout = 2 * time.Second
-
-// rotateBroadcastTimeout 轮转**广播**预算（§N1 / V18）：回写成功后独立计时 1s，覆盖
-// `GetAccountGroups` + `PublishGroups`。刻意不与回写共用 ctx——共用时慢回写会把它压到
-// 只剩余量，组查询超时 ⇒ 广播被饿死 ⇒ 其他实例继续用旧 AT 出网（生产 403 不收敛的
-// 形状）。两段各自计时，单飞内最坏阻塞 = 2s + 1s = 3s。
-const rotateBroadcastTimeout = 1 * time.Second
-
-// rotationVerdictReadTimeout 陈旧凭据裁决的 DB 读预算（§N4）：每条目一次、单语句；
-// 超时按"读失败"走 fail-closed（判死链）。**与轮转回写预算分开计**（回写 2s、广播
-// 1s）：裁决走的是判死路径、不进 SDK 单飞，不需要与回写共享同一个上限。
-const rotationVerdictReadTimeout = 3 * time.Second
 
 // translateError SDK 错误 → 网关侧错误翻译（错误契约）：
 //   - fatal 五类（errors.As——RefreshOAuthError / AuthPermanentlyRevokedError /

@@ -6,19 +6,24 @@ package invalidate
 
 import (
 	"context"
+	"reflect"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // --- fake 重载目标（记录各自被调用的重载方式；后沿测试可阻塞） ---
 
 type recSched struct {
-	mu      sync.Mutex
-	full    int
-	groups  []int64
-	batches int // InvalidateGroups 调用次数（批路径合并断言）
+	mu               sync.Mutex
+	full             int
+	groups, accounts []int64
+	batches          int // InvalidateTargets 调用次数（批路径合并断言）
 }
 
 func (r *recSched) InvalidateAll() {
@@ -26,14 +31,10 @@ func (r *recSched) InvalidateAll() {
 	r.full++
 	r.mu.Unlock()
 }
-func (r *recSched) InvalidateGroup(gid int64) {
-	r.mu.Lock()
-	r.groups = append(r.groups, gid)
-	r.mu.Unlock()
-}
-func (r *recSched) InvalidateGroups(ids []int64) {
+func (r *recSched) InvalidateTargets(ids, accounts []int64) {
 	r.mu.Lock()
 	r.groups = append(r.groups, ids...)
+	r.accounts = append(r.accounts, accounts...)
 	r.batches++
 	r.mu.Unlock()
 }
@@ -167,7 +168,7 @@ func (c *fakeClock) fire() {
 // markAndFire 标记 → 等定时器创建 → 触发到期。
 func (r *rig) markAndFire(k Kind, gids []int64) {
 	gen := r.clock.genNow()
-	r.d.mark(k, gids)
+	r.d.mark(k, gids, 0)
 	r.clock.waitTimer(r.t, gen)
 	r.clock.fire()
 }
@@ -238,7 +239,7 @@ func TestDebounceMerge(t *testing.T) {
 	r.d.Users() // 重复并入
 	r.d.Templates()
 	r.d.Multipliers()
-	r.d.mark(0, nil) // 额外唤醒（已有脏 → 无新定时器）
+	r.d.mark(0, nil, 0) // 额外唤醒（已有脏 → 无新定时器）
 	r.clock.waitTimer(t, gen)
 	r.clock.fire()
 	waitCalls(t, r.auth.calls, 1)
@@ -329,6 +330,79 @@ func TestMatrixPerEntity(t *testing.T) {
 	})
 }
 
+func TestDebounceMarkSharesGroups(t *testing.T) {
+	d := New(Config{})
+	d.Accounts([]int64{5, 6}, false)
+	groups := d.state.Load().Groups
+	d.Users()
+	require.Equal(t, reflect.ValueOf(groups).Pointer(), reflect.ValueOf(d.state.Load().Groups).Pointer(), "non-group mark copied the group map")
+	d.Rotation(1)
+	require.Equal(t, reflect.ValueOf(groups).Pointer(), reflect.ValueOf(d.state.Load().Groups).Pointer(), "rotation copied the group map")
+	d.Accounts([]int64{5, 6}, false)
+	require.Equal(t, reflect.ValueOf(groups).Pointer(), reflect.ValueOf(d.state.Load().Groups).Pointer(), "duplicate groups copied the group map")
+	d.Accounts([]int64{7}, false)
+	require.NotContains(t, groups, int64(7), "new groups must not mutate the earlier state")
+	require.Len(t, d.state.Load().Groups, 3)
+}
+
+func TestDebounceRotationTargets(t *testing.T) {
+	sched, clients, auth := &recSched{}, &recClients{}, &recAuth{}
+	d := New(Config{Sched: sched, Clients: clients, Auth: auth})
+	d.Rotation(0)
+	d.Rotation(-1)
+	require.Nil(t, d.state.Load())
+	require.Empty(t, d.wake)
+
+	d.Rotation(1)
+	require.Len(t, d.wake, 1)
+	d.Accounts([]int64{5, 6}, false)
+	d.Rotation(2)
+	d.Rotation(1)
+	d.Users()
+	d.Accounts([]int64{6, 7}, false)
+	d.flush()
+	require.Equal(t, 1, sched.batches)
+	require.ElementsMatch(t, []int64{1, 2}, sched.accounts)
+	require.ElementsMatch(t, []int64{5, 6, 7}, sched.groups)
+	require.Zero(t, sched.full)
+	require.Zero(t, clients.calls())
+	require.Equal(t, 1, auth.calls())
+
+	d.Rotation(3)
+	d.Templates()
+	d.Accounts([]int64{8}, false)
+	d.Rotation(4)
+	d.flush()
+	require.Equal(t, 1, sched.batches, "template reload must subsume group and account targets")
+	require.Equal(t, 1, sched.full)
+	require.Equal(t, 1, clients.calls())
+}
+
+// 固定非空组集，混入重复组与其它脏位；只测入队，不含装载、去重或 I/O。
+func BenchmarkDebounceRotationBurst(b *testing.B) {
+	for _, n := range []int{64, 1024, 4096} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			d := New(Config{})
+			groups := make([]int64, 256)
+			for i := range groups {
+				groups[i] = int64(i + 1)
+			}
+			d.Accounts(groups, false)
+			initial := d.state.Load()
+			for b.Loop() {
+				d.state.Store(initial)
+				for i := range n {
+					d.Rotation(int64(i + 1))
+					if i%64 == 0 {
+						d.Accounts(groups[:1], false)
+						d.Users()
+					}
+				}
+			}
+		})
+	}
+}
+
 // TestGroupMergeAndSubsume 同窗口多组并集；与模板全量同窗口 → 组级被包含跳过。
 func TestGroupMergeAndSubsume(t *testing.T) {
 	t.Run("多组并集", func(t *testing.T) {
@@ -336,7 +410,7 @@ func TestGroupMergeAndSubsume(t *testing.T) {
 		gen := r.clock.genNow() // 代数读取在首次 mark 前（见 TestDebounceMerge）
 		r.d.Accounts([]int64{5}, false)
 		r.d.Accounts([]int64{6}, false) // 窗口内并入
-		r.d.mark(0, nil)
+		r.d.mark(0, nil, 0)
 		r.clock.waitTimer(t, gen)
 		r.clock.fire()
 		waitCalls(t, func() int { return len(r.sched.groupCalls()) }, 2)
@@ -344,7 +418,7 @@ func TestGroupMergeAndSubsume(t *testing.T) {
 			t.Fatalf("组级并集 = %v, want {5,6}", got)
 		}
 		if got := r.sched.batchCalls(); got != 1 {
-			t.Fatalf("组级并集应合并为一次 InvalidateGroups, got %d 次", got)
+			t.Fatalf("组级并集应合并为一次 InvalidateTargets, got %d 次", got)
 		}
 	})
 	t.Run("模板全量包含组级", func(t *testing.T) {
@@ -352,7 +426,7 @@ func TestGroupMergeAndSubsume(t *testing.T) {
 		gen := r.clock.genNow() // 代数读取在首次 mark 前
 		r.d.Accounts([]int64{5}, false)
 		r.d.Templates() // 同窗口：full ⊇ 组级
-		r.d.mark(0, nil)
+		r.d.mark(0, nil, 0)
 		r.clock.waitTimer(t, gen)
 		r.clock.fire()
 		waitCalls(t, r.sched.fullCalls, 1)
@@ -365,40 +439,45 @@ func TestGroupMergeAndSubsume(t *testing.T) {
 // TestTrailingEdge 后沿语义：长 reload 期间新脏标记 → 完成后
 // 立即再执行（无需重新起窗口定时器）。
 func TestTrailingEdge(t *testing.T) {
-	auth := &recAuth{started: make(chan struct{}, 1), block: make(chan struct{})}
-	r := newRig(t, auth)
-	gen := r.clock.genNow()
-	r.d.Users()
-	r.clock.waitTimer(t, gen)
-	r.clock.fire()
-	// 第一次 reload 阻塞中
-	select {
-	case <-auth.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("first reload did not start")
-	}
-	// reload 期间新变更
-	r.d.Users()
-	close(auth.block) // 放行第一次
-	// 第二次 reload 立即执行（drain 循环），无需再 fire
-	waitCalls(t, auth.calls, 2)
-	// 若实现退化为"窗口再等一轮"或漏掉标记，此处会超时
+	synctest.Test(t, func(t *testing.T) {
+		auth := &recAuth{started: make(chan struct{}, 1), block: make(chan struct{})}
+		unblock := sync.OnceFunc(func() { close(auth.block) })
+		t.Cleanup(unblock)
+		r := newRig(t, auth)
+		r.d.Users()
+		synctest.Wait()
+		require.Equal(t, 1, r.clock.genNow())
+		r.clock.fire()
+		synctest.Wait()
+		require.Len(t, auth.started, 1, "first reload did not start")
+		r.d.Rotation(7)
+		r.d.Users()
+		unblock()
+		synctest.Wait()
+		require.Equal(t, 1, r.clock.genNow(), "drain must not wait for another timer")
+		require.Equal(t, 2, auth.calls())
+		require.Equal(t, 1, r.sched.batchCalls())
+		require.Equal(t, []int64{7}, r.sched.accounts)
+		require.Empty(t, r.sched.groups)
+	})
 }
 
 // TestWindowPerBatch 窗口重置：前一批完成后再变更 → 新窗口 → 新一次重载。
 func TestWindowPerBatch(t *testing.T) {
-	r := newRig(t, &recAuth{})
-	gen := r.clock.genNow()
-	r.d.Users()
-	r.clock.waitTimer(t, gen)
-	r.clock.fire()
-	waitCalls(t, r.auth.calls, 1)
-
-	gen = r.clock.genNow()
-	r.d.Users() // 第二批（独立窗口）
-	r.clock.waitTimer(t, gen)
-	r.clock.fire()
-	waitCalls(t, r.auth.calls, 2)
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, &recAuth{})
+		for batch := 1; batch <= 2; batch++ {
+			r.d.Users()
+			synctest.Wait()
+			require.Equal(t, batch, r.clock.genNow())
+			require.Equal(t, batch-1, r.auth.calls())
+			r.clock.fire()
+			// 单等 auth.calls 可能还在余额刷新或 drain 中；此时再次标记应走后沿，而非新窗口。
+			synctest.Wait()
+			require.Equal(t, batch, r.auth.calls())
+			require.Equal(t, batch, r.bal.relCalls())
+		}
+	})
 }
 
 // TestNoMarkNoReload 无变更 → 不创建定时器、不重载。

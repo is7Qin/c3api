@@ -22,20 +22,16 @@ import (
 // --- 测试重载目标（参照 internal/invalidate/invalidate_test.go 的 rec* 系列） ---
 
 type recSched2 struct {
-	mu     sync.Mutex
-	full   int
-	groups []int64
+	mu               sync.Mutex
+	full             int
+	groups, accounts []int64
 }
 
 func (r *recSched2) InvalidateAll() { r.mu.Lock(); r.full++; r.mu.Unlock() }
-func (r *recSched2) InvalidateGroup(g int64) {
-	r.mu.Lock()
-	r.groups = append(r.groups, g)
-	r.mu.Unlock()
-}
-func (r *recSched2) InvalidateGroups(ids []int64) {
+func (r *recSched2) InvalidateTargets(ids, accounts []int64) {
 	r.mu.Lock()
 	r.groups = append(r.groups, ids...)
+	r.accounts = append(r.accounts, accounts...)
 	r.mu.Unlock()
 }
 func (r *recSched2) InvalidateAllSyncCtx(ctx context.Context) error {

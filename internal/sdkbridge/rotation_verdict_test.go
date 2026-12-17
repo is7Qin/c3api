@@ -59,23 +59,26 @@ func (f *fakeCredentialReader) callsN() int {
 
 // verdictRig 裁决面的测试装配。
 type verdictRig struct {
-	codex    *Codex
-	reader   *fakeCredentialReader
-	failures *recordingHandler
-	invals   int
-	mu       sync.Mutex
-	logPath  string
-	entry    *codexEntry
+	codex     *Codex
+	groups    fakeGroupSource
+	publisher fakeGroupPublisher
+	failures  *recordingHandler
+	invals    int
+	mu        sync.Mutex
+	logPath   string
+	entry     *codexEntry
 }
 
 func newVerdictRig(t *testing.T, reader *fakeCredentialReader) *verdictRig {
 	t.Helper()
-	r := &verdictRig{reader: reader, failures: &recordingHandler{}}
+	r := &verdictRig{groups: fakeGroupSource{gids: []int64{20}}, failures: &recordingHandler{}}
 	log, logPath := newEpochTestLogger(t)
 	r.logPath = logPath
 	deps := RotationDeps{
 		Store:              &fakeRotationStore{},
 		InvalidateSnapshot: func(int64) { r.mu.Lock(); r.invals++; r.mu.Unlock() },
+		GroupSource:        &r.groups,
+		Publisher:          &r.publisher,
 		Log:                log,
 	}
 	if reader != nil {
@@ -125,6 +128,8 @@ func TestFatalVerdictAdoptsSupersededCredential(t *testing.T) {
 				"DB 已换代 ⇒ 不得判死（那正是另一实例轮转成功后的假 invalid_grant）")
 			require.Nil(t, r.codex.clients.Get(7), "本地过期条目被摘除（下一次请求按 DB 重建）")
 			require.Equal(t, 1, r.invalCalls(), "本地失效快照 ⇒ 采纳 DB 真值")
+			require.Empty(t, r.groups.snapshot())
+			require.Empty(t, r.publisher.snapshot())
 			require.Equal(t, credentialVerdictSuperseded, r.entry.rotationVerdict.Load())
 			requireDroppedWarn(t, r.logPath, 7, 1, 1, "credential_superseded")
 		})

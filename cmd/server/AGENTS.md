@@ -60,23 +60,17 @@ go test ./cmd/server/ -run 'TestDispatcherAppliesRotationGroups|TestTwoCodexInst
 - **BPS 适配器**：在 billing 阶段构造一次（failure handler 的 repos/sched/latch/pub/log
   都已就绪），经 `codexDeps.bps` 复用给数据面与探测；`bpsProber` 也在 `wiring_billing.go`
   内，**不得使用 `defer`**（关停链测试统计该文件的 defer）。
-- **codex 轮转面装配**（`wiring_codex.go`，spec `credential-rotation-propagation`
-  §N1/§N3/§N4）：`RotationDeps` 一次给齐**六件（五个业务依赖 + `Log`）**——
-  `Store: repos.AccountExts`（满足 `sdkbridge.RotationStore` 的
-  `WriteOAuthRotationCAS`）、`InvalidateSnapshot: sched.InvalidateAccount`、
-  `GroupSource: repos.Accounts`、`Publisher: schedGroupPub{pub}`（**与失效链同一个
-  notify.Publisher**）、`ReadPersistedCredential:
-  repos.AccountExts.GetOwnedAccountCredential`、`Log: logger`。轮转成功后的传播链是
-  **既有**的：`Change{Groups}` → 本包 `dispatcher.Apply` → `Accounts(gids,false)` →
-  `Debouncer` → `InvalidateGroups`；本层**不新增**接收端接口/字段。
-  **nil 语义按面分开**（缺任一项都没有编译错误，各自退化成不同的旧行为）：
-  `Store` nil = **不回写**（轮转不落库）；`GroupSource`/`Publisher` 任一 nil =
-  **不广播**（只失效本实例，别的实例拿着旧 AT 出网直到重启）；`Log` nil = 不记
-  回写/组查询失败。两段预算也是装配契约：回写 2s、广播**独立** 1s（`rotateWriteback`
-  里各自 `context.Background()+WithTimeout`，最坏 3s）。门禁：
-  `TestTwoCodexInstancesConvergeAfterRotation`（两实例 + 真实 dispatcher/Debouncer +
-  共享 fake store/upstream：A 轮转 → 广播 → B 组重载后用新 AT，且 B 零 refresh）、
-  `TestDispatcherAppliesRotationGroups`（`notify.Change` 上无按账号的新字段）。
+- **codex 轮转面装配**：`codexDeps` 的第 23 个字段 `rotation` 只接 `bl.inv.Rotation`
+  方法值，不透传 billing Face 或整个去抖器。`wiring_codex.go` 一次注入 `RotationDeps`：
+  `Store: repos.AccountExts`、`InvalidateSnapshot: d.rotation`、`GroupSource: repos.Accounts`、
+  `Publisher: schedGroupPub{pub}`（与失效链共享）、`ReadPersistedCredential:
+  repos.AccountExts.GetOwnedAccountCredential` 和 `Log: log`。`Store` nil 不回写，组端口
+  任一 nil 不广播，`Log` nil 静默。回写 2s、组查询与发布共用独立 1s，均为协作式预算。
+  本地只标记账号，**不等待组装载**；远端仍走 `Change{Groups}` → `dispatcher.Apply`
+  → `Accounts(gids,false)`，两路由同一 `Debouncer` 交给 `InvalidateTargets`。
+  `TestRotationMarkWiring` 钉两处投影；`TestTwoCodexInstancesConvergeAfterRotation`
+  在 A 组装载阻塞时验证 SDK 返回、一次广播和 B 的真实新租约，放行后验证 A 的新租约；
+  `TestDispatcherAppliesRotationGroups` 验证接收端不传账号、不重置客户端。
 - **codex 失效链装配**（`wiring_codex.go`）：`FailureDeps` 里 `Invalidator: sched` +
   `WarnGate: warnGate` 排在 `Latch` **之前**，且 `Latch` / `Publisher` 必须**相邻**
   （Latch 在前）。这条顺序是契约而非风格：`internal/proxy` 的装配门

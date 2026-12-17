@@ -52,7 +52,7 @@ const (
 // （双向）：新增一个读静态视图的函数 ⇒ 失败；某个函数不再读 ⇒ 陈旧条目 ⇒ 失败。
 var staticReaderFuncs = map[string]string{
 	"Classify":                    "事件分类：按账号的 template_id 归质量键",
-	"InvalidateAccount":           "取账号所属组集合做定向重载",
+	"InvalidateTargets":           "取账号所属组集合做定向重载",
 	"invalidateOneIntoLocked":     "单组折叠：复用/替换叶子并登记引用集",
 	"IsLatched":                   "latch 谓词按 (指纹, K) 判定",
 	"MarkResultWithCooldownFloor": "运行结果记账的唯一构造点（六参 MarkResult 只是它的薄包装）：状态、K、template_id、事件组、相对冷却下限",

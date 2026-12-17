@@ -973,33 +973,12 @@ func buildRoutes(accs []*accountSnapshot) map[routeKey]*route {
 // 原子指针发布（buildSnapshots/本方法 copy-modify-Store），读经 atomic.Load()
 // （发布收集仍持 publisher.mu——纪律，无锁外裸读）。
 func (s *Scheduler) InvalidateGroup(groupID int64) {
-	s.withPublisherLock(func(reclaim *poolReclaim) {
-		s.invalidateGroupsLocked([]int64{groupID}, reclaim)
-	})
+	s.InvalidateTargets([]int64{groupID}, nil)
 }
 
-// InvalidateAccount 单账号快照失效（SDK 接入 §1——轮转回写后同步
-// AccountExt 内存快照：下个会话重载新凭据，避免旧令牌 401 额外往返）。
-// 同一 publisher.mu 内 pending 优先、否则 published 取叶（无叶 → no-op）；
-// 自其 groupIDs 去重后走批路径私有本体 invalidateGroupsLocked——全程同一
-// 临界区（消除锁外读取陈旧视图，与批路径「锁内取 pending 优先根」纪律统一；
-// 单组路径从 DB 权威重载，「装回已删账号」路径不存在）。旋转低频；重载失败由
-// 批路径内部 Warn 记录 + 置 reloadRequired，不阻断——令牌已落库，下个会话经
-// 适配层 Auth 内存新 at 自愈。
+// InvalidateAccount 供失效链同步重载并暂存账号所属组；SDK 轮转改由去抖器批量提交。
 func (s *Scheduler) InvalidateAccount(accountID int64) {
-	s.withPublisherLock(func(reclaim *poolReclaim) {
-		var as *accountSnapshot
-		if s.publisher.pending != nil {
-			as = s.publisher.pending.byID[accountID]
-		} else if cur := s.view.Load(); cur != nil && cur.static != nil {
-			as = cur.static.byID[accountID]
-		}
-		if as == nil {
-			return
-		}
-		gids := append([]int64(nil), as.static.Load().groupIDs...)
-		s.invalidateGroupsLocked(gids, reclaim)
-	})
+	s.InvalidateTargets(nil, []int64{accountID})
 }
 
 // minGID 返回组 ID 集合的最小值——snapshotStatic.gid 的确定性派生。

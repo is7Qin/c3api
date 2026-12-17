@@ -14,9 +14,8 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// TestInvalidateAccountReloadsExt 轮转回写后的快照同步（§1）：账号的
-// AccountExt 内存快照条目失效 → 组级定向重载（复用 InvalidateGroup）→ 快照
-// 携带新凭据（下个会话重载新凭据——避免旧令牌 401 额外往返）。
+// TestInvalidateAccountReloadsExt 单账号同步入口与轮转批次复用 InvalidateTargets；
+// 组重载并配对编译后，快照才对外提供新凭据。
 func TestInvalidateAccountReloadsExt(t *testing.T) {
 	ext := &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: "inst-1"}}
 	acc := &domain.Account{ID: 1, TemplateID: 1, Enabled: true, Ext: ext}
@@ -85,6 +84,36 @@ func TestInvalidateAccountPrefersPendingAndDoesNotResurrectDeletedMembership(t *
 	// Group 20 must not be re-added.
 	require.Equal(t, []int64{10}, s.publisher.pending.byID[1].static.Load().groupIDs)
 	require.Contains(t, s.publisher.pending.groups, int64(10))
+}
+
+func TestInvalidateTargetsCombinesPendingMembershipAndGroups(t *testing.T) {
+	tp := tpl(1, domain.FormatOpenAIChat, []string{"m"})
+	a, b, c := acc(1, tp, 4), acc(2, tp, 4), acc(3, tp, 4)
+	ldr := newT1Loader(map[int64][]*domain.Account{10: {a}, 20: {a}, 30: {c}, 40: {b}, 50: {c}, 60: {}})
+	s := newSchedWithCfg(t, testCfg(), ldr)
+	// 已发布视图里 1 仍在 20、2 仍在 40。pending 中前者只剩 10，后者被彻底删除。
+	ldr.byGroup[20], ldr.byGroup[40] = nil, nil
+	s.InvalidateGroups([]int64{20, 40})
+	_, published := s.View().Account(2)
+	require.True(t, published)
+	pending := s.publisher.pending
+	require.NotContains(t, pending.byID, int64(2))
+	ldr.reset()
+	s.drainCompileScopes()
+	s.InvalidateTargets(nil, []int64{2, 999})
+	require.Same(t, pending, s.publisher.pending, "unknown or removed accounts must not stage a reload")
+	require.Empty(t, ldr.groupCallsCopy())
+
+	groups := []int64{60, 30, 60, -1, -2, -3}
+	accounts := []int64{3, 1, 2, 999, 1}
+	s.InvalidateTargets(groups[:3], accounts)
+	require.Equal(t, []int64{10, 30, 50, 60}, ldr.groupCallsCopy())
+	require.Zero(t, ldr.fullCount())
+	scopes, overflow := s.drainCompileScopes()
+	require.False(t, overflow)
+	require.Len(t, scopes, 1, "one folded batch must stage one compile scope")
+	require.Equal(t, []int64{60, 30, 60, -1, -2, -3}, groups, "caller owns the spare capacity too")
+	require.Equal(t, []int64{3, 1, 2, 999, 1}, accounts)
 }
 
 // strPtrT 测试用字符串指针。

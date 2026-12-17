@@ -5,6 +5,8 @@
 package main
 
 import (
+	"go/ast"
+	"go/types"
 	"reflect"
 	"strings"
 	"testing"
@@ -21,7 +23,7 @@ var stageDepsBaseline = map[string]int{
 	"healthDeps":  11,
 	"notifyDeps":  3,
 	"billingDeps": 17,
-	"codexDeps":   22,
+	"codexDeps":   23, // +1: bl.inv.Rotation 方法值，SDK 回调不再同步装载调度快照。
 }
 
 // TestStageDepsAreNarrow 钉两件事：
@@ -41,6 +43,35 @@ func TestStageDepsAreNarrow(t *testing.T) {
 					name, f.Name, f.Type)
 			}
 		}
+	}
+}
+
+// SDK 回调只能接本地去抖标记；失效链仍接 sched（TestCodexFailureChainWiring）。
+func TestRotationMarkWiring(t *testing.T) {
+	for _, tc := range []struct {
+		file, call string
+		arg        int
+		key, want  string
+	}{
+		{"main.go", "newCodexFace", 0, "rotation", "bl.inv.Rotation"},
+		{"wiring_codex.go", "sdkbridge.NewCodex", 3, "InvalidateSnapshot", "d.rotation"},
+	} {
+		_, f := parseSrcFile(t, tc.file)
+		var matches int
+		for node := range ast.Preorder(f) {
+			call, ok := node.(*ast.CallExpr)
+			if !ok || types.ExprString(call.Fun) != tc.call {
+				continue
+			}
+			matches++
+			require.Greater(t, len(call.Args), tc.arg)
+			lit, ok := call.Args[tc.arg].(*ast.CompositeLit)
+			require.True(t, ok)
+			value := litValue(lit, tc.key)
+			require.NotNil(t, value, "%s.%s", tc.file, tc.key)
+			require.Equal(t, tc.want, types.ExprString(value))
+		}
+		require.Equal(t, 1, matches, tc.call)
 	}
 }
 

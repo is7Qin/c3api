@@ -14,7 +14,7 @@
 //     快照——防 ≤10s 402 窗口，回归测试 tools/e2e）
 //   - 模板（base_url/models/映射）→ sched 全量 + clients 失效（base_url
 //     变更需按新地址重建 SDK 客户端）
-//   - 账号 → sched 组级定向 InvalidateGroup（包含关系：full ⊇ 组级 ⊇ 无）
+//   - 账号变更的组、SDK 本地轮转的账号 → sched 一批定向重载（模板全量包含定向）
 //   - 组倍率 / 用户-组专属倍率 → 余额倍率快照定向刷新（EffectiveMultiplier
 //     陈旧 ≤10s 不可接受）
 //   - key CRUD（多实例 key 缺口）→ auth 快照全量 Reload（v1 不做增量
@@ -36,6 +36,7 @@ package invalidate
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync/atomic"
 	"time"
 
@@ -76,8 +77,14 @@ const (
 // 包含关系：full（KindTemplates 的 sched 全量）⊇ 组级定向 ⊇ 无——模板变更
 // 与账号组变更同窗口时跳过组级重载（reloadAll）。
 type State struct {
-	Kinds  Kind
-	Groups map[int64]struct{} // 组级定向（账号变更的受影响组）
+	Kinds    Kind
+	Groups   map[int64]struct{} // 组级定向（账号变更的受影响组）
+	accounts *dirtyAccount      // 仅本实例轮转；发布后链与 Groups 均不可变
+}
+
+type dirtyAccount struct {
+	id   int64
+	next *dirtyAccount
 }
 
 // DefaultWindow 去抖窗口。生效延迟语义：管理面变更在 ≤200ms 窗口到点后执行
@@ -88,10 +95,7 @@ const DefaultWindow = 200 * time.Millisecond
 // SchedReloader 调度器快照重载（scheduler.Scheduler 实现）。
 type SchedReloader interface {
 	InvalidateAll()
-	InvalidateGroup(groupID int64)
-	// InvalidateGroups 批量组失效（同一临界区内逐组单组重载后一次冻结发布）：
-	// Debouncer 窗口内多组失效合并为一次调用（替代逐组 InvalidateGroup）。
-	InvalidateGroups(ids []int64)
+	InvalidateTargets(groupIDs, accountIDs []int64)
 }
 
 // ClientsReloader aiclient 工厂客户端失效（aiclient.Factory 实现）。
@@ -159,21 +163,30 @@ func New(cfg Config) *Debouncer {
 	return d
 }
 
-// mark 合并一次变更进脏状态（零锁零 DB）。CAS 自旋（低频 admin 路径，竞争
-// 可忽略）；首次置脏（empty → non-empty）唤醒执行 goroutine。唤醒丢失无碍：
-// 执行 goroutine 在 flush 后沿复查脏状态，缓冲满 = 已有待消费唤醒。
-func (d *Debouncer) mark(k Kind, gids []int64) {
+// mark 只在加入新组时复制组集；SDK 回调每次 CAS 只在不可变链头追加一个账号。
+// 首次置脏唤醒执行 goroutine。缓冲满 = 已有待消费唤醒；flush 后沿复查脏状态。
+func (d *Debouncer) mark(k Kind, gids []int64, accountID int64) {
 	for {
 		old := d.state.Load()
-		next := &State{Kinds: k, Groups: make(map[int64]struct{}, len(gids))}
+		next := new(State)
 		if old != nil {
-			next.Kinds |= old.Kinds
-			for g := range old.Groups {
-				next.Groups[g] = struct{}{}
-			}
+			*next = *old
 		}
+		next.Kinds |= k
+		if accountID > 0 {
+			next.accounts = &dirtyAccount{id: accountID, next: next.accounts}
+		}
+		var groups map[int64]struct{}
 		for _, g := range gids {
-			next.Groups[g] = struct{}{}
+			if _, ok := next.Groups[g]; ok {
+				continue
+			}
+			if groups == nil {
+				groups = make(map[int64]struct{}, len(next.Groups)+len(gids))
+				maps.Copy(groups, next.Groups)
+				next.Groups = groups
+			}
+			groups[g] = struct{}{}
 		}
 		if d.state.CompareAndSwap(old, next) {
 			if old == nil {
@@ -195,24 +208,24 @@ func (d *Debouncer) mark(k Kind, gids []int64) {
 // Reload（加载在锁外——Auth.Reload 内部先 LoadKeys/LoadUsers 再整体换快照，
 // 读端 RWMutex 不阻塞）。回退规则：仅当压测复测用户 fill <100/s 且 pprof
 // 显示 auth.Reload 为热点时才新增 UpsertUser 定向路径。
-func (d *Debouncer) Users() { d.mark(KindUsers, nil) }
+func (d *Debouncer) Users() { d.mark(KindUsers, nil, 0) }
 
 // Templates 模板（base_url/models/映射）变更：sched 全量 + clients 失效
 // （base_url 变更需按新地址重建 SDK 客户端——评审发现：此前
 // Factory.InvalidateAll 无人调用，模板 base_url 更新后流量仍打旧上游直至
 // 重启）。
-func (d *Debouncer) Templates() { d.mark(KindTemplates|KindClients, nil) }
+func (d *Debouncer) Templates() { d.mark(KindTemplates|KindClients, nil, 0) }
 
 // Clients 仅客户端工厂失效（aiclient.Factory.InvalidateAll）：模板/账号
 // 变更以外独立出现的 clients 失效（notify Dispatcher 独立映射；
 // 服务端发布点恒与 Templates 或 Groups 并排，此处是防御性兜底）。
-func (d *Debouncer) Clients() { d.mark(KindClients, nil) }
+func (d *Debouncer) Clients() { d.mark(KindClients, nil, 0) }
 
 // Multipliers 组倍率 / 用户-组专属倍率（price_multiplier）变更（含组创建/
 // 删除与 group_assignment CRUD——新倍率须即刻进快照，防 ×1 计费窗口）：余额
 // 倍率快照定向刷新（组 + assignment 两路小表单查，非全量 Reload——
 // EffectiveMultiplier 陈旧 ≤10s 不可接受）。
-func (d *Debouncer) Multipliers() { d.mark(KindMultipliers, nil) }
+func (d *Debouncer) Multipliers() { d.mark(KindMultipliers, nil, 0) }
 
 // Keys key CRUD（创建/轮换/删除/改额度 多实例 key 缺口）与**组资格判据输入
 // 的变化**（组授予/组可见性/组织停用等，spec group-entitlement）：auth 快照
@@ -221,22 +234,22 @@ func (d *Debouncer) Multipliers() { d.mark(KindMultipliers, nil) }
 // 判据输入的写路径也只能靠整份 Reload 收敛）。**本地写路径也直接调用本方法**
 // （NOTIFY 自播被跳过，只 publish 远端不生效）；notify Dispatcher 远端变更
 // 转发也走它。
-func (d *Debouncer) Keys() { d.mark(KindKeys, nil) }
+func (d *Debouncer) Keys() { d.mark(KindKeys, nil, 0) }
 
 // Rules 规则表变更（规则 CRUD）：规则表全量重载（重载清窗口计数——全实例
 // 同步执行语义，NOTIFY 广播）。供 notify Dispatcher 远端变更转发。
-func (d *Debouncer) Rules() { d.mark(KindRules, nil) }
+func (d *Debouncer) Rules() { d.mark(KindRules, nil, 0) }
 
 // Settings settings 变更（UpdateSetting）→ auth 快照全量 Reload（gate 预算
 // 按新 N 重算；≤200ms 去抖窗口与其余 Kind 一致）；settings 快照本身由发布端
 // 同步刷新（service.UpdateSetting）/远端 dispatcher 各自负责——本 mark 只承担
 // scope 声明方（当前 = auth，snapshots.go:30）重载。
-func (d *Debouncer) Settings() { d.mark(KindSettings, nil) }
+func (d *Debouncer) Settings() { d.mark(KindSettings, nil, 0) }
 
 // ManagementKeys 管理 key（mk-）CRUD/状态变更：auth 快照全量 Reload（跨实例
 // 收敛——本实例写面已增量 Upsert/Delete；其余实例需全量覆盖）。供 notify
 // Dispatcher 远端变更转发。
-func (d *Debouncer) ManagementKeys() { d.mark(KindManagementKeys, nil) }
+func (d *Debouncer) ManagementKeys() { d.mark(KindManagementKeys, nil, 0) }
 
 // Accounts 账号变更（创建/更新/删除/批量）：sched 组级定向重载受影响组
 // （gids；与全量位同窗口时被包含跳过）；keyChanged（身份类字段变更：模板 /
@@ -246,9 +259,17 @@ func (d *Debouncer) Accounts(gids []int64, keyChanged bool) {
 	if len(gids) == 0 && !keyChanged {
 		return
 	}
-	d.mark(0, gids)
+	var k Kind
 	if keyChanged {
-		d.mark(KindClients, nil)
+		k = KindClients
+	}
+	d.mark(k, gids, 0)
+}
+
+// Rotation 标记本机凭据换代；组归属在 flush 时由调度器解析，不触发连接工厂失效。
+func (d *Debouncer) Rotation(accountID int64) {
+	if accountID > 0 {
+		d.mark(0, nil, accountID)
 	}
 }
 
@@ -309,10 +330,8 @@ func (d *Debouncer) flush() {
 // reloadAll 按接线矩阵执行一次合并重载：
 // 用户 → auth + 余额全量（加载在锁外——Auth.Reload 内部构建后整体换；
 // 余额 Reload 构建后原子换指针）；key/本地 settings → 仅 auth 全量（不碰
-// 余额快照）；模板 → sched 全量 + clients；组级 → sched
-// InvalidateGroup 逐个（full 位存在时被包含跳过）；组倍率 → 余额倍率定向
-// 刷新。全部 fail-safe：Warn + 保留旧快照（调度器 ≤30s 同步 /
-// BalanceRefreshInterval ticker 兜底收敛）。
+// 余额快照）；模板 → sched 全量 + clients（包含定向批次）；组变更与本地轮转
+// → 一次 InvalidateTargets；组倍率 → 余额倍率定向刷新。
 func (d *Debouncer) reloadAll(st *State) {
 	if st.Kinds&(KindUsers|KindKeys|KindSettings|KindManagementKeys) != 0 {
 		// auth 快照全量：用户 CRUD/余额变更（KindUsers）与 key CRUD（KindKeys，
@@ -331,15 +350,20 @@ func (d *Debouncer) reloadAll(st *State) {
 	}
 	if st.Kinds&KindTemplates != 0 {
 		d.cfg.Sched.InvalidateAll()
-	}
-	if len(st.Groups) > 0 && st.Kinds&KindTemplates == 0 {
-		// 组级定向：窗口内多组失效合并为**一次** InvalidateGroups（同一
-		// publisher.mu 内逐组单组重载后一次冻结发布），替代逐组 InvalidateGroup。
-		ids := make([]int64, 0, len(st.Groups))
+	} else if len(st.Groups) > 0 || st.accounts != nil {
+		groups := make([]int64, 0, len(st.Groups))
 		for gid := range st.Groups {
-			ids = append(ids, gid)
+			groups = append(groups, gid)
 		}
-		d.cfg.Sched.InvalidateGroups(ids)
+		var accounts []int64
+		seen := make(map[int64]struct{})
+		for a := st.accounts; a != nil; a = a.next {
+			if _, ok := seen[a.id]; !ok {
+				seen[a.id] = struct{}{}
+				accounts = append(accounts, a.id)
+			}
+		}
+		d.cfg.Sched.InvalidateTargets(groups, accounts)
 	}
 	if st.Kinds&(KindTemplates|KindClients) != 0 {
 		d.cfg.Clients.InvalidateAll()

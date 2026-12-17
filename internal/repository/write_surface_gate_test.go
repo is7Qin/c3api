@@ -133,8 +133,8 @@ var downstreamStoreInterfaces = []struct {
 	{"../sdkbridge/failure.go", "FailureStore", []string{"SetAccountFailed"}},
 	{"../sdkbridge/failure.go", "casStore", []string{"FailAccountCAS", "GetAccount"}},
 	{"../sdkbridge/failure.go", "casStoreTemplate", []string{"GetAccountWithTemplate"}},
-	{"../sdkbridge/failure.go", "groupGetter", []string{"GetAccountGroups"}},
-	{"../sdkbridge/codex.go", "RotationStore", []string{"WriteOAuthRotationCAS"}},
+	{"../sdkbridge/failure.go", "GroupSource", []string{"GetAccountGroups"}},
+	{"../sdkbridge/rotation.go", "RotationStore", []string{"WriteOAuthRotationCAS"}},
 }
 
 // managementWriteVerbs 是管理面写动词：下游持久化接口里一个都不许出现。

@@ -169,6 +169,7 @@ func main() {
 			sched: hl.sched, rec: hl.rec, errlogW: hl.errlogW, attemptlogW: hl.attemptlogW,
 			latchStore: hl.latchStore, quotaQueue: hl.quotaQueue, runtimeHealth: hl.runtimeHealth,
 			auth: bl.auth, clients: bl.clients, svc: bl.svc, billHooks: bl.billHooks, bps: bl.bps,
+			rotation: bl.inv.Rotation,
 		})
 		run(ctx, in, hl, nf, bl, cx)
 	})

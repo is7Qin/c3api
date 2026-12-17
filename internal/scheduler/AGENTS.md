@@ -60,6 +60,10 @@
   凭据**填，非 Codex 为空；预留只做字段拷贝（私有域拼接放进预留会每次分配）。源字段已在
   静态键里，换值即换叶子。
 - `MaxConcurrency=0`（无池）时预留不 panic，按现状零身份。
+- `InvalidateTargets` 在一次 `publisher.mu` 临界区内解析本地轮转账号的组归属，
+  与显式组一起交给 `invalidateGroupsLocked` 排序去重、装载和暂存。**有 pending 就只读
+  pending**，账号缺席也不回查旧视图。轮转走现有去抖器，陈旧失效判决仍同步调
+  `InvalidateAccount`；组装载后由编译车道发布配对视图。
 - **载荷摘要与静态代际随租借冻结**：预留时从当前叶取 `curAv.payload.payloadDigest`，
   并取同一视图 `v.static.Generation()`（不是计划代际，也不是可单独刷新的决策代际）。
   `Handle.Credential()` **只读冻结的 `CredentialDigest` 和 `CredentialGeneration`**，

@@ -119,7 +119,7 @@
   三条入口的覆盖由源码门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 负责：
   `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
   实参必须是 `p.failureEpoch`，出现任何 `*.failureEpoch.Load(...)` 即红。
-- **轮转回写：CAS(K + 旧 AT) → 本地失效 → 组级广播 → 其他实例组重载**
+- **轮转回写（`rotation.go`）：CAS(K + 旧 AT) → 本地标记 → 组级广播 → 其他实例组重载**
   （spec `credential-rotation-propagation` §N1/§N3/§N4）：
   - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词
     `account_id AND identity_revision = K AND COALESCE(codex_oauth_token,'') = 旧 AT`。
@@ -138,15 +138,14 @@
     `rotation_superseded_credential`）。
   - 成功后先原子发布提交时的 K 与 AT/RT（`rotation`，未提交为 nil，取构造时材料）。
     匹配抬升 K 后，回写 CAS 仍用最近提交的 AT，但旧提交不能作为新 K 的刷新证据。
-    然后 `InvalidateSnapshot` →
-    `GroupSource.GetAccountGroups` + `Publisher.PublishGroups`（**两段独立预算**：
-    回写 2s、广播 1s，各自 `context.Background()+WithTimeout`，单飞内最坏阻塞 3s。
-    共用一份 ctx 时慢回写把广播压到只剩余量 ⇒ 组查询超时 ⇒ 广播被饿死，其他实例
-    继续用旧 AT 出网（V18 的回归面 `TestRotateWritebackSlowWriteStillBroadcasts`）；
-    空组静默、组查询错误在本层 Warn、发布错误由 `notify.Publisher` **内部**
-    Warn（`GroupPublisher` 无返回值，本层没有第二处日志）；两者都不回滚已落库的轮转）。
-    接收端**没有新代码路径**：`cmd/server` 现有 `Change{Groups}` →
-    `Accounts(gids,false)` → `Debouncer` → `InvalidateGroups`。
+    `Codex` 只持有一份 `RotationDeps`。先经 `InvalidateSnapshot` 标记本地账号（生产接
+    `Debouncer.Rotation`，不在 SDK 单飞内等组重载），再以 `publishAccountGroups` 尽力通知
+    其它实例。回写 2s，**写后新建** 1s 供组查询与发布共享，都是协作式预算，不承诺
+    墙钟时长（`TestRotateWritebackSlowWriteStillBroadcasts`）。组端口缺席、空组或查询
+    失败都不影响本地标记；查询错误在本层 Warn，发布错误由 `notify.Publisher` 内部 Warn。
+    接收端沿用 `Change{Groups}` → `Accounts(gids,false)` → `Debouncer`，与本地轮转账号
+    合并为一次 `InvalidateTargets`。失效链复用同一组发布函数，但主链沿原 ctx 查询、
+    仅发布脱离取消，重试则查询与发布都脱离取消。
   - **刷新终态每条目一次裁决**（`decideCredentialVerdict`，在 `reported` CAS **之前**）：
     只对 `*codexsdk.RefreshOAuthError` / `*codexsdk.AuthPermanentlyRevokedError` 生效；
     `rotationVerdict` 0/1/2/3 原子单飞，DB 的 (K, AT, RT) 任一异于本地 ⇒ 置 2 + evict
@@ -160,9 +159,8 @@
 - **失效链的两个可选当面**（`failure.go` / `warngate.go`）：
   - `FailureDeps.Invalidator AccountInvalidator`：K 陈旧或 `FailAccountCAS` 命中 0 行时
     **先失效调度快照再上抛** `ErrStaleFailureRevision`，让下一轮选号读到库里的真值；
-    **不重试当前判决、不写库**。它与 `RotationDeps.InvalidateSnapshot func(int64)` 是
-    **同一接缝的两个消费者**（都接 `sched.InvalidateAccount`），各自持一份形态而**不合并**
-    （合并会把 RotationDeps 的构造期依赖拖进 FailureDeps）。nil = 旧行为。
+    **不重试当前判决、不写库**。这里仍接同步的 `sched.InvalidateAccount`，不能换成
+    轮转的异步标记。nil = 旧行为。
   - `WarnGate`（`warngate.go`，唯一实现）：日志面限频门，按 `(accountID, reason)` 每窗口
     一条；`NewWarnGate(interval, now)`（now nil ⇒ `time.Now`）、`Allow`、`Reset`
     （测试复位，不用 sleep）。**实例字段、无包级可变全局**；**nil 接收者 ⇒ `Allow` 恒
@@ -185,10 +183,10 @@
   | `dropped_entry_superseded` | `codex.go` `FatalPrepared` | 判死帧来自旧条目（`isCurrent` 门） |
   | `dropped_entry_superseded` | `codex.go` `reportConfigFailure` | 表里已有更新的身份/另一份构造成功凭据（`supersededBy`） |
   | `dropped_stale_retry` | `failure_retry.go` | 重试车道的冻结 K 与库里当前 K 不等 |
-  | `rotation_superseded_identity` | `codex.go` `rotateWriteback` | 回写被**身份**围栏拒（`storeerr.ErrStaleIdentityRevision`：K 已被管理面推进）——陈旧事件，采纳 DB 真值 |
-  | `rotation_superseded_credential` | `codex.go` `rotateWriteback` | 回写被**凭据**围栏拒（`storeerr.ErrStaleCredential`：同身份下别的实例已轮转出新的 AT）——同上 |
-  | `credential_superseded` | `codex.go` `decideCredentialVerdict` | 刷新终态裁决发现 DB 凭据已换代 ⇒ 采纳 DB、不判死（不消耗 `reported`） |
-  | `credential_verdict_unavailable` | `codex.go` `decideCredentialVerdict` | 裁决读不到 DB 凭据 ⇒ fail-closed 走判死链 |
+  | `rotation_superseded_identity` | `rotation.go` `rotateWriteback` | 回写被**身份**围栏拒（`storeerr.ErrStaleIdentityRevision`：K 已被管理面推进）——陈旧事件，采纳 DB 真值 |
+  | `rotation_superseded_credential` | `rotation.go` `rotateWriteback` | 回写被**凭据**围栏拒（`storeerr.ErrStaleCredential`：同身份下别的实例已轮转出新的 AT）——同上 |
+  | `credential_superseded` | `rotation.go` `decideCredentialVerdict` | 刷新终态裁决发现 DB 凭据已换代 ⇒ 采纳 DB、不判死（不消耗 `reported`） |
+  | `credential_verdict_unavailable` | `rotation.go` `decideCredentialVerdict` | 裁决读不到 DB 凭据 ⇒ fail-closed 走判死链 |
 
   统一实现是 `warnCredentialFailureDropped`（限频 + 字段 + 文案唯一），
   **不改变控制流/返回值**；日志走 `logger.Warn(...)`（`logx` nil 接收者本就静默），
@@ -285,7 +283,7 @@
   - **轮转传播**：`rotateWriteback` 成功后走既有 `Change{Groups}` 广播（新增
     `RotationDeps.GroupSource` / `Publisher`，任一 nil ⇒ 不广播），其他实例由
     `cmd/server` 的现成 dispatcher 链收敛。`group_repo.go` 的探针注释同步改真：
-    SDK 轮转**不**推进 C/K，探针看不见轮转，凭据收敛只走 NOTIFY。
+    SDK 轮转**不**推进 C/K，探针看不见轮转；本机靠异步标记，跨实例走 NOTIFY。
   - **回写 CAS 加旧 AT 维**（`WriteOAuthRotationCAS` + `domain.RotationWrite`）与
     新哨兵 `storeerr.ErrStaleCredential`；**轮转写面只有一个入口**——收口时删除了不带
     旧 AT 谓词的历史变体与 `Repository`/`service.AccountExtStore` 门面转发（行为未变，

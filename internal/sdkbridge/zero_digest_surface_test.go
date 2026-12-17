@@ -142,7 +142,7 @@ func TestRotationWritebackSurvivesZeroDigestSurface(t *testing.T) {
 	require.Equal(t, "at-new", calls[0].at)
 	require.Equal(t, "rt-new", calls[0].rt)
 	require.Equal(t, [][]int64{{20}}, r.publisher.snapshot(), "轮转成功后照常广播受影响组")
-	require.Equal(t, 1, r.invalCalls(), "轮转成功后照常本地失效")
+	require.Equal(t, []int64{7}, r.invals, "轮转成功后照常本地失效")
 }
 
 // TestZeroDigestSurfaceDoesNotShieldConfigFailure V16（**双向**）：构造失败的证据
