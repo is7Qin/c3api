@@ -1943,12 +1943,13 @@ func truncateUTF8(b []byte, max int) []byte {
 //	                                   payment_unfulfilled；already ⇒ paid +
 //	                                   late_payment_manual
 //	③ active/grace 且同槽已有 cycle   ⇒ paid + double_pay（不二次发放）
-//	②′a active/grace、seg==0、无同槽、slot == nextIssueSlot 且 period_end <= now
-//	                                 ⇒ 先收口 index==slot-1 的未收口行，再 issue(slot)
+//	②′a active/grace、seg==0、无同槽、slot == NextCycleIndex 且 period_end <= now
+//	                                 ⇒ 已有 B 仍可补发的同用户已付单则只置 paid，交给 B；
+//	                                   否则先收口 index==slot-1 的未收口行，再 issue(slot)
 //	②′b 同上但 period_end > now（提前付款）
 //	                                 ⇒ paid + early_payment（发放交给边界 sweep）
-//	②′c slot > nextIssueSlot（防御）  ⇒ paid + early_payment
-//	②′d slot < nextIssueSlot（跨整期）⇒ paid + late_payment_manual
+//	②′c slot > NextCycleIndex（防御）  ⇒ paid + early_payment
+//	②′d slot < NextCycleIndex（跨整期）⇒ paid + late_payment_manual
 //	③′ 其它无法安全发放的形态         ⇒ paid + late_payment_manual
 //	④ expired/canceled（含宽限用尽后补付）
 //	                                 ⇒ paid + late_payment_manual（不复活、不发放）
@@ -2027,12 +2028,13 @@ func (s *Service) fulfillSubscriptionTx(
 			domain.SubscriptionEventLatePaymentManual, "user_mismatch")
 	}
 
-	// F8：同一用户「支付履约前」先收敛已存行的派生状态（sweep 停摆时库里的
-	// `status` 可能陈旧 ⇒ 下面的分支会误判）。purchase-pending 被 recomputeStatus
-	// 跳过（spec §1.1），因此采购首单仍走 ②。
-	status, err := s.recomputeStatusTx(ctx, tx, sub, now)
-	if err != nil {
-		return err
+	// 新的自然到期要等④先把本单置 paid 再关全槽，不能提前只写 expired。
+	status := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+		sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
+	if status != domain.SubscriptionStatusExpired && status != sub.Status {
+		if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+			return err
+		}
 	}
 
 	// ① 同槽已有本单产生的周期行：防御分支（正常重放被外层 paid 幂等拦下）。
@@ -2101,8 +2103,22 @@ func (s *Service) fulfillSubscriptionTx(
 
 	// ④ 终态（expired/canceled，含宽限用尽后补付）：不复活、不发放，置 paid 止损。
 	if status == domain.SubscriptionStatusExpired || status == domain.SubscriptionStatusCanceled {
+		expire := status == domain.SubscriptionStatusExpired &&
+			sub.Status != domain.SubscriptionStatusExpired && sub.Status != domain.SubscriptionStatusCanceled
+		if expire {
+			pending, err := s.renewalPendingTx(ctx, tx, sub, now, false)
+			if err != nil {
+				return err
+			}
+			expire = !pending
+		}
 		if err := tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify); err != nil {
 			return err
+		}
+		if expire {
+			if err := s.expireSubscriptionTx(ctx, tx, sub, now); err != nil {
+				return err
+			}
 		}
 		return s.markUnfulfilledTx(ctx, tx, sub, slot,
 			domain.SubscriptionEventLatePaymentManual, "subscription_"+string(status))
@@ -2137,14 +2153,23 @@ func (s *Service) fulfillSubscriptionTx(
 		return s.markUnfulfilledTx(ctx, tx, sub, slot,
 			domain.SubscriptionEventLatePaymentManual, "unexpected_segment")
 	}
-	cycles, err := tx.ListCycles(ctx, sub.ID)
+	next, err := tx.NextCycleIndex(ctx, sub.ID)
 	if err != nil {
 		return err
 	}
-	next := nextIssueSlot(cycles)
 	switch {
 	case slot == next && !sub.PeriodEnd.After(now):
-		// ②′a 到点续费：先收口上一期（收口点唯一），再在 meta 槽发放。
+		// ②′a 到点续费：已有提前付款时只收本单，动作 B 按订单顺序补发并审计重复付款。
+		if sweepRenewalCandidate(sub, now) {
+			paid, err := s.hasPaidRenewalTx(ctx, tx, sub, next, now)
+			if err != nil {
+				return err
+			}
+			if paid {
+				return tx.MarkOrderPaidNoCode(ctx, o.ID, in.TradeNo, in.RawNotify)
+			}
+		}
+		// 其余仍先收口上一期，再在 meta 槽发放。
 		open, lockErr := s.lockOpenCycle(ctx, tx, sub.ID)
 		if lockErr != nil {
 			return lockErr

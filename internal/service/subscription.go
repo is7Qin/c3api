@@ -48,8 +48,8 @@ import (
 // 写面；嵌入 `Store`）。事务写在 WithTx + `repository.TxStore` 的
 // `SubscriptionTxStore` 面（锁序 + 多语句同事务）。
 //
-// 有三个方法同时登记在事务面：`InsertEvent`（审计与状态迁移必须同事务）、
-// `ListCycles`（槽号判定必须读同一连接，否则可能读到未提交的兄弟行）、
+// 同时登记在事务面的有 `GetPlan`（续费取价）、`InsertEvent`（审计与状态迁移同事务）、
+// `ListCycles`（补发重放在锁内匹配既存周期）、
 // `GetPendingOrderBySubscription` / `SubscriptionOrderMeta`（订单 raw 列的
 // 同连接读）。同一份实现（`*repository.Repository`），两处声明，**不是一个方法两个
 // 语义**。
@@ -488,31 +488,6 @@ func (s *Service) GetUserActiveSubscription(ctx context.Context, userID int64) (
 
 // --- 状态派生 ---
 
-// currentSlot 返回**绝对槽号**的当前值（spec §4.3）：有周期行 ⇒ `max(cycle_index)`；
-// 无周期行 ⇒ 0。**不从 `started_at` 迭代**——条款变更（升级）后按锚点迭代会算出
-// 一个与已发放行无关的槽号，而 `(subscription_id, cycle_index, segment)` 是发放
-// 幂等闸门，槽号错 = 重复发放或永远发不出。
-func currentSlot(cycles []*domain.SubscriptionCycle) int {
-	slot := 0
-	for _, c := range cycles {
-		if c.CycleIndex > slot {
-			slot = c.CycleIndex
-		}
-	}
-	return slot
-}
-
-// nextIssueSlot 返回下一个要发放的槽号：无周期行 ⇒ 0；否则 `max(cycle_index)+1`。
-func nextIssueSlot(cycles []*domain.SubscriptionCycle) int {
-	slot := 0
-	for _, c := range cycles {
-		if c.CycleIndex+1 > slot {
-			slot = c.CycleIndex + 1
-		}
-	}
-	return slot
-}
-
 // cycleAtPeriodEnd 找出「期末 == 给定边界」的周期行（没有 → nil）。
 //
 // 用于 `GrantSubscriptionCycle` 的重放判定：`subscriptions.period_end` 由 `issueTx`
@@ -537,15 +512,14 @@ func (s *Service) nextBoundary(sub *domain.Subscription) (time.Time, error) {
 // cycleBoundary 返回槽号 `n` 的边界对 `(B_n, B_{n+1})`。
 //
 // 依据的**不变式**：`subscriptions.period_start/period_end` 恒等于
-// `B_m/B_{m+1}`，其中 `m = currentSlot(cycles)`（无周期行时 m = 0，列值就是
+// `B_m/B_{m+1}`，其中 `m = max(NextCycleIndex-1, 0)`（无周期行时 m = 0，列值就是
 // `B_0/B_1`——建行时就填好，与发放无关，设计 F3）。于是：
 //
 //	n == m      ⇒ (period_start, period_end)          // 首期：还没发过任何槽
 //	n == m + 1  ⇒ (period_end, nextBoundary)          // 续发：起点是上一期末
 //
-// 其它 n 是接线错误（`issueTx` 只被这四个调用点使用，且都传 m 或 m+1）。
-func (s *Service) cycleBoundary(sub *domain.Subscription, cycles []*domain.SubscriptionCycle, n int) (time.Time, time.Time, error) {
-	m := currentSlot(cycles)
+// 其它 n 是接线错误。
+func (s *Service) cycleBoundary(sub *domain.Subscription, m, n int) (time.Time, time.Time, error) {
 	switch {
 	case n == m:
 		return sub.PeriodStart, sub.PeriodEnd, nil
@@ -569,8 +543,7 @@ func (s *Service) cycleBoundary(sub *domain.Subscription, cycles []*domain.Subsc
 // 「`source='purchase' AND status='pending'` = 待支付，由订单驱动、不由 `started_at`
 // 派生」这一条例外（见文件头），因此这里不再手写那段 if——三处共用同一份四分支。
 //
-// 返回落库后的状态（调用方据此判分支，**不要**再自己调
-// `SubscriptionStatusOf`/`EffectiveSubscriptionStatus`——两处判定会分叉）。
+// 返回落库后的状态；不应提前写状态的分支直接用同一份 `EffectiveSubscriptionStatus` 判定。
 func (s *Service) recomputeStatusTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) (domain.SubscriptionStatus, error) {
 	st := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
 		sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
@@ -837,8 +810,8 @@ func (s *Service) PatchSubscriptionCycle(ctx context.Context, subID int64, cycle
 
 // GrantSubscriptionCycle 补发一个周期（`POST /admin/subscriptions/{id}/grant`，spec §1）：
 //
-//	仅 `period_end <= now`（否则 409）→ n = nextIssueSlot → 先收口 index==n-1 的
-//	未收口行（收口点唯一：下一周期发放前）→ issue(n, segment=0, orderID=nil, charged=0)。
+//	吊销后拒绝；到点后 n = NextCycleIndex，若本用户该槽已付则留给履约，
+//	否则收口上一期 → issue(n, segment=0, orderID=nil, charged=0) → 发放成功才关该槽未决单。
 //
 // 幂等（spec §1「已发放 ⇒ 返回既存周期」/§5 的幂等清单）有**两条**入口：
 //   - 该槽已发放 ⇒ `IssueOutcomeAlready` + 既存周期行（唯一键是闸门，不是错误）；
@@ -859,11 +832,16 @@ func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actor
 			if err != nil {
 				return err
 			}
-			cycles, err := tx.ListCycles(ctx, subID)
-			if err != nil {
-				return err
+			st := domain.EffectiveSubscriptionStatus(sub.Status, sub.Source, sub.StartedAt,
+				sub.PeriodEnd, sub.AutoRenew, sub.GraceDays, sub.CanceledAt, now)
+			if st == domain.SubscriptionStatusCanceled {
+				return fmt.Errorf("%w: subscription %d is %s", ErrSubscriptionInactive, subID, st)
 			}
 			if sub.PeriodEnd.After(now) {
+				cycles, err := tx.ListCycles(ctx, subID)
+				if err != nil {
+					return err
+				}
 				// 已发放的重放（见方法注释）：当前这格的周期行已经存在 ⇒ 返回它
 				// （`already` + 既存行），不报 409、也不写入任何东西。
 				// 判据是「周期行的 period_end == subscriptions.period_end」：`issueTx`
@@ -876,22 +854,30 @@ func (s *Service) GrantSubscriptionCycle(ctx context.Context, subID int64, actor
 				return fmt.Errorf("%w: subscription %d period ends at %s",
 					ErrConflict, subID, sub.PeriodEnd.Format(time.RFC3339))
 			}
-			if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
-				return err
-			}
-			n := nextIssueSlot(cycles)
-			// 收口点唯一：下一周期发放前先收掉上一期（`expire`）。
-			open, err := s.lockOpenCycle(ctx, tx, subID)
+			n, err := tx.NextCycleIndex(ctx, sub.ID)
 			if err != nil {
 				return err
 			}
-			if _, err := s.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
+			paid, err := hasPaidSlotTx(ctx, tx, sub, n)
+			if err != nil {
+				return err
+			}
+			if paid {
+				return fmt.Errorf("%w: subscription %d cycle %d is already paid", ErrConflict, sub.ID, n)
+			}
+			if err := s.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
 				return err
 			}
 			outcome, err = s.issueTx(ctx, tx, sub, n, 0, nil, 0,
 				domain.SubscriptionActorAdmin, actorID, now)
 			if err != nil {
 				return err
+			}
+			// 只有实际补发才取代这一槽的未决单；跳过时仍由 sweep 决定终态。
+			if outcome == IssueOutcomeIssued {
+				if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, n, 0); err != nil {
+					return err
+				}
 			}
 			// 三个结局里有两个会留下周期行（issued / already）：两者都回读同一行，
 			// 让调用方拿到「这一槽现在长什么样」。skipped 没有行，`out` 保持 nil。
@@ -1196,13 +1182,25 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 				return lockErr
 			}
 			if active != nil {
-				st, recErr := s.recomputeStatusTx(ctx, tx, active, now)
-				if recErr != nil {
-					return recErr
-				}
-				if st == domain.SubscriptionStatusPending ||
-					st == domain.SubscriptionStatusActive ||
-					st == domain.SubscriptionStatusGrace {
+				st := domain.EffectiveSubscriptionStatus(active.Status, active.Source, active.StartedAt,
+					active.PeriodEnd, active.AutoRenew, active.GraceDays, active.CanceledAt, now)
+				switch st {
+				case domain.SubscriptionStatusExpired:
+					pending, err := s.renewalPendingTx(ctx, tx, active, now, true)
+					if err != nil {
+						return err
+					}
+					if pending {
+						return fmt.Errorf("%w: subscription %d awaiting renewal", ErrSubscriptionExists, active.ID)
+					}
+					if err := s.expireSubscriptionTx(ctx, tx, active, now); err != nil {
+						return err
+					}
+				case domain.SubscriptionStatusCanceled:
+					if _, err := s.recomputeStatusTx(ctx, tx, active, now); err != nil {
+						return err
+					}
+				default:
 					return fmt.Errorf("%w: user %d has subscription %d (%s)",
 						ErrSubscriptionExists, userID, active.ID, st)
 				}

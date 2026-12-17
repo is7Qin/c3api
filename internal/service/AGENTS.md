@@ -482,16 +482,16 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   `RemainingRatioBP` / `GrantedUnits` / `CeilUnitsByRatio` / `ShouldSkipCycle` /
   `SubscriptionStatusOf` / `DowngradeNotAllowed`。**禁止**在这里再写一份 128 位乘除
   （升级的降级判据与应收上取整都是 domain 的单一实现）。
-- **`status` 是派生载体，唯一写点 = `recomputeStatusTx`**：每一处要判状态的地方都先调它并**用它的
-  返回值**分叉，**不要**再自己调 `SubscriptionStatusOf`（两处判定必然分叉）。两个例外是显式动作：
+- **`status` 是派生载体，派生状态只由 `recomputeStatusTx` 落库**。只需判定时用
+  `domain.EffectiveSubscriptionStatus`，不能提前只写 `expired` 让 sweep 看不到仍待处理的行。两个例外是显式动作：
   `issueTx` 发放成功后 `UpdateSubscriptionActivation`（`active`）、`SetCanceledAt`（终态）。
 - **`pending` 有两种含义**：`source='purchase'` 的 `pending` = **待支付**（订单驱动），
   `recomputeStatusTx` 必须跳过它；否则 `started_at <= now` 会把未付款行落成 `active`，支付履约撞上
   「已 active ⇒ alreadyPaid」，订单永挂而用户白拿占位。
-- **`subscriptions.period_start/period_end` 恒为 `B_m/B_{m+1}`**（`m = currentSlot`，无周期行时
-  m=0，列值就是 `B_0/B_1`）。槽号从 `subscription_cycles` 的 `max(cycle_index)` 取，
-  **禁止**从 `started_at` 迭代（条款变更后会算错，而 `(subscription_id, cycle_index, segment)`
-  是发放幂等闸门）。`nextIssueSlot = max+1`（无行 ⇒ 0）。
+- **`subscriptions.period_start/period_end` 恒为 `B_m/B_{m+1}`**，`m = max(next-1, 0)`。
+  写事务锁订阅后用 `tx.NextCycleIndex` 读下一槽（含已收口段，`max(cycle_index)+1`，无行 ⇒ 0），
+  `issueTx` 独立复核 `n == m || n == m+1`。禁止从 `started_at` 迭代或为找槽号加载完整历史；
+  `tx.ListCycles` 只留给补发重放按实际期末和段匹配。
 - **收口点唯一**：`closeCycleTx` 只在「下一期发放前 / 到期 / 吊销 / 升级」四处被调用，一份实现。
   `lockOpenCycle` 是取「最近未收口周期」的唯一入口（`testBeforeCycleLock`/`testAfterCycleLock`
   两个 A3 并发缝架在它前后）。
@@ -504,8 +504,10 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   （`!alreadyPaid` 才 `inv.Users()+publish`），也不自带 40P01/55P03 重试（外层已有）。
   **所有「已收款但无法安全发放」的路径一律 `MarkOrderPaidNoCode`**——钱已到账，让网关无限重试只会
   放大问题；人工处置由事件 + 运行手册承载。
-- **②′ 续费分支的形态前提**：`slot == nextIssueSlot && period_end <= now` 只有在订阅仍处于
+- **②′ 续费分支的形态前提**：`slot == NextCycleIndex && period_end <= now` 只有在订阅仍处于
   `grace` 时才可达（`auto_renew=false` 的订阅在期末就落 `expired`，那时到账的续费单走 ④）。
+  已有周期且未跨整期时，若本用户下一槽已有已付单，后到回调只置本单 `paid`；动作 B 按订单 id
+  选最早一张补发，并为其余同用户订单各记一次 `double_pay`。无此前已付单仍由回调直接发放。
 - **`Deps.SubscriptionLocation`**：订阅锚点时区的**唯一**注入点（`New` 一次进 `subLoc`，
   nil ⇒ UTC；**没有 Set***）。它**不**复用 `TimeLocation`——后者的 nil = 进程本地时区，
   订阅锚点必须是确定的（"每月 1 日 07:00"）。
@@ -535,6 +537,12 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   AGENTS.md 的全序一致）；**禁止**在锁过 users 之后回头**加锁既有** temp/cycles 行。升级路径
   在⑨扣完 users 之后还会 `INSERT` 一条**新**授信行（⑪）——新行不构成反向锁（提交前不可见，
   不与 FEFO 成环），别把它当违例。
+- **补发不抢已付槽**：吊销后连重放也拒绝；已到点且本用户下一槽已有已付单 ⇒ 409，留给履约。
+  仅当 `issued` 才关本订阅该槽第 0 段的未决单；`skipped` 不提前写终态，留给 sweep 收口。
+- **自然到期**：持订阅锁确认有效状态新落 `expired`，由 `expireSubscriptionTx` 统一收口、关全槽、
+  重算并写一次 `expired` 事件。checkout 不能抢走已有周期的零宽限续费尝试或仍可补发的已付下一槽；
+  迟付回调先检查此前已付槽、再置本单 `paid`，没有待补发槽才自然到期，保留 `late_payment_manual`。
+  已终态（含余额不足）不重复收口。
 - **`GrantSubscriptionCycle` 的"已发放 ⇒ 返回既存周期"有两条入口**：① 并发补发时第二个事务
   撞 `InsertCycle` 唯一键 ⇒ `IssueOutcomeAlready` + 回读该行；② **串行重放**——上一次补发已把
   `period_end` 推到将来，重放请求命中「期末 == 当前 `period_end` 的周期行」⇒ 同样返回
@@ -615,7 +623,7 @@ go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -c
   他人的每张单写 `user_mismatch`；本用户多张时每轮重写 `duplicate_paid_order`）。这是既有
   行为、**不是回归**：审计在订阅行锁内、幂等可重放，代价只是事件表随 tick 放大。
   **去重口径**（按 `(order_id, slot)` 查已写过则跳过）留给 F 或后续 slice，不在 E2 收口。
-- **续费三条分支的共享原语（评审 B 的 Low 3）**：`closeRenewalCycleTx`（`lockOpenCycle` +
+- **续费三条分支的共享原语（评审 B 的 Low 3）**：`closeExpiredCycleTx`（`lockOpenCycle` +
   `closeCycleTx(expire)`）与 `issueRenewalTx`（实收价 → `issueTx` → 订单回填 → 结局事件）。
   三个调用点（已付单补发 / admin 免单 / 余额扣款）只写"各自不同的那一步"（建单/扣款），
   收口顺序与结局事件映射**只有一份**。`ord == nil ⇒ charged = 0`；`sub.Price = charged` 是

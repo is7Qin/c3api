@@ -813,6 +813,17 @@ func scanSubscriptionCycle(rows rowScanner) (*domain.SubscriptionCycle, error) {
 	return &c, nil
 }
 
+// NextCycleIndex 用槽键取最大下标；收口不释放槽，升级段不另占槽。调用方已锁订阅行。
+func (r *Repository) NextCycleIndex(ctx context.Context, subID int64) (int, error) {
+	rows, err := r.subQuery(ctx, `SELECT COALESCE(MAX(cycle_index)::bigint + 1, 0)
+		FROM public.subscription_cycles WHERE subscription_id = $1`, subID)
+	if err != nil {
+		return 0, err
+	}
+	next, err := scanSingleCount(rows, "next subscription cycle index")
+	return int(next), err
+}
+
 // ListCycles 某订阅的周期历史（槽号/段号升序：报表与详情都按发放序读）。
 func (r *Repository) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
 	rows, err := r.subQuery(ctx,

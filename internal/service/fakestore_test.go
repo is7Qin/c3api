@@ -4156,6 +4156,10 @@ func (t *fakeTx) SetCanceledAt(ctx context.Context, id int64, at time.Time) erro
 	return nil
 }
 
+func (t *fakeTx) NextCycleIndex(ctx context.Context, subID int64) (int, error) {
+	return repotest.NextCycleIndex(t.cycles, subID), nil
+}
+
 func (t *fakeTx) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
 	return repotest.Cycles(t.cycles, subID), nil
 }
@@ -4409,32 +4413,8 @@ func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, 
 	return subOrdersForSlotLocked(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
 }
 
-// ClosePendingSubscriptionOrders 镜像仓储的 `subscriptionClosePendingOrdersSQL`：
-// 该订阅**未决**订阅单 → `closed`（条件迁移，重放安全）。与仓储一样**不按用户过滤**：
-// 终止是订阅级事实，任何人的未决单都不该再被支付。
-//
-// **负值 = 该维度不过滤（全槽）**（0024 契约步）：终止路径传 `-1, -1`，因此 fake 必须
-// 与 SQL 的 `($2 < 0 OR cycle_index = $2)` 同义，否则 service 层的用例看不到全槽关单，
-// 会在「别的槽还挂着 pending」时给出一条与真库相反的绿灯。`0` 仍是真实槽号。
-//
-// 注意：必须直接遍历 `t.orders` 原地改（`subOrdersForSlotLocked` 返回的是副本，
-// 改副本不会落回 map）。
 func (t *fakeTx) ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error {
-	for _, o := range t.orders {
-		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
-			continue
-		}
-		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
-			continue
-		}
-		if cycle >= 0 && (o.CycleIndex == nil || *o.CycleIndex != cycle) {
-			continue
-		}
-		if segment >= 0 && (o.Segment == nil || *o.Segment != segment) {
-			continue
-		}
-		o.Status = domain.OrderStatusClosed
-	}
+	repotest.ClosePendingSubscriptionOrders(t.orders, subID, cycle, segment)
 	return nil
 }
 

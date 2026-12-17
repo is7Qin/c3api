@@ -692,11 +692,11 @@ func (w *SubscriptionSweepWorker) activateOne(ctx context.Context, subID int64, 
 		if !sweepActivationCandidate(sub, now) {
 			return nil
 		}
-		cycles, err := tx.ListCycles(ctx, sub.ID)
+		next, err := tx.NextCycleIndex(ctx, sub.ID)
 		if err != nil {
 			return err
 		}
-		if len(cycles) > 0 {
+		if next != 0 {
 			return nil // 已有周期行 ⇒ 已发放（幂等）
 		}
 		// lag：整期已过 ⇒ **不发放**（设计 §7.2「整周期已过则不补发」）。
@@ -938,14 +938,13 @@ func (w *SubscriptionSweepWorker) renewOne(ctx context.Context, subID int64, now
 		if st == domain.SubscriptionStatusCanceled {
 			return nil
 		}
-		cycles, err := tx.ListCycles(ctx, sub.ID)
+		next, err := tx.NextCycleIndex(ctx, sub.ID)
 		if err != nil {
 			return err
 		}
-		if len(cycles) == 0 {
+		if next == 0 {
 			return nil // 候选谓词要求 EXISTS(cycle)；留动作 A
 		}
-		next := nextIssueSlot(cycles)
 		nextBoundary, err := w.svc.nextBoundary(sub)
 		if err != nil {
 			return err
@@ -1156,7 +1155,7 @@ func (w *SubscriptionSweepWorker) renewalLagTx(ctx context.Context, tx repositor
 // 钱在支付回调那一刻就落定了（`orders.status='paid'`，或提前付款只置 paid 等边界），
 // 这里再扣一次就是**双扣**（E2-3 的核心判据）。
 func (w *SubscriptionSweepWorker) renewFromPaidOrderTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, paid *domain.Order, now time.Time) (sweepRenewOutcome, error) {
-	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+	if err := w.svc.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
 		return sweepRenewNone, err
 	}
 	return w.issueRenewalTx(ctx, tx, sub, next, paid, "paid_order", renewalIssueAudit, now)
@@ -1245,7 +1244,7 @@ func pendingSlotConflictErr(subID int64, cycle int, err error) error {
 // `sub.Price` 由 `issueRenewalTx` 置为实收价（0）——`issueTx` 用它写 `cycles.price`
 // （A24「记录实收价」），**不落库** `subscriptions.price`。
 func (w *SubscriptionSweepWorker) renewFreeTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (sweepRenewOutcome, error) {
-	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+	if err := w.svc.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
 		return sweepRenewNone, err
 	}
 	return w.issueRenewalTx(ctx, tx, sub, next, nil, "admin", renewalIssueAudit, now)
@@ -1358,7 +1357,7 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 		return sweepRenewNone, nil, nil
 	}
 	// 收口上一期（锁序第一步）——扣款之前必须完成（设计 §7.5 第 3 条）。
-	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+	if err := w.svc.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
 		return sweepRenewNone, nil, err
 	}
 	balanceAfter, ok, err := tx.DebitUserBalanceIfEnough(ctx, sub.UserID, amount)
@@ -1430,23 +1429,6 @@ func (w *SubscriptionSweepWorker) renewWithBalanceTx(ctx context.Context, tx rep
 
 // ---------- 续费/发放的共享原语（评审 B 的 Low 3：三段收口/发放重复） ----------
 
-// closeRenewalCycleTx 收口「当前未收口周期」——续费三条分支的**共用第一段**。
-//
-// 顺序是设计 §7.5 第 3 条：**先收口（cycles → temp_balances）再扣款（users）**。
-// 三条分支（已付单补发 / admin 免单 / 余额扣款）此前各写一遍同样的两句；重复的那份
-// 一旦有一处漏掉，扣款就会发生在收口之前（锁序反过来 ⇒ 与 FEFO 的 `temp → users`
-// 交叉成 40P01），因此这里只留一份。
-func (w *SubscriptionSweepWorker) closeRenewalCycleTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription) error {
-	open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
-	if err != nil {
-		return err
-	}
-	if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
-		return err
-	}
-	return nil
-}
-
 // skipProratedCycleTx 续费槽「折算为 0 ⇒ 不发放」的收口（评审 A 的 F3）。
 //
 // 语义与 lag 路径一致：**不建单、不扣款**，收口未收口周期 → 关掉**全槽**未决单 →
@@ -1512,7 +1494,7 @@ func (w *SubscriptionSweepWorker) skipProratedCycleTx(ctx context.Context, tx re
 // A/B 每 tick 重新命中、事件被写爆；这里要的是「这一槽没有授信可发 ⇒ 这条订阅到此为止」，
 // 而「到此为止」必须用一个**派生式压不住**的终态（`canceled_at`）表达。
 func (w *SubscriptionSweepWorker) terminateSkippedSlotTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) error {
-	if err := w.closeRenewalCycleTx(ctx, tx, sub); err != nil {
+	if err := w.svc.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
 		return err
 	}
 	// 全槽（`-1, -1`）：落终态之后**任何**槽的未决单都不可能再被发放，按槽关单会漏掉
@@ -1545,7 +1527,7 @@ const (
 // issueRenewalTx 发放一个续费/首期槽并写**结局事件**（动作 A 的已付单分支 + 动作 B 的
 // 三条分支共用；评审 B 的 Low 3）。
 //
-// 只做四件事：实收价 → 发放 → 订单回填 → 结局事件。收口由 `closeRenewalCycleTx`
+// 只做四件事：实收价 → 发放 → 订单回填 → 结局事件。收口由 `closeExpiredCycleTx`
 // 负责（调用方在其前调用），建单/扣款留在调用方（只有余额分支需要）。
 //
 // `ord == nil` ⇒ `charged = 0`（admin 免单：不建单、`cycles.price=0`）。
@@ -1710,31 +1692,7 @@ func (w *SubscriptionSweepWorker) expireOne(ctx context.Context, subID int64, no
 		if st != domain.SubscriptionStatusExpired {
 			return nil // 仍在 grace/active（竞态）⇒ 留给下一轮
 		}
-		open, err := w.svc.lockOpenCycle(ctx, tx, sub.ID)
-		if err != nil {
-			return err
-		}
-		if _, err := w.svc.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire); err != nil {
-			return err
-		}
-		// 终止收口必须关掉未决单（L9-2）；0024 契约步起关**全槽**（`-1, -1`）：
-		// 动作 B 的余额不足分支会在「下一个待发放槽」留 pending 续费单
-		// （`nextIssueSlot(cycles)`），升级段与历史槽也可能各有 pending 单；订阅落终态
-		// 之后它们**都不会**再被发放 ⇒ 留着就是用户列表里永久的一张「待支付」。
-		// 全槽口径同时让这里不再依赖 `ListCycles` 的槽号推导。
-		if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, -1, -1); err != nil {
-			return err
-		}
-		if _, err := w.svc.recomputeStatusTx(ctx, tx, sub, now); err != nil {
-			return err
-		}
-		reason := "period_end"
-		if sub.GraceDays > 0 && sub.AutoRenew {
-			reason = "grace_exhausted"
-		}
-		if err := w.svc.insertEventTx(ctx, tx, sub.ID, -1,
-			domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
-			map[string]any{"reason": reason}); err != nil {
+		if err := w.svc.expireSubscriptionTx(ctx, tx, sub, now); err != nil {
 			return err
 		}
 		expired = true

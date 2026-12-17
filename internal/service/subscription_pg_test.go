@@ -162,26 +162,15 @@ func TestSubscriptionSlotAndBoundary(t *testing.T) {
 		PlanID: 1, PeriodKind: domain.PeriodKindMonths, PeriodCount: 1, AnchorDay: 1,
 		StartedAt: started, PeriodStart: started, PeriodEnd: started.AddDate(0, 1, 0),
 	}
-	mkCycle := func(n, seg int) *domain.SubscriptionCycle {
-		return &domain.SubscriptionCycle{CycleIndex: n, Segment: seg}
-	}
-
-	require.Equal(t, 0, currentSlot(nil), "无周期行 ⇒ 槽号 0")
-	require.Equal(t, 0, nextIssueSlot(nil))
-	require.Equal(t, 3, currentSlot([]*domain.SubscriptionCycle{mkCycle(0, 0), mkCycle(3, 1)}),
-		"当前槽 = max(cycle_index)（与 segment 无关）")
-	require.Equal(t, 4, nextIssueSlot([]*domain.SubscriptionCycle{mkCycle(0, 0), mkCycle(3, 1)}))
-
 	t.Run("n == m ⇒ (period_start, period_end)", func(t *testing.T) {
-		start, end, err := svc.cycleBoundary(sub, nil, 0)
+		start, end, err := svc.cycleBoundary(sub, 0, 0)
 		require.NoError(t, err)
 		require.Equal(t, sub.PeriodStart, start)
 		require.Equal(t, sub.PeriodEnd, end)
 	})
 
 	t.Run("n == m+1 ⇒ (period_end, nextBoundary)", func(t *testing.T) {
-		cur := []*domain.SubscriptionCycle{mkCycle(0, 0)}
-		start, end, err := svc.cycleBoundary(sub, cur, 1)
+		start, end, err := svc.cycleBoundary(sub, 0, 1)
 		require.NoError(t, err)
 		require.Equal(t, sub.PeriodEnd, start)
 		require.Equal(t, sub.PeriodEnd.AddDate(0, 1, 0), end,
@@ -189,7 +178,7 @@ func TestSubscriptionSlotAndBoundary(t *testing.T) {
 	})
 
 	t.Run("其它槽号是接线错误", func(t *testing.T) {
-		_, _, err := svc.cycleBoundary(sub, nil, 5)
+		_, _, err := svc.cycleBoundary(sub, 0, 5)
 		require.ErrorIs(t, err, domain.ErrInternal)
 	})
 
@@ -810,6 +799,66 @@ func TestIssueIdempotent_PG(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, rows, 1)
 	})
+}
+
+func TestSubscriptionLatestCycleIndex_PG(t *testing.T) {
+	ctx := t.Context()
+	svc, r := pgSubSvc(t)
+	p := pgSubPlanRow(t, r, "slots", domain.PeriodKindDays, 30, 150, 2000)
+	u := pgSubUserRow(t, r, "slots@example.com", 0)
+	now := svc.subscriptionNow().Truncate(time.Microsecond)
+	sub := pgSubSeed(t, r, &domain.Subscription{
+		UserID: u.ID, PlanID: p.ID, PeriodKind: p.PeriodKind, PeriodCount: p.PeriodCount,
+		Price: p.Price, Allowance: p.Allowance, Status: domain.SubscriptionStatusActive, Source: domain.SubscriptionSourceAdmin,
+		StartedAt: now, PeriodStart: now, PeriodEnd: now.AddDate(0, 0, 30), AnchorDay: now.Day(),
+	})
+	require.NoError(t, r.WithTx(ctx, func(tx repository.TxStore) error {
+		locked, err := tx.GetSubscriptionForUpdate(ctx, sub.ID)
+		require.NoError(t, err)
+		check := func(current, next int) {
+			t.Helper()
+			got, err := tx.NextCycleIndex(ctx, sub.ID)
+			require.NoError(t, err)
+			require.Equal(t, next, got)
+			require.Equal(t, current, max(got-1, 0))
+			for _, n := range []int{current - 1, current + 2} {
+				_, err := svc.issueTx(ctx, tx, locked, n, 0, nil, 0, domain.SubscriptionActorAdmin, 0, now)
+				require.ErrorIs(t, err, domain.ErrInternal)
+			}
+		}
+		check(0, 0)
+		for _, slot := range [][2]int{{0, 0}, {3, 1}, {3, 2}} {
+			end := sub.PeriodEnd
+			if slot[1] == 2 {
+				end = end.AddDate(0, 0, 1) // 重放必须匹配期末，不能直接返回最后一段。
+			}
+			id, inserted, err := tx.InsertCycle(ctx, &domain.SubscriptionCycle{
+				SubscriptionID: sub.ID, CycleIndex: slot[0], Segment: slot[1], PlanID: p.ID,
+				PeriodKind: p.PeriodKind, PeriodCount: p.PeriodCount, PeriodStart: now, PeriodEnd: end,
+			})
+			require.NoError(t, err)
+			require.True(t, inserted)
+			_, err = tx.SetCycleSettled(ctx, id, domain.SubscriptionCloseReasonExpire, 0)
+			require.NoError(t, err)
+			if slot[0] == 3 {
+				check(3, 4)
+			}
+		}
+		return nil
+	}))
+	cycles, err := r.ListCycles(ctx, sub.ID)
+	require.NoError(t, err)
+	require.Len(t, cycles, 3)
+	_, credits, err := r.ListTempBalances(ctx, inputmodel.ListQuery{Sort: "expires_at"}, u.ID)
+	require.NoError(t, err)
+	require.Zero(t, credits)
+	require.Empty(t, pgSubEventActions(t, r, sub.ID))
+	out, replay, err := svc.GrantSubscriptionCycle(ctx, sub.ID, 0)
+	require.NoError(t, err)
+	require.Equal(t, IssueOutcomeAlready, out)
+	require.NotNil(t, replay)
+	require.Equal(t, 3, replay.CycleIndex)
+	require.Equal(t, 1, replay.Segment)
 }
 
 // TestGrantSubscriptionCycle_PG 补发：收口上一期 → 在 meta 槽发放；幂等。
@@ -1952,7 +2001,7 @@ func TestFulfillSlotIssuedByThisOrder_PG(t *testing.T) {
 	require.NotContains(t, actions, domain.SubscriptionEventLatePaymentManual)
 }
 
-// TestFulfillSlotAheadOfGrid_PG ②′c（防御）`meta.cycleIndex > nextIssueSlot` ⇒
+// TestFulfillSlotAheadOfGrid_PG ②′c（防御）`meta.cycleIndex > NextCycleIndex` ⇒
 // 只置 paid + `early_payment`（不发放）。
 func TestFulfillSlotAheadOfGrid_PG(t *testing.T) {
 	ctx := context.Background()
@@ -1961,7 +2010,7 @@ func TestFulfillSlotAheadOfGrid_PG(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	u := pgSubUserRow(t, repos, "pg-fulfil-ahead@example.com", 0)
 
-	// active、当期未结束；槽 0 已发放 ⇒ nextIssueSlot = 1，而这张单写着槽 2。
+	// active、当期未结束；槽 0 已发放 ⇒ NextCycleIndex = 1，而这张单写着槽 2。
 	sub := pgSubSeed(t, repos, &domain.Subscription{
 		UserID: u.ID, PlanID: plan.ID,
 		PeriodKind: plan.PeriodKind, PeriodCount: plan.PeriodCount,
@@ -1995,7 +2044,7 @@ func TestFulfillSlotAheadOfGrid_PG(t *testing.T) {
 }
 
 // TestFulfillLateRenewalAcrossGrid_PG ②′d（跨整期）active/grace 且
-// `meta.cycleIndex < nextIssueSlot` ⇒ 只置 paid + `late_payment_manual`（不发放）。
+// `meta.cycleIndex < NextCycleIndex` ⇒ 只置 paid + `late_payment_manual`（不发放）。
 //
 // 夹具要点（这是旧的 `TestFulfillLatePayment` 分不清的那一格）：
 //   - 订阅必须**派生 active/grace**（`auto_renew=true` + `grace_days>0`、`period_end`
@@ -2029,7 +2078,7 @@ func TestFulfillLateRenewalAcrossGrid_PG(t *testing.T) {
 			GrantedAmount: 1_000, ProrationBP: 10000,
 		}, 1_000)
 	}
-	// nextIssueSlot = 3；这张单是槽 1 的，而槽 1 从未发放 ⇒ ②′d。
+	// NextCycleIndex = 3；这张单是槽 1 的，而槽 1 从未发放 ⇒ ②′d。
 	order := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, 100)
 
 	_, err := svc.CompleteOrder(ctx, subPaidInput(order))
@@ -2068,7 +2117,7 @@ func TestFulfillLatePayment_PG(t *testing.T) {
 		StartedAt: periodStart, PeriodStart: periodStart, PeriodEnd: periodEnd,
 		AnchorDay: now.Day(),
 	})
-	// 槽 0 与槽 1 都已发放 ⇒ nextIssueSlot = 2；这张单是槽 1 的（跨整期）。
+	// 槽 0 与槽 1 都已发放 ⇒ NextCycleIndex = 2；这张单是槽 1 的（跨整期）。
 	for i := range 2 {
 		pgSubSeedCycle(t, repos, &domain.SubscriptionCycle{
 			SubscriptionID: sub.ID, CycleIndex: i, Segment: 0,

@@ -31,6 +31,37 @@ func ListSubscriptions(subs map[int64]*domain.Subscription, q inputmodel.Subscri
 	return out[start : start+limit], int64(len(out)), nil
 }
 
+// NextCycleIndex mirrors the transaction's max across all segments, including settled ones.
+func NextCycleIndex(cycles map[int64]*domain.SubscriptionCycle, subID int64) int {
+	next := 0
+	for _, c := range cycles {
+		if c.SubscriptionID == subID {
+			next = max(next, c.CycleIndex+1)
+		}
+	}
+	return next
+}
+
+// ClosePendingSubscriptionOrders mirrors subscriptionClosePendingOrdersSQL in place.
+// A negative cycle or segment disables just that filter; zero is a real slot.
+func ClosePendingSubscriptionOrders(orders map[int64]*domain.Order, subID int64, cycle, segment int) {
+	for _, o := range orders {
+		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
+			continue
+		}
+		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
+			continue
+		}
+		if cycle >= 0 && (o.CycleIndex == nil || *o.CycleIndex != cycle) {
+			continue
+		}
+		if segment >= 0 && (o.Segment == nil || *o.Segment != segment) {
+			continue
+		}
+		o.Status = domain.OrderStatusClosed
+	}
+}
+
 // Cycles returns copies in slot and segment order, including closed segments.
 func Cycles(cycles map[int64]*domain.SubscriptionCycle, subID int64) []*domain.SubscriptionCycle {
 	out := make([]*domain.SubscriptionCycle, 0, 4)

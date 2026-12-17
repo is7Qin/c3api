@@ -4059,6 +4059,10 @@ func (t *fakeTx) SetCanceledAt(ctx context.Context, id int64, at time.Time) erro
 	return nil
 }
 
+func (t *fakeTx) NextCycleIndex(ctx context.Context, subID int64) (int, error) {
+	return repotest.NextCycleIndex(t.cycles, subID), nil
+}
+
 func (t *fakeTx) ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error) {
 	return repotest.Cycles(t.cycles, subID), nil
 }
@@ -4306,26 +4310,8 @@ func (t *fakeTx) ListPaidOrdersForSlot(ctx context.Context, subID int64, cycle, 
 	return subOrdersForSlot(t.orders, subID, cycle, segment, domain.OrderStatusPaid), nil
 }
 
-// ClosePendingSubscriptionOrders 镜像仓储的 `subscriptionClosePendingOrdersSQL`：
-// 同槽同段**全部**未决订阅单 → `closed`（条件迁移，重放安全）。
-//
-// 直接遍历 `t.orders` 原地改：`subOrdersForSlot` 返回的是副本，改副本不会落回 map。
 func (t *fakeTx) ClosePendingSubscriptionOrders(ctx context.Context, subID int64, cycle, segment int) error {
-	for _, o := range t.orders {
-		if o.SubscriptionID == nil || *o.SubscriptionID != subID {
-			continue
-		}
-		if o.Kind != domain.OrderKindSubscription || o.Status != domain.OrderStatusPending {
-			continue
-		}
-		if o.CycleIndex == nil || *o.CycleIndex != cycle {
-			continue
-		}
-		if o.Segment == nil || *o.Segment != segment {
-			continue
-		}
-		o.Status = domain.OrderStatusClosed
-	}
+	repotest.ClosePendingSubscriptionOrders(t.orders, subID, cycle, segment)
 	return nil
 }
 

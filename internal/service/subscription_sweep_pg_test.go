@@ -969,6 +969,16 @@ func TestSweepRenewInsufficient_PG(t *testing.T) {
 			if tc.wantState == domain.SubscriptionStatusExpired {
 				require.Equal(t, 1, countAction(pgSubEventActions(t, repos, sub.ID),
 					domain.SubscriptionEventExpired), "两轮之后 expired 事件仍必须恰好一条")
+				// 已因余额不足终止，迟付只记账和审计，不再做自然到期的全槽清理。
+				other := pgSubUserRow(t, repos, "insufficient-other@example.com", 0)
+				pgSubSeedOrder(t, repos, sub.ID, other.ID, 0, 1, plan.Price)
+				_, err = svc.CompleteOrder(ctx, subPaidInput(pending))
+				require.NoError(t, err)
+				require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPaid))
+				require.EqualValues(t, 1, pgSweepOrderCount(t, repos, sub.ID, domain.OrderStatusPending))
+				actions := pgSubEventActions(t, repos, sub.ID)
+				require.Equal(t, 1, countAction(actions, domain.SubscriptionEventExpired))
+				require.Equal(t, 1, countAction(actions, domain.SubscriptionEventLatePaymentManual))
 			}
 		})
 	}
@@ -1940,7 +1950,7 @@ func TestSweepTerminationClosesPendingOrders_PG(t *testing.T) {
 		u := pgSubUserRow(t, repos, "sweep-l92-c@example.com", 0)
 		sub := pgSweepDueSubscription(t, repos, u, plan, domain.SubscriptionSourcePurchase,
 			false, 0, now.Add(-time.Hour), plan.Allowance)
-		// 余额不足分支留下的续费单（槽 1 = nextIssueSlot）。
+		// 余额不足分支留下的续费单（槽 1 = NextCycleIndex）。
 		ord := pgSubSeedOrder(t, repos, sub.ID, u.ID, 1, 0, plan.Price)
 		require.EqualValues(t, 1, pendingTotal(t, repos, u.ID))
 

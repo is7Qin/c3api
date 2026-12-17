@@ -133,6 +133,78 @@ func (s *Service) closeCycleTx(ctx context.Context, tx repository.TxStore, cycle
 	return settlement, nil
 }
 
+// closeExpiredCycleTx 收口当前未结周期；续费时必须在扣款前按 cycles → temp → users 取锁。
+func (s *Service) closeExpiredCycleTx(ctx context.Context, tx repository.TxStore, subID int64) error {
+	open, err := s.lockOpenCycle(ctx, tx, subID)
+	if err != nil {
+		return err
+	}
+	_, err = s.closeCycleTx(ctx, tx, open, domain.SubscriptionCloseReasonExpire)
+	return err
+}
+
+// hasPaidSlotTx 只判本用户是否已付；重复支付、错绑订单的审计仍由 sweep 负责。
+func hasPaidSlotTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, n int) (bool, error) {
+	orders, err := tx.ListPaidOrdersForSlot(ctx, sub.ID, n, 0)
+	if err != nil {
+		return false, err
+	}
+	for _, o := range orders {
+		if o.UserID == sub.UserID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// renewalPendingTx 仅在命令将自然到期时检查：checkout 要等零宽限的首次尝试；
+// 迟付回调只保护此前已付、动作 B 仍能补发的下一槽，不能把本次迟付算进去。
+func (s *Service) renewalPendingTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time, checkout bool) (bool, error) {
+	if !sweepRenewalCandidate(sub, now) {
+		return false, nil
+	}
+	next, err := tx.NextCycleIndex(ctx, sub.ID)
+	if err != nil {
+		return false, err
+	}
+	if checkout && sub.GraceDays == 0 {
+		return next != 0, nil
+	}
+	return s.hasPaidRenewalTx(ctx, tx, sub, next, now)
+}
+
+// hasPaidRenewalTx 只保护动作 B 能补发的已付单：必须已有周期，且下一期未整期错过。
+func (s *Service) hasPaidRenewalTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, next int, now time.Time) (bool, error) {
+	if next == 0 {
+		return false, nil
+	}
+	end, err := s.nextBoundary(sub)
+	if err != nil || !end.After(now) {
+		return false, err
+	}
+	return hasPaidSlotTx(ctx, tx, sub, next)
+}
+
+// expireSubscriptionTx 调用方已锁订阅并确认本次自然到期；不用于余额不足、吊销或 lag。
+func (s *Service) expireSubscriptionTx(ctx context.Context, tx repository.TxStore, sub *domain.Subscription, now time.Time) error {
+	if err := s.closeExpiredCycleTx(ctx, tx, sub.ID); err != nil {
+		return err
+	}
+	if err := tx.ClosePendingSubscriptionOrders(ctx, sub.ID, -1, -1); err != nil {
+		return err
+	}
+	if _, err := s.recomputeStatusTx(ctx, tx, sub, now); err != nil {
+		return err
+	}
+	reason := "period_end"
+	if sub.GraceDays > 0 && sub.AutoRenew {
+		reason = "grace_exhausted"
+	}
+	return s.insertEventTx(ctx, tx, sub.ID, -1,
+		domain.SubscriptionEventExpired, domain.SubscriptionActorWorker, 0,
+		map[string]any{"reason": reason})
+}
+
 // issueTx 发放一个周期（设计 §7.3 伪码逐条；spec §1 的实现口径）。
 //
 //	period_start = max(B_n, now)、period_end = B_{n+1}
@@ -147,17 +219,17 @@ func (s *Service) closeCycleTx(ctx context.Context, tx repository.TxStore, cycle
 // `charged` 是本期的**实收**（采购单 = 订单金额；管理员补发 = 0），只在建行时落
 // `charged_amount`（升级段走 `UpdateCycleUpgrade` 一次写齐，不走本函数）。
 //
-// `n` 必须是 `currentSlot(cycles)` 或 `currentSlot+1`（`cycleBoundary` 会拒绝其它值）。
+// `n` 只能是当前或下一槽。独立读回下标复核，不信任调用方传入的槽号。
 func (s *Service) issueTx(
 	ctx context.Context, tx repository.TxStore, sub *domain.Subscription,
 	n, segment int, orderID *int64, charged int64,
 	actor domain.SubscriptionActorKind, actorID int64, now time.Time,
 ) (IssueOutcome, error) {
-	cycles, err := tx.ListCycles(ctx, sub.ID)
+	next, err := tx.NextCycleIndex(ctx, sub.ID)
 	if err != nil {
 		return IssueOutcomeSkipped, err
 	}
-	boundaryStart, boundaryEnd, err := s.cycleBoundary(sub, cycles, n)
+	boundaryStart, boundaryEnd, err := s.cycleBoundary(sub, max(next-1, 0), n)
 	if err != nil {
 		return IssueOutcomeSkipped, err
 	}

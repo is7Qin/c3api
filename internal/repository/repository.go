@@ -502,9 +502,9 @@ type SubscriptionTxStore interface {
 	SetCanceledAt(ctx context.Context, id int64, at time.Time) error
 
 	// --- 周期行 ---
-	// ListCycles 某订阅的周期历史（槽号/段号升序）：`currentSlot/nextIssueSlot`
-	// 的**唯一**数据源（spec §4.3 明确禁止从 `started_at` 迭代槽号），因此它也
-	// 必须能在事务面读到（同连接的判定，避免池面读到未提交的兄弟行）。
+	// NextCycleIndex 锁订阅后取下一个槽号（含已收口段，无周期行时为 0）。
+	NextCycleIndex(ctx context.Context, subID int64) (int, error)
+	// ListCycles 按槽号、段号升序读历史，供补发重放匹配实际期末和段。
 	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
 	// GetCycleForUpdate 按 (订阅, 槽号, 段号) 锁周期行；没有 → (nil, nil)。
 	GetCycleForUpdate(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error)
