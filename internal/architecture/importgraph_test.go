@@ -453,6 +453,7 @@ var allowRules = []allowRule{
 		"internal/domain", "internal/credential", "internal/worker", "internal/api",
 		"internal/latch", "internal/rule", "internal/identitypool", "pkg/logx",
 		"internal/loadport", "internal/identityfence", "pkg/egressapi",
+		"internal/admission", // 账号容量信号与首次预留的票据；等待策略仍在 proxy。
 	}, deny: []string{"pkg/egress"}},
 
 	// 上游 SDK 桥：执行面的一端，允许 pkg/egress 实现。
@@ -508,6 +509,8 @@ var allowRules = []allowRule{
 	{from: "internal/testsupport", to: []string{"internal/db", "internal/repository", "internal/testsupport/"}},
 
 	// 以下为支撑/叶子包：逐包声明，避免任何包悄悄拿到 repository/scheduler。
+	// 本地等待票与释放信号只依赖标准库，不认识请求、调度或策略。
+	{from: "internal/admission", to: []string{}},
 	// internal/httpface：auth 中间件直接写错误信封（这条边原先寄生在 handler 子树里）。
 	{from: "internal/auth", to: []string{"internal/domain", "internal/httpface"}},
 	{from: "internal/billing", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
@@ -834,7 +837,9 @@ const (
 	//   没有加宽任何既有 to、allMax 不变（5）。指纹必变：矩阵真的少了一条规则
 	//   （指纹覆盖算规则，规矩见文件头 ③）；删完后与「本单之前」的指纹逐字节相同。
 	//   前值：a782e06cb7f2458ddfdf62821e11fdad24329ba3fb3542ad78f052ac13341cb0（本单之前）
-	allowMatrixFingerprint = "efff305456cd9bc95c69f34e44ce12f49273915e41f849d61ca698bde454b8ca"
+	// bounded-admission：新增 internal/admission 显式空白名单；仅 scheduler 的 to
+	// 加 internal/admission（账号容量信号与首次预留票据），不改 all/deny 或债务账本。
+	allowMatrixFingerprint = "35f1ff4a1c9c5a4cf3bbdc3aa20f6b40e86fa67308b2c6b7e9db56ba9478d385"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy

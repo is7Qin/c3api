@@ -191,9 +191,9 @@ func (a *Auth) OrgMembership(userID int64) (auth.OrgMembership, bool) {
 func (a *Auth) Upsert(raw string, meta domain.KeyMeta) {
 	a.mu.Lock()
 	a.keys[raw] = meta
-	a.keysGen++ // 本地变更 → Reload 换引用前据此判定保留 live map
+	a.keysGen++         // 本地变更 → Reload 换引用前据此判定保留 live map
+	a.gate.upsert(meta) // 与 raw 映射在同一把写锁内发布。
 	a.mu.Unlock()
-	a.gate.upsert(meta)
 }
 
 func (a *Auth) Delete(raw string) {
@@ -201,10 +201,10 @@ func (a *Auth) Delete(raw string) {
 	meta, ok := a.keys[raw]
 	delete(a.keys, raw)
 	a.keysGen++
-	a.mu.Unlock()
 	if ok {
 		a.gate.delete(meta.KeyID)
 	}
+	a.mu.Unlock()
 }
 
 // UpsertUser 增量刷新单个用户状态（本地立即可见，不等去抖窗口）。
@@ -285,6 +285,12 @@ func (a *Auth) UserSnapshot(userID int64) (domain.UserSnapshot, bool) {
 // 快照 map key = 明文，等值直查（零哈希）；meta 无 key 字符串字段——
 // 鉴权失败日志天然不落明文。
 func (a *Auth) Authenticate(r *http.Request) (domain.KeyMeta, bool) {
+	meta, _, ok := a.authenticate(r, false)
+	return meta, ok
+}
+
+// 一次 RLock 取同代 raw 授权与门禁；不能在付款预检或额度复核期间持锁。
+func (a *Auth) authenticate(r *http.Request, resumed bool) (domain.KeyMeta, *gateSnapshot, bool) {
 	raw := ""
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		raw = strings.TrimPrefix(h, "Bearer ")
@@ -292,18 +298,22 @@ func (a *Auth) Authenticate(r *http.Request) (domain.KeyMeta, bool) {
 		raw = h
 	}
 	if raw == "" {
-		return domain.KeyMeta{}, false
+		return domain.KeyMeta{}, nil, false
 	}
 	a.mu.RLock()
 	meta, ok := a.keys[raw]
+	if resumed && ok {
+		// 本地禁用用户可能先于下一次 keys 快照刷新生效。
+		if u, found := a.states[meta.UserID]; found && u.Status != domain.UserStatusActive {
+			ok = false
+		}
+	}
+	snap := a.gate.store.Load()
 	a.mu.RUnlock()
-	if !ok {
-		return domain.KeyMeta{}, false
+	if !ok || meta.KeyStatus != domain.KeyStatusActive || meta.UserStatus != domain.UserStatusActive {
+		return domain.KeyMeta{}, nil, false
 	}
-	if meta.KeyStatus != domain.KeyStatusActive || meta.UserStatus != domain.UserStatusActive {
-		return domain.KeyMeta{}, false
-	}
-	return meta, true
+	return meta, snap, true
 }
 
 // SetInstancesProvider 注入集群实例数 N 提供者（多实例预算分摊；discovery

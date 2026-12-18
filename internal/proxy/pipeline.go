@@ -73,14 +73,12 @@ func precheckError(payerOK bool, mult int) *formatError {
 // (r, rm, level, true)：
 //   - r 已注入 reqMeta ctx（user_id/key_id 日志归属；rm 指针直接返回——chat/WS
 //     后续 tier 注入用，免从 ctx 重取）
-//   - level 为已 acquire 门禁层级，调用方须注册释放（两条 defer 即合并释放的
-//     展开形态，**不用 release 闭包**——用户红线：热路径零新增分配，闭包捕获
-//     必逃逸）：
+//   - level 兼容旧门禁调用；转发入口只 defer 可变的 rm 所有权（等待会归还再获取）：
 //     defer p.inflight.Add(-1)
-//     defer p.auth.Release(rm.meta, level)
+//     defer rm.releaseGate()
 //     先释门禁后减 inflight——与现状 defer LIFO 同序；WS 场景释放延到 relay
 //     会话结束——门禁覆盖整个长会话（同现状语义）。
-func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, start time.Time, precheckBalance bool) (*http.Request, *reqMeta, int, bool) {
+func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, start time.Time, precheckBalance bool) (guarded *http.Request, owner *reqMeta, level int, accepted bool) {
 	p.inflight.Add(1) // 优雅停机等在途归零（main waitForInflight 轮询 Inflight()）
 	// reqMeta 创建 + ctx 注入整体提前到鉴权前（方案）：401 及全部拒绝
 	// 路径（401/429/402/限流）ctx 统一带 rm → recordRejected 行自动带 client_ip
@@ -89,11 +87,17 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// Authenticate(r) 只读 Header 不碰 ctx，WithValue 不改 header 无干扰；成功
 	// 路径分配不变（原本就有一个 rm），错误路径多一个 reqMeta 堆分配（非热
 	// 路径，可接受）。
-	rm := &reqMeta{clientIP: clientIP(r, p.cfg.BehindCDN)}
+	rm := &reqMeta{clientIP: clientIP(r, p.cfg.BehindCDN), format: format}
+	// 只有成功移交后才由入口 defer 释放；失败或重验 panic 不能泄漏在途名额。
+	defer func() {
+		if !accepted {
+			rm.releaseGate()
+			p.inflight.Add(-1)
+		}
+	}()
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, rm))
-	meta, ok := p.auth.Authenticate(r)
+	meta, snap, ok := p.auth.authenticate(r, false)
 	if !ok {
-		p.inflight.Add(-1)
 		writeGatewayTypeError(w, format, errInvalidKey)
 		// 401 鉴权失败转 recordRejected（无效 key 洪水残留向量——
 		// 401 也进 err_logs 错误审计，不再走 usage_logs 明细路径）。
@@ -116,7 +120,6 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// 与 401 同属「凭据/授权」失败，proxy 无 403 先例，不新增 ErrorType 枚举
 	// （那是公共契约）。
 	if !meta.GroupEntitled {
-		p.inflight.Add(-1)
 		writeGatewayTypeError(w, format, errGroupNotEntitled)
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusForbidden, domain.ErrAuth, 0, usageTuple{}, start, errGroupNotEntitled.msg)
 		return nil, nil, 0, false
@@ -125,7 +128,6 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// quota 检查在并发 acquire 之前（评审提醒①：失败无并发槽副作用；
 	// 未设置额度 key 短路零成本；预算耗尽 → gate 内 DB 复核认领后再判定）
 	if p.cfg.BillingCapture && meta.HasQuota && p.auth.QuotaExhausted(meta) {
-		p.inflight.Add(-1)
 		writeGatewayTypeError(w, format, errQuotaExhausted)
 		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
 		return nil, nil, 0, false
@@ -162,13 +164,13 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 			spendable, haveWallet = p.bill.Balances.SpendableOf(meta.UserID)
 		}
 		if capConc > 0 && haveWallet && spendable < p.cfg.LowBalanceConcThresholdMilli {
-			meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
+			rm.clamped = true
+			rm.meta.UserMaxConc = capLowBalanceUserConc(meta.UserMaxConc, capConc)
 		}
 		needMult := precheckNeedsMultiplier(payerID, payerOK, precheckBalance, haveWallet, spendable)
 		// 必须先判再查倍率（TestEffectiveMultiplierOnlyWhenNeeded）：健康路径零额外查询。
 		if needMult {
 			if e := precheckError(payerOK, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)); e != nil {
-				p.inflight.Add(-1)
 				writeGatewayTypeError(w, format, e)
 				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, e.status, domain.ErrBilling, 0, usageTuple{}, start, e.msg)
 				return nil, nil, 0, false
@@ -176,16 +178,25 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		}
 		rm.freeOnly = needMult // 需要倍率且通过预检 ⇒ 仅限免费，不随收尾时的倍率改变。
 	}
-	// 两级并发门禁（user → key；两步回滚由 gate 内部完成；level 仅含已
-	// acquire 层级——defer 覆盖全部返回路径）
-	level, ok := p.auth.Acquire(meta)
-	if !ok {
-		p.inflight.Add(-1)
-		writeGatewayTypeError(w, format, errConcurrency)
-		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errConcurrency.msg)
-		return nil, nil, 0, false
+	var blocked gateSlot
+	rm.held, blocked = p.auth.gate.take(snap, &rm.meta, true)
+	// 写者先标记退役再检查在途数；读者抢占后再读标记，两者之间不会漏掉
+	// 旧 raw 的迟到占用。跨发布必须回到原始凭据验证，不能仅以 ID 查新计数器。
+	if retired := snap.quotaRetiring.Load(); retired || rm.held.user == nil {
+		if retired {
+			rm.releaseGate()
+			blocked = gateSlot{}
+		}
+		e := errInvalidKey
+		if retired || blocked.counter != nil {
+			e = p.waitGate(r, rm, nil, 0, nil, snap, blocked)
+		}
+		if e != nil {
+			p.rejectAdmission(w, r, rm, reqID, "", start, e)
+			return nil, nil, 0, false
+		}
 	}
-	return r, rm, level, true
+	return r, rm, rm.held.level(), true
 }
 
 // attemptState 单次尝试的格式差异输入（各格式只用自己字段，未用字段零值）。
@@ -204,6 +215,7 @@ type attemptState struct {
 	firstTyp  websocket.MessageType
 	first     []byte
 	stripTier bool
+	wsQueued  bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
 	// forcedTier 命中分组级 service_tier 强制覆盖时的线上（wire）值（空 = 无）：
 	// 首帧预处理点（prepareWSFirstFrame）统一注入，拨号与 relay 用同一份字节。
 	forcedTier string
@@ -297,7 +309,7 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 }
 
 // failoverLoopWithPlan 共享 failover 骨架（plan-only：入口选号必经
-// selectWithPlan，尾部推进必经 plan.ReserveAttempt——无计划即无第二次派生）：
+// admitFirst，尾部推进必经 plan.ReserveAttempt——无计划即无第二次派生）：
 // precheckPrice(开关) → attempt.call → 分类（429 MarkResult / 5xx、0
 // MarkResult / 4xx finish+透传）→ Release → attempted 防呆 → 尾部计划推进
 // （最后一轮不预选——防并发槽泄漏）→ 耗尽记录（et 分类 + recordLog + 防呆释
@@ -796,26 +808,30 @@ func (s *httpSink) writeExhaustedGeneric(w http.ResponseWriter, st attemptState,
 // ——client 经方法参数 attemptState 流入）。
 type wsSink struct{}
 
+func (st attemptState) writeWSError(msg string) {
+	wsWriteError(st.client, msg, st.wsQueued)
+}
+
 func (s *wsSink) writeUpstreamRejection(_ http.ResponseWriter, st attemptState, code int, body []byte) {
-	wsWriteError(st.client, emOr(string(body), "upstream rejected request"))
+	st.writeWSError(emOr(string(body), "upstream rejected request"))
 }
 
 func (s *wsSink) writePrecheckRejected(_ http.ResponseWriter, st attemptState) {
-	wsWriteError(st.client, errNoPrice.msg)
+	st.writeWSError(errNoPrice.msg)
 }
 
 // writeUpstreamMessage WS 没有 HTTP 状态码：文案本身就是响应（`emOr` 语义与
 // `writeUpstreamRejection` 同款——空文案回退固定上游拒绝文案）。
 func (s *wsSink) writeUpstreamMessage(_ http.ResponseWriter, st attemptState, _ int, msg string) {
-	wsWriteError(st.client, emOr(msg, "upstream rejected request"))
+	st.writeWSError(emOr(msg, "upstream rejected request"))
 }
 
 // writeExhaustedBody 耗尽面的上游错误体：WS 帧只有文本，取体文本（空体回退
 // 耗尽兜底文案——调用点保证 len(body)>0，这里只是让「WS 错误帧必有文案」成立）。
 func (s *wsSink) writeExhaustedBody(_ http.ResponseWriter, st attemptState, _ int, body []byte) {
-	wsWriteError(st.client, emOr(string(body), "all upstream attempts failed"))
+	st.writeWSError(emOr(string(body), "all upstream attempts failed"))
 }
 
 func (s *wsSink) writeExhaustedGeneric(_ http.ResponseWriter, st attemptState, _ int) {
-	wsWriteError(st.client, "all upstream attempts failed")
+	st.writeWSError("all upstream attempts failed")
 }

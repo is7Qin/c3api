@@ -8,6 +8,26 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { formatAverage, formatRate, formatStatValue, statTooltip } from './ops-stats.ts'
+import en from '../locales/en.ts'
+import zh from '../locales/zh.ts'
+
+it('admission counters have distinct localized labels, not raw fallback keys', () => {
+  const keys = [
+    'admission_waiting', 'admission_wait_bytes', 'admission_wait_admitted_total',
+    'admission_wait_timeout_total', 'admission_queue_full_total', 'admission_wait_cancelled_total',
+    'admission_wait_duration_ms_total', 'affinity_wait_hit_total', 'affinity_spill_total',
+    'user_wait_total', 'key_wait_total', 'account_wait_total',
+  ] as const
+  for (const { ops } of [en, zh]) {
+    assert.ok(ops.workers.admission?.trim())
+    const labels = keys.map(k => ops.stats[k])
+    assert.equal(new Set(labels).size, keys.length)
+    for (const k of keys) {
+      assert.ok(ops.stats[k]?.trim(), k)
+      assert.notEqual(ops.stats[k], k)
+    }
+  }
+})
 
 // supplier-view 的 snapshot（internal/supplier/view.go:114-121 的四字段形态）。
 const snapshot = {

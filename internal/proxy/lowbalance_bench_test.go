@@ -45,6 +45,22 @@ func BenchmarkGuardPipeline(b *testing.B) {
 	}
 }
 
+// 等待开启、两层均有限额，但无竞争。按生产所有权归还（不再按 ID 查计数器）。
+func BenchmarkAdmissionGuard(b *testing.B) {
+	p := admissionGateProxy(b, 10, 10)
+	w, r := httptest.NewRecorder(), chatReq("ck-1")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIChat, "r", time.Now(), true)
+		if !ok {
+			b.Fatal("guardPipeline rejected uncontended request")
+		}
+		rm.releaseGate()
+		p.inflight.Add(-1)
+	}
+}
+
 // BenchmarkLowBalanceEffectiveCap 纯函数 capLowBalanceUserConc（钳制判定核心）
 // 零分配基准——AllocsPerRun==0 由 TestCapLowBalanceUserConcZeroAlloc 钉死。
 func BenchmarkLowBalanceEffectiveCap(b *testing.B) {

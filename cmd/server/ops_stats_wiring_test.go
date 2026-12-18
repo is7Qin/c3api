@@ -5,20 +5,99 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"go/ast"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/config"
+	"github.com/is7qin/c3api/internal/discovery"
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/handler"
 	"github.com/is7qin/c3api/internal/proxy"
+	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/worker"
 )
+
+// 只构造阶段 5，不启动任何 worker。两位不同用户各占满自己的门禁；等待位按
+// max_inflight 从 512 压到 1，第二位不能排队。HTTP 排空入口必须已经能看到 503。
+func TestAdmissionWiring(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
+	t.Cleanup(func() { _ = rdb.Close() })
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &config.Config{Auth: config.AuthConfig{JWTSecret: "test-only"}, Proxy: config.ProxyConfig{
+			MaxInflight: 1, MaxWaiting: 512, ConcurrencyWaitTimeout: 2 * time.Second,
+		}}
+		a := proxy.NewAuth(nil, nil, nil, nil, false)
+		p := newCodexFace(codexDeps{
+			cfg: cfg, auth: a, rdb: rdb, src: "test", disco: &discovery.Discovery{},
+			sched: &scheduler.Scheduler{}, repos: &repository.Repository{}, bps: &sdkbridge.BPS{},
+		}).px
+		request := func(id int64, raw string) *httptest.ResponseRecorder {
+			meta := domain.KeyMeta{KeyID: id, UserID: id, GroupID: 1, UserMaxConc: 1,
+				KeyStatus: domain.KeyStatusActive, UserStatus: domain.UserStatusActive, GroupEntitled: true}
+			a.Upsert(raw, meta)
+			level, ok := a.Acquire(meta)
+			require.True(t, ok)
+			t.Cleanup(func() { a.Release(meta, level) })
+			r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
+			r.Header.Set("Authorization", "Bearer "+raw)
+			w := httptest.NewRecorder()
+			go p.HandleChat(w, r)
+			synctest.Wait()
+			return w
+		}
+		first := request(1, "ck-1")
+		require.Equal(t, int64(1), p.Inflight(), "first request is parked by the production proxy")
+		second := request(2, "ck-2")
+		require.Equal(t, 429, second.Code)
+		require.Equal(t, "1", second.Header().Get("Retry-After"))
+		r := &appRuntime{
+			px: p,
+			shutdownHTTP: func(context.Context) {
+				synctest.Wait()
+				require.Equal(t, 503, first.Code)
+				require.Zero(t, p.Inflight())
+			},
+			closeWS: p.CloseAllWS, waitInflight: func(context.Context) {}, tail: func(context.Context) {},
+		}
+		r.shutdown(t.Context())
+	})
+}
+
+func TestAdmissionWiringOps(t *testing.T) {
+	_, f := wiringParse(t, "wiring_run.go")
+	var extras []string
+	ast.Inspect(findFuncDecl(t, f, "buildRuntime"), func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || dottedExpr(call.Fun) != "buildOps" {
+			return true
+		}
+		require.Len(t, call.Args, 3)
+		providers, ok := call.Args[1].(*ast.CompositeLit)
+		require.True(t, ok, "buildOps must receive the proxy stats providers")
+		for _, elem := range providers.Elts {
+			provider, ok := elem.(*ast.CallExpr)
+			require.True(t, ok)
+			require.Len(t, provider.Args, 1)
+			require.Equal(t, "px", dottedExpr(provider.Args[0]))
+			extras = append(extras, dottedExpr(provider.Fun))
+		}
+		return true
+	})
+	require.Equal(t, []string{"proxy.NewDispatchObserverStats", "proxy.NewAdmissionStats"}, extras)
+}
 
 // TestContBindWorkerSatisfiesStatsProvider 钉死 M3：cont-bind worker 必须实现
 // handler.StatsProvider，从而被 statsProviders 纳入 /api/admin/ops/workers

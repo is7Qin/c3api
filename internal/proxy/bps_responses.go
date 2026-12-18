@@ -137,5 +137,5 @@ func (p *Proxy) rejectBPSWS(client *websocket.Conn, r *http.Request, reqID strin
 		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
 		sel.HandleOrDetached().Release()
 	}
-	wsWriteError(client, errBPSResponsesNotIntegrated.msg)
+	wsWriteError(client, errBPSResponsesNotIntegrated.msg, pendingWSRead(r.Context()) != nil)
 }

@@ -51,6 +51,58 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
+func TestAdmissionConfig(t *testing.T) {
+	clearC3APIEnv(t)
+	setenvRequired(t)
+	t.Run("defaults", func(t *testing.T) {
+		c, err := Load("")
+		require.NoError(t, err)
+		require.Equal(t, 2*time.Second, c.Proxy.ConcurrencyWaitTimeout)
+		require.Equal(t, 150*time.Millisecond, c.Proxy.AffinityWaitTimeout)
+		require.Equal(t, 512, c.Proxy.MaxWaiting)
+	})
+	for _, tc := range []struct {
+		name, settings string
+		total, grace   time.Duration
+		count          int
+	}{
+		{"disabled", `concurrency_wait_timeout = "0s", max_waiting = 1`, 0, 150 * time.Millisecond, 1},
+		{"grace off", `affinity_wait_timeout = "0s", concurrency_wait_timeout = "30s"`, 30 * time.Second, 0, 512},
+		{"independent bounds", `concurrency_wait_timeout = "1ms", affinity_wait_timeout = "30s", max_waiting = 65536`, time.Millisecond, 30 * time.Second, 65536},
+		{"mixed case", `CONCURRENCY_WAIT_timeout = "3s", AFFINITY_wait_timeout = "12ms", Max_WAITING = 7`, 3 * time.Second, 12 * time.Millisecond, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(writeConfig(t, "proxy = { "+tc.settings+" }"))
+			require.NoError(t, err)
+			require.Equal(t, tc.total, c.Proxy.ConcurrencyWaitTimeout)
+			require.Equal(t, tc.grace, c.Proxy.AffinityWaitTimeout)
+			require.Equal(t, tc.count, c.Proxy.MaxWaiting)
+		})
+	}
+	for _, setting := range []string{
+		"MAX_WAITING = true", "mAx_WaItInG = 7.25",
+		"CONCURRENCY_WAIT_TIMEOUT = false", "concurrency_WAIT_timeout = 0.5",
+		"AFFINITY_WAIT_TIMEOUT = false", "affinity_WAIT_timeout = 0.5",
+	} {
+		t.Run(setting, func(t *testing.T) {
+			_, err := Load(writeConfig(t, "[proxy]\n"+setting))
+			require.ErrorContains(t, err, "invalid type")
+		})
+	}
+	for _, key := range []string{"concurrency_wait_timeout", "affinity_wait_timeout", "max_waiting"} {
+		invalid := []string{`"-1ms"`, `"999us"`, `"30.001s"`, "false", "0.5"}
+		if key == "max_waiting" {
+			invalid = []string{"-1", "0", "65537", "true", "65536.5"}
+		}
+		for _, value := range invalid {
+			t.Run(key+"="+value, func(t *testing.T) {
+				_, err := Load(writeConfig(t, "[proxy]\n"+key+" = "+value))
+				require.ErrorContains(t, err, "proxy."+key)
+			})
+		}
+	}
+}
+
 func TestDefaults(t *testing.T) {
 	setenvRequired(t)
 	c, err := Load("")

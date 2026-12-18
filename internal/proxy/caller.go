@@ -159,14 +159,14 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, level, ok := p.guardPipeline(w, r, format, reqID, start, true)
+	r, rm, _, ok := p.guardPipeline(w, r, format, reqID, start, true)
 	if !ok {
 		return
 	}
 	// 门禁释放：先释并发门禁后减 inflight（与现状 defer LIFO 同序——release
 	// 合并两者的展开形态，见 guardPipeline 注释）。
 	defer p.inflight.Add(-1)
-	defer p.auth.Release(rm.meta, level)
+	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
 	reqModel, stream, body, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
@@ -193,77 +193,61 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		route.caller = p.imagesCallerFor(r)
 	}
 
-	sel, plan, attempt, err := p.selectFormatPlan(format, groupID, reqID, reqModel, rm, route)
-	// converted route uses target identity when fallback
-	if err != nil && (errors.Is(err, api.ErrFormatUnavailable) || errors.Is(err, api.ErrNoAvailable) || errors.Is(err, api.ErrAttemptsExhausted)) {
-		if tgt, conv, ok := convertedRoute(rm.meta.ProtocolConverts, format); ok {
-			// Target identity uses same request identity but target RouteClassID
-			targetIdentity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil}
-			if sel2, plan2, attempt2, err2 := p.selectWithPlan(groupID, tgt, reqModel, targetIdentity); err2 == nil {
-				sel2GuardActive := true
-				defer func() {
-					if sel2GuardActive {
-						if r := recover(); r != nil {
-							sel2.HandleOrDetached().Release()
-							panic(r)
-						}
-					}
-				}()
-				// 只在转换前注入 URL 模型。重复键已拒绝；即使体内数字的文本相同，
-				// 也必须覆盖为字符串（转换器只读字符串 model）。
-				cb := body
-				var cerr error
-				if fp.Model != "" {
-					cb, cerr = sjson.SetBytes(cb, "model", fp.Model)
-				}
-				if cerr == nil {
-					cb, cerr = convertRequest(cb, conv)
-				}
-				if cerr != nil {
-					sel2.HandleOrDetached().Release()
-					sel2GuardActive = false
-					// 未接线方向（能力表未 GA）与"请求体非法"分开报：前者是
-					// 配置/部署错，后者是客户端错，混在一起会让排障方向跑偏。
-					if errors.Is(cerr, protoconv.ErrUnsupportedDirection) {
-						writeMessageOnlyError(w, format, http.StatusBadRequest, "protocol conversion direction is not supported")
-						return
-					}
-					// 有状态字段（previous_response_id 等）在 chat 目标下不可承载：
-					// 静默丢弃会不可逆地丢多轮历史，故 400 + invalid_request_error
-					// （与"请求体非法"区分：这是协议能力边界，不是格式错误）。
-					if errors.Is(cerr, protoconv.ErrStatefulFields) {
-						writeInvalidRequestError(w, format, http.StatusBadRequest, cerr.Error())
-						return
-					}
-					writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: protocol conversion failed: "+cerr.Error())
-					return
-				}
-				// 方向到 caller 的接线必须完备：缺键即部署缺陷，显式拒绝比
-				// nil 接口调用 panic 好（门禁 TestConvCallersComplete 钉住）。
-				convCaller, ok := p.convCallers[conv]
-				if !ok {
-					sel2.HandleOrDetached().Release()
-					sel2GuardActive = false
-					writeMessageOnlyError(w, format, http.StatusInternalServerError, "protocol conversion caller is not wired")
-					return
-				}
-				sel2GuardActive = false
-				sel, plan, attempt = sel2, plan2, attempt2
-				err = nil
-				route = forwardRoute{format: tgt, caller: convCaller, body: cb}
-			} else {
-				// Preserve target error (distinguish ErrNoAvailable vs AttemptsExhausted)
-				err = err2
+	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
+	in.prevID, in.protocol = contPrevID, contProtocolREST
+	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
+	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
+	if ic, ok := route.caller.(*imagesCaller); ok {
+		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
+	}
+	d := p.admitFirst(&in)
+	if d.err != nil || d.local != nil {
+		p.rejectFirst(w, &in, &d, start)
+		return
+	}
+	defer d.release()
+	// 入口已决定 strip；等有可用路由后再改写，不为等待另存一份请求体。
+	if rm.tierAction == tierStripped {
+		var err error
+		if route.body, err = stripServiceTier(body); err != nil {
+			if !p.releaseForLocalError(w, &in, &d, start) {
+				return
 			}
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: "+err.Error())
+			return
 		}
 	}
-	// Plan-only contract: selection succeeded only with a compiled plan and a
-	// canonical reserved attempt; any absent/invalid compiled plan lands here
-	// as a typed error and fails closed.
-	if err != nil {
-		p.handleSelectError(w, err, format)
-		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
-		return
+	if conv := d.conversion; conv != "" {
+		// 只在转换前注入 URL 模型，且覆盖为字符串（转换器只读字符串 model）。
+		var cerr error
+		if fp.Model != "" {
+			route.body, cerr = sjson.SetBytes(route.body, "model", fp.Model)
+		}
+		if cerr == nil {
+			route.body, cerr = convertRequest(route.body, conv)
+		}
+		if cerr != nil {
+			if !p.releaseForLocalError(w, &in, &d, start) {
+				return
+			}
+			switch {
+			case errors.Is(cerr, protoconv.ErrUnsupportedDirection):
+				writeMessageOnlyError(w, format, http.StatusBadRequest, "protocol conversion direction is not supported")
+			case errors.Is(cerr, protoconv.ErrStatefulFields):
+				writeInvalidRequestError(w, format, http.StatusBadRequest, cerr.Error())
+			default:
+				writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: protocol conversion failed: "+cerr.Error())
+			}
+			return
+		}
+		route.format, route.caller = conv.Target(), p.convCallers[conv]
+		if route.caller == nil {
+			if !p.releaseForLocalError(w, &in, &d, start) {
+				return
+			}
+			writeMessageOnlyError(w, format, http.StatusInternalServerError, "protocol conversion caller is not wired")
+			return
+		}
 	}
 	// 分组级强制覆盖：命中请求在路由定稿后单点注入（唯一注入原语），并让计费
 	// 看到同一有效档位；强制优先于全局 policy。延迟到这里的策略（最终可能落在
@@ -278,46 +262,47 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 				logx.Int64("group_id", groupID), logx.String("model", reqModel), logx.String("tier", rm.forceWire))
 		} else if rm.forceDefer {
 			// rm.tier 已是客户端档位（仅四档且 policy 非空才可能延迟到此处）。
-			switch p.bill.TierPolicy(rm.tier) {
+			switch p.appliedTierPolicy(rm) {
 			case billing.TierPolicyStrip:
 				if b, serr := stripServiceTier(route.body); serr == nil {
 					route.body = b
 				}
 			case billing.TierPolicyReject:
-				// 此处尚未注册 defer leaseGuard(sel)：手工释放唯一持有的一次租约。
-				sel.HandleOrDetached().Release()
+				if !p.releaseForLocalError(w, &in, &d, start) {
+					return
+				}
 				writeErr(w, errServiceTierRejected)
 				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}
 	}
-	// BPS has no server-side continuation: skip the Redis lookup. The id stays
-	// in the request and the SDK's normalize drops it (c3api does no body work).
-	if bpsSkipsContinuation(sel) {
-		contPrevID = ""
+	if contPrevID != "" {
+		// 改写后，原始体仅在 convBody 仍引用它时独立存活。
+		in.size = cap(route.body)
+		if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
+			in.size += cap(body)
+		}
+		p.admitContinuation(&in, &d)
 	}
-	// 续接解析：计划规范 route class 下查绑定；missing/expired/Redis 不可用
-	// fail-closed（释放已占并发槽，零上游拨号）。
-	sel, attempt, contBinding, ok := p.resolveFormatContinuation(format, w, r, reqID, groupID, rm.meta.UserID, reqModel, contPrevID, start, sel, &plan, attempt)
-	if !ok {
+	if !p.promoteFirst(&in, &d) {
+		p.rejectFirst(w, &in, &d, start)
 		return
 	}
-	defer leaseGuard(sel)
 
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=true（chat/resp/
 	// anthropic/images 走缺价预检）；尾部推进走入口编译计划（选号时已按
 	// route.format 绑定路由，协议转换命中即目标路由）；记录仍按客户端
 	// format（buildLog 参数不变）。差异状态按值传入 attemptState（零分配
 	// ——attempt/sink 为 New 构造单例）。
-	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: contBinding != nil}
+	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: d.binding != nil}
 	// 交付事实只在 Responses 流式请求上分配（spec sse-predelivery-failover §4）：
 	// 只有两条 Responses 流式车道（codex HTTP 直连 / 原生透传）会开前置交接，
 	// 其余格式/WS 保持 nil（既有零分配形态不变）。
 	if format == domain.FormatOpenAIResponses && stream {
 		st.delivery = &streamDelivery{}
 	}
-	p.failoverLoopWithPlan(w, r, format, reqID, groupID, start, reqModel, route.body, sel, plan, attempt,
+	p.failoverLoopWithPlan(w, r, format, reqID, groupID, start, reqModel, route.body, d.sel, d.plan, d.attempt,
 		st,
 		p.chatAttempt, p.httpSink, true)
 }
@@ -420,18 +405,10 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 				if rm.forceHit && canReachResponses(format, rm.meta.ProtocolConverts) {
 					rm.forceDefer = true
-				} else {
-					switch p.bill.TierPolicy(tier) {
-					case billing.TierPolicyStrip:
-						if body, err = stripServiceTier(body); err != nil {
-							writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: "+err.Error())
-							return
-						}
-					case billing.TierPolicyReject:
-						writeErr(w, errServiceTierRejected)
-						p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
-						return
-					}
+				} else if p.appliedTierPolicy(rm) == billing.TierPolicyReject {
+					writeErr(w, errServiceTierRejected)
+					p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+					return
 				}
 			}
 		}
@@ -439,78 +416,16 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 	return reqModel, stream, body, true
 }
 
-// selectFormatPlan 入口选号阶段（handleFormat 提取）：默认按客户端格式直连
-// （零转换）；images 端点按调用器选上游子路径（generations/edits，路由子路径
-// 不同）。返回 (sel, plan, attempt, err) 与 selectWithPlan(*) 逐字一致（只提
-// 函数，零语义变化）。
-func (p *Proxy) selectFormatPlan(format domain.RequestFormat, groupID int64, reqID, reqModel string, rm *reqMeta, route forwardRoute) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
-	// 原生直通**必须先有 caller**（spec chat-to-gemini §4.2，评审 C1/v2-C1 的落点）：
-	// 判据是 `route.caller == nil`，不写任何 format 字面量。
-	//
-	// 今天它在**既有格式上不可达**（gemini 原生直通已接线：`forward.go` 的
-	// `p.callers[domain.FormatGemini]` 与其余四个 HTTP 格式一起非 nil，由
-	// `TestAllHTTPFormatsHaveDirectCaller` 机械钉住）。留下它守的是**未来格式**的
-	// fail-closed 防御：新格式进了 `RoutableFormats()`（于是模板能选出账号）却忘了
-	// 注册 caller 时，`p.callers[format]` 是 nil 接口——没有本守卫，pipeline 的
-	// `caller.Call` 就是 nil 接口解引用 panic；有它则落到既有的转换回退，再由
-	// `statusFor(api.ErrFormatUnavailable)` 落到 **404**（客户端面契约不变）。
-	//
-	// 落点在本函数首行（= 调用点之前的最后一步）而非 handleFormatWith 里，是
-	// **同一语义**且不动 datapath 契约锚点：在 handleFormatWith 里写
-	// `var sel *api.Selection` 会新增 1 个 `api.Selection` 选择器（契约位点计数
-	// 因此变化），而 spec §6.2/A14 把这批计数冻结为「不变」。选号被整段跳过
-	// （不多选一次）。
-	if route.caller == nil {
-		return nil, scheduler.AttemptPlan{}, api.Attempt{}, api.ErrFormatUnavailable
-	}
-	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil}
-	if format == domain.FormatOpenAIImages {
-		if ic, ok := route.caller.(*imagesCaller); ok {
-			rr := scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
-			return p.selectWithPlanForRoute(rr, groupID, format, reqModel, identity)
-		}
-	}
-	return p.selectWithPlan(groupID, format, reqModel, identity)
-}
-
-// resolveFormatContinuation 续接解析与钉选阶段（handleFormat 提取）：contPrevID
-// 为空 → 原样返回（零续接 Redis）。否则 contResolve 查绑定（失败 fail-closed：先释放
-// 已占并发槽，记录后写出；首个预留为 Codex 且未命中 → 不钉选原样返回）；命中再 contPin 推进计划到绑定账号（失败 fail-closed：
-// 记录后写出，绝不迁移到其他账号）。ok=false 表示已收尾写出，调用方直接 return。
-// 释放/记录时机与现状逐字一致（contPin 内部自行释放被跳过候选）。
-func (p *Proxy) resolveFormatContinuation(format domain.RequestFormat, w http.ResponseWriter, r *http.Request, reqID string, groupID, userID int64, reqModel, contPrevID string, start time.Time, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*api.Selection, api.Attempt, *continuation.Binding, bool) {
-	if contPrevID == "" {
-		return sel, attempt, nil, true
-	}
-	// 续接解析：计划规范 route class 下查绑定；missing/expired/Redis 不可用
-	// fail-closed（释放已占并发槽，零上游拨号）。纯 Codex 计划不解析；首个预留是
-	// Codex 且未命中 → 不钉选（见 resolveContinuationBinding）。
-	b, ferr := p.resolveContinuationBinding(r.Context(), userID, groupID, contProtocolREST, contPrevID, sel, plan, attempt)
-	if ferr != nil {
-		sel.HandleOrDetached().Release()
-		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, ferr.status, domain.Err4xx, 0, usageTuple{}, start, ferr.msg)
-		writeErr(w, ferr)
-		return sel, attempt, nil, false
-	}
-	// 续接钉选：计划推进到绑定账号（其余候选释放跳过）；绑定账号身份漂移或
-	// 不可派生 → fail-closed，绝不迁移到其他账号。
-	if b == nil {
-		return sel, attempt, nil, true
-	}
-	pinned, pinnedAttempt, ferr := p.contPin(plan, sel, attempt, b)
-	if ferr != nil {
-		p.recordRejected(r.Context(), reqID, groupID, b.AccountID, reqModel, "", format, ferr.status, domain.Err4xx, 0, usageTuple{}, start, ferr.msg)
-		writeErr(w, ferr)
-		return sel, attempt, nil, false
-	}
-	return pinned, pinnedAttempt, b, true
+// 同一构造期政策位决定是否推迟亲和溢出和是否需要解析绑定。
+func mayRequireBinding(prevID string, plan api.AttemptPlan) bool {
+	return prevID != "" && plan.ContinuationIncompatible()
 }
 
 // resolveContinuationBinding 续接解析（REST 与 WS 共用）：
 //   - 计划的候选**全都支持**服务端续接（今天 = 纯 Codex 组）→ (nil, nil)，根本不
 //     解析：Codex 不写续接绑定，这组请求不可能命中，也就不查 Redis，续接存储故障时
 //     同样放行（不 503）；previous_response_id 留在请求里交给 SDK；
-//   - 否则照常先 contResolve——命中 → 返回绑定，调用方照旧 contPin（API key 产出的
+//   - 否则照常先 contResolve——命中 → 返回绑定，admitContinuation 精确钉选（API key 产出的
 //     id 在首个预留为 Codex 时仍钉回原账号）；
 //   - 未命中（missing/expired）且首个预留 sel 是 Codex → (nil, nil)：不 410、
 //     hardContinuation=false，previous_response_id 交给 SDK；续接 store 未装配同理
@@ -522,8 +437,8 @@ func (p *Proxy) resolveFormatContinuation(format domain.RequestFormat, w http.Re
 // 判据读的是计划上的**构造期政策位**（plan.ContinuationIncompatible），不是控制面
 // 谓词：结论在编译期按逐 Type 能力位算好、构造期一次拷进计划，数据面只读一位
 // （spec §9：政策构造期定型，数据面不回调控制面）。
-func (p *Proxy) resolveContinuationBinding(ctx context.Context, userID, groupID int64, protocolTag, prevID string, sel *api.Selection, plan api.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
-	if !plan.ContinuationIncompatible() {
+func (p *Proxy) resolveContinuationBinding(ctx context.Context, userID, groupID int64, protocolTag, prevID string, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
+	if !mayRequireBinding(prevID, plan) {
 		return nil, nil
 	}
 	codexFirst := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex

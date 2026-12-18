@@ -76,10 +76,10 @@ func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Atte
 // encrypted_output 网关零解析——alpha 端点实验性，上游变更网关免疫）。
 //
 // 与主 handleFormat 的差异（search 专属语义）：
-//   - 账号选择：body.model → selectWithPlan(groupID, openai-search, model,
-//     ApplyModelMapping=false)（选的是 search **自己的**路由桶：候选由模板的格式
+//   - 账号选择：body.model → admitFirst（openai-search，ApplyModelMapping=false）；
+//     选的是 search **自己的**路由桶：候选由模板的格式
 //     能力门给出，只做 responses 的模板（siwc/BPS）不在其中；独立选号无会话绑定：
-//     search 请求自包含，上游鉴权 = 有效 Bearer，无会话亲和机制）
+//     search 请求自包含，上游鉴权 = 有效 Bearer，无会话亲和机制
 //   - 不做个人余额或缺价 402；固定按次价的确定性溢出在派发前 402。
 //     2xx 落账时结算，零余额透支扣费为产品语义
 //   - 四类型分派：codex-oauth/codex-pat → codex-sdk
@@ -98,20 +98,20 @@ func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Atte
 //     倍率）；非 2xx/网络错误 → 不计费
 //
 // 复用面：guardPipeline（鉴权/配额/并发门禁/限流序列）、
-// selectWithPlan + handleSelectError、信封分类（statusOf/upstreamBody）、
+// admitFirst + rejectFirst、信封分类（statusOf/upstreamBody）、
 // failoverLoopWithPlan
 // （每轮按当轮 sel.CredentialType 重新分派——跨类型换账号复用旧调用器会把健康账号路由到错误凭据路径）、
 // recordRejected/finish/buildLog/MarkResult 全部既有机制。
 func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, level, ok := p.guardPipeline(w, r, domain.FormatOpenAISearch, reqID, start, false)
+	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAISearch, reqID, start, false)
 	if !ok {
 		return
 	}
 	// 门禁释放：先释并发门禁后减 inflight（与现状 defer LIFO 同序）。
 	defer p.inflight.Add(-1)
-	defer p.auth.Release(rm.meta, level)
+	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
@@ -131,17 +131,16 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 	// 选号：search 自己的路由桶（openai-search 格式——候选由模板的格式能力门
 	// 给出；独立选号无会话绑定）。
-	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: false}
-	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatOpenAISearch, reqModel, identity)
-	if err != nil {
-		p.handleSelectError(w, err, domain.FormatOpenAISearch)
-		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAISearch, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
+	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
+	d := p.admitFirst(&in)
+	if !p.promoteFirst(&in, &d) {
+		p.rejectFirst(w, &in, &d, start)
 		return
 	}
-	defer leaseGuard(sel)
+	defer leaseGuard(d.sel)
 
 	// 共享骨架在每次派发前检查固定按次价溢出；缺价仍由 applyFunctionBilling 兜底。
-	p.failoverLoopWithPlan(w, r, domain.FormatOpenAISearch, reqID, groupID, start, reqModel, body, sel, plan, attempt,
+	p.failoverLoopWithPlan(w, r, domain.FormatOpenAISearch, reqID, groupID, start, reqModel, body, d.sel, d.plan, d.attempt,
 		attemptState{}, p.searchAttempt, p.httpSink, true)
 }
 

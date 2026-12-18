@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
@@ -108,6 +109,7 @@ type sharedRuntime struct {
 	// 逃逸 = 1 alloc/写），也把「两处写互不覆盖」变成结构事实——预留在写使用
 	// 时刻，FailAccount 在写 disabled，两者碰不到同一个字，无需对账。
 	lastUsedNano atomic.Int64
+	availability admission.Signal // 与并发计数同寿命，跨静态叶替换共享。
 }
 
 // markUsed 是 lastUsedNano 的**唯一**写点（预留守卫 + FailAccount 共用）：

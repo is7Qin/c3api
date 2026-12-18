@@ -135,7 +135,7 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 	if errors.Is(dialErr, errCodexWSNotIntegrated) {
 		sel.HandleOrDetached().Release()
 		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexWSNotIntegrated.Error())
-		wsWriteError(client, errCodexWSNotIntegrated.Error())
+		wsWriteError(client, errCodexWSNotIntegrated.Error(), pendingWSRead(r.Context()) != nil)
 		return true, 0, "", nil
 	}
 	if sdkbridge.IsFatal(dialErr) {
@@ -166,9 +166,9 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
 		}
 		if customMsg, isCustom := rule.UnifiedMessage(then, em); isCustom {
-			wsWriteError(client, customMsg)
+			wsWriteError(client, customMsg, pendingWSRead(r.Context()) != nil)
 		} else {
-			wsWriteError(client, emOr(em, "upstream rejected request"))
+			wsWriteError(client, emOr(em, "upstream rejected request"), pendingWSRead(r.Context()) != nil)
 		}
 		return true, 0, "", nil
 	default:

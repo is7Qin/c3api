@@ -15,7 +15,7 @@ import (
 // TestShutdownChainOrderAndNoDeferInStages 钉住装配拆阶段后**此前没有任何用例**
 // 覆盖的三条结构不变量（spec §2.4.6 / §2.4.7）：
 //
-//  1. 停机链顺序：run() 里 5 步 == [shutdownHTTPServer, CloseAllWS,
+//  1. 停机链顺序：信号后先 StopAdmission，再按 5 步排空 [shutdownHTTPServer, CloseAllWS,
 //     waitForInflight, shutdownTail, log.Sync]，且 `<-ctx.Done()` 必须在整条链
 //     **之前**（先等信号再拆）。反例：把 CloseAllWS 挪到 Shutdown 之前，或把
 //     信号等待挪到链后，两条断言各红一条。
@@ -34,11 +34,12 @@ func TestShutdownChainOrderAndNoDeferInStages(t *testing.T) {
 	// 1) 5 步链：顺序在 (*appRuntime).shutdown 里；信号必须先于链。
 	shutFn := findMethodDecl(t, f, "appRuntime", "shutdown")
 	chain := map[string]bool{
-		"shutdownHTTP": true,
-		"closeWS":      true,
-		"waitInflight": true,
-		"tail":         true,
-		"Sync":         true,
+		"StopAdmission": true,
+		"shutdownHTTP":  true,
+		"closeWS":       true,
+		"waitInflight":  true,
+		"tail":          true,
+		"Sync":          true,
 	}
 	var got []string
 	ast.Inspect(shutFn, func(n ast.Node) bool {
@@ -54,8 +55,8 @@ func TestShutdownChainOrderAndNoDeferInStages(t *testing.T) {
 		return true
 	})
 	require.Equal(t,
-		[]string{"shutdownHTTP", "closeWS", "waitInflight", "tail", "Sync"},
-		got, "停机链顺序必须固定：Shutdown → 强断长连接 → 等在途归零 → wm 反向排空 + 尾部 → 终态日志")
+		[]string{"StopAdmission", "shutdownHTTP", "closeWS", "waitInflight", "tail", "Sync"},
+		got, "停机链顺序必须固定：停止排队 → Shutdown → 强断长连接 → 等在途归零 → wm 反向排空 + 尾部 → 终态日志")
 
 	// 信号必须先于链：<-ctx.Done() 之后才允许 r.shutdown(...)。
 	ctxDonePos, shutCallPos := token.NoPos, token.NoPos

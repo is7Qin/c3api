@@ -231,6 +231,9 @@ func newCodexFace(d codexDeps) *codexFace {
 		LowBalanceConcCap:            cfg.Proxy.LowBalanceMaxConcurrency,
 		LowBalanceConcThresholdMilli: httpface.USDToUnits(cfg.Proxy.LowBalanceThresholdUSD),
 		StreamKeepaliveInterval:      cfg.Proxy.StreamKeepaliveInterval,
+		ConcurrencyWaitTimeout:       cfg.Proxy.ConcurrencyWaitTimeout,
+		AffinityWaitTimeout:          cfg.Proxy.AffinityWaitTimeout,
+		MaxWaiting:                   int(min(int64(cfg.Proxy.MaxWaiting), effectiveInflight)),
 	}, sched, rec, clients, auth, log, d.billHooks, errlogW, proxy.Deps{
 		Codex:         codexAdapter,
 		BPS:           bpsAdapter,

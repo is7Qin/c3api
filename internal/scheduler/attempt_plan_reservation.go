@@ -94,6 +94,11 @@ func (s *Scheduler) NewAttemptPlanWithCacheAffinity(identity AttemptPlanIdentity
 //   - 测试用它注入"codex 通道但不支持续接"的未来类型替身（capsTable 包私有，
 //     跨包注册不了），证明这条判定真的读能力而不是读通道。
 func planAllCandidatesNativeContinuation(primary, ordered, degraded []CompiledCandidate, capable func(credential.Type) bool) bool {
+	return allCandidateTypes(primary, ordered, degraded, capable)
+}
+
+// Compilation and the cold binding check must cover the same three lanes.
+func allCandidateTypes(primary, ordered, degraded []CompiledCandidate, capable func(credential.Type) bool) bool {
 	for _, cs := range [][]CompiledCandidate{primary, ordered, degraded} {
 		for i := range cs {
 			if !capable(cs[i].PlanKey.credentialType) {
@@ -126,8 +131,8 @@ func planAllCandidatesNativeContinuation(primary, ordered, degraded []CompiledCa
 // （"表外历史 credential_type 因此 fail-closed——这是刻意的行为选择"）：
 // 不猜未知类型的能力，把请求交给绑定账本，缺失/过期照旧 410 / Redis 故障 503。
 //
-// 构造期一次定型：调用点在预留装配点，结果写进 Selection.SkipContinuation，数据面
-// 只读一位（不查任何表）。
+// 预留装配时写进 Selection.SkipContinuation，数据面只读一位。只有全忙且需要
+// 判断能否提前查绑定的冷路径（BindingOnly）才在选中前对各候选复用此判据。
 func skipContinuationFor(t credential.Type) bool {
 	if !t.Valid() {
 		return false // 表外/空类型：不猜能力，交给绑定账本 ⇒ 缺失 410（fail-closed）
@@ -155,7 +160,7 @@ func (s *Scheduler) ReserveAttempt(plan *AttemptPlan) (*Selection, Attempt, erro
 	if plan == nil || plan.route == nil {
 		return nil, Attempt{}, ErrNoAvailable
 	}
-	return s.reserveOnView(plan, s.view.Load())
+	return s.reserveOnView(plan, s.view.Load(), nil)
 }
 
 // reserveOnView runs the reservation gates against one already-loaded view.
@@ -169,7 +174,7 @@ func (s *Scheduler) ReserveAttempt(plan *AttemptPlan) (*Selection, Attempt, erro
 //
 // the generation fence consults the session-cached static verdict
 // (single fence-site entry) instead of scanning per attempt.
-func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection, Attempt, error) {
+func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *FirstReservation) (*Selection, Attempt, error) {
 	if plan == nil || plan.route == nil {
 		return nil, Attempt{}, ErrNoAvailable
 	}
@@ -189,7 +194,13 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
 	var visited, missingAction int
-	attempt, candidate, err := plan.reserve(func(c CompiledCandidate) (CompiledCandidate, bool) {
+	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
+		if first != nil && first.Pin != nil {
+			pin := first.Pin
+			if c.AccountID != pin.AccountID || c.IdentityRevision != pin.IdentityRevision || c.Fingerprint != pin.Fingerprint {
+				return c, false
+			}
+		}
 		visited++
 		if c.Leaf == nil || c.Static == nil {
 			return c, false
@@ -247,13 +258,25 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView) (*Selection
 		if !admitted {
 			return c, false
 		}
-		cur := a.runtime.concurrency.Load()
 		limit := int64(av.acc.MaxConcurrency)
-		if cur >= int64(concShare(int(limit), instances)) && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1)) {
-			return c, false
-		}
-		if !a.runtime.concurrency.CompareAndSwap(cur, cur+1) {
-			return c, false
+		share := int64(concShare(int(limit), instances))
+		// Ordinary failover skips a CAS loser. First admission retries once,
+		// then checks capacity one last time: a lost CAS alone is not proof.
+		for tries := 0; ; tries++ {
+			cur := a.runtime.concurrency.Load()
+			full := cur >= share && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1))
+			if full || tries == 2 {
+				if first != nil {
+					first.noteMiss(plan, a.runtime, av.acc.ID, int(limit), full)
+				}
+				return c, false
+			}
+			if a.runtime.concurrency.CompareAndSwap(cur, cur+1) {
+				break
+			}
+			if first == nil {
+				return c, false
+			}
 		}
 		if s.reserveHook != nil {
 			s.reserveHook()

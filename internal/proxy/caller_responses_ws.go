@@ -17,7 +17,6 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
-	"github.com/is7qin/c3api/internal/continuation"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -80,14 +79,14 @@ const (
 func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, level, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
+	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
 	if !ok {
 		return
 	}
 	// 门禁释放：先释并发门禁后减 inflight（与现状 defer LIFO 同序）；defer 到
 	// relay 会话结束——门禁覆盖整个长会话（同现状语义）。
 	defer p.inflight.Add(-1)
-	defer p.auth.Release(rm.meta, level)
+	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
 	if !isWebSocketUpgrade(r) {
@@ -109,7 +108,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	defer p.unregisterWS(client)
 	// 兜底关闭：正常路径已显式 Close（关闭握手）；CloseNow 免握手等待
 	// （对侧已死/异常时 defer 不拖 5s 关闭握手超时）。
-	defer client.CloseNow()
+	defer rm.closeWS(client)
 	client.SetReadLimit(responsesWSReadLimit)
 
 	// 首个请求帧：升级后客户端发 response.create（模型/输入都在这帧）。
@@ -128,7 +127,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 为前置假设，畸形帧在这里直接拒（同 HTTP 入口语义：400 无记录），否则
 	// 「结构非法」会退化成「model 提取为空 → 路由 fail-closed」，错误面更模糊。
 	if !json.Valid(first) {
-		wsWriteError(client, "invalid request body: invalid JSON")
+		wsWriteError(client, "invalid request body: invalid JSON", false)
 		return
 	}
 	// 顶层重复的 model/stream：与 HTTP 入口（caller.go 的 JSON 分支）同一条规则——
@@ -136,7 +135,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 是选号与拨号**之前**的最后一个无副作用窗口：没有账号槽、没有上游消费、没有
 	// 计费行，拒绝只需一个错误帧（与 service_tier 类型错误同轨，无记录）。
 	if k := duplicateTopLevelKey(first, sensitiveBodyKeys); k != "" {
-		wsWriteError(client, "invalid request body: duplicate "+k+" key")
+		wsWriteError(client, "invalid request body: duplicate "+k+" key", false)
 		return
 	}
 	reqModel := gjson.GetBytes(first, "model").String()
@@ -165,7 +164,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	if p.bill != nil {
 		tier, err := extractTier(first)
 		if err != nil {
-			wsWriteError(client, "invalid request body: "+err.Error())
+			wsWriteError(client, "invalid request body: "+err.Error(), false)
 			return
 		}
 		rm.tier = tier
@@ -173,56 +172,41 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		if rm.forceHit {
 			rm.tier = rm.forceTier
 		} else if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
-			switch p.bill.TierPolicy(tier) {
+			switch p.appliedTierPolicy(rm) {
 			case billing.TierPolicyStrip:
 				stripTier = true // 标记：调用方预处理点（wsAttempt）删除该字段
 			case billing.TierPolicyReject:
-				wsWriteError(client, errServiceTierRejected.msg)
+				wsWriteError(client, errServiceTierRejected.msg, false)
 				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}
 	}
 
-	// 选号（含账号并发槽抢占）：格式硬过滤由调度器路由承担（模板
-	// SupportedFormats 含 resp-ws 才建路由）。挂死客户端不占槽（槽在首帧后取）。
-	identity := api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil}
-	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatOpenAIResponsesWS, reqModel, identity)
-	if err != nil {
-		wsWriteError(client, selectErrorMessage(err))
-		p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, statusFor(err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(err))
+	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
+	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
+	in.prevID, in.protocol, in.client = contPrevID, contProtocolWS, client
+	d := p.admitFirst(&in)
+	defer d.release()
+	if d.err == nil && d.local == nil {
+		p.admitContinuation(&in, &d)
+	}
+	queued := rm.pendingWS() != nil
+	if !p.promoteFirst(&in, &d) {
+		p.rejectFirst(nil, &in, &d, start)
+		if d.local == errAdmissionCancelled {
+			return
+		}
+		msg := selectErrorMessage(d.err)
+		if d.local != nil {
+			msg = d.local.msg
+		}
+		wsWriteError(client, msg, queued)
 		return
 	}
-	// 续接解析：计划规范 route class 下查绑定；missing/expired/Redis 不可用
-	// fail-closed（释放已占并发槽，零上游拨号）。纯 Codex 计划不解析；首个预留是 Codex 且未命中 →
-	// 不钉选（hardContinuation=false），previous_response_id 原样随首帧交给
-	// SDK；命中照旧钉选（见 resolveContinuationBinding）。
-	var contBinding *continuation.Binding
-	if bpsSkipsContinuation(sel) {
-		// 与 HTTP 面同策略：只跳过续接解析，首帧原样进 SDK（由 normalize 丢弃字段）。
-		contPrevID = ""
+	if queued && p.wsConns != nil {
+		p.wsConns.promote(client)
 	}
-	if contPrevID != "" {
-		b, ferr := p.resolveContinuationBinding(r.Context(), rm.meta.UserID, groupID, contProtocolWS, contPrevID, sel, &plan, attempt)
-		if ferr != nil {
-			sel.HandleOrDetached().Release()
-			wsWriteError(client, ferr.msg)
-			p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, ferr.status, domain.Err4xx, 0, usageTuple{}, start, ferr.msg)
-			return
-		}
-		contBinding = b
-	}
-	// 续接钉选：绑定账号身份漂移/不可派生 → fail-closed（错误帧），绝不迁移。
-	if contBinding != nil {
-		pinned, pinnedAttempt, ferr := p.contPin(&plan, sel, attempt, contBinding)
-		if ferr != nil {
-			wsWriteError(client, ferr.msg)
-			p.recordRejected(r.Context(), reqID, groupID, contBinding.AccountID, reqModel, "", domain.FormatOpenAIResponsesWS, ferr.status, domain.Err4xx, 0, usageTuple{}, start, ferr.msg)
-			return
-		}
-		sel, attempt = pinned, pinnedAttempt
-	}
-	defer leaseGuard(sel)
 
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=true（resp-ws 保留
 	// chat 价预检照常执行——纯 image 价模型经 resp 出图会被
@@ -231,8 +215,9 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 固定文案由 wsSink 承载（WS 无 Retry-After/429 语义）。codex 拨号分类
 	//（handleCodexDialError 的 stop 分支——501/fatal/4xx 已收尾）留在
 	// wsAttempt 内（不统一 codex 4xx 收尾差异：分类代码位置 + 错误文本来源）。
-	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, sel, plan, attempt,
-		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire, hardContinuation: contBinding != nil},
+	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
+		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
+			wsQueued: queued, hardContinuation: d.binding != nil},
 		p.wsAttempt, p.wsSink, true)
 }
 
@@ -336,7 +321,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		if err != nil {
 			if isBPSLocalReject(err) {
 				p.finishBPSLocalReject(r.Context(), reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponsesWS)
-				wsWriteError(st.client, sdkbridge.BPSLocalRejectMessage(err))
+				st.writeWSError(sdkbridge.BPSLocalRejectMessage(err))
 				return 0, nil, nil, true, nil
 			}
 			return p.bpsWSError(reqID, sel, reqModel, err)
@@ -349,7 +334,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		if dialErr != nil {
 			if isBPSLocalReject(dialErr) {
 				p.finishBPSLocalReject(r.Context(), reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponsesWS)
-				wsWriteError(st.client, sdkbridge.BPSLocalRejectMessage(dialErr))
+				st.writeWSError(sdkbridge.BPSLocalRejectMessage(dialErr))
 				return 0, nil, nil, true, nil
 			}
 			return p.bpsWSError(reqID, sel, reqModel, dialErr)
@@ -565,18 +550,19 @@ func headerHasToken(h http.Header, key, token string) bool {
 // wsWriteError 向已升级客户端发送 error 事件帧后关闭（WS 无 HTTP 状态码，
 // 拒绝语义经事件帧承载；客户端按 Responses WS 协议渲染）。写/关超时防挂死
 // （responsesWSCloseTimeout 写超时 + 库内 5s 关闭握手超时）。
-func wsWriteError(client *websocket.Conn, msg string) {
-	b, err := json.Marshal(map[string]any{
-		"type":  "error",
-		"error": map[string]any{"message": msg},
-	})
-	if err != nil {
-		b = []byte(`{"type":"error","error":{"message":"gateway error"}}`)
-	}
+func wsWriteError(client *websocket.Conn, msg string, queued bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), responsesWSCloseTimeout)
 	defer cancel()
-	_ = client.Write(ctx, websocket.MessageText, b)
-	_ = client.Close(websocket.StatusNormalClosure, "")
+	_ = client.Write(ctx, websocket.MessageText, wsErrorFrame(msg))
+	wsCloseAfterError(client, queued)
+}
+
+// 仅 relay 前错误。排队连接的 Reader 可能还在等消息头、或已拿到不完整的载荷；
+// Close 会等握手并尝试读完载荷，所以留给入口 defer CloseNow + join。
+func wsCloseAfterError(client *websocket.Conn, queued bool) {
+	if !queued {
+		_ = client.Close(websocket.StatusNormalClosure, "")
+	}
 }
 
 // codexFirstFrameFailed Codex 首帧转发失败收口（wsAttempt codex 分支）：

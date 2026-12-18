@@ -135,7 +135,7 @@
   `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/组资格/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
   顶层键硬门（`readGeminiBody`，**不注入 model**：`CountTokensRequest` 无该字段）
-  → `selectWithPlan(FormatGemini, RequireGeminiAction=true)` → `failoverLoopWithPlan(..., attemptState{format:
+  → `admitFirst(FormatGemini, RequireGeminiAction=true)` → `failoverLoopWithPlan(..., attemptState{format:
   domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
   **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
   `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做价格预检）。
@@ -226,7 +226,7 @@
   `writeCommittedStreamError`；见下面「前置交接」条）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
   唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL 模型与动作读取）→ 选号 →
-  `resolveFormatContinuation` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
+  `admitContinuation` → `promoteFirst` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
 - Codex 分流（按当轮 `credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex`）：
   `callCodexResponses`
   （`codex_responses_http.go`，直连流式/非流式）、`callConvertedCodexResponses`
@@ -240,11 +240,55 @@
   会话簿 `proxy.Deps.Conversations`（`*codexsdk.ConversationBook`，main 恒构造）。
 - SDK 本地拒绝：`codex_local_reject.go`（`isCodexInvalidBody`、`finishCodexInvalidBody`、
   进程级计数 `convLocalRejects`）。
-- 续接：`continuation.go`（`contResolve` / `contPin` / `contEnqueue` / `contBind`）、
+- 续接：`continuation.go`（`contResolve` / `contEnqueue` / `contBind`）、`admission_route.go`（`admitContinuation` 精确钉选）、
   `continuation_bind.go`（`ContBindWorker` 异步批量绑定）、`ws_relay.go`（WS 同步 ACK 闸门）。
 - 出站请求修饰（custom 模板 `request_patch`）：`request_patch.go` 只剩 `api.Selection` 形态薄适配与 proxy 独有 WARN/脱敏——`upstreamOf` / `headerDecorator`（一行投影 `domain.RequestPatchHeaderDecorator`）/ `wsHeaderDecorator`（复用 `domain.RequestPatchHeaderLayers` + `ApplyRequestPatchHeaderLayers`，Host 落 `DialOptions.Host`）/ `bodyPatch`（`domain.ApplyRequestPatch`）/ `wsClientFrameHook` / `isResponseCreateFrame`；头两层判据与 body 执行核心都在 `internal/domain/request_patch_headers.go`，与 probe 共用唯一实现。
 - 常驻 worker：`ContBindWorker`（`cont-bind`）、`ConversationWorker`
   （`codex_conversation_worker.go`，`codex-conversation`）。
+
+## 首次派发前的有界等待
+
+- `guardPipeline` 在读体或 WS 升级**前**取得用户/Key 两级门禁；`admitFirst` 在请求体或首帧校验
+  **后**尝试账号。所有 REST 转发、Images、Gemini（含 countTokens）、独立 search 和 Responses WS
+  共用此路径。只为确实满载的资源等待，不为资格、能力、健康、价格或上游错误排队。已有可用直连或
+  允许的转换优先于普通排队；显式会话的首选缓存域可在跨域前等一次短宽限，不独占身份槽。发现面、
+  管理面、重试和已建立 WS 的后续轮次不排队。服务端 `max_inflight` 仍直接拒绝；等待者占在途名额。
+- 带 `previous_response_id` 且当前计划 `ContinuationIncompatible()` 时，保守地跳过**仅为亲和**的
+  宽限（含纯 SIWC/BPS 绕过组），不重扫候选判断是否必须查绑定。普通容量等待仍可用；实际续接解析
+  看选中账号的能力，精确钉选优先于亲和。
+- `[proxy]` 默认 `concurrency_wait_timeout="2s"`、`affinity_wait_timeout="150ms"`、`max_waiting=512`。
+  总时限为 0 关闭等待；宽限为 0 只关闭首选等待；直接构造的零值 `Config` 仍立即返回。两段共用
+  一个总预算，读体/等首帧不计时，换队列不重置，时限不传给拨号或流。普通排队满/超时返回 429
+  （用户/Key：`concurrency limit exceeded`；账号：`no available account`），停机 503，断连仅记 499。
+- 名额限本进程（不超过有效 `max_inflight`），每请求同时计用户和 Key，按执行上限一半向上取整、
+  最少 1，用户/Key/账号分别至多 16/8/16；不限用户/Key 取最大值，账号上限 0 不等。多账号只占一个
+  有空位的队列，同时订阅合格的忙账号。等待中的输入按底层缓冲容量计，每实例共 64 MiB；单票最多
+  8192 个订阅，每实例最多 65536。无空位或超界直接拒绝等待，不截断订阅。快速成功不建票、不加锁、不计时。
+- 真正休眠时不持有用户/Key 许可、账号租约或身份槽；唤醒后重验本地鉴权、组和配额及已解析策略，
+  不重算付款/余额；从当前视图建新计划。并发释放与跨副本同步发布的余量改善只提供重试机会，
+  不是严格 FIFO。`conc-sync` 沿用 500ms 单 pipeline，按上轮成功的正值为已归零/消失的用户和 Key
+  补一次 0，失败下轮重试。成功发布后只用前后两轮的 ID 并集定位资源，按当前上限、实例数、
+  新视图和本地在途数限量唤醒（含首轮、同值轮、归零条目消失及 N=1）。同一用户的不同 Key
+  可有不同用户上限：按票据的 KeyID 取当前值，再叠加冻结的钱包钳制，不重读钱包；所有 Key 共用
+  一份用户余量。发布时扣除本地在途数及尚未完成重试的提示（含释放提示）。`Ticket.Close` 只退
+  队列名额，拿到的提示由 `admissionWait` 持有：同一资源已重试（含仍满）立即结清，不依赖再次
+  入队；未消费则转交，不另加位。混合版本的远端归零可能仍需等字段过期；视图变旧本身不发信号，故同步故障时即使
+  新请求可以放行，老请求仍可能超时。
+- WS 升级后拒绝写错误事件帧，不再写 HTTP。只有真正排队才由 `admission_ws.go` 启动**一个**受监督的
+  `client.Reader(r.Context())`：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
+  client-loop 按原类型和 16 MiB 读限消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
+  交接时不取消读、不并发 `Read`、不使用 `CloseRead`。已启动 Reader 时，准入拒绝或 relay 前失败
+  （含拨号、缺价、SDK 本地拒绝）发错误帧后 `CloseNow` 再等待读者退出，不做会读完载荷的关闭握手；
+  未启动 Reader 和既有 relay 的关闭策略不变。
+  停机时 `StopAdmission()` 先唤醒等待者；HTTP 排空后 `CloseAllWS(ctx)` 立即强断普通连接，对真正
+  停泊过、尚未交接给 dispatch 的连接等到拒绝写出并清理，超出总关停预算则强断。进入 dispatch 后
+  仍按连接持有门禁与账号租约，不在单轮结束时归还。
+- `/ops/workers` 的准入统计只读进程计数，不启动循环：`admission_waiting`、`admission_wait_bytes`
+  是当前占用；`user_wait_total`、`key_wait_total`、`account_wait_total` 按资源计实际停泊次数；
+  `admission_wait_admitted_total` 按获准阶段计（读体前、首派前），`admission_wait_duration_ms_total`
+  按微秒累加后换算为毫秒；`admission_wait_timeout_total`、`admission_queue_full_total`、`admission_wait_cancelled_total`
+  分别记录超时、拒排（含放弃宽限）与取消；`affinity_wait_hit_total`、`affinity_spill_total` 只计实际延迟过
+  且最终交接的亲和选择，以最后选中的账号和车道为准，不计被丢弃的临时租约。
 
 ## 关键不变量
 
@@ -348,16 +392,17 @@
   回写由 `ConversationWorker` 异步批量完成，不在续接代码里。
 - 硬续接（API key 账号）：missing/expired/Redis 不可用一律 fail-closed（410/503/409），
   零上游拨号；钉选后 `hardContinuation=true`，绝不迁移到其他账号。
-- **BPS 选中时不解析续接**：两条车道在选中账号后只置空 `contPrevID`（`bpsSkipsContinuation`），
+- **BPS 选中时不解析续接**：REST/WS 共用 `admitContinuation`，在 `bpsSkipsContinuation` 为真时直接
   跳过 Redis；body/首帧保持原样，`previous_response_id` 由 SDK 的 normalize 丢弃
   （c3api 不做任何额外的 body 扫描/复制；BPS→非 BPS 的 failover 会携带未解析的 id）。
   判据是**选中账号**，不是计划里是否存在 BPS 候选。
 - **Codex 不写续接绑定**：没有任何 Codex 传输写续接绑定（W1/W2/W4/W5 在 Codex 分流之后、
   W6/W7 的 `contTag` 对 Codex 为空，均不可达，代码处有注释）。`resolveContinuationBinding`
-  （HTTP 与 WS 共用）：计划里没有任何非 Codex 候选（`Scheduler.PlanHasNonCodexCandidate`
-  为 false，纯 Codex 组）→ 不做续接解析，不查 Redis，续接存储故障也不 503，
-  `previous_response_id` 交给 SDK。有非 Codex 候选时照常先 `contResolve`：命中 → 照旧
-  `contPin`（API key 产出的 id 即使首个预留是 Codex 也钉回原账号）；未命中且首个预留是
+  （HTTP 与 WS 共用）：`plan.ContinuationIncompatible()` 为 false（全员原生支持续接）时不做
+  续接解析，不查 Redis，续接存储故障也不 503，`previous_response_id` 交给 SDK。否则由
+  `contResolve` 解析；无转换回退、无绕过可能的直连计划全忙时，可在等待前按实际命中的桶查一次。
+  命中只认原账号、指纹和身份代际 K；若预留不是原账号，归还后以精确约束重建计划，满载只等该账号、
+  满/超时 429，身份变化 409，唤醒不重新解析，不占尝试序号。未命中且首个预留是
   Codex → 不 410、`hardContinuation=false`，id 交给 SDK；未命中且首个预留不是 Codex →
   照旧 410；Redis 不可用 → 503（无法判断是否存在 API key 绑定，放行会让 Codex 静默丢
   上下文）。混合组里 Codex 产出的 id 是否 410 取决于首个预留落在哪类账号（不确定，已认可）。

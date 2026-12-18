@@ -411,13 +411,13 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 			logx.String("gemini_action", geminiActionCountTokens),
 			logx.String("gemini_lane", geminiLane(true)))
 	}
-	r, rm, level, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
+	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
 	if !ok {
 		return
 	}
 	// 门禁释放顺序与 handleFormatWith 逐条一致（先释并发门禁后减 inflight）。
 	defer p.inflight.Add(-1)
-	defer p.auth.Release(rm.meta, level)
+	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
 	model := chi.URLParam(r, "model")
@@ -433,13 +433,14 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// 生成可用写死动作的模板，计数则必须展开 {action}，否则会把计数发成生成。
-	sel, plan, attempt, err := p.selectWithPlan(groupID, domain.FormatGemini, model,
-		api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: true, RequireGeminiAction: true})
-	if err != nil {
+	in := p.firstRoute(r, rm, reqID, model, cap(body))
+	in.identity.RequireGeminiAction = true
+	d := p.admitFirst(&in)
+	if err := d.err; err != nil {
 		// 只有转换车道或所有模板均不支持动作才计数。无路由且无方向仍是普通
 		// 选号失败；忙/冷却、计划未就绪保留 429/503 和 Retry-After。
 		_, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini)
-		if errors.Is(err, api.ErrFormatUnavailable) && (converted || plan.GeminiActionUnsupported()) {
+		if errors.Is(err, api.ErrFormatUnavailable) && (converted || d.plan.GeminiActionUnsupported()) {
 			p.geminiCountTokensFailClosed(w)
 			return
 		}
@@ -449,7 +450,11 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变——骨架
 	// 每跳自己 Release，但**首个** sel 的 lease 已交给 leaseGuard，与其它格式入口
 	// 同形：N>=1 时骨架不会重复释放本轮之外的句柄）。
-	defer leaseGuard(sel)
+	if !p.promoteFirst(&in, &d) {
+		p.rejectFirst(w, &in, &d, start)
+		return
+	}
+	defer leaseGuard(d.sel)
 
 	// failover 骨架（spec backlog-cleanup-2 §4 S1.2）：precheck=false ——
 	// countTokens **零用量零计费**，缺价预检在这里只会把「模型没配价」变成一次
@@ -460,6 +465,6 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	// 分支）。照抄 search 的零值 `attemptState{}` 会让耗尽面退回 chat 形状
 	// （`{"error":{"message","type"}}`）——search 能照抄是因为它的客户端面就是
 	// OpenAI 形状，gemini 不是。
-	p.failoverLoopWithPlan(w, r, domain.FormatGemini, reqID, groupID, start, model, body, sel, plan, attempt,
+	p.failoverLoopWithPlan(w, r, domain.FormatGemini, reqID, groupID, start, model, body, d.sel, d.plan, d.attempt,
 		attemptState{format: domain.FormatGemini}, &geminiCountTokensAttempt{p: p}, &geminiCountTokensSink{}, false)
 }

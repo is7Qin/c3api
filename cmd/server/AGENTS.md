@@ -34,6 +34,9 @@
   `convW := proxy.NewConversationWorker(convBook, log, …)` 在 `managedWorkers` 里紧跟
   `contBindW`（`worker_order_test` 断言紧邻），反向停机时在 rec/errlogW 之前最后 Flush。
   其 `Stats()` 经 `statsProviders` 进 `/api/admin/ops/workers`（`ops_stats_wiring_test`）。
+- 阶段 5 的 `proxy.Config.MaxWaiting` 受同一个 `effectiveInflight` 限制；阶段 6 把 `admission`
+  与 `dispatch-observer` 并列作为 `buildOps` 的 extra，不注册循环。`shutdown` 必须先调
+  `px.StopAdmission()` 唤醒等待者，再进入 HTTP 优雅窗口。
 
 ## 不变量
 

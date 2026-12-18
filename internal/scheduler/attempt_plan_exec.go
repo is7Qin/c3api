@@ -250,8 +250,9 @@ func (p *selectSession) candidateAt(seg uint8, pos int) (CompiledCandidate, bool
 // next returns the next compiled candidate in virtual order, honouring the
 // affinity phases without allocation. Skips the sampled ID inside fallback.
 // Return the locator with the candidate; scanning alone must not change
-// CurrentAttempt, even when every remaining candidate is rejected.
-func (p *selectSession) next() (CompiledCandidate, uint8, int, bool) {
+// CurrentAttempt, even when every remaining candidate is rejected. A stop
+// applies only at the phase boundary, never before an untried preferred sibling.
+func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, uint8, int, bool) {
 	if p == nil || p.route == nil {
 		return CompiledCandidate{}, 0, 0, false
 	}
@@ -273,6 +274,9 @@ func (p *selectSession) next() (CompiledCandidate, uint8, int, bool) {
 			return CompiledCandidate{}, 0, 0, false
 		}
 		if p.affinitySet && p.walkSeg > 3 {
+			if stopBeforeSpill && p.affinPhase == 0 {
+				return CompiledCandidate{}, 0, 0, false
+			}
 			p.affinPhase++
 			if p.affinPhase > 1 {
 				return CompiledCandidate{}, 0, 0, false
@@ -484,7 +488,7 @@ func (p *selectSession) AbandonLastAttempt() {
 }
 
 func (p *selectSession) Reserve(reserve AttemptReservation) (Attempt, error) {
-	attempt, _, err := p.reserve(func(c CompiledCandidate) (CompiledCandidate, bool) {
+	attempt, _, err := p.reserve(nil, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if !reserve(c.AccountID) {
 			return c, false
 		}
@@ -545,7 +549,7 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 // reserve settles only the projected candidate returned by a successful gate.
 // Pass it by value: the callback must not mutate the published route or retain
 // a pointer to a per-candidate scratch copy.
-func (p *selectSession) reserve(reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
+func (p *selectSession) reserve(first *FirstReservation, reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
 	if p.total == 0 {
 		return Attempt{}, CompiledCandidate{}, ErrNoAvailable
 	}
@@ -553,7 +557,7 @@ func (p *selectSession) reserve(reserve func(CompiledCandidate) (CompiledCandida
 		return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 	}
 	for {
-		c, seg, pos, ok := p.next()
+		c, seg, pos, ok := p.next(first != nil && first.PreferredBusy)
 		if !ok {
 			return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 		}

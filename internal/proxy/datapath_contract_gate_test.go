@@ -98,10 +98,17 @@ const (
 	// body/respBody，无 `*api.Selection` 形参；upstreamKey 由调用点
 	// `upstreamKeyOf(sel)` 读好再传）、不碰句柄/租约 ⇒ 契约/Release/句柄
 	// 位点不变；仅扫描文件数 62 → 63。
-	datapathScanFiles     = 63
-	datapathContractSites = 103
-	datapathReleaseSites  = 42
-	datapathHandleCalls   = 54
+	// 首次派发前等待：admission.go（预算与票据）和 admission_gate.go（门禁重验），不碰账号租约。
+	// admission_route.go：firstDispatch 持有当前租约，替换 REST 选号/续接两个旧助手，
+	// 首次/换号共用 validatedReservation；REST 转换失败、panic、tier 拒绝、续接
+	// 失败均走同一动态 release（5 处 → 1 处）。
+	// admission_ws.go 接管等待时的客户端 Reader。WS 复用 firstDispatch，删去
+	// 旧 contPin 的两个 Selection 位点及两处释放、入口续接失败的一处释放。
+	// selectWithPlan 移到测试夹具，非测试源少一个 *api.Selection 返回位点（99 → 98）。
+	datapathScanFiles     = 67
+	datapathContractSites = 98
+	datapathReleaseSites  = 35
+	datapathHandleCalls   = 47
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

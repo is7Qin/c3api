@@ -45,7 +45,6 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/continuation"
 	"github.com/is7qin/c3api/internal/domain"
-	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 const (
@@ -176,11 +175,24 @@ func (p *Proxy) contEnqueue(ctx context.Context, protocolTag, respID string, gro
 //
 // the settled attempt threads in (no CurrentAttempt on the hot path).
 func (p *Proxy) contResolve(ctx context.Context, userID, groupID int64, protocolTag, prevID string, attempt api.Attempt) (*continuation.Binding, *formatError) {
+	return p.contResolveClass(ctx, userID, groupID, protocolTag, prevID, attempt.RouteClassID)
+}
+
+// A binding-only plan can resolve the actual matched class even while all
+// candidates are busy. It has no Attempt yet and must not fabricate one.
+func (p *Proxy) contResolveClass(ctx context.Context, userID, groupID int64, protocolTag, prevID, class string) (*continuation.Binding, *formatError) {
 	if p.cont == nil {
 		return nil, errContUnavailable
 	}
-	rc := domain.RouteClassIDVal(pipelineID(attempt.RouteClassID))
-	opCtx, cancel := context.WithTimeout(ctx, contOpTimeout)
+	rc := domain.RouteClassIDVal(pipelineID(class))
+	// A provisional winner may still be in account admission. Only the lookup
+	// inherits its absolute deadline, never the actual dispatch or a later bind.
+	// The single final-spill winner still gets its normal bounded lookup.
+	deadline := time.Now().Add(contOpTimeout)
+	if rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); rm != nil && rm.wait.enforceDeadline() && rm.wait.deadline.Before(deadline) {
+		deadline = rm.wait.deadline
+	}
+	opCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	b, ok, err := p.cont.Lookup(opCtx, userID, groupID, rc, protocolTag, prevID)
 	if err != nil {
@@ -190,37 +202,6 @@ func (p *Proxy) contResolve(ctx context.Context, userID, groupID int64, protocol
 		return nil, errContNotFound
 	}
 	return b, nil
-}
-
-// contPin advances the request plan until the reserved attempt carries the
-// binding's account/fingerprint/revision. Reservations for other accounts are
-// released, refunded (AbandonLastAttempt: a skipped unbound candidate never
-// consumes maxAttempts/ordinal — it was never dispatched) and skipped (the
-// plan is walked, never re-selected); the bound account itself mutating
-// (fingerprint/revision drift) or being undispatchable fails closed — a hard
-// continuation never migrates.
-//
-// session-local projection — the loop threads the settled Attempt
-// values (entry attempt in, next attempt per advance) and never value-returns
-// CurrentAttempt on the hot path.
-func (p *Proxy) contPin(plan *scheduler.AttemptPlan, sel *api.Selection, attempt api.Attempt, b *continuation.Binding) (*api.Selection, api.Attempt, *formatError) {
-	for {
-		if attempt.AccountID == b.AccountID {
-			if attempt.CandidateFingerprint == hex.EncodeToString(b.Fingerprint[:]) &&
-				attempt.IdentityRevision == b.IdentityRevision {
-				return sel, attempt, nil
-			}
-			sel.HandleOrDetached().Release()
-			return nil, api.Attempt{}, errContStale
-		}
-		sel.HandleOrDetached().Release()
-		plan.AbandonLastAttempt()
-		next, nextAttempt, err := p.selectNextWithPlan(plan)
-		if err != nil {
-			return nil, api.Attempt{}, errContStale
-		}
-		sel, attempt = next, nextAttempt
-	}
 }
 
 // contFrameID extracts the response id a frame makes continuable: the

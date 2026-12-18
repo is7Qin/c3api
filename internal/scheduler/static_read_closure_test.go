@@ -70,6 +70,7 @@ var staticReaderFuncs = map[string]string{
 	"mergedLocked":                "账号配置快照（组级增量）：用工作根叶子 egress 覆盖基线",
 	"newAccountSnapshot":          "叶子构造：账号 ID",
 	"newSnapshotStatic":           "唯一构造函数：一次派生并持有 planKey 与载荷摘要（读全部源字段，写 $S.key / $S.payload）",
+	"reconcileAccounts":           "并发视图发布后，按当前叶的 MaxConcurrency 和本地在途值限量唤醒",
 	"onRuleFailure":               "失效事件的 fail-closed fence（K）",
 	"payloadKeyOf":                "载荷投影：只读回构造期缓存的 $S.payload（零调用、零 $S.acc 路径）",
 	"planKeyOf":                   "决策输入投影",

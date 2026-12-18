@@ -74,7 +74,7 @@ func TestAttemptPlan_reserve_returnsAcceptedCandidate(t *testing.T) {
 	})
 
 	// When
-	attempt, accepted, err := plan.reserve(func(got CompiledCandidate) (CompiledCandidate, bool) {
+	attempt, accepted, err := plan.reserve(nil, func(got CompiledCandidate) (CompiledCandidate, bool) {
 		return got, got.AccountID == candidate.AccountID
 	})
 

@@ -103,14 +103,25 @@ func TestBPSContinuationPolicy(t *testing.T) {
 		"静态 key 通道要吃绑定账本 ⇒ 绝不跳过解析（即便凭据类型被夹具设成 api_key）")
 	require.False(t, bpsSkipsContinuation(nil))
 
-	// 两条车道都必须接线到该判定（防漏接）；body 不出现任何 strip 调用。
+	// 两条车道必须都用共享入口，判定后直接跳过解析，不改 body。
 	for _, name := range []string{"caller.go", "caller_responses_ws.go"} {
 		src, err := os.ReadFile(name)
 		require.NoError(t, err, name)
-		require.Contains(t, string(src), "bpsSkipsContinuation(sel)", "%s 必须调用 bpsSkipsContinuation", name)
-		require.Contains(t, string(src), `contPrevID = ""`, "%s 必须置空 contPrevID", name)
-		require.NotContains(t, string(src), "bpsStripContinuation", "%s 不得再做 body 剥离", name)
+		require.Contains(t, string(src), "p.admitContinuation(&in, &d)", name)
+		require.NotContains(t, string(src), "bpsStripContinuation", name)
 	}
+	src, err := os.ReadFile("admission_route.go")
+	require.NoError(t, err)
+	require.Contains(t, string(src), "bpsSkipsContinuation(d.sel)")
+	require.NotContains(t, string(src), "bpsStripContinuation")
+	in := firstRoute{r: contResponsesReq(admissionFollowUp), prevID: "resp_prev"}
+	d := firstDispatch{sel: &api.Selection{SkipContinuation: true}}
+	(&Proxy{}).admitContinuation(&in, &d)
+	require.Nil(t, d.local, "must skip lookup even with no store")
+	require.Nil(t, d.binding)
+	d.sel.SkipContinuation = false
+	(&Proxy{}).admitContinuation(&in, &d)
+	require.Same(t, errContUnavailable, d.local, "otherwise the same plan must resolve the binding")
 }
 
 // TestBPSContinuationIDDuplicateAllowed 回退入口的 previous_response_id 重复拒绝：
