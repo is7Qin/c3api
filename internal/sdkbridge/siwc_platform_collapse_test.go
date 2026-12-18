@@ -200,6 +200,10 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	for _, typ := range dropItemTypes {
 		items = append(items, `{"type":"`+typ+`","id":"x"}`)
 	}
+	// Codex Remote Compaction V2 的控制项位于 input 末尾，过滤后仍须在末尾。
+	const trigger = `{"type":"compaction_trigger"}`
+	items = append(items, trigger)
+	keepItems = append(keepItems, trigger)
 	tools := append([]string(nil), keepTools...)
 	for _, typ := range dropToolTypes {
 		tools = append(tools, `{"type":"`+typ+`"}`)
@@ -225,10 +229,8 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	siwcBody := string(got[0])
 	require.NotEmpty(t, siwcBody)
 
-	// 保留项逐字节不变。
-	for _, keep := range keepItems {
-		require.Contains(t, siwcBody, keep, "白名单内 item 必须逐字节保留：%s", keep)
-	}
+	require.Equal(t, `[`+strings.Join(keepItems, ",")+`]`, gjson.Get(siwcBody, "input").Raw,
+		"白名单内 item 必须按原顺序逐字节保留")
 	// 删除项一个不留（`context_compaction` 也在内：平台枚举不接受这个拼写）。
 	for _, typ := range dropItemTypes {
 		require.False(t, gjson.Get(siwcBody, `input.#(type=="`+typ+`")`).Exists(),
