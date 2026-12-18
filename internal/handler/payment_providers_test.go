@@ -185,7 +185,7 @@ func TestPaymentProvidersRoutesOnlyOnAdminSurface(t *testing.T) {
 		Role: domain.RolePlatformAdmin, Status: domain.UserStatusActive,
 	})
 	require.NoError(t, err)
-	adminToken, err := iss.Issue(admin.ID, admin.Email, string(domain.RolePlatformAdmin), admin.TokenVersion)
+	adminJWT, err := iss.Issue(admin.ID, admin.Email, string(domain.RolePlatformAdmin), admin.TokenVersion)
 	require.NoError(t, err)
 
 	srv := server.NewServer(server.Options{
@@ -202,10 +202,10 @@ func TestPaymentProvidersRoutesOnlyOnAdminSurface(t *testing.T) {
 		// wantBody 非空 = 该 200 的 body 必须含此片段（订单面 200 是订单信封，不是元数据信封）。
 		wantBody string
 	}{
-		{"管理面 + 凭据 → 200 且 body 含 providers", "/api/admin/payment/providers", adminToken, http.StatusOK, "providers"},
+		{"管理面 + 凭据 → 200 且 body 含 providers", "/api/admin/payment/providers", adminJWT, http.StatusOK, "providers"},
 		{"同路径无凭据 → 401（凭据面绝不露出）", "/api/admin/payment/providers", "", http.StatusUnauthorized, ""},
-		{"未知子路径 → 404（不误吞同前缀的其它路径）", "/api/admin/payment/unknown", adminToken, http.StatusNotFound, ""},
-		{"订单面仍归 AdminHandler", "/api/admin/orders", adminToken, http.StatusOK, ""},
+		{"未知子路径 → 404（不误吞同前缀的其它路径）", "/api/admin/payment/unknown", adminJWT, http.StatusNotFound, ""},
+		{"订单面仍归 AdminHandler", "/api/admin/orders", adminJWT, http.StatusOK, ""},
 		{"公开面不认元数据路径 → 404（不进管理面 handler）", "/api/payment/providers", "", http.StatusNotFound, ""},
 	}
 	for _, tc := range cases {

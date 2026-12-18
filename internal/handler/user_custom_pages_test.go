@@ -63,13 +63,13 @@ func TestUserCustomPages(t *testing.T) {
 	// platform_admin。M8 变异（改回读 claims.Role）会让 admin 条目重新出现，用例必红；
 	// 反向的"新升权用户看不到 admin 条目"同理被这条覆盖。
 	t.Run("降权后旧token不再拿到admin条目", func(t *testing.T) {
-		do, store, svc, adminToken, _ := newCustomPagesHarness(t)
+		do, store, svc, adminJWT, _ := newCustomPagesHarness(t)
 		_, err := svc.UpdateSetting(t.Context(), domain.SettingCustomPages, customPagesConfig)
 		require.NoError(t, err)
 
 		// 降权前：同一 token 看得见 admin 条目（否则后面的"看不见"没有对照）。
 		require.Equal(t, []string{"user-console", "admin-console"},
-			customPagesIDs(t, do(http.MethodGet, "/api/user/custom-pages", "", adminToken)),
+			customPagesIDs(t, do(http.MethodGet, "/api/user/custom-pages", "", adminJWT)),
 			"降权前的基线")
 
 		admin, err := store.GetUserByEmail(t.Context(), "custom-admin@example.com")
@@ -80,7 +80,7 @@ func TestUserCustomPages(t *testing.T) {
 		_, err = svc.UpdateUser(t.Context(), &repository.UserPatch{ID: admin.ID, Role: &role}, admin.ID)
 		require.NoError(t, err)
 
-		rec := do(http.MethodGet, "/api/user/custom-pages", "", adminToken)
+		rec := do(http.MethodGet, "/api/user/custom-pages", "", adminJWT)
 		require.Equal(t, http.StatusOK, rec.Code, "旧 token 仍可用（改角色不 bump token_version）: %s", rec.Body.String())
 		require.Equal(t, []string{"user-console"}, customPagesIDs(t, rec),
 			"降权后同一 token 只应看到 user 条目（不得再用 claims.Role 判定）")
@@ -90,11 +90,11 @@ func TestUserCustomPages(t *testing.T) {
 
 	// 角色过滤 + 保序 + 字段面（§11-T2 ②③④ + D10）。
 	t.Run("角色过滤与字段面", func(t *testing.T) {
-		do, _, svc, adminToken, userToken := newCustomPagesHarness(t)
+		do, _, svc, adminJWT, userToken := newCustomPagesHarness(t)
 		_, err := svc.UpdateSetting(t.Context(), domain.SettingCustomPages, customPagesConfig)
 		require.NoError(t, err)
 
-		adminRec := do(http.MethodGet, "/api/user/custom-pages", "", adminToken)
+		adminRec := do(http.MethodGet, "/api/user/custom-pages", "", adminJWT)
 		require.Equal(t, http.StatusOK, adminRec.Code, "admin: %s", adminRec.Body.String())
 		require.Equal(t, []string{"user-console", "admin-console"}, customPagesIDs(t, adminRec),
 			"platform_admin = 全部启用项，且保持配置顺序")
@@ -177,9 +177,9 @@ func TestUserCustomPages(t *testing.T) {
 func newCustomPagesHarness(t *testing.T) (userRouterDo, *fakeStore, *service.Service, string, string) {
 	t.Helper()
 	do, store, _, svc := newTestUserRouter(t)
-	adminToken := registerAndAssertRole(t, do, "custom-admin@example.com", userapi.UserRolePlatformAdmin)
+	adminJWT := registerAndAssertRole(t, do, "custom-admin@example.com", userapi.UserRolePlatformAdmin)
 	userToken := registerAndAssertRole(t, do, "custom-user@example.com", userapi.UserRoleUser)
-	return do, store, svc, adminToken, userToken
+	return do, store, svc, adminJWT, userToken
 }
 
 // registerAndAssertRole 注册并返回 token，同时断言响应里的角色。

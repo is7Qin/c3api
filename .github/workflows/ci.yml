@@ -51,13 +51,13 @@ jobs:
         # ——它含搜索模式的字面量，否则会自匹配导致本步恒失败）。
         run: |
           set -euo pipefail
-          hits=$(git ls-files -z | xargs -0 rg -n --no-heading \
-            --glob '!.omo/**' --glob '!CHANGELOG.md' --glob '!.github/workflows/ci.yml' \
-            'ADMIN_TOKEN|adminToken|AdminToken|admin-token|admin\.token' || true)
-          if [ -n "$hits" ]; then
-            echo "$hits"
+          if git grep -IlE 'ADMIN_TOKEN|adminToken|AdminToken|admin-token|admin\.token' \
+            -- . ':(exclude).omo/**' ':(exclude)CHANGELOG.md' ':(exclude).github/workflows/ci.yml'; then
             echo "::error::static admin token residue found (see above)"
             exit 1
+          else
+            rc=$?
+            [ "$rc" -eq 1 ] || exit "$rc"
           fi
       - name: build
         run: go build ./...
