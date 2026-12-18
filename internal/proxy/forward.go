@@ -1321,20 +1321,6 @@ func validateNonStreamBody(body []byte) error {
 	return nil
 }
 
-// keyEquals 判定 JSON 键名（parseJSONString 返回的裸字节，转义原样保留）是否
-// 等于目标字面量。必须先解码 \uXXXX 再比较：`"\\u006dodel"` 与 `"model"` 在
-// 上游眼里是同一个键，直接比裸字节会放过这类重复（实测绕过）。
-// 无转义时走零分配比较，只有含 \u 的键才解码。
-func keyEquals(raw []byte, want string) bool {
-	if string(raw) == want {
-		return true
-	}
-	if !bytes.ContainsRune(raw, '\\') {
-		return false
-	}
-	return string(decodeUnicodeEscapes(raw)) == want
-}
-
 // sensitiveBodyKeys 参与「重复即拒」的顶层键：两者都决定路由或出栈形态，重复
 // 出现会让「网关看到的」与「上游执行的」分叉。包级切片而非变参：调用点每请求
 // 都跑，变参会把参数切片堆分配（实测 2 allocs/请求）。
@@ -1343,9 +1329,13 @@ var sensitiveBodyKeys = []string{"model", "stream"}
 // duplicateTopLevelKey 返回 body 顶层**重复出现**的敏感键名（无重复 → 空串）。
 // 前置：json.Valid + 根为 object（handleFormat 已保证）；这里只做单遍字节扫描，
 // 复用 strip_scan.go 的字符串/值跳过原语（零分配）。
-// keys 上限 64（uint64 位图）：超过即错判重复，属实现约束而非运行时分支——当前
-// 唯一调用点传 sensitiveBodyKeys（2 个键），扩容前必须同步改实现。
 func duplicateTopLevelKey(body []byte, keys []string) string {
+	return scanUniqueTopLevelKeys(body, keys, nil)
+}
+
+// scanUniqueTopLevelKeys 同时按需收集原始值切片（不跨帧持有），避免 WS 校验模型再扫一遍。
+// keys 至多 64 个（uint64 位图）。只定位顶层字段，不代替入口或 SDK 的 JSON 校验。
+func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return ""
@@ -1365,7 +1355,7 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 		case ',':
 			i++
 		case '"':
-			key, next := parseJSONString(body, i)
+			next := skipJSONString(body, i)
 			if next < 0 {
 				return ""
 			}
@@ -1382,7 +1372,8 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 				return ""
 			}
 			for ki, k := range keys {
-				if !keyEquals(key, k) {
+				// 按 JSON 解码后的键比较，转义拼写也不分配。
+				if !modelStringEquals(body[i:next], k) {
 					continue
 				}
 				bit := uint64(1) << uint(ki)
@@ -1390,6 +1381,9 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 					return k
 				}
 				seenMask |= bit
+				if ki < len(values) {
+					values[ki] = body[j:valEnd]
+				}
 			}
 			i = valEnd
 		default:

@@ -129,7 +129,7 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 	// SDK 本地拒绝（§5.4）：首帧不能整形，Dial 未拨号即返回；经 translateDialError
 	// 包装后仍按 errors.Is 识别。客户端错误——错误帧 + 400 记录，不分类不转移。
 	if isCodexInvalidBody(dialErr) {
-		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client)
+		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client, dialErr)
 		return true, 0, "", nil
 	}
 	if errors.Is(dialErr, errCodexWSNotIntegrated) {

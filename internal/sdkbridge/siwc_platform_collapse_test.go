@@ -6,6 +6,7 @@ package sdkbridge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,26 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
+
+func TestSIWCWrappedLocalReject(t *testing.T) {
+	for _, tc := range []struct {
+		err       error
+		code, msg string
+	}{
+		{codexsdk.ErrPlatformPreviousResponseNotFound, "previous_response_not_found", "Previous response was not found."},
+		{codexsdk.ErrPlatformUnsupportedRequest, "unsupported_request", "Unsupported request content or tool choice."},
+		{codexsdk.ErrInvalidRequestBody, "", ""},
+	} {
+		wrapped := NewEnvelopeError(400, "private", &codexsdk.DialError{Err: tc.err})
+		require.True(t, IsInvalidBody(wrapped))
+		code, msg := CodexLocalReject(wrapped)
+		require.Equal(t, tc.code, code)
+		require.Equal(t, tc.msg, msg)
+		code, msg = CodexLocalReject(errors.New(tc.err.Error()))
+		require.Empty(t, code)
+		require.Empty(t, msg)
+	}
+}
 
 // V20（spec §5.7 要求 6 / §8 V20）：平台面折叠 `configuration_update` 输入项，
 // **只在平台面生效**——c3api 侧只钉版（折叠判据唯一在 SDK 的 `platformBody`），
@@ -125,7 +146,7 @@ func TestSIWCPlatformBodyDropsConfigurationUpdate(t *testing.T) {
 // 输入归一化（spec siwc-platform-input-normalization §2/§3.1、V1/V1b/V2/V3 的 c3api
 // 侧断言）：`input[]` 里平台白名单之外的 item 被删、白名单内逐字节保留；`tools[]`
 // 用**闭集白名单** `{function, custom, web_search, namespace}`（SDK `278e91e`）：闭集
-// 内且成员全在白名单内 ⇒ 逐字节保留、闭集外一律删；`tool_choice` 指向闭集外的工具时删键。
+// 内且成员全在白名单内 ⇒ 逐字节保留、闭集外一律删。无法保留的显式选择须整请求拒绝。
 //
 // tools 从黑名单改白名单是**语义反转**，两种失败模式的成本不对称——删错=静默能力
 // 丢失（可观测、可回滚），留错=整请求 400（客户端每次都失败）——所以本用例同时钉
@@ -182,7 +203,7 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	// 平台白名单外（删除）。`context_compaction` 与 `future_tool` 是新语义的两端：
 	// 前者是「SDK 自己认、平台不认」的拼写，后者是闭集对未知类型的兜底。
 	dropItemTypes := []string{"apply_patch_call", "mcp_call", "file_search_call",
-		"image_generation_call", "computer_call", "local_shell_call", "context_compaction"}
+		"image_generation_call", "computer_call", "context_compaction"}
 
 	// 闭集内工具（保留，逐字节不变）与闭集外工具（删除）。
 	keepTools := []string{
@@ -212,17 +233,30 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	toolsJSON := `[` + strings.Join(tools, ",") + `]`
 	// 平台面整形后的期望 tools：闭集内 4 个元素，逐字节、原顺序，不带任何重排。
 	wantToolsJSON := `[` + strings.Join(keepTools, ",") + `]`
-	payload := `{"model":"gpt-5","stream":true,"input":` + inputJSON +
-		`,"tools":` + toolsJSON + `,"tool_choice":{"type":"mcp"}}`
+	const orphan = `{"type":"local_shell_call","id":"x"}`
+	orphanInput := strings.Replace(inputJSON, trigger, orphan+`,`+trigger, 1)
+	payload := `{"model":"gpt-5","stream":true,"input":` + inputJSON + `,"tools":` + toolsJSON + `}`
 
-	// —— siwc 臂：平台面归一化 ——
+	// —— siwc 臂：孤立旧调用不得静默丢弃，显式指定已过滤工具不得放宽成 auto。——
 	a := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, up.URL)), nil, RotationDeps{})
-	resp, err := a.StreamBodyPrepared(context.Background(), mustPrepare(t, a, siwcTestCred()), a.DirectEgress(),
-		[]byte(payload), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
-	require.NoError(t, err)
-	_, err = io.Copy(io.Discard, resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
+	send := func(body string) error {
+		t.Helper()
+		resp, err := a.StreamBodyPrepared(t.Context(), mustPrepare(t, a, siwcTestCred()), a.DirectEgress(),
+			[]byte(body), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+		}
+		return err
+	}
+	for _, body := range []string{
+		strings.Replace(payload, inputJSON, orphanInput, 1),
+		payload[:len(payload)-1] + `,"tool_choice":{"type":"mcp"}}`,
+	} {
+		require.True(t, IsInvalidBody(send(body)), "不能无损转换时必须本地拒绝")
+		require.Empty(t, bodies(), "本地拒绝不得出网")
+	}
+	require.NoError(t, send(payload))
 
 	got := bodies()
 	require.Len(t, got, 1, "siwc 臂恰一次上游请求")
@@ -244,11 +278,21 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	}
 	require.Equal(t, wantToolsJSON, gjson.Get(siwcBody, "tools").Raw,
 		"tools 只留闭集内类型（删 %d 个）：%s", len(dropToolTypes), gjson.Get(siwcBody, "tools").Raw)
-	// tool_choice 指向闭集外类型 ⇒ 删键。
-	require.False(t, gjson.Get(siwcBody, "tool_choice").Exists(),
-		"tool_choice 指向闭集外工具必须删键：%s", siwcBody)
 
-	// —— codex-oauth 对照臂：同一 payload 一行不整形 ——
+	// 明文任务变成普通 user 数据；namespace 内仅去掉工具的 defer_loading，不动 schema。
+	const task = `{"type":"agent_message","author":"root","recipient":"worker","content":[{"type":"input_text","text":"one"},{"type":"input_text","text":"a\"\nb"}]}`
+	const schema = `{"type":"object","properties":{"defer_loading":{"type":"boolean"}}}`
+	require.NoError(t, send(`{"model":"gpt-5","input":[`+task+`],"tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f","defer_loading":true,"parameters":`+schema+`}]}]}`))
+	got = bodies()
+	require.Len(t, got, 2)
+	converted := gjson.ParseBytes(got[1])
+	require.Equal(t, "message", converted.Get("input.0.type").Str)
+	require.Equal(t, "user", converted.Get("input.0.role").Str)
+	require.JSONEq(t, task, converted.Get("input.0.content.0.text").Str)
+	require.Equal(t, `{"type":"function","name":"f","parameters":`+schema+`}`, converted.Get("tools.0.tools.0").Raw)
+
+	// —— codex-oauth 对照臂：原组合（含孤立旧调用与 mcp 选择）逐字节保留 ——
+	payload = `{"model":"gpt-5","stream":true,"input":` + orphanInput + `,"tools":` + toolsJSON + `,"tool_choice":{"type":"mcp"}}`
 	oauth := siwcTestCred()
 	oauth.CredentialType = credential.TypeCodexOAuth
 	oauth.SIWC = nil
@@ -261,12 +305,12 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	require.NoError(t, resp2.Body.Close())
 
 	got = bodies()
-	require.Len(t, got, 2, "对照臂恰一次上游请求")
-	oauthBody := string(got[1])
+	require.Len(t, got, 3, "对照臂恰一次上游请求")
+	oauthBody := string(got[2])
 	require.NotEmpty(t, oauthBody)
 	// 逐字节全留：闭集内的工具、闭集外的工具、被删的 input 项、悬空的 tool_choice
 	// 全部原样——过滤只发生在平台面。
-	require.Equal(t, inputJSON, gjson.Get(oauthBody, "input").Raw,
+	require.Equal(t, orphanInput, gjson.Get(oauthBody, "input").Raw,
 		"codex 后端面必须逐字节保留全部 input 项（过滤不得越界成全局整形）：%s", oauthBody)
 	require.Equal(t, toolsJSON, gjson.Get(oauthBody, "tools").Raw,
 		"codex 后端面必须逐字节保留全部 tools")
@@ -274,24 +318,7 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 		"codex 后端面 tool_choice 原样保留")
 }
 
-// TestSIWCPlatformBodyToolChoiceWhitelist 钉住平台面 `tool_choice` 的清理判据（与
-// `tools[]` 元素**同一份**闭集判据，SDK `278e91e` 的 `isDisallowedToolElement`，外加
-// N6 的**最终工具集合真值**）：
-//
-//   - 对象形 `type` 在闭集 `{function, custom, web_search, namespace}` 内 ⇒ 保留（与
-//     「本次是否真删过工具」无关）；唯一例外是 `web_search`：它还按归一化后的工具
-//     集合真值再判一次——`tools[]` + `additional_tools[].tools[]` 里**没有** web_search
-//     工具 ⇒ 删键（引用悬空），有裸 `{"type":"web_search"}` 工具 ⇒ 保留；
-//   - 闭集外 ⇒ 删键；对象形但没有字符串 `type` ⇒ 删键（非法声明留着只会整请求 400）；
-//   - 字符串形态（`auto`/`none`/`required`）⇒ 保留。
-//
-// 白名单翻转带来的两处行为变化都在这里钉住：**未知类型也删**（旧「已实测拒收集」
-// 黑名单会保留）与**缺 `type` 的对象删键**（旧语义保留）。这两条只要回退一条，
-// 平台面就会重新整请求 400。`web_search` 的最终集合真值同理：官方客户端的
-// `web_search` 工具带非 `type` 成员、被**整工具删除**（N6；SDK 侧 `profile_test.go` 的
-// `TestPlatformBodyWebSearch` 钉住官方形状整工具删除），悬空的
-// `tool_choice` 必须一起删，否则平台面又是整请求 400——所以 kept / dropped 拆成两格，
-// 各自身后带着自己的 `tools`。
+// 未重发工具定义时保留可支持的选择；不支持或因过滤悬空的选择必须本地拒绝，不能放宽。
 func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 	var (
 		mu     sync.Mutex
@@ -307,8 +334,7 @@ func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 	}))
 	defer up.Close()
 
-	// send 发一个平台面请求（`tools` 非空时带上 `tools[]`），返回该次出网 body。
-	send := func(t *testing.T, choice, tools string) string {
+	send := func(t *testing.T, choice, tools string, reject bool) string {
 		t.Helper()
 		mu.Lock()
 		before := len(bodies)
@@ -322,6 +348,16 @@ func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 		payload += `}`
 		resp, err := a.StreamBodyPrepared(context.Background(), mustPrepare(t, a, siwcTestCred()), a.DirectEgress(),
 			[]byte(payload), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
+		if reject {
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			require.True(t, IsInvalidBody(err), "不支持的显式选择不能静默删除: %v", err)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, bodies, before)
+			return ""
+		}
 		require.NoError(t, err)
 		_, err = io.Copy(io.Discard, resp.Body)
 		require.NoError(t, err)
@@ -334,42 +370,33 @@ func TestSIWCPlatformBodyToolChoiceWhitelist(t *testing.T) {
 	}
 
 	for _, c := range []struct {
-		name   string
-		choice string
-		tools  string
-		want   string
+		name, choice, tools string
+		reject              bool
 	}{
-		// 最终工具集合真值：其它闭集内类型保留（与 tools[] 是否列出无关）。
-		{name: "function_kept", choice: `{"type":"function","name":"f"}`, want: `{"type":"function","name":"f"}`},
-		{name: "custom_kept", choice: `{"type":"custom","name":"c"}`, want: `{"type":"custom","name":"c"}`},
-		// web_search：有裸工具 ⇒ 保留；没有 web_search 工具 ⇒ 删键。
-		{name: "web_search_kept_with_bare_tool", choice: `{"type":"web_search"}`,
-			tools: `[{"type":"web_search"}]`, want: `{"type":"web_search"}`},
-		{name: "web_search_dropped_without_tool", choice: `{"type":"web_search"}`, want: ""},
-		{name: "namespace_kept", choice: `{"type":"namespace","name":"functions"}`, want: `{"type":"namespace","name":"functions"}`},
-		// 闭集外 ⇒ 删键（悬空引用同样删：与本次是否真删过工具无关）。
-		{name: "mcp_dropped", choice: `{"type":"mcp"}`, want: ""},
-		{name: "tool_search_dropped", choice: `{"type":"tool_search"}`, want: ""},
-		{name: "programmatic_tool_calling_dropped", choice: `{"type":"programmatic_tool_calling"}`, want: ""},
-		{name: "image_generation_dropped", choice: `{"type":"image_generation"}`, want: ""},
-		{name: "computer_dropped", choice: `{"type":"computer"}`, want: ""},
-		{name: "shell_dropped", choice: `{"type":"shell"}`, want: ""},
-		// 未知类型同样删（闭集是闭的）。
-		{name: "future_tool_dropped", choice: `{"type":"future_tool"}`, want: ""},
-		// 对象形但没有字符串 type ⇒ 删键。
-		{name: "object_without_type_dropped", choice: `{"name":"f"}`, want: ""},
-		// 字符串形态 ⇒ 保留（同一条判据里「非对象不命中」的那一支）。
-		{name: "auto_string_kept", choice: `"auto"`, want: `"auto"`},
-		{name: "required_string_kept", choice: `"required"`, want: `"required"`},
+		{"function", `{"type":"function","name":"f"}`, "", false},
+		{"custom", `{"type":"custom","name":"c"}`, "", false},
+		{"web_search_bare", `{"type":"web_search"}`, `[{"type":"web_search"}]`, false},
+		{"web_search_no_definitions", `{"type":"web_search"}`, "", false},
+		{"web_search_filtered", `{"type":"web_search"}`, `[{"type":"web_search","filters":{}}]`, true},
+		{"namespace", `{"type":"namespace","name":"functions"}`, "", false},
+		{"mcp", `{"type":"mcp"}`, "", true},
+		{"tool_search", `{"type":"tool_search"}`, "", true},
+		{"programmatic_tool_calling", `{"type":"programmatic_tool_calling"}`, "", true},
+		{"image_generation", `{"type":"image_generation"}`, "", true},
+		{"computer", `{"type":"computer"}`, "", true},
+		{"shell", `{"type":"shell"}`, "", true},
+		{"future_tool", `{"type":"future_tool"}`, "", true},
+		{"object_without_type", `{"name":"f"}`, "", true},
+		{"auto", `"auto"`, "", false},
+		{"none", `"none"`, "", false},
+		{"required", `"required"`, "", false},
+		{"required_filtered", `"required"`, `[{"type":"mcp"}]`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			body := send(t, c.choice, c.tools)
-			got := gjson.Get(body, "tool_choice")
-			if c.want == "" {
-				require.False(t, got.Exists(), "tool_choice 必须删键：%s", body)
-				return
+			body := send(t, c.choice, c.tools, c.reject)
+			if !c.reject {
+				require.Equal(t, c.choice, gjson.Get(body, "tool_choice").Raw, "tool_choice 必须逐字节保留：%s", body)
 			}
-			require.Equal(t, c.want, got.Raw, "tool_choice 必须逐字节保留：%s", body)
 		})
 	}
 }

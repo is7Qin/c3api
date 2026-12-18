@@ -29,6 +29,17 @@ func IsInvalidBody(err error) bool {
 	return err != nil && errors.Is(err, codexsdk.ErrInvalidRequestBody)
 }
 
+// CodexLocalReject 只给有专属恢复语义的本地拒绝返回固定码与文案；其余沿用通用信封。
+func CodexLocalReject(err error) (code, message string) {
+	switch {
+	case errors.Is(err, codexsdk.ErrPlatformPreviousResponseNotFound):
+		return "previous_response_not_found", "Previous response was not found."
+	case errors.Is(err, codexsdk.ErrPlatformUnsupportedRequest):
+		return "unsupported_request", "Unsupported request content or tool choice."
+	}
+	return "", ""
+}
+
 // IsWSIdleTimeout 判定错误是否为 SDK WS 通道的读空闲超时（一次取帧等待里没有任何
 // 可交付帧；Ping/Pong 不续命）。归上游侧超时，不是网关自身预算到期。
 func IsWSIdleTimeout(err error) bool { return errors.Is(err, codexsdk.ErrWSIdleTimeout) }

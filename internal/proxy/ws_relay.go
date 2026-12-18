@@ -195,6 +195,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
+		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
 		for {
 			typ, f, err := client.Read(r.Context())
 			if err != nil {
@@ -210,12 +211,23 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					f = patched
 				}
 			}
+			if siwc {
+				create, msg := siwcClientCreate(f, reqModel)
+				if msg != "" {
+					convLocalRejects.Add(1)
+					_ = writeCodexInvalidBodyFrameMessage(relayCtx, client, msg)
+					continue
+				}
+				if create {
+					f = wsFirstFrameForSel(f, sel, reqModel)
+				}
+			}
 			if err := up.Write(relayCtx, typ, f); err != nil {
 				// SDK 本地拒绝（§5.4，仅 Codex 传输会返回）：该帧未出网，连接完好——
 				// 回客户端一帧错误、丢弃该帧、会话继续；不写错误槽、不改结束分类。
 				if isCodexInvalidBody(err) {
 					convLocalRejects.Add(1)
-					_ = writeCodexInvalidBodyFrame(relayCtx, client)
+					_ = writeCodexInvalidBodyFrame(relayCtx, client, codexRejectDetail(err))
 					continue
 				}
 				if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS && isBPSLocalReject(err) {
@@ -619,6 +631,30 @@ func isResponsesTerminalType(name []byte) bool {
 		bytes.Equal(name, incompleteTypeBytes)
 }
 
+// siwcClientCreate 同连接只允许原客户端模型；仅显式/省略 type 的 create 复用首帧映射。
+// SDK 负责完整 JSON 与控制帧校验。这里仅遍历顶层选择器，嵌套值整体跳过。
+func siwcClientCreate(frame []byte, reqModel string) (create bool, reject string) {
+	var fields [2][]byte
+	if scanUniqueTopLevelKeys(frame, []string{"type", "model"}, fields[:]) != "" {
+		return false, codexInvalidBodyMsg
+	}
+	typ, model := fields[0], fields[1]
+	if modelStringEquals(typ, "response.interrupt") {
+		return false, ""
+	}
+	if len(model) < 3 || model[0] != '"' {
+		return false, codexInvalidBodyMsg
+	}
+	if !modelStringEquals(model, reqModel) {
+		return false, "Reconnect to change the model."
+	}
+	// SDK 会将其它 type 改成 create；既不能把控制帧改写到目标，也不能让别名直接出网。
+	if typ != nil && !modelStringEquals(typ, "response.create") {
+		return false, codexInvalidBodyMsg
+	}
+	return true, ""
+}
+
 // wsFirstFrameForSel 按本次尝试的 sel 改写首帧模型：sel.Model 非空且与 reqModel
 // 不同 → sjson 改写 model（改写失败/帧非合法 JSON → 原样返回，上游或 SDK 自行
 // 校验）。由 wsAttempt 在拨号前调用（每次尝试一次，故障转移换号按当次 sel 重算），
@@ -658,9 +694,7 @@ func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, a
 // 读帧之后、选号与拨号之前用 duplicateTopLevelKey 校验并回错误帧（与 HTTP 入口
 // caller.go 同一条规则）。
 //
-// ⚠ 范围限定：该守卫只覆盖**首帧**（response.create）。后续客户端帧按字节原样
-// 转发（本文件上方 client-loop），它们的 model 不参与路由、也不做重复键校验；
-// 因此不要把首帧守卫描述成「整个 WS 会话的模型身份已强制」。
+// 该守卫只覆盖首帧。后续帧不重新路由；仅 SIWC 的 client-loop 另校验并复用首帧映射。
 func relayWSFirstFrame(up wsRelayTransport, r *http.Request, firstTyp websocket.MessageType, first []byte) error {
 	// 首帧未送达视为上游未消费，不可记业务帧已见，保留可重试语义。错误原样返回
 	// （保留错误链：Codex 分支要按 errors.Is 识别 SDK 本地拒绝）。

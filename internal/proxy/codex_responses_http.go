@@ -246,7 +246,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		// SDK 本地拒绝（§5.4）：客户端错误、未出网——本地 400 终止，不分类不转移。
 		if isCodexInvalidBody(err) {
 			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, out.LogFormat())
-			writeCodexInvalidBody(out.Writer())
+			writeCodexInvalidBody(out.Writer(), err)
 			return 0, nil, true, nil
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
@@ -339,7 +339,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				writeCommittedStreamError(w, domain.FormatOpenAIResponses, codexInvalidBodyMsg)
 				return 0, nil, true, nil
 			}
-			writeCodexInvalidBody(w)
+			writeCodexInvalidBody(w, err)
 			return 0, nil, true, nil
 		}
 		// 首帧前信封错误（4xx 透传 / 429/5xx failover / fatal）：未写出任何
