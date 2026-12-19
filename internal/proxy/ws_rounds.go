@@ -282,23 +282,34 @@ func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
 	// speculatively walk a large output that will need the general decoder.
 	if len(f) > 0 && len(f) <= 4096 && f[0] == '{' {
 		var event wsLifecycle
-		var ids [2][]byte
-		if event.compactObject(f, 0, 0, &ids) == len(f) {
-			id, ok := wsFrameID(ids[0], ids[1])
-			if !ok {
-				return wsLifecycle{}, false
-			}
-			event.id = id
+		if event.compactObject(f, 0, 0) == len(f) {
 			return event, true
 		}
 	}
 	return wsStrictLifecycleFields(f)
 }
 
+// compactObject already validated the token: strings are plain ASCII and
+// need no second scan or unquoting. Either selector can be null or omitted.
+func (e *wsLifecycle) compactID(raw []byte) bool {
+	if raw[0] == 'n' {
+		return true
+	}
+	if raw[0] != '"' {
+		return false
+	}
+	id, ok := wsDecodedID(raw[1 : len(raw)-1])
+	if !ok || e.id.size != 0 && id != e.id {
+		return false
+	}
+	e.id = id
+	return true
+}
+
 // compactObject accepts only plain ASCII strings, unsigned integers, literals,
 // validated arrays and shallow compact objects. Any uncertainty restarts jsontext
 // on the original frame. Level 0 is the envelope, 1 its response, 2+ ignored.
-func (e *wsLifecycle) compactObject(f []byte, start, level int, ids *[2][]byte) int {
+func (e *wsLifecycle) compactObject(f []byte, start, level int) int {
 	if level > 3 {
 		return -1
 	}
@@ -330,7 +341,7 @@ func (e *wsLifecycle) compactObject(f []byte, start, level int, ids *[2][]byte) 
 			if level == 0 && string(key) != "response" {
 				next = 2
 			}
-			i = e.compactObject(f, v, next, ids)
+			i = e.compactObject(f, v, next)
 		case '[':
 			// Arrays are opaque here. Keep duplicate-name/UTF-8 checks for
 			// their entire contents without parsing the envelope again.
@@ -357,7 +368,9 @@ func (e *wsLifecycle) compactObject(f []byte, start, level int, ids *[2][]byte) 
 		if level == 0 {
 			switch string(key) {
 			case "response_id":
-				ids[0] = f[v:i]
+				if !e.compactID(f[v:i]) {
+					return -1
+				}
 			case "status":
 				n, _ := parseStrictIntToken(f[v:i])
 				e.status = int(n)
@@ -367,7 +380,9 @@ func (e *wsLifecycle) compactObject(f []byte, start, level int, ids *[2][]byte) 
 		} else if level == 1 {
 			switch string(key) {
 			case "id":
-				ids[1] = f[v:i]
+				if !e.compactID(f[v:i]) {
+					return -1
+				}
 			case "error":
 				e.failure = f[v:i]
 			case "usage":
