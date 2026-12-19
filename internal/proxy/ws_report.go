@@ -201,9 +201,17 @@ func wsOutcomeForUpstreamStatus(base AttemptOutcome, status int, u usageTuple, t
 	return o
 }
 
-func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, rd *round, groupID int64, reqModel string, sent, writeFailed bool, cause error) error {
+// frame 非 nil：上游已声明本轮终态失败。立即结算并上报健康，仍由连接收尾完成观测。
+func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, rd *round, groupID int64, reqModel string, sent, writeFailed bool, cause error, frame *streamFailure) error {
 	if err := outcome.Validate(); err != nil {
 		return err
+	}
+	if rd.state == RoundAborted {
+		// 帧到达时已结算、已投健康；关闭只完成连接级观测。
+		if frame == nil {
+			p.observeDispatchOutcome(ctx, outcome, nil)
+		}
+		return nil
 	}
 	status := int(outcome.HTTPStatus)
 	et := domain.ErrNone
@@ -231,34 +239,26 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 				status = 200
 			}
 			health = &AttemptHealthEvent{Kind: rule.Kind4xx}
+		} else if frame != nil {
+			status, et, health = frame.Status, frame.ET, timeoutHealth(*frame, sent)
 		} else {
 			f := classifyStreamFailure(cause)
 			// timeout 仅零业务帧时冷却（§5）：sent 是 relayWS 在补写终态帧之前
 			// 快照的业务帧计数（businessN > 0），与 SSE 出口同一守卫。
 			status, et, health = f.Status, f.ET, timeoutHealth(f, sent)
 		}
-		// 已完成轮门（spec upstream-error-attribution §2 A3）：**防御性冗余，
-		// unreachable-by-construction**。在 `reportWSOutcome` 的三个调用点里
-		// （`relayWSPropagate` 的成功 / 客户端 abort / 上游错误三支），`ResultFailed`
-		// 只由 `relayEndUpstreamError` 分支构造（`wsOutcomeForUpstreamError`），而
-		// `relayEndUpstreamError` 只可能来自 `relayClassify` 的 completed==false 分支
-		// （或 A2 改判自带的 `!cur.completed()` 守卫）：`relayClassify` 的
-		// `case completed` 恒返回 `relayEndUpstreamClosed`，上游读者此时也已退出、
-		// 轮状态不再变 ⇒ 走到这里时 `rd.completed()` 恒为 false。A3 的**实际生效点**
-		// 是两处更早的门：① `relayWS` 收尾改判的 `!cur.completed()`；② BASE 既有的
-		// `relayClassify` completed-first。保留这条门作为防御：将来若有新出口产出
-		// 「终态轮 + 失败结果」，也不得冷却已交付的那一轮。
+		// 防御：迟到的失败不能冷却已完成轮。
 		if rd.completed() {
 			health = nil
 		}
 	}
-	// Single owner observation (quality + bounded flow) + health marking.
-	// 连接级观测**恒**发生（含本轮已完成、不再写行的情形）——它只描述连接。
-	p.observeDispatchOutcome(ctx, outcome, health)
-	// 轮级写行（§6.1/§6.3）：完成帧是吸收态且**已当场结算**——本轮不再写行
-	// （否则同一轮出两行、两表无法按 request_id 关联）。仍为 RoundOpen ⇒
-	// RoundAborted 失败行：轮号取当前轮（第 K 轮 ⇒ request_id = base#rK）。
-	if rd.completed() {
+	if frame != nil {
+		rd.ws.result = outcome.Result
+		p.markDispatchHealth(outcome, health)
+	} else {
+		p.observeDispatchOutcome(ctx, outcome, health)
+	}
+	if rd.billingSettled || rd.completed() {
 		return nil
 	}
 	rd.state = RoundAborted
@@ -275,7 +275,9 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 	// 中止/失败行必须留因（cause 为分类阶段快照的真实错误：上游关闭帧、上游流内
 	// 错误载荷、读写网络错误、context.Canceled）。成功行 cause 恒 nil ⇒ NULL。
 	// abort/timeout 落可读文案（§3.2：禁止库内部文本落用户可见字段）。
-	if outcome.Result != ResultSuccess {
+	if frame != nil && outcome.Result == ResultFailed {
+		l.ErrorMessage = frame.message()
+	} else if outcome.Result != ResultSuccess {
 		l.ErrorMessage = userFacingFailureMessage(et, cause)
 	}
 	rd.settle(p, sel, l)

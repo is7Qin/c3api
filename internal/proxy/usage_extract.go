@@ -436,7 +436,11 @@ func usageInterval(data []byte, usageKey []byte) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	raw := data[start:end]
+	return usageValue(data[start:end])
+}
+
+// WS 生命周期扫描已定位原始值，不必再次遍历整个 response。
+func usageValue(raw []byte) ([]byte, bool) {
 	if len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
 		return nil, false
 	}
@@ -1127,17 +1131,20 @@ func (c *respStreamCounts) observeItemDone(data []byte) {
 // observeTerminal 终态帧取代 done 累加值：**仅当 response.output 定位成功**（R2.2
 // 无环退化方向②/③/④的根因守卫）。
 //
-// 名字是 terminal 而不是 completed（A 裁 A-Minor-4）：WS 轮由
-// `round.observeTerminal` 转发，那里喂进来的终态帧**可以是 completed 也可以是
-// incomplete**（上游截断）——两者都带完整 `output[]`，都该作权威值（见 round.go
-// 的 `observeTerminal` 头注释）。HTTP 车道目前只经 `onFrame` 的
-// `respFrameCompleted` 分支进来（分类器把 incomplete 单列，未走本函数 ⇒ 该车道
-// 保留 done 累加值）。改名不改行为，四个调用面（HTTP onFrame / WS round /
-// 两处测试）同名同义。
+// HTTP 仅从 onFrame 的 respFrameCompleted 分支进来；WS 则在 completed 和
+// incomplete 都取代，沿用生命周期扫描拿到的 output 直接调用 observeTerminalOutput。
 func (c *respStreamCounts) observeTerminal(data []byte) {
 	raw, ok := completedOutputInterval(data)
 	if !ok {
 		return // output 缺失/非数组：不取代（保留 done 累加值）
+	}
+	c.observeTerminalOutput(raw)
+}
+
+// observeTerminalOutput 两条车道共用取代逻辑；WS 已随 ID 一起定位 output。
+func (c *respStreamCounts) observeTerminalOutput(raw []byte) {
+	if len(raw) == 0 || raw[0] != '[' {
+		return
 	}
 	oc := countOutputItems(raw, c.imgOn)
 	c.cWeb, c.cFile, c.cImg = oc.Web, oc.File, oc.Img

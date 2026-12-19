@@ -103,6 +103,12 @@ func (p *Proxy) observeDispatchOutcome(ctx context.Context, outcome AttemptOutco
 		p.noteObservationRejected(outcome, err)
 		return
 	}
+	p.markDispatchHealth(outcome, health)
+}
+
+// markDispatchHealth 只接已校验的事实。WS 失败轮在连接还活着时就要生效；
+// 不能提前 Complete 连接观测，也不能在关闭时把同一轮再投递一次。
+func (p *Proxy) markDispatchHealth(outcome AttemptOutcome, health *AttemptHealthEvent) {
 	if health != nil && outcome.IsCountedForQuality() && p.sched != nil {
 		// 状态口径（§4）：归因状态优先，0 回落 outcome.HTTPStatus。已提交失败
 		// 的 outcome 恒 0，故上游没给码时事件 HTTPStatus 为空（不带条件的规则

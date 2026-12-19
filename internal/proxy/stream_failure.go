@@ -399,19 +399,26 @@ func classifyStreamFailure(cause error) streamFailure {
 	// "上游坏了"，保留换号）。状态只经 failureFromStatus 这一张表，不在本函数里另写
 	// switch。
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
-		if status, hit := sdkbridge.UpstreamStatusFrom(pe.Code, pe.Type); hit {
-			f := failureFromStatus(status)
-			f.Message = msg
-			f.CooldownFloor = quotaCooldownFloor(pe.Code, pe.Type)
-			return f
-		}
-		return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msg}
+		return classifyPayloadFailure(pe, 0, msg)
 	}
 	// 序 2–5：状态驱动。`PayloadError.Type` 不能单独用来**分档**（`{"type":"error",
 	// "code":"invalid_request_error"}` 会退化成字面量 "error"，真类别在 code 里）——序 1
 	// 的 `typ` 回退只查一张已知表（耗尽族），未命中即回落到这里的状态驱动，不是分档。
 	f := failureFromStatus(statusOf(cause))
 	f.Message = msg
+	return f
+}
+
+// 只有原生入站 WS 提供显式 status 兜底；SSE 等路径传 0。业务码始终优先。
+func classifyPayloadFailure(pe *sserelay.PayloadError, status int, msg string) streamFailure {
+	if code, hit := sdkbridge.UpstreamStatusFrom(pe.Code, pe.Type); hit {
+		status = code
+	} else if status < 400 || status > 599 {
+		return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msg}
+	}
+	f := failureFromStatus(status)
+	f.Message = msg
+	f.CooldownFloor = quotaCooldownFloor(pe.Code, pe.Type)
 	return f
 }
 

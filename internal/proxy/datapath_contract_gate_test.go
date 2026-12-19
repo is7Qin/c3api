@@ -98,8 +98,9 @@ const (
 	// body/respBody，无 `*api.Selection` 形参；upstreamKey 由调用点
 	// `upstreamKeyOf(sel)` 读好再传）、不碰句柄/租约 ⇒ 契约/Release/句柄
 	// 位点不变；仅扫描文件数 62 → 63。
-	datapathScanFiles     = 63
-	datapathContractSites = 103
+	// ws_rounds.go：observeWSFrame 和 abortWSRound 各接收一处 *api.Selection，不新增句柄或租约释放。
+	datapathScanFiles     = 64
+	datapathContractSites = 105
 	datapathReleaseSites  = 42
 	datapathHandleCalls   = 54
 	datapathContractFloor = 84 // V0 下限

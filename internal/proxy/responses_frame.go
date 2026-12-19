@@ -46,6 +46,13 @@ const (
 	// 非 JSON（含 [DONE]）。同样只服务于 Content 判据——**不**等于「未知事件名」：
 	// 未知的字符串 type 落 respFrameOther（见 Content 的 fail-safe 方向）。
 	respFrameUnparsed
+
+	// 仅原生 WS 的生命周期/控制事件；不能改变 HTTP 的 Content/Terminal 语义。
+	respFrameError
+	respFrameRejected
+	respFrameCancelled
+	respFrameInterrupt
+	respFrameDelta
 )
 
 // 结构帧（Lifecycle）与不可解析载荷的字面量。**只**在本文件使用；`strip_scan.go`
@@ -114,8 +121,6 @@ func (i responsesFrameInfo) usageTerminal() bool { return i.Completed || i.Incom
 // （`{"type":"`，9 字节）。仅作常量判据，不参与解析。
 const respTypeWirePrefix = `{"type":"`
 
-var respTypeWirePrefixBytes = []byte(respTypeWirePrefix)
-
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
@@ -180,22 +185,63 @@ func eventNameFacts(event []byte) (completed, incomplete, terminal bool) {
 // 计数/终诊口径上等价（都不计 calls、不算终态），但 Content 判据必须区分——「未知
 // 的字符串 type」算内容，「压根没解析出 type」不算（spec ws-close-truth §3 D1）。
 func classifyResponsesData(data []byte) respFrameKind {
+	kind, _ := classifyResponsesDataType(data)
+	return kind
+}
+
+// HTTP 只取类别；WS 还用同一次定位的 type 识别原生协议事件。
+func classifyResponsesDataType(data []byte) (respFrameKind, []byte) {
 	// 快路：`{"type":"` 前缀 ⇒ 直接对 type 值做字面比较（不解析、不分配）。
-	if len(data) >= len(respTypeWirePrefix) && bytes.HasPrefix(data, respTypeWirePrefixBytes) {
+	if len(data) >= len(respTypeWirePrefix) && string(data[:len(respTypeWirePrefix)]) == respTypeWirePrefix {
 		typ := data[len(respTypeWirePrefix):]
 		if i := bytes.IndexByte(typ, '"'); i >= 0 {
-			return respFrameKindOf(typ[:i])
+			return respFrameKindOf(typ[:i]), typ[:i]
 		}
-		// 无闭引号：非法截断 ⇒ 与 scanKeyValue 同结论（非字符串值/不可定位）。
-		return respFrameUnparsed
+		return respFrameUnparsed, nil
 	}
-	// 回退：type 非首键 / 多行 data / 顶层前有空白（scanKeyValue 单遍字节扫描）。
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	// 与 isResponsesCompleted 同款两道守卫（非字符串值 ⇒ 非本分类关心）。
 	if !ok || start >= len(data) || data[start] != '"' {
-		return respFrameUnparsed
+		return respFrameUnparsed, nil
 	}
-	return respFrameKindOf(data[start+1 : end-1])
+	typ := data[start+1 : end-1]
+	return respFrameKindOf(typ), typ
+}
+
+// 仅 WS 识别 SDK 原生协议的转义选择器、拒绝、取消与中断回执。
+func classifyResponsesWSData(data []byte) respFrameKind {
+	kind, typ := classifyResponsesDataType(data)
+	if kind != respFrameOther && kind != respFrameUnparsed {
+		return kind
+	}
+	if typ == nil {
+		if !bytes.Contains(data, backslashUBytes) {
+			return respFrameUnparsed
+		}
+		var field [1][]byte
+		scanUniqueTopLevelKeys(data, []string{"type"}, field[:])
+		if len(field[0]) < 2 || field[0][0] != '"' {
+			return respFrameUnparsed
+		}
+		typ = field[0][1 : len(field[0])-1]
+	}
+	if bytes.HasSuffix(typ, []byte(".delta")) {
+		return respFrameDelta
+	}
+	if kind == respFrameUnparsed || bytes.IndexByte(typ, '\\') >= 0 {
+		typ = decodeUnicodeEscapes(typ)
+		kind = respFrameKindOf(typ)
+	}
+	switch string(typ) {
+	case "error":
+		return respFrameError
+	case "response.rejected":
+		return respFrameRejected
+	case "response.cancelled":
+		return respFrameCancelled
+	case "response.interrupt", "response.interrupt.accepted", "response.interrupt.failed":
+		return respFrameInterrupt
+	}
+	return kind
 }
 
 // respFrameKindOf type 值 → 类别。按长度分桶再逐字面比较：普通 delta 帧的 type
