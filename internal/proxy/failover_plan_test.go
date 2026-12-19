@@ -19,6 +19,20 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 )
 
+// selectWithPlan reserves one non-waiting fixture lease. Production first
+// dispatch goes through admitFirst, including when waiting is disabled.
+func (p *Proxy) selectWithPlan(groupID int64, format domain.RequestFormat, model string, identity api.AttemptPlanIdentity) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
+	plan, err := p.newPlan(identity, scheduler.RouteRefFor(groupID, string(format), model))
+	if err != nil {
+		return nil, plan, api.Attempt{}, err
+	}
+	sel, attempt, err := p.selectNextWithPlan(&plan)
+	if err != nil {
+		return nil, plan, api.Attempt{}, err
+	}
+	return sel, plan, attempt, nil
+}
+
 func TestNormalizedFailoverAttempts(t *testing.T) {
 	p := &Proxy{cfg: Config{FailoverAttempts: 0}}
 	require.Equal(t, 3, p.normalizedAttempts(), "0 must normalize to default 3")

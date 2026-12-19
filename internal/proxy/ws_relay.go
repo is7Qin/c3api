@@ -196,8 +196,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
 		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
+		// 只有真正排过队的连接已有一个 Reader；先接管它，后续仍走通常的 Read。
+		pending := pendingWSRead(r.Context())
 		for {
-			typ, f, err := client.Read(r.Context())
+			var typ websocket.MessageType
+			var f []byte
+			var err error
+			if pending != nil {
+				typ, f, err = pending.read()
+				pending = nil
+			} else {
+				typ, f, err = client.Read(r.Context())
+			}
 			if err != nil {
 				setErr(&clientErr, err)
 				exit()
@@ -797,10 +807,10 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 		_ = client.Close(code, "")
 		up.CloseNow() // 上游已失联，免握手等待
 	}
-	sel.HandleOrDetached().Release() // CAS 幂等（relayWS 收尾已释放；调用方 leaseGuard 重复调亦为 no-op）
+	sel.HandleOrDetached().Release() // CAS 幂等（relayWS 收尾已释放；入口 d.release 重复调亦为 no-op）
 }
 
-// wsErrorFrame 网关终态错误帧（与 wsWriteError 的帧形一致）。contFail 收尾
+// wsErrorFrame 网关终态错误帧（wsWriteError 共用）。contFail 收尾
 // 自写帧后 CloseNow 直拆——不能复用 wsWriteError 的优雅 Close：空闲客户端
 // 不回关闭握手，收尾会挂在库内 5s 握手超时上。
 func wsErrorFrame(msg string) []byte {

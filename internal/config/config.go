@@ -122,10 +122,13 @@ type RedisConfig struct {
 }
 
 type ProxyConfig struct {
-	MaxBodySize           int64         `koanf:"max_body_size"`
-	MaxInflight           int64         `koanf:"max_inflight"`
-	UpstreamTimeout       time.Duration `koanf:"upstream_timeout"`
-	UpstreamStreamTimeout time.Duration `koanf:"upstream_stream_timeout"`
+	MaxBodySize            int64         `koanf:"max_body_size"`
+	MaxInflight            int64         `koanf:"max_inflight"`
+	ConcurrencyWaitTimeout time.Duration `koanf:"concurrency_wait_timeout"`
+	AffinityWaitTimeout    time.Duration `koanf:"affinity_wait_timeout"`
+	MaxWaiting             int           `koanf:"max_waiting"`
+	UpstreamTimeout        time.Duration `koanf:"upstream_timeout"`
+	UpstreamStreamTimeout  time.Duration `koanf:"upstream_stream_timeout"`
 	// FailoverAttempts 总尝试次数（含首次）——合法域 1..8（intelligent routing
 	// 契约：AttemptPlan 固定 [8] attempted-ID 集去重，>8 无法保证不重复选号；
 	// 0/负值启动即拒绝：failover 循环零次执行，首次选号占用的并发槽永不释放，
@@ -218,8 +221,14 @@ func defaults() *Config {
 		// 连接参数（lock_timeout=5s 会话级 + 计费结算 per-tx 10s 超时 + MaxConnLifetime=30m，
 		// 计费路径防卡死）由 OpenPG/SettleBalance·SettleFefo 统一补，DSN 无需手工写（用户
 		// 显式配置同名参数时尊重不覆盖；statement_timeout 不设会话级——副作用核实见 f1-impl-report.md）。
-		DB:        DBConfig{MaxConns: 20},
-		Proxy:     ProxyConfig{MaxBodySize: 64 << 20, MaxInflight: 50000, UpstreamTimeout: 120 * time.Second, UpstreamStreamTimeout: 30 * time.Minute, FailoverAttempts: domain.DefaultFailoverAttempts, UsageCapture: true, BehindCDN: true, LowBalanceMaxConcurrency: 5, LowBalanceThresholdUSD: 10, StreamKeepaliveInterval: 10 * time.Second},
+		DB: DBConfig{MaxConns: 20},
+		Proxy: ProxyConfig{
+			MaxBodySize: 64 << 20, MaxInflight: 50000,
+			ConcurrencyWaitTimeout: 2 * time.Second, AffinityWaitTimeout: 150 * time.Millisecond, MaxWaiting: 512,
+			UpstreamTimeout: 120 * time.Second, UpstreamStreamTimeout: 30 * time.Minute,
+			FailoverAttempts: domain.DefaultFailoverAttempts, UsageCapture: true, BehindCDN: true,
+			LowBalanceMaxConcurrency: 5, LowBalanceThresholdUSD: 10, StreamKeepaliveInterval: 10 * time.Second,
+		},
 		Upstream:  UpstreamConfig{MaxIdleConns: 8192, MaxIdleConnsPerHost: 2048, IdleConnTimeout: 90 * time.Second, DialTimeout: 10 * time.Second, ForceHTTP2: true, HTTP2Shards: 1},
 		Scheduler: SchedulerConfig{DefaultMaxConcurrency: 8, SyncInterval: 30 * time.Second},
 		Usage:     UsageConfig{BatchSize: 500, FlushInterval: 500 * time.Millisecond, LogRetentionDays: 30, QuotaFlushInterval: 10 * time.Second, FlushWorkers: 8, StatsAggInterval: 5 * time.Minute, ErrLogQueueSize: 4096, ErrLogBatchSize: 500, ErrLogFlushInterval: 500 * time.Millisecond, ErrLogRetentionDays: 7, AttemptRetentionDays: 7, StatsRetentionDays: 180},
@@ -269,6 +278,7 @@ func Load(path string) (*Config, error) {
 	if err := k.UnmarshalWithConf("", c, koanf.UnmarshalConf{
 		DecoderConfig: &mapstructure.DecoderConfig{
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
+				checkAdmissionTypes,
 				mapstructure.StringToTimeDurationHookFunc(),
 				textUnmarshalerHookFunc()),
 			WeaklyTypedInput: true,
@@ -278,6 +288,26 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 	return c, validate(c)
+}
+
+// 在 WeaklyTypedInput 把 false、0.5 截成 0（关闭等待）或 true 变成 1 个等待位之前拦截。
+func checkAdmissionTypes(_ reflect.Type, to reflect.Type, data any) (any, error) {
+	if to != reflect.TypeOf(ProxyConfig{}) {
+		return data, nil
+	}
+	fields, _ := data.(map[string]any)
+	for name, value := range fields {
+		switch value.(type) {
+		case bool, float64:
+			// 与解码器的字段匹配规则一致，不能只查小写键。
+			for _, key := range []string{"concurrency_wait_timeout", "affinity_wait_timeout", "max_waiting"} {
+				if strings.EqualFold(name, key) {
+					return nil, fmt.Errorf("proxy.%s: invalid type %T", key, value)
+				}
+			}
+		}
+	}
+	return data, nil
 }
 
 // validate Load 末尾统一校验（fail-fast，错误含 koanf 字段路径，形如
@@ -295,9 +325,8 @@ func Load(path string) (*Config, error) {
 //     以 change-me 开头的合法随机值，派生占位由"空值 + 强制 env"形态兜底）。
 //
 // 明确排除：retention 天数（<=0 = 不删除，文档化惯例）、int 型钳位字段
-// （BatchSize/FlushWorkers/ErrLogQueueSize/ErrLogBatchSize）、
-// Proxy.MaxInflight（唯一消费方是 server 中间件，0 由 server 侧兜底为 50000——
-// 无死锁/静默失效面）。
+// （BatchSize/FlushWorkers/ErrLogQueueSize/ErrLogBatchSize）。
+// Proxy.MaxInflight 由 EffectiveMaxInflight 统一校验和派生。
 // routingRetentionMargin 观测保留地板在正确性回看下界之上的边际（24h）：覆盖
 // 日分区边界（分区按 UTC 日 DROP，cutoff 落在分区内时该分区仍存活）与时钟抖动。
 const routingRetentionMargin = 24 * time.Hour
@@ -336,6 +365,21 @@ func validate(c *Config) error {
 		if d.value < time.Millisecond {
 			return fmt.Errorf("%s must be >= 1ms (got %s)", d.path, d.value)
 		}
+	}
+	// 总时限与亲和宽限各自允许关闭；宽限按剩余总预算截断。
+	for _, wait := range []struct {
+		path string
+		d    time.Duration
+	}{
+		{"proxy.concurrency_wait_timeout", c.Proxy.ConcurrencyWaitTimeout},
+		{"proxy.affinity_wait_timeout", c.Proxy.AffinityWaitTimeout},
+	} {
+		if wait.d != 0 && (wait.d < time.Millisecond || wait.d > 30*time.Second) {
+			return fmt.Errorf("%s must be 0 or 1ms..30s (got %s)", wait.path, wait.d)
+		}
+	}
+	if c.Proxy.MaxWaiting < 1 || c.Proxy.MaxWaiting > 65536 {
+		return fmt.Errorf("proxy.max_waiting must be 1..65536 (got %d)", c.Proxy.MaxWaiting)
 	}
 	// int 下限表——proxy.failover_attempts 语义为"总尝试次数（含首次）"（total
 	// attempts, first attempt counts）：0 会绕过 failover 循环且首次选号占用的

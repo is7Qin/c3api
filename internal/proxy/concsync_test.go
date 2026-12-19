@@ -5,7 +5,10 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -15,6 +18,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/redisx"
 )
@@ -86,6 +90,611 @@ func TestConcN1StructuralShortCircuit(t *testing.T) {
 	g.quotaExhausted(meta)
 	g.deductQuota(1, 7)
 	require.Zero(t, mr.CommandCount()-base, "全路径零 Redis 命令（公理 2 钉死）")
+}
+
+func TestAdmissionConcGateRemoteHeadroom(t *testing.T) {
+	for _, layer := range []string{"user", "key"} {
+		t.Run(layer, func(t *testing.T) {
+			mr, c := newTestGateRedis(t)
+			m := domain.KeyMeta{UserID: 7, KeyID: 7, UserMaxConc: 8}
+			if layer == "key" {
+				m.KeyMaxConc, m.UserMaxConc = 8, 0
+			}
+			a := newConcAuth(t, map[string]domain.KeyMeta{"key": m})
+			b := newConcAuth(t, map[string]domain.KeyMeta{"key": m})
+			wa, wb := NewConcSyncWorker(a, c, "a", nil), NewConcSyncWorker(b, c, "b", nil)
+			a.SetInstancesProvider(fakeInstances(2))
+			b.SetInstancesProvider(fakeInstances(2))
+			var level int
+			for range 4 {
+				var ok bool
+				level, ok = a.Acquire(m)
+				require.True(t, ok)
+				_, ok = b.Acquire(m)
+				require.True(t, ok)
+			}
+			tick := func() { wa.tick(t.Context()); wb.tick(t.Context()) }
+			tick()
+			_, ok := b.Acquire(m)
+			require.False(t, ok)
+			snap := b.gate.store.Load()
+			target, other := snap.users[7], snap.keys[7]
+			if layer == "key" {
+				target, other = other, target
+			}
+			q := admission.New(4)
+			watch := func(counter *gateCounter) *admission.Ticket {
+				ticket := q.Begin(7, 7, m.UserMaxConc, m.KeyMaxConc, 0)
+				require.NotNil(t, ticket)
+				ticket.Watch(admission.Target{Signal: &counter.availability})
+				t.Cleanup(func() { ticket.Close() })
+				return ticket
+			}
+			one, two, three := watch(target), watch(target), watch(target)
+			// 3 + 第 5 笔 == 8：虽然远端在途下降，但严格借位仍无余量。
+			a.Release(m, level)
+			tick()
+			select {
+			case <-one.Ready():
+				t.Fatal("a decline without borrowable headroom must not wake")
+			default:
+			}
+			unrelated := watch(other)
+			for range 2 {
+				a.Release(m, level)
+			}
+			tick() // remote 1: only the 5th and 6th are eligible
+			require.Same(t, &target.availability, one.Close().Signal)
+			require.Same(t, &target.availability, two.Close().Signal)
+			wb.tick(t.Context())
+			require.Nil(t, unrelated.Close().Signal, "same numeric ID in another layer")
+			select {
+			case <-three.Ready():
+				t.Fatal("excess wake or replayed unchanged headroom")
+			default:
+			}
+			for range 2 {
+				_, ok = b.Acquire(m)
+				require.True(t, ok)
+				target.availability.Settled() // matching retry, not ticket.Close, retires the offer
+			}
+			_, ok = b.Acquire(m)
+			require.False(t, ok, "1 + 7 == 8")
+			// B is already borrowing two. A's 3 → 0 can only free a single new slot.
+			for range 2 {
+				_, ok = a.Acquire(m)
+				require.True(t, ok)
+			}
+			tick()
+			extra := watch(target)
+			if layer == "key" {
+				a.SetInstancesProvider(fakeInstances(1)) // sender sees scale-down first; still owes the zero
+			}
+			for range 3 {
+				a.Release(m, level)
+			}
+			tick()
+			require.Same(t, &target.availability, three.Close().Signal, "final zero frees one borrow")
+			require.Nil(t, extra.Close().Signal, "already occupied borrowed slots cannot wake twice")
+			base := mr.CommandCount()
+			wa.tick(t.Context())
+			_, ok = b.Acquire(m)
+			require.True(t, ok)
+			target.availability.Settled()
+			_, ok = b.Acquire(m)
+			require.False(t, ok, "fresh remote zero still uses strict <")
+			require.Equal(t, base, mr.CommandCount(), "idle sender and gate checks do not touch Redis")
+		})
+	}
+}
+
+func TestAdmissionConcGateReceiver(t *testing.T) {
+	for _, layer := range []string{"user", "key"} {
+		for _, tc := range []struct {
+			name                           string
+			oldN, n                        fakeInstances
+			before, after                  string
+			local, oldLimit, limit, opened int
+		}{
+			{"2_to_1", 2, 1, "4", "0", 4, 8, 8, 4},
+			{"3_to_2", 3, 2, "5", "4", 2, 8, 8, 2},
+			{"same_remote", 3, 2, "5", "5", 2, 8, 8, 2},
+			{"occupied", 3, 2, "5", "5", 3, 8, 8, 1},
+			{"limit_only", 2, 2, "4", "4", 4, 8, 10, 1},
+			{"join_before_wait", 1, 2, "4", "0", 4, 8, 8, 3},
+			{"lower_before_wait", 2, 2, "4", "0", 4, 16, 8, 3},
+		} {
+			t.Run(layer+"/"+tc.name, func(t *testing.T) {
+				_, c := newTestGateRedis(t)
+				m := domain.KeyMeta{UserID: 1, KeyID: 2}
+				limit, key := &m.UserMaxConc, concUserPrefix+"1"
+				if layer == "key" {
+					limit, key = &m.KeyMaxConc, concKeyPrefix+"2"
+				}
+				*limit = tc.oldLimit
+				a := newConcAuth(t, map[string]domain.KeyMeta{"key": m})
+				a.SetInstancesProvider(tc.oldN)
+				w := NewConcSyncWorker(a, c, "a", nil)
+				remote := func(n string) {
+					require.NoError(t, c.HSet(t.Context(), key, "b", n+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+				}
+				for range tc.local {
+					_, ok := a.Acquire(m)
+					require.True(t, ok)
+				}
+				remote(tc.before)
+				w.tick(t.Context())
+				prev := a.gate.cluster.Load()
+				apply := func() {
+					a.SetInstancesProvider(tc.n)
+					if tc.limit != tc.oldLimit {
+						*limit = tc.limit
+						a.Upsert("key", m)
+					}
+				}
+				// A restrictive live policy can block before the report refreshes.
+				early := tc.oldN < tc.n || tc.oldLimit > tc.limit
+				if early {
+					apply()
+				}
+				_, blocked := a.gate.take(a.gate.store.Load(), &m, true)
+				require.NotNil(t, blocked.counter)
+				require.Equal(t, layer == "key", blocked.key)
+				q := admission.New(tc.opened + 1)
+				var tickets []*admission.Ticket
+				for range tc.opened + 1 {
+					ticket := q.Begin(1, 2, 0, 0, 0)
+					ticket.Watch(admission.Target{Signal: &blocked.counter.availability})
+					tickets = append(tickets, ticket)
+				}
+				if !early {
+					apply()
+				}
+				remote(tc.after)
+				failed, cancel := context.WithCancel(t.Context())
+				cancel()
+				w.tick(failed)
+				require.Same(t, prev, a.gate.cluster.Load())
+				select {
+				case <-tickets[0].Ready():
+					t.Fatal("failed publication signaled")
+				default:
+				}
+				w.tick(t.Context())
+				for _, ticket := range tickets[:tc.opened] {
+					require.Same(t, &blocked.counter.availability, ticket.Close().Signal)
+				}
+				w.tick(t.Context()) // same headroom, local leases still held
+				require.Nil(t, tickets[tc.opened].Close().Signal, "excess or repeated hint")
+				for range tc.opened {
+					_, ok := a.Acquire(m)
+					require.True(t, ok)
+					blocked.counter.availability.Settled()
+				}
+				_, ok := a.Acquire(m)
+				require.False(t, ok)
+			})
+		}
+	}
+}
+
+func TestAdmissionConcGateClampedReceiver(t *testing.T) {
+	_, c := newTestGateRedis(t)
+	p := admissionGateProxy(t, 20, 0)
+	defer p.StopAdmission()
+	p.cfg.LowBalanceConcCap, p.cfg.LowBalanceConcThresholdMilli = 5, 10
+	p.bill = &BillingHooks{Balances: reloadBalances(t, map[int64]int64{1: 1})}
+	p.SetInstancesProvider(fakeInstances(3))
+	_, holder := holdAdmissionGate(t, p, "ck-1")
+	require.Equal(t, 5, holder.meta.UserMaxConc)
+	w := NewConcSyncWorker(p.auth, c, "a", nil)
+	require.NoError(t, c.HSet(t.Context(), concUserPrefix+"1", "b", "4 "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+	w.tick(t.Context())
+
+	// The nominal ceiling remains 15. Only this waiter's frozen cap opens
+	// a slot (share 1 → 2), without any release or decline in remote usage.
+	promoted := parkInvalidChat(t, p, false)
+	p.SetInstancesProvider(fakeInstances(2))
+	w.tick(t.Context())
+	promoted()
+	require.EqualValues(t, 1, p.auth.InFlightUsers()[1])
+}
+
+// The wait counter is incremented only after subscription and a failed recheck.
+func parkInvalidChat(t *testing.T, p *Proxy, key bool) func() {
+	t.Helper()
+	episodes := &p.admission.user
+	if key {
+		episodes = &p.admission.key
+	}
+	r, out := chatReq("ck-1"), httptest.NewRecorder()
+	r.Body = io.NopCloser(bytes.NewBufferString("!"))
+	done := make(chan struct{})
+	go func() { p.HandleChat(out, r); close(done) }()
+	require.Eventually(t, func() bool { return episodes.Load() == 1 }, time.Second, time.Millisecond)
+	return func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("waiting handler never finished")
+		}
+		require.Equal(t, 400, out.Code, "resumed handler must reach body validation")
+		require.Zero(t, p.admission.timeout.Load())
+		require.EqualValues(t, 1, p.admission.admitted.Load())
+	}
+}
+
+type onConcPipeline func()
+
+func (f onConcPipeline) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (f onConcPipeline) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (f onConcPipeline) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		f()
+		return next(ctx, cmds)
+	}
+}
+
+func TestAdmissionConcGateWake(t *testing.T) {
+	for _, layer := range []string{"user", "key"} {
+		for _, tc := range []struct {
+			name             string
+			initial, blocked int
+			remote           string
+		}{
+			{"lower_then_shrink", 16, 8, "4"},
+			{"same_endpoints", 8, 4, "0"},
+			{"first_publication", 4, 4, "0"},
+			{"omitted_after_zero", 4, 8, "4"},
+		} {
+			t.Run(layer+"/"+tc.name, func(t *testing.T) {
+				mr, c := newTestGateRedis(t)
+				p := admissionGateProxy(t, 0, 0)
+				defer p.StopAdmission()
+				key := layer == "key"
+				m := activeKey(1, 1, 10)
+				limit, rkey := &m.UserMaxConc, concUserPrefix+"1"
+				if key {
+					limit, rkey = &m.KeyMaxConc, concKeyPrefix+"1"
+				}
+				setLimit := func(n int) { *limit = n; p.auth.Upsert("ck-1", m) }
+				remote := func(n string) {
+					require.NoError(t, c.HSet(t.Context(), rkey, "b", n+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+				}
+				setLimit(tc.initial)
+				p.SetInstancesProvider(fakeInstances(2))
+				w := NewConcSyncWorker(p.auth, c, "a", nil)
+				holdFour := func() {
+					for range 4 {
+						holdAdmissionGate(t, p, "ck-1")
+					}
+				}
+				remote(tc.remote)
+				var promoted func()
+				if tc.name == "omitted_after_zero" {
+					p.auth.Upsert("other", activeKeyWithMax(2, 2, 1))
+					holdAdmissionGate(t, p, "other")
+					_, x := holdAdmissionGate(t, p, "ck-1")
+					w.tick(t.Context())
+					x.releaseGate()
+					w.tick(t.Context())
+					last := p.auth.gate.cluster.Load().layer(key)[1]
+					require.Zero(t, last.selfLast)
+					require.EqualValues(t, 4, last.total)
+					setLimit(tc.blocked)
+					c.AddHook(onConcPipeline(func() {
+						holdFour()
+						promoted = parkInvalidChat(t, p, key)
+					}))
+					base := mr.CommandCount()
+					w.tick(t.Context())
+					require.Equal(t, 3, mr.CommandCount()-base, "only Y reported; no replay of X's zero")
+					require.NotContains(t, p.auth.gate.cluster.Load().layer(key), int64(1))
+				} else {
+					holdFour()
+					if tc.name != "first_publication" {
+						w.tick(t.Context())
+					}
+					setLimit(tc.blocked)
+					promoted = parkInvalidChat(t, p, key)
+					if tc.name == "lower_then_shrink" {
+						p.SetInstancesProvider(fakeInstances(1))
+						remote("0")
+					}
+					prev := p.auth.gate.cluster.Load()
+					failed, cancel := context.WithCancel(t.Context())
+					cancel()
+					w.tick(failed)
+					require.Same(t, prev, p.auth.gate.cluster.Load())
+					require.EqualValues(t, 1, w.errs.Load())
+					switch tc.name {
+					case "same_endpoints":
+						setLimit(8) // back to C8 before collection
+					case "first_publication":
+						c.AddHook(onConcPipeline(func() { setLimit(8) })) // after collection, before Store
+					}
+					w.tick(t.Context())
+				}
+				require.Zero(t, w.errs.Load())
+				require.NotNil(t, promoted)
+				promoted()
+				require.EqualValues(t, 4, p.auth.InFlightUsers()[1])
+				holdAdmissionGate(t, p, "ck-1")
+			})
+		}
+	}
+}
+
+func TestAdmissionConcGateReactivatedDuringZero(t *testing.T) {
+	testGateReactivated(t, false)
+}
+
+func TestAdmissionConcGateReactivatedAfterZero(t *testing.T) {
+	testGateReactivated(t, true)
+}
+
+func testGateReactivated(t *testing.T, afterZero bool) {
+	for _, layer := range []string{"user", "key"} {
+		t.Run(layer, func(t *testing.T) {
+			mr, c := newTestGateRedis(t)
+			m := domain.KeyMeta{UserID: 1, KeyID: 2, UserMaxConc: 4}
+			if layer == "key" {
+				m.UserMaxConc, m.KeyMaxConc = 0, 4
+			}
+			y := domain.KeyMeta{UserID: 3, KeyID: 4, UserMaxConc: 1}
+			a := newConcAuth(t, map[string]domain.KeyMeta{"key": m, "other": y})
+			a.SetInstancesProvider(fakeInstances(2))
+			w := NewConcSyncWorker(a, c, "a", nil)
+			snap := a.gate.store.Load()
+			counter, key, id := snap.users[1], concUserPrefix+"1", m.UserID
+			if layer == "key" {
+				counter, key, id = snap.keys[2], concKeyPrefix+"2", m.KeyID
+			}
+			if afterZero {
+				_, ok := a.Acquire(y) // 让归零后的下一轮只采样 Y。
+				require.True(t, ok)
+			}
+			remote := func(n string) {
+				require.NoError(t, c.HSet(t.Context(), key, "b", n+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+			}
+			level, ok := a.Acquire(m)
+			require.True(t, ok)
+			remote("1")
+			w.tick(t.Context())
+			a.Release(m, level)
+			if afterZero {
+				w.tick(t.Context())
+				last := a.gate.cluster.Load().layer(layer == "key")[id]
+				require.Zero(t, last.selfLast)
+				require.Equal(t, int64(1), last.total)
+			} else {
+				remote("0")
+			}
+			// 在归零上报或紧接着的 Y-only 上报中重新占满份额，并订阅第 3 笔。
+			var ticket *admission.Ticket
+			c.AddHook(onConcPipeline(func() {
+				if ticket != nil {
+					return
+				}
+				for range 2 {
+					_, ok := a.Acquire(m)
+					require.True(t, ok)
+				}
+				_, ok := a.Acquire(m)
+				require.False(t, ok)
+				ticket = admission.New(1).Begin(1, 2, m.UserMaxConc, m.KeyMaxConc, 0)
+				ticket.Watch(admission.Target{Signal: &counter.availability})
+				_, ok = a.Acquire(m)
+				require.False(t, ok, "recheck still on the old remote report")
+			}))
+			base := mr.CommandCount()
+			w.tick(t.Context())
+			require.NotNil(t, ticket)
+			if afterZero {
+				require.Equal(t, 3, mr.CommandCount()-base, "only Y reported; no replay of X's zero")
+				require.NotContains(t, a.gate.cluster.Load().layer(layer == "key"), id)
+				remote("0")
+				w.tick(t.Context())
+			}
+			require.Same(t, &counter.availability, ticket.Close().Signal, "reactivated gate has borrowable capacity")
+			_, ok = a.Acquire(m)
+			require.True(t, ok)
+			counter.availability.Settled()
+		})
+	}
+}
+
+func TestAdmissionConcMixedUserLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		highFirst bool
+		remote    string
+		want      int
+	}{
+		{"A8_B4", true, "0", 3}, {"A4_B8", false, "0", 3},
+		{"A8_B4_one_seat", true, "2", 1}, {"A4_B8_one_seat", false, "2", 1},
+		{"deleted", false, "2", 1}, {"clamped_unlimited", false, "2", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newTestGateRedis(t)
+			m := activeKeyWithMax(1, 1, 8)
+			n := activeKeyWithMax(2, 1, 8)
+			m.KeyMaxConc = 8 // keep even a deleted key's occupied counter alive
+			a := newConcAuth(t, map[string]domain.KeyMeta{"A": m, "B": n})
+			a.SetInstancesProvider(fakeInstances(2))
+			w := NewConcSyncWorker(a, c, "a", nil)
+			publish := func(remote string) {
+				require.NoError(t, c.HSet(t.Context(), concUserPrefix+"1", "b", remote+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+				w.tick(t.Context())
+			}
+			for range 4 {
+				level, ok := a.Acquire(m)
+				require.True(t, ok)
+				t.Cleanup(func() { a.Release(m, level) })
+			}
+			publish("4")
+			lowMeta, highMeta, lowKey := m, n, "A"
+			if tc.highFirst {
+				lowMeta, highMeta, lowKey = n, m, "B"
+			}
+			lowMeta.UserMaxConc = 4
+			a.Upsert(lowKey, lowMeta)
+			q := admission.New(4)
+			signal := &a.gate.store.Load().users[1].availability
+			watch := func(meta domain.KeyMeta) *admission.Ticket {
+				_, ok := a.Acquire(meta)
+				require.False(t, ok)
+				ticket := q.Begin(1, meta.KeyID, meta.UserMaxConc, meta.KeyMaxConc, 0)
+				require.NotNil(t, ticket)
+				t.Cleanup(func() { ticket.Close() })
+				target := admission.Target{Signal: signal}
+				if tc.name == "clamped_unlimited" && meta.KeyID == lowMeta.KeyID {
+					target.Clamp = 4
+				}
+				ticket.Watch(target)
+				return ticket
+			}
+			var low, high *admission.Ticket
+			if tc.highFirst {
+				high, low = watch(highMeta), watch(lowMeta)
+			} else {
+				low, high = watch(lowMeta), watch(highMeta)
+			}
+			rest := []*admission.Ticket{watch(highMeta), watch(highMeta)}
+			switch tc.name {
+			case "deleted":
+				a.Delete(lowKey)
+			case "clamped_unlimited":
+				lowMeta.UserMaxConc = 0
+				a.Upsert(lowKey, lowMeta)
+			}
+			publish(tc.remote)
+			w.tick(t.Context()) // unchanged while the offered owners are delayed
+			require.Nil(t, low.Close().Signal)
+			require.Same(t, signal, high.Close().Signal)
+			for i, ticket := range rest {
+				require.Equal(t, i+1 < tc.want, ticket.Close().Signal == signal)
+			}
+			for range tc.want {
+				level, ok := a.Acquire(highMeta)
+				require.True(t, ok)
+				signal.Settled()
+				t.Cleanup(func() { a.Release(highMeta, level) })
+			}
+			_, ok := a.Acquire(highMeta)
+			require.False(t, ok)
+		})
+	}
+}
+
+func TestAdmissionConcGateStaleReport(t *testing.T) {
+	p := admissionGateProxy(t, 4, 0)
+	p.SetInstancesProvider(fakeInstances(2))
+	for range 3 {
+		holdAdmissionGate(t, p, "ck-1")
+	}
+	_, c := newTestGateRedis(t)
+	w := NewConcSyncWorker(p.auth, c, "a", nil)
+	w.tick(t.Context())
+	fresh := p.auth.gate.cluster.Load()
+	m, _ := p.auth.Authenticate(chatReq("ck-1"))
+	_, blocked := p.auth.gate.take(p.auth.gate.store.Load(), &m, true)
+	require.NotNil(t, blocked.counter, "fresh remote zero still denies seat 4")
+	signal := &blocked.counter.availability
+	ticket := p.waiting.Begin(1, 1, 4, 0, 0)
+	ticket.Watch(admission.Target{Signal: signal})
+	row := fresh.users[1]
+	row.at = time.Now().Add(-concViewStale)
+	stale := &clusterView{users: map[int64]concSnap{1: row}}
+	p.auth.gate.cluster.Store(stale)
+	select {
+	case <-ticket.Ready():
+		t.Fatal("age alone cannot signal")
+	default:
+	}
+	w.reconcile(fresh, stale)
+	require.Same(t, signal, ticket.Close().Signal)
+	holdAdmissionGate(t, p, "ck-1")
+	signal.Settled()
+}
+
+func TestAdmissionConcGateReleaseBudget(t *testing.T) {
+	for _, layer := range []string{"user", "key"} {
+		t.Run(layer, func(t *testing.T) {
+			_, c := newTestGateRedis(t)
+			user, key := 4, 0
+			if layer == "key" {
+				user, key = 0, 4
+			}
+			p := admissionGateProxy(t, user, key)
+			_, a := holdAdmissionGate(t, p, "ck-1")
+			_, b := holdAdmissionGate(t, p, "ck-1")
+			holdAdmissionGate(t, p, "ck-1")
+			holdAdmissionGate(t, p, "ck-1")
+			w := NewConcSyncWorker(p.auth, c, "a", nil)
+			w.tick(t.Context())
+			watch := func() *admission.Ticket {
+				_, blocked := p.auth.gate.take(p.auth.gate.store.Load(), &a.meta, true)
+				require.NotNil(t, blocked.counter)
+				ticket := p.waiting.Begin(1, 1, a.meta.UserMaxConc, a.meta.KeyMaxConc, 0)
+				ticket.Watch(admission.Target{Signal: &blocked.counter.availability})
+				return ticket
+			}
+			one, two := watch(), watch()
+			defer two.Close()
+			a.releaseGate()
+			select {
+			case <-one.Ready():
+			default:
+				t.Fatal("first release did not wake the head")
+			}
+			first := one.Close().Signal
+			require.NotNil(t, first)
+			w.tick(t.Context())
+			select {
+			case <-two.Ready():
+				t.Fatal("same seat offered twice")
+			default:
+			}
+			b.releaseGate()
+			require.Same(t, first, two.Close().Signal)
+			for range 2 {
+				holdAdmissionGate(t, p, "ck-1")
+				first.Settled()
+			}
+		})
+	}
+}
+
+func TestAdmissionConcGateRemovedRetry(t *testing.T) {
+	mr, c := newTestGateRedis(t)
+	m := domain.KeyMeta{UserID: 1, KeyID: 2, UserMaxConc: 4, KeyMaxConc: 4}
+	a := newConcAuth(t, map[string]domain.KeyMeta{"key": m})
+	a.SetInstancesProvider(fakeInstances(2))
+	w := NewConcSyncWorker(a, c, "a", nil)
+	level, ok := a.Acquire(m)
+	require.True(t, ok)
+	w.tick(t.Context())
+	before := a.gate.cluster.Load()
+	a.Delete("key")
+	a.Release(m, level)
+	failed, cancel := context.WithCancel(t.Context())
+	cancel()
+	w.tick(failed)
+	require.Equal(t, int64(1), w.errs.Load(), "zero report must use the same pipeline")
+	require.Same(t, before, a.gate.cluster.Load())
+	w.tick(t.Context())
+	require.Zero(t, w.errs.Load())
+	require.Equal(t, int64(1), before.keys[2].selfLast, "published view is immutable")
+	for _, key := range []string{concUserPrefix + "1", concKeyPrefix + "2"} {
+		raw, err := c.HGet(t.Context(), key, "a").Result()
+		require.NoError(t, err)
+		require.Regexp(t, `^0 \d+$`, raw)
+	}
+	base := mr.CommandCount()
+	w.tick(t.Context())
+	require.Equal(t, base, mr.CommandCount())
 }
 
 // share 公式矩阵：floor / max(1) / N=1 恒等。

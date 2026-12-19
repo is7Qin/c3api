@@ -16,6 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/redisx"
@@ -112,6 +113,389 @@ func TestAccConcN1StructuralShortCircuit(t *testing.T) {
 	}
 	require.Zero(t, concCur(s, 1), "Release 净零")
 	require.Zero(t, mr.CommandCount()-base, "Select/Release 全路径零 Redis 命令（公理 2 钉死）")
+}
+
+func TestAdmissionConcAccountRemoteHeadroom(t *testing.T) {
+	mr, c := newConcTestRedis(t)
+	a := newTestScheduler(t, []*domain.Account{concChatAcc(1, 6)})
+	b := newTestScheduler(t, []*domain.Account{concChatAcc(1, 6), concChatAcc(2, 6)})
+	a.SetInstancesProvider(fixedN(2))
+	b.SetInstancesProvider(fixedN(2))
+	wa, wb := NewConcSyncWorker(a, c, "a", nil), NewConcSyncWorker(b, c, "b", nil)
+	concSetCur(a, 1, 3)
+	concSetCur(b, 1, 3)
+	concSetCur(b, 2, 6)
+	tick := func() { wa.tick(t.Context()); wb.tick(t.Context()) }
+	tick()
+	q := admission.New(4)
+	watch := func(id int64) *admission.Ticket {
+		ticket := q.Begin(7, 7, 0, 0, 0)
+		require.NotNil(t, ticket)
+		ticket.Watch(admission.Target{ID: id, Limit: 6, Signal: &reuseByID(b, id).runtime.availability})
+		t.Cleanup(func() { ticket.Close() })
+		return ticket
+	}
+	one, two, three, other := watch(1), watch(1), watch(1), watch(2)
+	concSetCur(a, 1, 2)
+	tick()
+	_, err := concSelect(b)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "remote 2 + local 4 == 6, strictly refused")
+	select {
+	case <-one.Ready():
+		t.Fatal("remote decline did not yet open a borrow")
+	default:
+	}
+	concSetCur(a, 1, 0)
+	tick()
+	for _, ticket := range []*admission.Ticket{one, two} {
+		signal := ticket.Close().Signal
+		require.NotNil(t, signal)
+		sel, err := concSelect(b)
+		require.NoError(t, err, "wake after remote zero must see the new view")
+		require.Equal(t, int64(1), sel.AccountID)
+		signal.Settled()
+	}
+	wb.tick(t.Context())
+	require.Nil(t, three.Close().Signal, "no excess or duplicate notifications")
+	require.Nil(t, other.Close().Signal, "no cross-account wake")
+	base := mr.CommandCount()
+	wa.tick(t.Context())
+	_, err = concSelect(b)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "0 + 6 == 6, fresh strict boundary")
+	require.Equal(t, base, mr.CommandCount(), "idle sender and reservation do not touch Redis")
+}
+
+func setConcAccountLimit(t *testing.T, s *Scheduler, limit int) {
+	t.Helper()
+	loader := s.Loader().(*memLoader)
+	loader.mu.Lock()
+	loader.byGroup[10][0].MaxConcurrency = limit
+	loader.mu.Unlock()
+	require.NoError(t, s.InvalidateAllSync())
+	s.compileOnce()
+}
+
+func watchBusyAccount(t *testing.T, s *Scheduler) *admission.Ticket {
+	t.Helper()
+	ticket := admissionTicket(t)
+	check := func() {
+		plan := bindStalePlan(t, s, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), "wake")
+		first := FirstReservation{Watch: ticket}
+		_, _, err := s.ReserveFirst(&plan, &first)
+		require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+		require.True(t, first.Busy && ticket.Armed())
+	}
+	check()
+	ticket.Recheck()
+	check()
+	return ticket
+}
+
+func TestAdmissionConcAccountReceiver(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		oldN, n                        fixedN
+		before, after                  string
+		local, oldLimit, limit, opened int
+	}{
+		{"2_to_1", 2, 1, "4", "0", 4, 8, 8, 4},
+		{"3_to_2", 3, 2, "5", "4", 2, 8, 8, 2},
+		{"same_remote", 3, 2, "5", "5", 2, 8, 8, 2},
+		{"occupied", 3, 2, "5", "5", 3, 8, 8, 1},
+		{"limit_only", 2, 2, "4", "4", 4, 8, 10, 1},
+		{"join_before_wait", 1, 2, "4", "0", 4, 8, 8, 3},
+		{"lower_before_wait", 2, 2, "4", "0", 4, 16, 8, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newConcTestRedis(t)
+			s := newTestScheduler(t, []*domain.Account{concChatAcc(1, tc.oldLimit)})
+			s.SetInstancesProvider(tc.oldN)
+			w := NewConcSyncWorker(s, c, "a", nil)
+			remote := func(n string) {
+				require.NoError(t, c.HSet(t.Context(), concAccountPrefix+"1", "b", n+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+			}
+			for range tc.local {
+				sel, err := concSelect(s)
+				require.NoError(t, err)
+				t.Cleanup(sel.Handle.Release)
+			}
+			remote(tc.before)
+			w.tick(t.Context())
+			prev := s.concView.Load()
+			apply := func() {
+				s.SetInstancesProvider(tc.n)
+				if tc.limit != tc.oldLimit {
+					setConcAccountLimit(t, s, tc.limit)
+				}
+			}
+			// A restrictive live policy can block before the report refreshes.
+			early := tc.oldN < tc.n || tc.oldLimit > tc.limit
+			if early {
+				apply()
+			}
+			_, err := concSelect(s)
+			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+			signal := &reuseByID(s, 1).runtime.availability
+			var tickets []*admission.Ticket
+			for range tc.opened + 1 {
+				ticket := admissionTicket(t)
+				ticket.Watch(admission.Target{ID: 1, Limit: 8, Signal: signal})
+				tickets = append(tickets, ticket)
+			}
+			if !early {
+				apply()
+			}
+			remote(tc.after)
+			failed, cancel := context.WithCancel(t.Context())
+			cancel()
+			w.tick(failed)
+			require.Same(t, prev, s.concView.Load())
+			select {
+			case <-tickets[0].Ready():
+				t.Fatal("failed publication signaled")
+			default:
+			}
+			w.tick(t.Context())
+			for _, ticket := range tickets[:tc.opened] {
+				require.Same(t, signal, ticket.Close().Signal)
+			}
+			w.tick(t.Context()) // same headroom, local leases still held
+			require.Nil(t, tickets[tc.opened].Close().Signal, "excess or repeated hint")
+			for range tc.opened {
+				sel, err := concSelect(s)
+				require.NoError(t, err)
+				signal.Settled()
+				t.Cleanup(sel.Handle.Release)
+			}
+			_, err = concSelect(s)
+			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+		})
+	}
+}
+
+type onAccConcPipeline func()
+
+func (f onAccConcPipeline) DialHook(next redis.DialHook) redis.DialHook          { return next }
+func (f onAccConcPipeline) ProcessHook(next redis.ProcessHook) redis.ProcessHook { return next }
+func (f onAccConcPipeline) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		f()
+		return next(ctx, cmds)
+	}
+}
+
+func TestAdmissionConcAccountWake(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		initial, blocked int
+		remote           string
+	}{
+		{"lower_then_shrink", 16, 8, "4"},
+		{"same_endpoints", 8, 4, "0"},
+		{"first_publication", 4, 4, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newConcTestRedis(t)
+			s := newTestScheduler(t, []*domain.Account{concChatAcc(1, tc.initial)})
+			s.SetInstancesProvider(fixedN(2))
+			w := NewConcSyncWorker(s, c, "a", nil)
+			remote := func(n string) {
+				require.NoError(t, c.HSet(t.Context(), concAccountPrefix+"1", "b", n+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+			}
+			for range 4 {
+				sel, err := concSelect(s)
+				require.NoError(t, err)
+				t.Cleanup(sel.Handle.Release)
+			}
+			remote(tc.remote)
+			if tc.name != "first_publication" {
+				w.tick(t.Context())
+			}
+			setConcAccountLimit(t, s, tc.blocked)
+			_, err := concSelect(s)
+			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+			signal := &reuseByID(s, 1).runtime.availability
+			ticket := watchBusyAccount(t, s)
+			if tc.name == "lower_then_shrink" {
+				s.SetInstancesProvider(fixedN(1))
+				remote("0")
+			}
+			prev := s.concView.Load()
+			failed, cancel := context.WithCancel(t.Context())
+			cancel()
+			w.tick(failed)
+			require.Same(t, prev, s.concView.Load())
+			require.EqualValues(t, 1, w.errs.Load())
+			select {
+			case <-ticket.Ready():
+				t.Fatal("failed publication signaled")
+			default:
+			}
+			switch tc.name {
+			case "same_endpoints":
+				setConcAccountLimit(t, s, 8) // back to C8 before collection
+			case "first_publication":
+				c.AddHook(onAccConcPipeline(func() { setConcAccountLimit(t, s, 8) }))
+			}
+			w.tick(t.Context())
+			require.Zero(t, w.errs.Load())
+			require.Same(t, signal, ticket.Close().Signal)
+			require.EqualValues(t, 4, concCur(s, 1))
+			sel, err := concSelect(s)
+			require.NoError(t, err)
+			signal.Settled()
+			sel.Handle.Release()
+		})
+	}
+	t.Run("omitted_after_zero", func(t *testing.T) { testAccountReactivated(t, true, 4) })
+}
+
+func TestAdmissionConcAccountReactivatedDuringZero(t *testing.T) {
+	testAccountReactivated(t, false, 1)
+}
+
+func TestAdmissionConcAccountReactivatedAfterZero(t *testing.T) {
+	testAccountReactivated(t, true, 1)
+}
+
+func testAccountReactivated(t *testing.T, afterZero bool, remote int64) {
+	mr, c := newConcTestRedis(t)
+	a := newTestScheduler(t, []*domain.Account{concChatAcc(1, 4)})
+	accounts := []*domain.Account{concChatAcc(1, 4)}
+	if afterZero {
+		accounts = append(accounts, concChatAcc(2, 1))
+	}
+	b := newTestScheduler(t, accounts)
+	a.SetInstancesProvider(fixedN(2))
+	b.SetInstancesProvider(fixedN(2))
+	wa, wb := NewConcSyncWorker(a, c, "a", nil), NewConcSyncWorker(b, c, "b", nil)
+	concSetCur(a, 1, remote)
+	concSetCur(b, 1, 1)
+	if afterZero {
+		concSetCur(b, 2, 1) // Y stays active but cannot serve another reservation.
+	}
+	wa.tick(t.Context())
+	wb.tick(t.Context())
+	concSetCur(b, 1, 0)
+	remoteZero := func() {
+		concSetCur(a, 1, 0)
+		a.SetInstancesProvider(fixedN(1)) // a scale-down does not suppress the final report
+		wa.tick(t.Context())
+	}
+	if afterZero {
+		wb.tick(t.Context())
+		last := b.concView.Load().accounts[1]
+		require.Zero(t, last.selfLast)
+		require.Equal(t, remote, last.total)
+	} else {
+		remoteZero()
+	}
+	local := 2
+	if remote == 4 {
+		setConcAccountLimit(t, b, 8)
+		local = 4
+	}
+	var ticket *admission.Ticket
+	signal := &reuseByID(b, 1).runtime.availability
+	c.AddHook(onAccConcPipeline(func() {
+		if ticket != nil {
+			return
+		}
+		for range local {
+			holder, err := concSelect(b)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), holder.AccountID)
+			t.Cleanup(holder.Handle.Release)
+		}
+		_, err := concSelect(b)
+		require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+		ticket = watchBusyAccount(t, b)
+	}))
+	base := mr.CommandCount()
+	wb.tick(t.Context())
+	require.NotNil(t, ticket)
+	if afterZero {
+		require.Equal(t, 3, mr.CommandCount()-base, "only Y reported; no replay of X's zero")
+		require.NotContains(t, b.concView.Load().accounts, int64(1))
+	}
+	require.Same(t, signal, ticket.Close().Signal)
+	if afterZero && remote == 1 {
+		remoteZero()
+		wb.tick(t.Context())
+	}
+	sel, err := concSelect(b)
+	require.NoError(t, err)
+	signal.Settled()
+	sel.Handle.Release()
+}
+
+func TestAdmissionConcAccountReleaseBudget(t *testing.T) {
+	_, c := newConcTestRedis(t)
+	s := newTestScheduler(t, []*domain.Account{concChatAcc(1, 4)})
+	w := NewConcSyncWorker(s, c, "a", nil)
+	var held []*Selection
+	for range 4 {
+		sel, err := concSelect(s)
+		require.NoError(t, err)
+		held = append(held, sel)
+		t.Cleanup(sel.Handle.Release)
+	}
+	w.tick(t.Context())
+	a, b := watchBusyAccount(t, s), watchBusyAccount(t, s)
+	held[0].Handle.Release()
+	select {
+	case <-a.Ready():
+	default:
+		t.Fatal("first release did not wake the head")
+	}
+	first := a.Close().Signal
+	require.NotNil(t, first)
+	w.tick(t.Context())
+	select {
+	case <-b.Ready():
+		t.Fatal("same seat offered twice")
+	default:
+	}
+	held[1].Handle.Release()
+	require.Same(t, first, b.Close().Signal)
+	for range 2 {
+		sel, err := concSelect(s)
+		require.NoError(t, err)
+		first.Settled()
+		t.Cleanup(sel.Handle.Release)
+	}
+}
+
+func TestAdmissionConcAccountRemovedRetry(t *testing.T) {
+	mr, c := newConcTestRedis(t)
+	loader := newMemLoader(map[int64][]*domain.Account{10: {concChatAcc(1, 4)}})
+	s := newSched(t, loader)
+	s.SetInstancesProvider(fixedN(2))
+	w := NewConcSyncWorker(s, c, "a", nil)
+	concSetCur(s, 1, 1)
+	w.tick(t.Context())
+	before := s.concView.Load()
+	loader.mu.Lock()
+	delete(loader.byGroup, 10)
+	loader.mu.Unlock()
+	require.NoError(t, s.InvalidateAllSync())
+	s.compileOnce() // stage → publish
+	_, present := s.View().Account(1)
+	require.False(t, present)
+	failed, cancel := context.WithCancel(t.Context())
+	cancel()
+	w.tick(failed)
+	require.Equal(t, int64(1), w.errs.Load(), "removed account still owes a final zero")
+	require.Same(t, before, s.concView.Load())
+	w.tick(t.Context())
+	require.Zero(t, w.errs.Load())
+	require.Equal(t, int64(1), before.accounts[1].selfLast, "published view is immutable")
+	raw, err := c.HGet(t.Context(), concAccountPrefix+"1", "a").Result()
+	require.NoError(t, err)
+	require.Regexp(t, `^0 \d+$`, raw)
+	base := mr.CommandCount()
+	w.tick(t.Context())
+	require.Equal(t, base, mr.CommandCount())
 }
 
 // share 公式矩阵：floor / max(1) / N=1 恒等。

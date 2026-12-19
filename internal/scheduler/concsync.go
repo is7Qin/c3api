@@ -18,8 +18,8 @@ package scheduler
 //     非 if 分支）。
 //  3. 无模式无转换：N 变化只改变除数（instancesN 现读），发布翻转/启动窗口均非事件。
 //
-// 死亡自愈零协议：实例崩溃/在途归零 → 停止上报 → 其字段 ≤4s 陈旧出局；整键
-// EXPIRE 16s 兜底自灭。没有增量就没有孤儿租约与续期循环。
+// 归零或离开发布视图的账号仅补报一次 0，失败留到下一轮。实例崩溃则字段
+// ≤4s 陈旧出局，整键 EXPIRE 16s 兜底自灭。没有增量租约与续期循环。
 //
 // nil client / worker 未启动 = 永远无视图 = 全额本地语义（fail-open 结构性质：
 // 视图新鲜度布尔，不是错误分支）。
@@ -34,6 +34,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/worker"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -65,8 +66,7 @@ type InstancesProvider interface {
 	ClusterInstances() int
 }
 
-// concSnap 单账号聚合快照（与孪生 concSnap 逐字段对齐：total/selfLast/at，
-// 保持孪生 diff-ability）。
+// concSnap 单账号聚合快照（与 gate 的 concSnap 逐字段对齐）。
 type concSnap struct {
 	total    int64     // Σ 新鲜实例的在途报告
 	selfLast int64     // 自身本次上报值（判定精化用）
@@ -75,9 +75,10 @@ type concSnap struct {
 
 // clusterView 集群账号并发视图（Scheduler 第二 atomic 快照）：单 accounts 直键
 // （gate 层是 users+keys 双层，此处只有账号一个受限维度）。每 tick 全量重建换入
-// （条目数 = 本实例活跃账号数，无 clone 需要）；整体可丢可重建、无在途状态。
+// （只含活跃账号和本轮最后一次归零的账号）；整体可丢可重建、无在途状态。
 type clusterView struct {
 	accounts map[int64]concSnap // account_id → 聚合快照
+	idle     bool               // 本轮只报零，后续空 tick 不必再遍历
 }
 
 // SetInstancesProvider 注入集群实例数 N（装配期 main 注入 disco；nil 清空 → N=1）。
@@ -189,17 +190,17 @@ func (w *AccConcSyncWorker) Stats() any {
 	}
 }
 
-// concTarget 本 tick 的一个上报对象（在途 > 0 的账号）。
+// concTarget 本 tick 的一个上报对象（活跃账号或最后一次归零）。
 type concTarget struct {
 	rkey string // Redis HASH 键
 	id   int64  // account_id
 	val  int64  // 本地当前在途值（本次上报值）
 }
 
-// collect 收集上报范围（spec §2 上行）：遍历 byID 中 concurrency.Load() > 0 的账号。
+// collectAccounts 收集上报范围（spec §2 上行）：遍历 byID 中 concurrency.Load() > 0 的账号。
 // byID 是整体原子换入的不可变快照 map（重建路径复用实例指针——继承纪律），
 // 遍历零锁安全；孤儿对象在途值由 Release 自然衰减后自动退出上报集。
-func (w *AccConcSyncWorker) collect() []concTarget {
+func (w *AccConcSyncWorker) collectAccounts() []concTarget {
 	v := w.sched.view.Load()
 	if v == nil || v.StaticView() == nil {
 		return nil
@@ -220,12 +221,24 @@ func (w *AccConcSyncWorker) collect() []concTarget {
 // value="<L> <now_ms>") + EXPIRE 续期；下行同 pipeline 对相同 key 集 HGETALL
 // （pipeline 内命令按序执行，HGETALL 必见自身刚写的字段）→ 过滤新鲜字段聚合 →
 // 全量重建新视图 → atomic 换入。失败冻结旧视图（不 Store），视图自然陈旧后
-// 选号判定 fail-open 全额本地。无活跃账号：无键可报亦无可聚合，跳过本 tick
-// （非成功非失败——既有视图自然陈旧出局，语义正确：无人占用则无需共识）。
+// 选号判定 fail-open 全额本地。最后一次归零后跳过空 tick，视图自然陈旧。
 func (w *AccConcSyncWorker) tick(ctx context.Context) {
-	targets := w.collect()
-	if len(targets) == 0 {
+	targets := w.collectAccounts()
+	prev := w.sched.concView.Load()
+	if len(targets) == 0 && (prev == nil || prev.idle) {
 		return
+	}
+	view := &clusterView{accounts: make(map[int64]concSnap, len(targets)), idle: len(targets) == 0}
+	// 用本轮尚未发布的 map 标记活跃集；上轮成功的正值即待清集合。
+	if prev != nil && !prev.idle {
+		for _, t := range targets {
+			view.accounts[t.id] = concSnap{}
+		}
+		for id, last := range prev.accounts {
+			if _, live := view.accounts[id]; !live && last.selfLast > 0 {
+				targets = append(targets, concTarget{rkey: concAccountPrefix + strconv.FormatInt(id, 10), id: id})
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, concTickTimeout)
 	defer cancel()
@@ -242,7 +255,6 @@ func (w *AccConcSyncWorker) tick(ctx context.Context) {
 		w.onTickError(err)
 		return
 	}
-	view := &clusterView{accounts: make(map[int64]concSnap, len(targets))}
 	for i, t := range targets {
 		snap := concSnap{selfLast: t.val, at: time.Now()} // selfLast = 本次上报值
 		for _, raw := range gets[i].Val() {
@@ -260,6 +272,31 @@ func (w *AccConcSyncWorker) tick(ctx context.Context) {
 	// 因此提前清零不改变行为；反向不成立——errs==0 不代表视图新鲜。
 	w.errs.Store(0)
 	w.sched.concView.Store(view)
+	w.reconcileAccounts(prev, view)
+}
+
+func (w *AccConcSyncWorker) reconcileAccounts(prev, view *clusterView) {
+	n := w.sched.instancesN()
+	byID := w.sched.view.Load().byIDReadOnly()
+	notify := func(id int64, row concSnap) {
+		if a := byID[id]; a != nil {
+			a.runtime.availability.Reconcile(a.runtime.concurrency.Load(), admission.Capacity{
+				Limit: a.static.Load().acc.MaxConcurrency, Instances: n,
+				Remote: row.total - row.selfLast, Fresh: time.Since(row.at) < concViewStale,
+			})
+		}
+	}
+	for id, row := range view.accounts {
+		notify(id, row)
+	}
+	// 归零条目从本轮消失也会放宽借位；采样后重新满载的账号可能已有等待者。
+	if prev != nil {
+		for id := range prev.accounts {
+			if _, ok := view.accounts[id]; !ok {
+				notify(id, concSnap{})
+			}
+		}
+	}
 }
 
 // parseConcValue 解析 "<inflight> <unixmilli>" 上报值；畸形返回 false。
@@ -298,12 +335,7 @@ func (w *AccConcSyncWorker) onTickError(err error) {
 // fast-path 准入 ≤ limit（无借用路径自身不超限硬保证）；max(1) 处理 limit<N
 // 退化形态（此时全部准入超份额 → 全部走视图判定，纯内存操作）。N=1 时
 // share=limit → 超份额分支数学上不可达（结构性短路，Redis 零触碰）。
-func concShare(limit, n int) int {
-	if s := limit / n; s > 0 {
-		return s
-	}
-	return 1
-}
+func concShare(limit, n int) int { return admission.Share(limit, n) }
 
 // concAllows 超份额借位判定（纯内存两读 + map 查找，零远程零错误分支零新增锁；
 // view 由 ReserveAttempt 入口一次性取用——单代纪律，整轮扫描共用同一代视图）：

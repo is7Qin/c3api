@@ -58,7 +58,9 @@ func (s *selection) Release() {
 		// claim()==nil（兜底临时身份 + Warn，破坏「K 条稳定会话」）。归还会话
 		// 先于计数，使门禁观测到的空闲额度对应的会话已真正可用。
 		s.session.Release()
-		s.lease.acc.runtime.concurrency.Add(-1)
+		rt := s.lease.acc.runtime
+		rt.concurrency.Add(-1)
+		rt.availability.Released()
 	}
 }
 

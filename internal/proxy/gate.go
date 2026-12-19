@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -57,10 +58,32 @@ type concurrencyGate struct {
 	log       *logx.Logger
 }
 
+// 计数与订阅绑定在一起。跨快照按 ID 共享指针，不拷贝原子值或 Signal。
+type gateCounter struct {
+	atomic.Int64
+	availability admission.Signal
+	// 仅在 key 计数器上投影唤醒提示。单个 key 的 Upsert 不会刷新同用户的其它 key。
+	// -1 表示仅为归还在途请求保留的旧 key；实际准入始终重验原始凭据。
+	userLimit, keyLimit atomic.Int64
+}
+
+func (c *gateCounter) setLimits(user, key int) {
+	c.userLimit.Store(int64(user))
+	c.keyLimit.Store(int64(key))
+}
+
+func (s *gateSnapshot) userLimit(keyID int64) (int, bool) {
+	if c := s.keys[keyID]; c != nil {
+		limit := c.userLimit.Load()
+		return int(limit), limit >= 0
+	}
+	return 0, false
+}
+
 type gateSnapshot struct {
-	users         map[int64]*atomic.Int64 // user_id → 在途请求数
-	keys          map[int64]*atomic.Int64 // key_id → 在途请求数
-	quotas        map[int64]*keyQuota     // key_id → 额度预算状态（无额度 key 无条目）
+	users         map[int64]*gateCounter // user_id → 在途请求数
+	keys          map[int64]*gateCounter // key_id → 在途请求数
+	quotas        map[int64]*keyQuota    // key_id → 额度预算状态（无额度 key 无条目）
 	quotaOps      atomic.Int64
 	quotaRetiring atomic.Bool
 }
@@ -106,8 +129,8 @@ type keyQuota struct {
 func newConcurrencyGate(log *logx.Logger, quotaEnabled bool) *concurrencyGate {
 	g := &concurrencyGate{log: log, quotaEnabled: quotaEnabled}
 	g.store.Store(&gateSnapshot{
-		users:  make(map[int64]*atomic.Int64),
-		keys:   make(map[int64]*atomic.Int64),
+		users:  make(map[int64]*gateCounter),
+		keys:   make(map[int64]*gateCounter),
 		quotas: make(map[int64]*keyQuota),
 	})
 	return g
@@ -141,24 +164,31 @@ func (g *concurrencyGate) reload(metas map[string]domain.KeyMeta) {
 	g.snapshotMu.Lock()
 	defer g.snapshotMu.Unlock()
 	snap := &gateSnapshot{
-		users:  make(map[int64]*atomic.Int64, len(metas)),
-		keys:   make(map[int64]*atomic.Int64, len(metas)),
+		users:  make(map[int64]*gateCounter, len(metas)),
+		keys:   make(map[int64]*gateCounter, len(metas)),
 		quotas: make(map[int64]*keyQuota),
 	}
 	old := g.retireSnapshot()
+	// 移除后仍在途的 ID 也须保留，避免同 ID 重建时并发翻倍；归零后下次重载清除。
+	for id, c := range old.users {
+		if c.Load() != 0 {
+			snap.users[id] = c
+		}
+	}
 	for _, meta := range metas {
-		if _, ok := snap.users[meta.UserID]; !ok {
-			c := &atomic.Int64{}
-			if o, ok := old.users[meta.UserID]; ok {
-				c.Store(o.Load()) // 在途继承
+		if snap.users[meta.UserID] == nil {
+			if c := old.users[meta.UserID]; c != nil {
+				snap.users[meta.UserID] = c
+			} else {
+				snap.users[meta.UserID] = &gateCounter{}
 			}
-			snap.users[meta.UserID] = c
 		}
-		kc := &atomic.Int64{}
-		if o, ok := old.keys[meta.KeyID]; ok {
-			kc.Store(o.Load())
+		c := old.keys[meta.KeyID]
+		if c == nil {
+			c = &gateCounter{}
 		}
-		snap.keys[meta.KeyID] = kc
+		c.setLimits(meta.UserMaxConc, meta.KeyMaxConc)
+		snap.keys[meta.KeyID] = c
 		if g.quotaEnabled && meta.HasQuota {
 			q := &keyQuota{}
 			if o, ok := old.quotas[meta.KeyID]; ok {
@@ -168,6 +198,12 @@ func (g *concurrencyGate) reload(metas map[string]domain.KeyMeta) {
 			}
 			g.allocBudget(q, meta) // 预算按最新快照重分配（§3.2 复核时刻）
 			snap.quotas[meta.KeyID] = q
+		}
+	}
+	for id, c := range old.keys {
+		if c.Load() != 0 && snap.keys[id] == nil {
+			c.setLimits(-1, -1)
+			snap.keys[id] = c
 		}
 	}
 	g.store.Store(snap)
@@ -188,13 +224,14 @@ func (g *concurrencyGate) upsert(meta domain.KeyMeta) {
 	users := old.users
 	if _, ok := users[meta.UserID]; !ok {
 		users = cloneCounters(users)
-		users[meta.UserID] = &atomic.Int64{}
+		users[meta.UserID] = &gateCounter{}
 	}
 	keys := old.keys
 	if _, ok := keys[meta.KeyID]; !ok {
 		keys = cloneCounters(keys)
-		keys[meta.KeyID] = &atomic.Int64{}
+		keys[meta.KeyID] = &gateCounter{}
 	}
+	keys[meta.KeyID].setLimits(meta.UserMaxConc, meta.KeyMaxConc)
 	quotas := old.quotas
 	snap := &gateSnapshot{users: users, keys: keys, quotas: quotas}
 	if g.quotaEnabled && meta.HasQuota {
@@ -225,8 +262,12 @@ func (g *concurrencyGate) delete(keyID int64) {
 	}
 	old = g.retireSnapshot()
 	// 同 upsert：只有被删除项所在的映射才克隆，users 表整体共享。
-	keys := cloneCounters(old.keys)
-	delete(keys, keyID)
+	keys := old.keys
+	keys[keyID].setLimits(-1, -1)
+	if keys[keyID].Load() == 0 {
+		keys = cloneCounters(keys)
+		delete(keys, keyID)
+	}
 	quotas := old.quotas
 	if _, ok := quotas[keyID]; ok {
 		quotas = cloneCounters(quotas)
@@ -252,73 +293,117 @@ func (g *concurrencyGate) retireSnapshot() *gateSnapshot {
 	return old
 }
 
-// acquire 抢占门禁槽位。返回已 acquire 层级位掩码（1=user、2=key、3=两者；
-// release 按位释放——user 位含义 = "user 计数已 +1"，release 按位减恰一次）。
-// user 层计数与限流解耦（spec 2026-08-15：实时并发排行数据源 = users 计数器，
-// 不限并发的用户也计数）——无条件 Add(1)（排行可见），限流条件化：UserMaxConc
-// > 0 时 Load 检查超份额 → 视图判定借用 → 超限回滚 + 429（热路径无 CAS 循环：
-// 不限时每请求 1 次原子 Add，限流时 2 次原子操作）。瞬时超限窗口可接受（展示
-// 近似，稳态由回滚保证不超限）：边界竞争多个请求同时观察超限并回滚 → 保守双
-// 拒（多拒不放行），方向安全，同 keyQuota 软门禁先例。
-//
-// 份额+借用（spec conc-share-borrow-gate §1.3）：fast-path 准入按
-// concShare(limit, N) 判定；N=1 时 share=limit → 超份额分支数学上不可达（行为
-// 与单实例逐字节一致，Redis 零命令）。N≥2 超份额走视图判定（纯内存，见
-// concAllows）：新鲜视图 effective<limit 借用放行；无视图/陈旧 fail-open 按
-// 全额 limit 本地判定。key 层借用以真上限 CAS 兜底占用（casInc 竞态失败按保守
-// 双拒处理）。release 零改动零 Redis——视图由下一 tick 对账收敛。
-//
-// 两步回滚：user 成功 key 失败 → 复原 user 计数再返回失败，防泄漏。
-// 回滚竞态闭合：计数器为单一原子总量，每个 -1 与同一 goroutine 的 +1 配对
-// （acquire 回滚或 release 按 level 位恰一次）→ 恒非负、N 并发全回滚净 0。
+// 非 nil 指针就是持有位；只归还实际抢到的计数器，不按新快照或新策略猜测。
+type gatePermits struct{ user, key *gateCounter }
+
+func (h gatePermits) level() int {
+	level := 0
+	if h.user != nil {
+		level = 1
+	}
+	if h.key != nil {
+		level |= 2
+	}
+	return level
+}
+
+func (c *gateCounter) release() {
+	if c != nil {
+		c.Add(-1)
+		c.availability.Released()
+	}
+}
+
+func (rm *reqMeta) releaseGate() {
+	h := rm.held
+	rm.held = gatePermits{}
+	h.key.release()
+	h.user.release()
+}
+
+// gateSlot 也作为拒绝结果：只订阅真正阻塞的层。限额先判再 CAS，避免
+// 超额试探的 Add/回滚被等待者误认成空位。不限用户仍参与并发排行。
+type gateSlot struct {
+	counter *gateCounter
+	id      int64
+	limit   int
+	key     bool
+}
+
+func (s gateSlot) available(g *concurrencyGate, n int64, instances int) bool {
+	return n < int64(s.limit) && (instances == 1 || n < int64(concShare(s.limit, instances)) ||
+		g.concAllows(s.key, s.id, int64(s.limit), n+1))
+}
+
+func (s gateSlot) take(g *concurrencyGate, instances int) bool {
+	if s.limit == 0 {
+		s.counter.Add(1)
+		return true
+	}
+	for {
+		n := s.counter.Load()
+		if !s.available(g, n, instances) {
+			return false
+		}
+		if s.counter.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (g *concurrencyGate) take(snap *gateSnapshot, m *domain.KeyMeta, strict bool) (gatePermits, gateSlot) {
+	return g.takeWithWait(snap, m, strict, nil)
+}
+
+func (g *concurrencyGate) takeWithWait(snap *gateSnapshot, m *domain.KeyMeta, strict bool, w *admissionWait) (gatePermits, gateSlot) {
+	u, k := snap.users[m.UserID], snap.keys[m.KeyID]
+	if strict && (u == nil || k == nil) {
+		return gatePermits{}, gateSlot{} // 生产路径必须有 user 持有位，否则拒绝
+	}
+	// 两层共享一次实例数读取，任何外部回调都在取得第一个许可之前。
+	instances := 1
+	if m.UserMaxConc > 0 || m.KeyMaxConc > 0 {
+		instances = g.instancesN()
+	}
+	user := gateSlot{counter: u, id: m.UserID, limit: m.UserMaxConc}
+	if u != nil && !user.take(g, instances) {
+		return gatePermits{}, user
+	}
+	if m.KeyMaxConc <= 0 {
+		return gatePermits{user: u}, gateSlot{}
+	}
+	key := gateSlot{counter: k, id: m.KeyID, limit: m.KeyMaxConc, key: true}
+	if k != nil && !key.take(g, instances) {
+		// 用户槽已拿到：先结清对应提示，再让回滚唤醒下一位，否则转交时同一槽会计两次。
+		if w != nil && u != nil && w.grant == &u.availability {
+			w.settle()
+		}
+		u.release()
+		return gatePermits{}, key
+	}
+	return gatePermits{user: u, key: k}, gateSlot{}
+}
+
+// acquire/release 保留独立门禁的位掩码及缺失层跳过语义。转发入口走严格模式。
 func (g *concurrencyGate) acquire(meta domain.KeyMeta) (int, bool) {
 	snap := g.store.Load()
-	level := 0
-	if c, ok := snap.users[meta.UserID]; ok && c != nil {
-		c.Add(1) // 无条件计数（排行数据源；不限并发也计数）
-		level |= 1
-		limit := int64(meta.UserMaxConc)
-		if limit > 0 && c.Load() > int64(concShare(meta.UserMaxConc, g.instancesN())) &&
-			!g.concAllows(false, meta.UserID, limit, c.Load()) {
-			c.Add(-1)       // 回滚计数（稳态不超限）
-			return 0, false // user 层超限 → 429（计数已复原，无占用）
-		}
+	h, blocked := g.take(snap, &meta, false)
+	if snap.quotaRetiring.Load() {
+		// 旧接口只能按 ID 释放，不能让尚未发布成功的迟到抢占逃出旧快照。
+		h.key.release()
+		h.user.release()
+		return 0, false
 	}
-	if meta.KeyMaxConc > 0 {
-		if c, ok := snap.keys[meta.KeyID]; ok && c != nil {
-			if !casInc(c, concShare(meta.KeyMaxConc, g.instancesN())) {
-				// 超份额：视图判定借用，通过则按真上限兜底占用；拒绝或兜底
-				// CAS 竞态失败 → 两步回滚（保守多拒方向安全）。
-				if !g.concAllows(true, meta.KeyID, int64(meta.KeyMaxConc), c.Load()+1) ||
-					!casInc(c, meta.KeyMaxConc) {
-					if level&1 != 0 {
-						if uc, ok := snap.users[meta.UserID]; ok {
-							uc.Add(-1) // 回滚 user 计数
-						}
-					}
-					return 0, false
-				}
-			}
-			level |= 2
-		}
-	}
-	return level, true
+	return h.level(), blocked.counter == nil
 }
 
 func (g *concurrencyGate) release(meta domain.KeyMeta, level int) {
-	if level == 0 {
-		return
-	}
 	snap := g.store.Load()
-	if level&1 != 0 {
-		if c, ok := snap.users[meta.UserID]; ok && c != nil {
-			c.Add(-1)
-		}
-	}
 	if level&2 != 0 {
-		if c, ok := snap.keys[meta.KeyID]; ok && c != nil {
-			c.Add(-1)
-		}
+		snap.keys[meta.KeyID].release()
+	}
+	if level&1 != 0 {
+		snap.users[meta.UserID].release()
 	}
 }
 
@@ -473,19 +558,6 @@ func ceilDiv(a, b int64) int64 {
 		return 0
 	}
 	return (a + b - 1) / b
-}
-
-// casInc CAS 循环自增：超过 max 返回 false（不占用）。
-func casInc(c *atomic.Int64, max int) bool {
-	for {
-		cur := c.Load()
-		if cur >= int64(max) {
-			return false
-		}
-		if c.CompareAndSwap(cur, cur+1) {
-			return true
-		}
-	}
 }
 
 // 复核超时与退避（DB 复核是慢路径：单次上限防慢 DB 拖垮请求；失败退避防

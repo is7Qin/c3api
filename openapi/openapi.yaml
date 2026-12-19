@@ -7977,6 +7977,13 @@ components:
         #   dispatch-observer（派发观测面内部不变量）: rejected int64（观测面拒收
         #     的终态 attempt 累计；正常 0，非零 = 有 attempt 从 quality/flow 记账中
         #     丢弃，需查 Warn 日志）
+        #   admission（本实例首次派发前的并发等待；只读观测，无独立 worker，均为 int64）:
+        #     admission_waiting（当前等待数）, admission_wait_bytes（当前保留输入缓冲字节数）,
+        #     user_wait_total / key_wait_total / account_wait_total（各资源实际等待次数）,
+        #     admission_wait_admitted_total（等待后获准的阶段数，读体前与派发前分计）,
+        #     admission_wait_timeout_total（超时）, admission_queue_full_total（拒排，含跳过宽限）,
+        #     admission_wait_cancelled_total（客户端取消）, admission_wait_duration_ms_total（累计毫秒）,
+        #     affinity_wait_hit_total / affinity_spill_total（实际等待首选域后命中 / 溢出次数）
         #   probeRules（探测规则巡检，spec probe-conditions §7 + probe-labels-picker §7；
         #   全部 int64 单调计数）:
         #     probed（SaveState 成功的状态行数——只统计真探过并写成的行；跳过/失败

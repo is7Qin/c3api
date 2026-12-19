@@ -9,6 +9,19 @@
   预编译路由计划执行、账号并发槽、静态快照（`StaticView`）与出口解析。
 - 选号入口：`NewAttemptPlan` / `NewAttemptPlanWithCacheAffinity`（`attempt_plan_reservation.go`）
   → `ReserveAttempt(plan)` 返回 `*Selection` + `Attempt`；proxy 失败转移靠计划推进。
+- 首次派发可用 `ReserveFirst(plan, first)`：与 `ReserveAttempt` 共用 `reserveOnView` 的
+  候选门、占槽与装配，**调度器不等待**。`Busy` 只报告全部其它门已过、正上限本地或集群
+  并发拒绝的失败扫描；CAS 竞争至多重试一次，单纯失手不算满。`Prefer` 只在真实亲和域有
+  容量拒绝且域内无可用账号时停止溢出并报告 `PreferredBusy`；`Preferred` 只报告成功命中
+  亲和域。`Pin` 优先，按账号、指纹、身份代际 K 在占槽前精确过滤。有效钉选连续 CAS 失手
+  但仍有余量时只报 `Contended`（可重试，不是陈旧绑定，也不订阅）。
+  `CanonicalClass()` 取实际命中的桶，`BindingOnly()` 仅在
+  冷路径检查三条车道是否都必须查绑定（未知凭据仍 fail-closed）。
+- 快扫不传 `Watch`；冷扫由 proxy 传已占等待名额的 `admission.Ticket`，订阅后须建新计划复查，
+  任何出口均由调用方关闭票据。失败扫描不消耗 ordinal，不回卷 `tried`。成功后真实重试只走
+  `ReserveAttempt`。`sharedRuntime.availability` 随并发计数跨重载共享；幂等 Release 必须
+  **先还会话、再减并发、最后 Released**，无等待者只读一个原子指针。
+- `account-conc-sync` 同步上轮成功上报的正值账号：归零或消失后在原 pipeline 补一次 0，失败冻结旧视图、下轮重试。成功发布后用前后两轮的 ID 并集定位资源，按当前静态叶的并发上限、实例数、新视图和本地在途数限量唤醒（含首轮、同值轮及归零条目消失）。N=1 和条目缺失时恢复完整本地上限。已发出但尚未重试的提示（含释放提示）也占一份通知预算。`FirstReservation.Grant` 在命中或确认仍满时清空，由调用方结清该提示；未使用则由调用方转交。视图自然过期不唤醒，故同步故障时等待者仍可能超时。
 - `Selection`（`selection.go`）提供选中账号的只读视图。`Handle` 指向私有 `*selection`，
   公开契约的所有副本共享同一份内联 `leaseToken`。私有包装不可复制，`lease.acc == nil`
   表示无租约。`Release` 只在首次 CAS 成功后归还会话，再减原账号的并发计数。Codex 相关：
@@ -37,7 +50,8 @@
 - 已发布快照只能 copy-modify-Store；disabled 账号不得被在途事件复活。
 - 选号路径 100% 本地判定、**零 Redis**（Redis 只被后台 worker 读写：concsync 每 tick 一条
   pipeline、runtime-health 健康同步、slot-session-touch 每小时一批 `Touch`；池构建/`Sync`/
-  `Resize` 也在控制面读一次 store）；零 DB、零每请求锁。
+  `Resize` 也在控制面读一次 store）；零 DB、快路径零每请求锁。只有冷扫注册和有等待者时的
+  通知才短锁本地队列元数据，绝不持锁选号。
 - 预留分配上限：`conversation_selection_test.go` 的 `TestReserveConversationNoNewAllocs`
   钉住 `NewAttemptPlan + ReserveAttempt + Release` ≤ `reserveConversationBaseAllocs`
   （BASE 实测 5 次分配），带不带 `Conversation` 都不得超过（C3-15）。
@@ -126,6 +140,7 @@
 
 ```bash
 go test ./internal/scheduler/ -count=1
+go test -race -count=3 -run 'Admission|TestSelectConcurrentCASRace|TestReleaseFreesSession' ./internal/scheduler/
 go test ./internal/scheduler/ -run 'TestConversationSkipsSlotClaim|TestReserveConversationNoNewAllocs' -count=1
 # 槽位会话 / SIWC 收窄 / 亲和 / 续期 worker（spec platform-session-sticky-slots）
 go test ./internal/scheduler/ -run 'TestSIWCSelectionNarrowedToSlotPath|TestAffinity|TestSlotSession|TestUnknownInstallation' -count=1 -v

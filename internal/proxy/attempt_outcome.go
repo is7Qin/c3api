@@ -192,8 +192,8 @@ type AttemptOutcome struct {
 	// from api.Attempt). Values built by the synthetic caller/WS/retry
 	// constructors are a placeholder (1): those outcomes never dispatched through
 	// a plan attempt, feed only the observation/wire surface, and do not take part
-	// in the continuation (I,K) comparison (contPin compares the plan-canonical
-	// Attempt), so the placeholder cannot become a wrong judgement.
+	// in the continuation (I,K) comparison (admitContinuation compares the
+	// plan-canonical Attempt), so the placeholder cannot affect the decision.
 	IdentityRevision  IdentityRevision
 	Lane              LaneID
 	Generation        Generation

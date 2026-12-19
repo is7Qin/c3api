@@ -91,7 +91,7 @@ func TestContinuationBindingAsGenerationFailsClosed(t *testing.T) {
 	// 把两侧的 revision 语义都换成 G：绑存绑定时的 G，尝试携带续跑时的 G。
 	b := &continuation.Binding{AccountID: attempt.AccountID, Fingerprint: parityFP(t, attempt.CandidateFingerprint), IdentityRevision: int64(genBound)}
 	attempt.IdentityRevision = int64(genLater)
-	_, _, ferr := p.contPin(&plan, sel, attempt, b)
+	ferr := admitTestBinding(t, p, plan, sel, attempt, b).local
 	require.NotNil(t, ferr, "以 G 为身份时，无关写入后的续跑必须 fail closed")
 	require.Equal(t, http.StatusConflict, ferr.status)
 }
@@ -115,7 +115,7 @@ func TestContinuationBindingAsLifecycleTokenFailsClosed(t *testing.T) {
 	require.NoError(t, err)
 	b := &continuation.Binding{AccountID: attempt.AccountID, Fingerprint: parityFP(t, attempt.CandidateFingerprint), IdentityRevision: 1}
 	attempt.IdentityRevision = 2
-	_, _, ferr := p.contPin(&plan, sel, attempt, b)
+	ferr := admitTestBinding(t, p, plan, sel, attempt, b).local
 	require.NotNil(t, ferr, "以 C 为身份时，同账号改名后的续跑必须 fail closed")
 	require.Equal(t, http.StatusConflict, ferr.status)
 
@@ -126,8 +126,8 @@ func TestContinuationBindingAsLifecycleTokenFailsClosed(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), attempt2.IdentityRevision)
 	b2 := &continuation.Binding{AccountID: attempt2.AccountID, Fingerprint: parityFP(t, attempt2.CandidateFingerprint), IdentityRevision: 1}
-	pinned, _, ferr2 := p.contPin(&plan2, sel2, attempt2, b2)
-	require.Nil(t, ferr2, "单侧换 C 在初值相等时碰巧匹配，这是反向必须两侧同换的实证")
-	require.NotNil(t, pinned)
-	pinned.Handle.Release()
+	d := admitTestBinding(t, p, plan2, sel2, attempt2, b2)
+	require.Nil(t, d.local, "单侧换 C 在初值相等时碰巧匹配，这是反向必须两侧同换的实证")
+	require.NotNil(t, d.sel)
+	d.release()
 }

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/proxy"
 )
 
 // TestShutdownChainOrder 是 P5 唯一的**行为**证据：把四个副作用点换成记录器，
@@ -19,15 +21,21 @@ import (
 // 日志，只有对账时才发现。
 func TestShutdownChainOrder(t *testing.T) {
 	var seq []string
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	r := &appRuntime{
+		px: &proxy.Proxy{}, // 关闭排队的零值代理
 		// log 为 nil：Sync 是空操作（logx 空 logger 静默），这里只关心四个副作用点。
 		shutdownHTTP: func(context.Context) { seq = append(seq, "http") },
-		closeWS:      func() { seq = append(seq, "ws") },
+		closeWS: func(budget context.Context) {
+			require.Same(t, ctx, budget)
+			seq = append(seq, "ws")
+		},
 		waitInflight: func(context.Context) { seq = append(seq, "inflight") },
 		tail:         func(context.Context) { seq = append(seq, "tail") },
 	}
 
-	r.shutdown(context.Background())
+	r.shutdown(ctx)
 
 	require.Equal(t, []string{"http", "ws", "inflight", "tail"}, seq,
 		"停机链顺序：先优雅窗口收尾 → 再强断长连接（触发计费收尾）→ 等在途归零 → 最后反向排空 + 尾部")

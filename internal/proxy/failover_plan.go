@@ -20,47 +20,21 @@ func (p *Proxy) normalizedAttempts() int {
 	return min(n, domain.MaxFailoverAttempts)
 }
 
-// selectWithPlan binds a request to its compiled attempt plan. Every real AI
-// dispatch is plan-backed: an absent compiled plan fails closed through the
-// typed selection error path (handleSelectError/statusFor), never a second
-// selection lane.
-//
-// the plan is a stack selectSession value (never boxed); the settled
-// Attempt is threaded by value alongside it, so no path value-returns
-// CurrentAttempt on the hot path — identity is projected once at settle/arm
-// and read downstream.
-func (p *Proxy) selectWithPlan(groupID int64, format domain.RequestFormat, model string, identity api.AttemptPlanIdentity) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
+func (p *Proxy) newPlan(identity api.AttemptPlanIdentity, route api.RouteRef) (scheduler.AttemptPlan, error) {
 	if p.sched == nil {
-		return nil, scheduler.AttemptPlan{}, api.Attempt{}, api.ErrGroupNotFound
-	}
-	route := scheduler.RouteRefFor(groupID, string(format), model)
-	return p.selectWithPlanForRoute(route, groupID, format, model, identity)
-}
-
-func (p *Proxy) selectWithPlanForRoute(route api.RouteRef, groupID int64, format domain.RequestFormat, model string, identity api.AttemptPlanIdentity) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
-	if p.sched == nil {
-		return nil, scheduler.AttemptPlan{}, api.Attempt{}, api.ErrGroupNotFound
+		return scheduler.AttemptPlan{}, api.ErrGroupNotFound
 	}
 	identity.MaxAttempts = uint8(p.normalizedAttempts())
-	plan, err := p.sched.NewAttemptPlan(identity, route)
-	if err != nil {
-		return nil, plan, api.Attempt{}, err
-	}
-	sel, attempt, err := p.reservePlanAttempt(&plan)
-	if err != nil {
-		return nil, plan, api.Attempt{}, err
-	}
-	return sel, plan, attempt, nil
+	return p.sched.NewAttemptPlan(identity, route)
 }
 
-// reservePlanAttempt advances one plan dispatch and enforces the canonical
+// validatedReservation enforces the canonical
 // identity contract: a reserved Attempt that fails validation (e.g. a
 // model-less request resolving the default bucket) carries no usable
 // route/quality/model identity, so the lease is released and the selection
 // fails closed as format-unavailable — never dispatched under a fabricated
 // identity.
-func (p *Proxy) reservePlanAttempt(plan *scheduler.AttemptPlan) (*api.Selection, api.Attempt, error) {
-	sel, attempt, err := p.sched.ReserveAttempt(plan)
+func validatedReservation(sel *api.Selection, attempt api.Attempt, err error) (*api.Selection, api.Attempt, error) {
 	if err != nil {
 		return nil, api.Attempt{}, err
 	}
@@ -128,5 +102,5 @@ func (p *Proxy) shouldRetryWithPlan(ctx context.Context, o AttemptOutcome, hard 
 // selection lane and fails closed. The settled Attempt threads alongside the
 // selection (session-local projection).
 func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection, api.Attempt, error) {
-	return p.reservePlanAttempt(plan)
+	return validatedReservation(p.sched.ReserveAttempt(plan))
 }

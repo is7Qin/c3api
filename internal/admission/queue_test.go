@@ -1,0 +1,608 @@
+package admission
+
+import (
+	"math"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func signaled(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// Stand in for the owner finishing a matching retry, not just unlinking.
+func settleTicket(ticket *Ticket) Target {
+	won := ticket.Close()
+	if won.Signal != nil {
+		won.Signal.Settled()
+	}
+	return won
+}
+
+func requireDrained(t *testing.T, q *Queue, signals ...*Signal) {
+	t.Helper()
+	waiting, bytes := q.Depth()
+	require.Zero(t, waiting)
+	require.Zero(t, bytes)
+	require.Zero(t, q.watching)
+	require.Empty(t, q.users)
+	require.Empty(t, q.keys)
+	require.Empty(t, q.accounts)
+	for _, s := range signals {
+		require.Nil(t, s.first.Load())
+		require.Nil(t, s.last)
+		require.Zero(t, s.linked)
+		require.Zero(t, s.offers.Load())
+	}
+}
+
+func TestAdmissionConcDroppedReport(t *testing.T) {
+	q := New(2)
+	var s Signal
+	one, two := q.Begin(1, 1, 0, 0, 0), q.Begin(2, 2, 0, 0, 0)
+	one.Watch(Target{Signal: &s})
+	two.Watch(Target{Signal: &s})
+	zero := Capacity{Limit: 4, Instances: 2, Fresh: true}
+	s.Reconcile(3, zero)
+	require.False(t, signaled(one.Ready()), "fresh remote zero still denies the fourth holder")
+	zero.Fresh = false
+	s.Reconcile(3, zero)
+	require.Same(t, &s, settleTicket(one).Signal, "dropping a fresh zero report opens the last slot")
+	require.Nil(t, two.Close().Signal, "only one slot opened")
+	requireDrained(t, q, &s)
+}
+
+func TestAdmissionConcDroppedReportAfterJoin(t *testing.T) {
+	q, s := New(1), new(Signal)
+	ticket := q.Begin(1, 1, 8, 0, 0)
+	ticket.Watch(Target{Signal: s})
+	// The receiver may join a peer after the terminal zero publication
+	// but before reactivation during a different resource's next pipeline.
+	s.Reconcile(4, Capacity{Limit: 8, Instances: 2, Remote: 4})
+	require.Same(t, s, settleTicket(ticket).Signal)
+	requireDrained(t, q, s)
+}
+
+func TestAdmissionConcBorrowerBound(t *testing.T) {
+	q := New(1)
+	var s Signal
+	ticket := q.Begin(1, 1, 0, 0, 0)
+	ticket.Watch(Target{Signal: &s, ID: 1, Limit: math.MaxInt})
+	view := Capacity{Limit: math.MaxInt, Instances: 1, Fresh: true}
+	s.Reconcile(math.MaxInt, view)
+	require.False(t, signaled(ticket.Ready()), "N=1 is at the local cap")
+	view.Instances, view.Remote = 2, math.MaxInt/2
+	s.Reconcile(math.MaxInt/2, view)
+	require.False(t, signaled(ticket.Ready()), "N=2 has only the occupied share")
+	done := make(chan struct{})
+	go func() {
+		view.Remote = 0
+		s.Reconcile(math.MaxInt/2, view)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wake work must not scale with an arbitrary numeric delta")
+	}
+	require.Same(t, &s, settleTicket(ticket).Signal)
+	requireDrained(t, q, &s)
+}
+
+func TestSignalZeroLimit(t *testing.T) {
+	q, s := New(1), new(Signal)
+	for _, limit := range []int{0, 4} {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(Target{Signal: s, ID: 1, Limit: limit})
+		s.Reconcile(4, Capacity{Instances: 2, Fresh: true})
+		require.Equal(t, limit == 0, settleTicket(ticket).Signal == s, "zero means unlimited only for gates")
+	}
+	requireDrained(t, q, s)
+}
+
+func TestSignalPublicationBudget(t *testing.T) {
+	q, s := New(4), new(Signal)
+	watch := func() *Ticket {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(Target{Signal: s, ID: 1, Limit: 8})
+		return ticket
+	}
+	a, b, c, d := watch(), watch(), watch(), watch()
+	publish := func(remote int64) {
+		s.Reconcile(4, Capacity{Limit: 8, Instances: 2, Remote: remote, Fresh: true})
+	}
+	publish(2) // strict <8 gives ceiling 5
+	publish(2)
+	require.True(t, signaled(a.Ready()))
+	require.False(t, signaled(b.Ready()))
+	publish(1) // only the extra seat through 6
+	require.True(t, signaled(b.Ready()))
+	require.False(t, signaled(c.Ready()))
+	publish(4)
+	settleTicket(a) // reblocked while the share was full
+	publish(2)
+	require.False(t, signaled(c.Ready()), "the delayed second offer still counts")
+	settleTicket(b) // second retry also failed
+	publish(2)      // 5 is open again
+	require.True(t, signaled(c.Ready()))
+	require.False(t, signaled(d.Ready()))
+	settleTicket(c)
+	e := watch() // a lost retry between identical publications re-arms this FIFO
+	publish(2)
+	publish(2)
+	require.True(t, signaled(d.Ready()))
+	require.False(t, signaled(e.Ready()))
+	settleTicket(d)
+	e.Close()
+	requireDrained(t, q, s)
+	f := watch()
+	publish(2)
+	require.Same(t, s, settleTicket(f).Signal, "empty queues retain no progress")
+	requireDrained(t, q, s)
+}
+
+func TestSignalReleaseAfterRequeue(t *testing.T) {
+	for _, layer := range []string{"account", "key", "user"} {
+		t.Run(layer, func(t *testing.T) {
+			q, s := New(6), new(Signal)
+			view := Capacity{Limit: 8, Instances: 2, Remote: 1, Fresh: true}
+			target := Target{Signal: s}
+			switch layer {
+			case "account":
+				target.ID, target.Limit = 1, 8
+			case "user":
+				view.UserLimit = func(int64) (int, bool) { return 8, true }
+			}
+			watch := func() *Ticket {
+				ticket := q.Begin(1, 1, 0, 0, 0)
+				ticket.Watch(target)
+				t.Cleanup(func() { settleTicket(ticket) })
+				return ticket
+			}
+			a, b, c, d := watch(), watch(), watch(), watch()
+			s.Reconcile(4, view) // seats 5, 6
+			require.Same(t, s, settleTicket(a).Signal)
+			require.Same(t, s, settleTicket(b).Signal)
+			// Both lose the retry to a transient drop to C=4, then a holder
+			// leaves before the next publication. Only seat 4 was re-offered.
+			e, f := watch(), watch()
+			s.Released()
+			require.True(t, signaled(c.Ready()))
+			require.False(t, signaled(d.Ready()))
+			s.Reconcile(3, view)
+			s.Reconcile(3, view)
+			require.True(t, signaled(d.Ready()))
+			require.True(t, signaled(e.Ready()))
+			require.False(t, signaled(f.Ready()))
+		})
+	}
+}
+
+func TestSignalTransferBudget(t *testing.T) {
+	q := New(5)
+	a := Target{Signal: new(Signal), ID: 1, Limit: 8}
+	b := Target{Signal: new(Signal), ID: 2, Limit: 4}
+	watch := func() *Ticket {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(a)
+		return ticket
+	}
+	both, cancelled, next, rest := watch(), watch(), watch(), watch()
+	both.Watch(b)
+	b.Signal.Released()
+	view := Capacity{Limit: 8, Instances: 1, Fresh: true}
+	a.Signal.Reconcile(7, view)
+	require.Same(t, b.Signal, settleTicket(both).Signal, "another resource already owns the first ticket")
+	unused := cancelled.Close()
+	require.Same(t, a.Signal, unused.Signal)
+	require.False(t, signaled(next.Ready()))
+	unused.Signal.Notify()
+	a.Signal.Reconcile(7, view)
+	require.Same(t, a.Signal, settleTicket(next).Signal)
+	require.Nil(t, rest.Close().Signal, "a transferred hint did not free another seat")
+	requireDrained(t, q, a.Signal, b.Signal)
+}
+
+func TestQueueLimits(t *testing.T) {
+	q := New(2)
+	a := q.Begin(1, 1, 1, 1, 32<<20)
+	require.NotNil(t, a)
+	require.False(t, a.Armed())
+	for _, n := range []int{-1, 32<<20 + 1, math.MaxInt} {
+		require.Nil(t, q.Begin(2, 2, 1, 1, n))
+	}
+	b := q.Begin(2, 2, 1, 1, 32<<20)
+	require.NotNil(t, b)
+	require.Nil(t, q.Begin(3, 3, 1, 1, 0))
+	waiting, bytes := q.Depth()
+	require.Equal(t, 2, waiting)
+	require.Equal(t, 64<<20, bytes)
+	a.Close()
+	a = q.Begin(1, 1, 1, 1, 32<<20)
+	require.NotNil(t, a)
+	a.Close()
+	b.Close()
+	requireDrained(t, q)
+
+	for _, tc := range []struct{ limit, users, keys int }{
+		{1, 1, 1}, {2, 1, 1}, {3, 2, 2}, {0, 16, 8}, {math.MaxInt, 16, 8},
+	} {
+		q := New(64)
+		var tickets []*Ticket
+		for i := range tc.users {
+			ticket := q.Begin(1, int64(i+10), tc.limit, 0, 0)
+			require.NotNil(t, ticket)
+			tickets = append(tickets, ticket)
+		}
+		require.Nil(t, q.Begin(1, 99, tc.limit, 0, 0), "user cap %d", tc.limit)
+		for i := range tc.keys {
+			ticket := q.Begin(int64(i+10), 1, 0, tc.limit, 0)
+			require.NotNil(t, ticket)
+			tickets = append(tickets, ticket)
+		}
+		require.Nil(t, q.Begin(99, 1, 0, tc.limit, 0), "key cap %d", tc.limit)
+		for _, ticket := range tickets {
+			ticket.Close()
+		}
+		requireDrained(t, q)
+	}
+
+	q = New(17)
+	var tickets []*Ticket
+	for i := range 17 {
+		ticket := q.Begin(int64(i), int64(i), 1, 1, 0)
+		require.NotNil(t, ticket)
+		// A replacement signal must not create more positions for the same ID.
+		ticket.Watch(Target{Signal: new(Signal), ID: 1, Limit: math.MaxInt})
+		require.Equal(t, i < 16, ticket.Armed())
+		tickets = append(tickets, ticket)
+	}
+	for _, ticket := range tickets {
+		ticket.Close()
+	}
+	requireDrained(t, q)
+}
+
+func TestSignalHandoff(t *testing.T) {
+	q := New(3)
+	a := Target{Signal: new(Signal), ID: 1, Limit: 3}
+	b := Target{Signal: new(Signal), ID: 2, Limit: 3}
+	for i := range 100 {
+		both := q.Begin(1, 1, 0, 0, 1)
+		both.Watch(a)
+		both.Watch(b)
+		onlyA := q.Begin(2, 2, 0, 0, 1)
+		onlyA.Watch(a)
+		onlyB := q.Begin(3, 3, 0, 0, 1)
+		onlyB.Watch(b)
+		require.True(t, both.Armed() && onlyA.Armed() && onlyB.Armed())
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, target := range []Target{a, b} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				target.Signal.Released()
+			}()
+		}
+		close(start)
+		if i == 0 { // Force one unused win; race cancellation on the remaining runs.
+			wg.Wait()
+			require.True(t, signaled(both.Ready()))
+			require.NotEqual(t, signaled(onlyA.Ready()), signaled(onlyB.Ready()))
+		}
+		if unused := both.Close(); unused.Signal != nil {
+			unused.Signal.Notify()
+		}
+		wg.Wait()
+		require.True(t, signaled(onlyA.Ready()) && signaled(onlyB.Ready()))
+		require.True(t, settleTicket(onlyA) == a)
+		require.True(t, settleTicket(onlyB) == b)
+		require.Zero(t, both.Close())
+		requireDrained(t, q, a.Signal, b.Signal)
+	}
+}
+
+func TestAdmissionConcRestrictedHints(t *testing.T) {
+	q, s := New(3), new(Signal)
+	one, two, other := q.Begin(1, 1, 5, 0, 0), q.Begin(1, 2, 5, 0, 0), q.Begin(1, 3, 6, 0, 0)
+	one.Watch(Target{Signal: s, Clamp: 5})
+	two.Watch(Target{Signal: s, Clamp: 5})
+	other.Watch(Target{Signal: s})
+	// N 4 → 2 opens two slots overall, but at most one for a cap of 5.
+	next := Capacity{Instances: 4, Remote: 5, Fresh: true, UserLimit: func(int64) (int, bool) { return 6, true }}
+	s.Reconcile(1, next)
+	require.False(t, signaled(one.Ready()))
+	next.Instances = 2
+	s.Reconcile(1, next)
+	require.Same(t, s, one.Close().Signal)
+	require.Same(t, s, other.Close().Signal, "the second restricted waiter cannot use this slot")
+	s.Reconcile(1, next)
+	require.Nil(t, two.Close().Signal, "no extra or repeated restricted hint")
+	s.Settled()
+	s.Settled()
+	requireDrained(t, q, s)
+}
+
+func TestSignalMixedRearm(t *testing.T) {
+	q, s := New(3), new(Signal)
+	a, b := q.Begin(1, 1, 8, 0, 0), q.Begin(1, 1, 8, 0, 0)
+	a.Watch(Target{Signal: s})
+	b.Watch(Target{Signal: s})
+	view := Capacity{Instances: 2, Remote: 2, Fresh: true, UserLimit: func(int64) (int, bool) { return 8, true }}
+	s.Reconcile(4, view)
+	require.True(t, signaled(a.Ready()))
+	c := q.Begin(1, 2, 5, 0, 0)
+	c.Watch(Target{Signal: s, Clamp: 5})
+	s.Reconcile(4, view)
+	require.False(t, signaled(b.Ready()), "new demand still blocked by its own clamp cannot replay the ordinary offer")
+	require.False(t, signaled(c.Ready()))
+	settleTicket(a)
+	b.Close()
+	c.Close()
+	requireDrained(t, q, s)
+}
+
+func TestSignalClampGrowthCannotReplayDelayedOffer(t *testing.T) {
+	q, s := New(3), new(Signal)
+	watch := func(clamp int) *Ticket {
+		ticket := q.Begin(1, 1, 5, 0, 0)
+		ticket.Watch(Target{Signal: s, Clamp: clamp})
+		return ticket
+	}
+	a, b := watch(0), watch(0)
+	v := Capacity{Instances: 3, Remote: 2, Fresh: true, UserLimit: func(int64) (int, bool) { return 5, true }}
+	s.Reconcile(1, v)
+	delayed := a.Close()
+	require.Same(t, s, delayed.Signal)
+	c := watch(4) // C4's share is still 1; the ordinary C5 ceiling is 2
+	v.Instances = 2
+	s.Reconcile(1, v) // only C4's share grew, to the same seat already offered
+	require.False(t, signaled(b.Ready()), "ordinary offer replayed")
+	require.False(t, signaled(c.Ready()), "clamped ticket counted an occupied offer twice")
+	delayed.Signal.Notify()
+	require.Same(t, s, settleTicket(b).Signal)
+	require.Nil(t, c.Close().Signal)
+	requireDrained(t, q, s)
+}
+
+func TestSignalMixedRelease(t *testing.T) {
+	q, s := New(4), new(Signal)
+	watch := func(clamp int) *Ticket {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(Target{Signal: s, Clamp: clamp})
+		return ticket
+	}
+	a, b, c := watch(0), watch(0), watch(0)
+	view := Capacity{Instances: 2, Remote: 2, Fresh: true, UserLimit: func(int64) (int, bool) { return 8, true }}
+	s.Reconcile(4, view) // one ordinary seat, through 5
+	require.True(t, signaled(a.Ready()))
+	d := watch(4) // blocked even at L=3, does not invalidate seat 5
+	s.Released()
+	s.Reconcile(3, view)
+	require.Same(t, s, settleTicket(b).Signal)
+	require.Nil(t, c.Close().Signal, "the release only created seat 4")
+	require.Nil(t, d.Close().Signal)
+	settleTicket(a)
+	requireDrained(t, q, s)
+}
+
+func TestSignalHandoffWithInFlightWinner(t *testing.T) {
+	q, s := New(4), new(Signal)
+	watch := func(clamp int) *Ticket {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(Target{Signal: s, Clamp: clamp})
+		return ticket
+	}
+	a, b, c, d := watch(0), watch(4), watch(0), watch(0)
+	v := Capacity{Limit: 4, Instances: 1, UserLimit: func(int64) (int, bool) { return 5, true }}
+	s.Handoff(4, v)
+	s.Notify()
+	require.False(t, signaled(a.Ready()), "a transfer without a live hint is not a release")
+	s.Released() // L: 5 → 4, A has not retried yet
+	first := a.Close().Signal
+	require.Same(t, s, first)
+	s.Reconcile(4, v)
+	require.False(t, signaled(b.Ready()) || signaled(c.Ready()) || signaled(d.Ready()))
+
+	// A's CAS restored L=5. A different release brings it back to 4 before
+	// A can finish the retry. B cannot use the independent second hint.
+	s.Released()
+	second := b.Close().Signal
+	require.Same(t, s, second)
+	second.Handoff(4, v)
+	require.True(t, signaled(c.Ready()))
+	first.Settled()
+	s.Reconcile(4, v)
+	require.Nil(t, d.Close().Signal, "the transferred offer still counts")
+	c.Close().Signal.Notify()
+	requireDrained(t, q, s)
+}
+
+func TestSignalUnrestricted(t *testing.T) {
+	q, s := New(3), new(Signal)
+	owner := q.Begin(1, 1, 3, 0, 0)
+	owner.Watch(Target{Signal: s, Clamp: 3})
+	s.Released()
+	require.Same(t, s, owner.Close().Signal)
+	blocked := q.Begin(1, 1, 3, 0, 0)
+	eligible := q.Begin(1, 2, 3, 0, 0) // same registration limit, but not restricted
+	alsoEligible := q.Begin(1, 3, 5, 0, 0)
+	blocked.Watch(Target{Signal: s, Clamp: 3})
+	eligible.Watch(Target{Signal: s})
+	alsoEligible.Watch(Target{Signal: s})
+	view := Capacity{Limit: 3, UserLimit: func(int64) (int, bool) { return 5, true }}
+	s.Handoff(3, view)
+	require.False(t, signaled(blocked.Ready()), "restricted waiters must not ping-pong an unused wake")
+	require.True(t, signaled(eligible.Ready()), "registration limit can be stale after a reload")
+	require.False(t, signaled(alsoEligible.Ready()), "one grant can only wake one waiter")
+	eligible.Close().Signal.Handoff(3, view)
+	require.True(t, signaled(alsoEligible.Ready()))
+	alsoEligible.Close().Signal.Handoff(3, view)
+	require.False(t, signaled(blocked.Ready()), "never fall back to another restricted waiter")
+	s.Released()
+	require.True(t, signaled(blocked.Ready()), "filtered handoff must preserve skipped waiters")
+	settleTicket(blocked)
+	requireDrained(t, q, s)
+}
+
+func TestTicketMultiTarget(t *testing.T) {
+	q := New(4)
+	a := Target{Signal: new(Signal), ID: 1, Limit: 1}
+	b := Target{Signal: new(Signal), ID: 2, Limit: 1}
+	c := Target{Signal: new(Signal), ID: 3, Limit: 1}
+	first := q.Begin(1, 1, 0, 0, 0)
+	second := q.Begin(2, 2, 0, 0, 0)
+	full := q.Begin(3, 3, 0, 0, 0)
+	other := q.Begin(4, 4, 0, 0, 0)
+	first.Watch(a)
+	first.Watch(a)
+	first.Watch(b)
+	second.Watch(a)
+	require.False(t, second.Armed(), "the first ticket should have charged A")
+	second.Watch(b)
+	full.Watch(a)
+	full.Watch(b)
+	other.Watch(c)
+	require.True(t, first.Armed() && second.Armed() && other.Armed())
+	require.False(t, full.Armed())
+	full.Close()
+
+	b.Signal.Released() // first charged A, but a release of B must wake it too.
+	require.True(t, signaled(first.Ready()))
+	require.False(t, signaled(second.Ready()))
+	a.Signal.Released() // Skip the already notified first ticket, even before Close.
+	require.True(t, signaled(second.Ready()))
+	require.False(t, signaled(other.Ready()))
+	require.True(t, settleTicket(first) == b)
+	require.Zero(t, first.Close())
+	require.True(t, settleTicket(second) == a)
+	require.Zero(t, other.Close())
+	requireDrained(t, q, a.Signal, b.Signal, c.Signal)
+}
+
+func TestTicketRecheck(t *testing.T) {
+	a := Target{Signal: new(Signal), ID: 1, Limit: 1}
+	b := Target{Signal: new(Signal), ID: 2, Limit: 1}
+	c := Target{Signal: new(Signal), ID: 3, Limit: 1}
+	for _, tc := range []struct {
+		name    string
+		checked []Target
+		stable  bool
+	}{
+		{"reordered with duplicates", []Target{b, b, a}, true},
+		{"lost anchor", []Target{b}, false},
+		{"new signal", []Target{a, b, c}, false},
+		{"switched signal", []Target{b, c}, false},
+		{"new limit", []Target{{Signal: a.Signal, ID: 1, Limit: 3}, b}, false},
+		{"replacement", []Target{{Signal: c.Signal, ID: 1, Limit: 1}, b}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := New(1)
+			ticket := q.Begin(1, 1, 1, 1, 32)
+			ticket.Watch(a)
+			ticket.Watch(b)
+			ticket.Recheck()
+			c.Signal.Released() // release before a newly discovered resource could subscribe
+			for _, target := range tc.checked {
+				ticket.Watch(target)
+			}
+			require.Equal(t, tc.stable, ticket.Armed())
+			require.Equal(t, !tc.stable, ticket.Changed())
+			require.Equal(t, 2, q.watching, "a recheck never adds fresh unchecked subscriptions")
+			ticket.Close()
+			requireDrained(t, q, a.Signal, b.Signal, c.Signal)
+		})
+	}
+}
+
+func TestTicketMultiTargetBounds(t *testing.T) {
+	q := New(9)
+	signals := make([]Signal, 8193)
+	var tickets []*Ticket
+	for i := range 8 {
+		ticket := q.Begin(int64(i), int64(i), 1, 1, 0)
+		require.NotNil(t, ticket)
+		for j := range 8192 {
+			ticket.Watch(Target{Signal: &signals[j], ID: int64(j + 1), Limit: 16})
+		}
+		ticket.Watch(Target{Signal: &signals[0], ID: 1, Limit: 16}) // duplicate, not #8193
+		require.True(t, ticket.Armed())
+		tickets = append(tickets, ticket)
+	}
+	gate := Target{Signal: &signals[8192]}
+	extra := q.Begin(9, 9, 1, 1, 0)
+	extra.Watch(gate) // #65537, including gate watches
+	require.False(t, extra.Armed())
+	extra.Close()
+	tickets[0].Close()
+	tickets[1].Watch(Target{Signal: &signals[8192], ID: 8193, Limit: 1})
+	require.False(t, tickets[1].Armed(), "must not wait on a truncated set")
+	for _, ticket := range tickets[1:] {
+		ticket.Close()
+	}
+	requireDrained(t, q, &signals[0], &signals[8191], &signals[8192])
+}
+
+func TestQueueStop(t *testing.T) {
+	q := New(2)
+	ticket := q.Begin(1, 1, 1, 1, 10)
+	gate := Target{Signal: new(Signal)}
+	ticket.Watch(gate)
+	require.True(t, ticket.Armed())
+	done := q.Done()
+	require.False(t, signaled(done))
+	q.Stop()
+	q.Stop()
+	require.True(t, signaled(done))
+	require.False(t, ticket.Armed())
+	require.Nil(t, q.Begin(2, 2, 0, 0, 0))
+	require.Zero(t, ticket.Close())
+	require.Zero(t, ticket.Close())
+	requireDrained(t, q, gate.Signal)
+}
+
+func TestIdleNotifyAllocs(t *testing.T) {
+	var s Signal
+	require.Zero(t, testing.AllocsPerRun(1000, s.Notify))
+	require.Zero(t, testing.AllocsPerRun(1000, func() { s.Released() }))
+	q := New(1)
+	first := q.Begin(1, 1, 1, 1, 0)
+	first.Watch(Target{Signal: &s})
+	s.Released()
+	grant := first.Close().Signal
+	require.Same(t, &s, grant)
+	ticket := q.Begin(1, 1, 1, 1, 0)
+	ticket.Watch(Target{Signal: &s})
+	require.True(t, ticket.Armed())
+	grant.Notify()
+	require.True(t, signaled(ticket.Ready()))
+	require.Same(t, &s, settleTicket(ticket).Signal)
+	requireDrained(t, q, &s)
+	require.Zero(t, testing.AllocsPerRun(1000, s.Notify))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		s.Notify()
+		s.Released()
+		s.Reconcile(0, Capacity{})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle notification waited on the signal lock")
+	}
+}

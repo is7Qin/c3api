@@ -190,8 +190,7 @@ func assembleWorkers(set workerSet, cfg *config.Config) []workerEntry {
 
 // buildOps 把注册序投影成 /ops/workers 的候选集：plan 派生项在前，extra 追加在后。
 //
-// extra 承载「只进 ops、不进注册」的观测器（proxy.NewDispatchObserverStats）——
-// 它是「观测拒收」的唯一可查痕迹，不能被 plan 派生顺手吃掉，所以显式参数化。
+// extra 承载只进 ops、不进注册的只读观测器（dispatch-observer、admission）。
 func buildOps(plan []workerEntry, extra []handler.StatsProvider, log *logx.Logger) []handler.StatsProvider {
 	ws := make([]worker.Worker, 0, len(plan))
 	for _, e := range plan {
@@ -205,8 +204,9 @@ func buildOps(plan []workerEntry, extra []handler.StatsProvider, log *logx.Logge
 // 抽成方法只为「顺序可测」：四个副作用点是字段，测试替换后能断言完整调用序；
 // shutdownCtx 仍由 run 构造并 defer cancel——预算时钟必须从信号点起算。
 func (r *appRuntime) shutdown(ctx context.Context) {
+	r.px.StopAdmission() // 等待者仍占在途名额；先唤醒返回 503，不能耗尽 HTTP 排空窗口。
 	r.shutdownHTTP(ctx)
-	r.closeWS()
+	r.closeWS(ctx)
 	r.waitInflight(ctx)
 	r.tail(ctx)
 	_ = r.log.Sync()
@@ -232,7 +232,7 @@ type appRuntime struct {
 	// 停机链的四个副作用点：出厂接真实实现，测试整体替换以断言调用序。
 	// 不抽接口：*http.Server / *proxy.Proxy 的方法集远大于这里要的几个。
 	shutdownHTTP func(ctx context.Context)
-	closeWS      func()
+	closeWS      func(ctx context.Context)
 	waitInflight func(ctx context.Context)
 	tail         func(ctx context.Context)
 }
@@ -451,9 +451,10 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	// 独立 Stats 契约不改 worker.Worker——装配侧类型断言聚合（各模块已持
 	// 具体引用，断言实现 handler.StatsProvider 的入列；快照注册表状态单独
 	// 经 Status 直出）。WithOps 注入，路由由契约 chi-server 生成。
-	// dispatch-observer 只进 ops、不进注册：它是「观测拒收」的唯一可查痕迹，
-	// 必须显式作为 extra 传进去，否则 plan 派生会顺手把它吃掉。
-	opsWorkers := buildOps(plan, []handler.StatsProvider{proxy.NewDispatchObserverStats(px)}, log)
+	// 只读观测不注册为 worker；必须显式作为 extra 传进去。
+	opsWorkers := buildOps(plan, []handler.StatsProvider{
+		proxy.NewDispatchObserverStats(px), proxy.NewAdmissionStats(px),
+	}, log)
 	// /api/admin/overview + /api/admin/users-top（spec 2026-08-14）：门禁在途快照
 	// （Auth.InFlightUsers 只读访问器——零锁冷面）与 billing 游标积压 lag 族观测
 	// （flusher 直读；未装配 nil → 端点空/零值）经 OpsOptions 注入——不改

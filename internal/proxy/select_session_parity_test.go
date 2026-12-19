@@ -18,7 +18,7 @@ import (
 )
 
 // §7 G-select-parity, proxy half: golden failover sequences through
-// the threaded settle API (selectWithPlan → selectNextWithPlan → contPin →
+// the threaded settle API (selectWithPlan → selectNextWithPlan → admitContinuation →
 // shouldRetryWithPlan). The walk itself is oracle-pinned by the scheduler
 // select_session parity corpus; this file pins the proxy threading on top:
 // every threaded Attempt must coincide with the session derivation
@@ -79,6 +79,25 @@ func TestSelectSessionParity_threadedFailoverSequence(t *testing.T) {
 	}, got)
 }
 
+// Exercise the shared resolver and promotion, including the real binding key
+// and exact fresh-plan path. Callers can inject drift on either side of (I,K).
+func admitTestBinding(t *testing.T, p *Proxy, plan scheduler.AttemptPlan, sel *api.Selection, a api.Attempt, b *continuation.Binding) firstDispatch {
+	t.Helper()
+	if p.cont == nil {
+		_, p.cont, _ = contFixture(t)
+	}
+	in := firstRoute{r: contResponsesReq(admissionFollowUp), identity: plan.Identity(),
+		ref: scheduler.RouteRefFor(10, string(sel.Format), a.RequestedModel), prevID: a.AttemptID, protocol: contProtocolREST}
+	status, err := p.cont.CreateOrRefresh(t.Context(), 1, 10, domain.RouteClassIDVal(pipelineID(a.RouteClassID)), contProtocolREST, in.prevID, b.AccountID, b.Fingerprint, b.IdentityRevision)
+	require.NoError(t, err)
+	require.Equal(t, "created", status)
+	d := firstDispatch{sel: sel, plan: plan, attempt: a}
+	p.admitContinuation(&in, &d)
+	p.promoteFirst(&in, &d)
+	require.NoError(t, d.err)
+	return d
+}
+
 func TestSelectSessionParity_hardContinuationPin(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()
@@ -100,23 +119,25 @@ func TestSelectSessionParity_hardContinuationPin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), attempt.AccountID)
 
-	pinned, pinnedAttempt, ferr := p.contPin(&plan, sel, attempt, b)
-	require.Nil(t, ferr)
-	require.Equal(t, int64(2), pinned.AccountID)
-	require.Equal(t, uint8(1), pinnedAttempt.Ordinal, "skipped unbound candidate refunds its ordinal")
-	require.Equal(t, "req-pin:1", pinnedAttempt.AttemptID)
-	cur, ok := plan.CurrentAttempt()
+	d := admitTestBinding(t, p, plan, sel, attempt, b)
+	require.Nil(t, d.local)
+	require.NotNil(t, d.sel)
+	require.Equal(t, int64(2), d.sel.AccountID)
+	require.Equal(t, uint8(1), d.attempt.Ordinal, "a discarded provisional lease consumes no ordinal")
+	require.Equal(t, "req-pin:1", d.attempt.AttemptID)
+	cur, ok := d.plan.CurrentAttempt()
 	require.True(t, ok)
-	require.Equal(t, pinnedAttempt, cur)
-	pinned.Handle.Release()
+	require.Equal(t, d.attempt, cur)
+	d.release()
 
 	// Stale binding (revision drift on the bound account) fails closed.
 	sel2, plan2, attempt2, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 		scheduler.AttemptPlanIdentity{RequestID: "req-pin-stale", UserID: 1})
 	require.NoError(t, err)
 	stale := &continuation.Binding{AccountID: attempt2.AccountID, Fingerprint: parityFP(t, attempt2.CandidateFingerprint), IdentityRevision: attempt2.IdentityRevision + 1}
-	_, _, ferr = p.contPin(&plan2, sel2, attempt2, stale)
-	require.NotNil(t, ferr)
+	d = admitTestBinding(t, p, plan2, sel2, attempt2, stale)
+	require.Same(t, errContStale, d.local)
+	require.Nil(t, d.sel)
 }
 
 func TestSelectSessionParity_retryMatrixOnThreadedAttempts(t *testing.T) {

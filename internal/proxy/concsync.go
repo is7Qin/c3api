@@ -14,6 +14,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/worker"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -28,8 +29,8 @@ import (
 //     非 if 分支）。
 //  3. 无模式无转换：N 变化只改变除数（instancesN 现读），发布翻转/启动窗口均非事件。
 //
-// 死亡自愈零协议：实例崩溃/在途归零 → 停止上报 → 其字段 ≤4s 陈旧出局；整键
-// EXPIRE 16s 兜底自灭。没有增量就没有孤儿租约与续期循环。
+// 归零或退出受限集合时仅补报一次 0，失败留到下一轮。实例崩溃则字段 ≤4s
+// 陈旧出局，整键 EXPIRE 16s 兜底自灭。没有增量租约与续期循环。
 //
 // nil client / worker 未启动 = 永远无视图 = 全额本地语义（fail-open 结构性质：
 // 视图新鲜度布尔，不是错误分支）。
@@ -62,12 +63,23 @@ type concSnap struct {
 	at       time.Time // 构建时刻（视图级新鲜度判定）
 }
 
+func (s concSnap) capacity(n int) admission.Capacity {
+	return admission.Capacity{Instances: n, Remote: s.total - s.selfLast, Fresh: time.Since(s.at) < concViewStale}
+}
+
 // clusterView 集群并发视图（gate 第二 atomic 快照）：per-layer 直键免结构体哈希，
-// 对齐 gateSnapshot 形态。每 tick 全量重建换入（条目数 = 本实例活跃受限对象数，
-// 无 clone 需要）；整体可丢可重建、无在途状态。
+// 对齐 gateSnapshot 形态。只含活跃对象和本轮最后一次归零的对象。
 type clusterView struct {
 	users map[int64]concSnap // user_id → 聚合快照
 	keys  map[int64]concSnap // key_id → 聚合快照
+	idle  bool               // 本轮只报零，后续空 tick 不必再遍历
+}
+
+func (v *clusterView) layer(key bool) map[int64]concSnap {
+	if key {
+		return v.keys
+	}
+	return v.users
 }
 
 // concSyncStats ops 观测快照（handler.StatsProvider 形态，spec conc-sync-ops-stats）。
@@ -94,7 +106,7 @@ func (w *ConcSyncWorker) Stats() any {
 	}
 }
 
-// concTarget 本 tick 的一个上报对象（受限层级且在途 > 0）。
+// concTarget 本 tick 的一个上报对象（受限层级在途 > 0 或最后一次归零）。
 type concTarget struct {
 	rkey  string // Redis HASH 键
 	id    int64  // user_id 或 key_id
@@ -182,10 +194,10 @@ func (w *ConcSyncWorker) Close(ctx context.Context) error {
 // 值现读 gate 计数器原子。多 key 同用户只报一次（user 层按 uid 聚合计数）。
 func (w *ConcSyncWorker) collect() []concTarget {
 	a := w.auth
-	snap := w.gate.store.Load()
 	targets := w.targets[:0]
 	var seenU map[int64]bool
 	a.mu.RLock()
+	snap := w.gate.store.Load()
 	for _, m := range a.keys {
 		if m.UserMaxConc > 0 {
 			if seenU == nil {
@@ -224,8 +236,32 @@ func (w *ConcSyncWorker) collect() []concTarget {
 // gate 判定 fail-open 全额本地。
 func (w *ConcSyncWorker) tick(ctx context.Context) {
 	targets := w.collect()
-	if len(targets) == 0 {
-		return // 无活跃受限对象：无键可报亦无可聚合，跳过（非成功非失败）
+	prev := w.gate.cluster.Load()
+	if len(targets) == 0 && (prev == nil || prev.idle) {
+		return
+	}
+	view := &clusterView{
+		users: make(map[int64]concSnap, len(targets)),
+		keys:  make(map[int64]concSnap, len(targets)),
+		idle:  len(targets) == 0,
+	}
+	// 复用尚未发布的视图标记活跃集。即使整层授权被移除，老视图也能定位欠报的 0。
+	if prev != nil && !prev.idle {
+		for _, t := range targets {
+			view.layer(t.isKey)[t.id] = concSnap{}
+		}
+		for _, key := range []bool{false, true} {
+			prefix := concUserPrefix
+			if key {
+				prefix = concKeyPrefix
+			}
+			for id, last := range prev.layer(key) {
+				if _, live := view.layer(key)[id]; !live && last.selfLast > 0 {
+					targets = append(targets, concTarget{rkey: prefix + strconv.FormatInt(id, 10), id: id, isKey: key})
+				}
+			}
+		}
+		w.targets = targets
 	}
 	ctx, cancel := context.WithTimeout(ctx, concTickTimeout)
 	defer cancel()
@@ -242,10 +278,6 @@ func (w *ConcSyncWorker) tick(ctx context.Context) {
 		w.onTickError(err)
 		return
 	}
-	view := &clusterView{
-		users: make(map[int64]concSnap, len(targets)),
-		keys:  make(map[int64]concSnap, len(targets)),
-	}
 	for i, t := range targets {
 		snap := concSnap{selfLast: t.val, at: time.Now()} // selfLast = 本次上报值（spec §1.2 精化）
 		for _, raw := range gets[i].Val() {
@@ -255,11 +287,7 @@ func (w *ConcSyncWorker) tick(ctx context.Context) {
 			}
 			snap.total += inflight
 		}
-		if t.isKey {
-			view.keys[t.id] = snap
-		} else {
-			view.users[t.id] = snap
-		}
+		view.layer(t.isKey)[t.id] = snap
 	}
 	// 顺序契约：先清错误态、再发布视图。Go 的 sync/atomic 是顺序一致(SC)，故观察者
 	// 「读到本 tick 的新视图 ⇒ 必然读到 errs==0」。errs 只是诊断量（Stats().LastTickOk
@@ -267,6 +295,46 @@ func (w *ConcSyncWorker) tick(ctx context.Context) {
 	// 因此提前清零不改变行为；反向不成立——errs==0 不代表视图新鲜。
 	w.errs.Store(0)
 	w.gate.cluster.Store(view)
+	w.reconcile(prev, view)
+}
+
+func (w *ConcSyncWorker) reconcile(prev, view *clusterView) {
+	n := w.gate.instancesN()
+	snap := w.gate.store.Load()
+	for _, key := range []bool{false, true} {
+		counters := snap.users
+		if key {
+			counters = snap.keys
+		}
+		notify := func(id int64, row concSnap) {
+			c := counters[id]
+			if c == nil {
+				return
+			}
+			v := row.capacity(n)
+			if key {
+				v.Limit = int(c.keyLimit.Load())
+				if v.Limit < 0 {
+					return
+				}
+			} else {
+				v.UserLimit = snap.userLimit
+			}
+			c.availability.Reconcile(c.Load(), v)
+		}
+		current := view.layer(key)
+		for id, row := range current {
+			notify(id, row)
+		}
+		// 归零条目消失也会恢复最后一个槽；采样和发布之间可能已有新等待者。
+		if prev != nil {
+			for id := range prev.layer(key) {
+				if _, ok := current[id]; !ok {
+					notify(id, concSnap{})
+				}
+			}
+		}
+	}
 }
 
 // parseConcValue 解析 "<inflight> <unixmilli>" 上报值；畸形返回 false。
@@ -305,12 +373,7 @@ func (w *ConcSyncWorker) onTickError(err error) {
 // fast-path 准入 ≤ limit（无借用路径自身不超限硬保证）；max(1) 处理 limit<N
 // 退化形态（此时全部准入超份额 → 全部走视图判定，纯内存操作）。N=1 时
 // share=limit → 超份额分支数学上不可达（结构性短路，Redis 零触碰）。
-func concShare(limit, n int) int {
-	if s := limit / n; s > 0 {
-		return s
-	}
-	return 1
-}
+func concShare(limit, n int) int { return admission.Share(limit, n) }
 
 // concAllows 超份额借位判定（spec §1.3 视图判定；纯内存两原子读 + map 查找，
 // 零远程零错误分支零新增锁）：

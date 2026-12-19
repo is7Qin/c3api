@@ -36,8 +36,8 @@ func TestWSRegistryRegisterUnregister(t *testing.T) {
 func TestWSRegistryCloseAllIdempotent(t *testing.T) {
 	r := newWSRegistry()
 	// Empty registry closeAll is idempotent and safe
-	require.NotPanics(t, func() { r.closeAll() })
-	require.NotPanics(t, func() { r.closeAll() })
+	require.NotPanics(t, func() { r.closeAll(t.Context()) })
+	require.NotPanics(t, func() { r.closeAll(t.Context()) })
 	c1 := &websocket.Conn{}
 	c2 := &websocket.Conn{}
 	r.add(c1)
@@ -46,7 +46,7 @@ func TestWSRegistryCloseAllIdempotent(t *testing.T) {
 	r.remove(c1)
 	r.remove(c2)
 	require.Zero(t, len(r.conns))
-	require.NotPanics(t, func() { r.closeAll() })
+	require.NotPanics(t, func() { r.closeAll(t.Context()) })
 }
 
 func TestWSRegistryConcurrentBarrier(t *testing.T) {
@@ -87,6 +87,6 @@ func TestWSRegistryConcurrentBarrier(t *testing.T) {
 func TestProxyCloseAllWSIdempotent(t *testing.T) {
 	store := &captureLogStore{}
 	p := newTestProxyFormatLogs(t, "http://127.0.0.1:1", domain.FormatOpenAIResponsesWS, store)
-	require.NotPanics(t, func() { p.CloseAllWS() })
-	require.NotPanics(t, func() { p.CloseAllWS() })
+	require.NotPanics(t, func() { p.CloseAllWS(t.Context()) })
+	require.NotPanics(t, func() { p.CloseAllWS(t.Context()) })
 }

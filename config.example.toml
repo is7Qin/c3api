@@ -48,8 +48,23 @@ db = 0
 # 并按 413 类错误拒绝（含 vision base64 图片的大请求需相应调大）。
 max_body_size = 67108864
 # 全局在途请求上限（并发闸门，中间件层）：超限的新请求立即 429，不排队。
-# 0 = server 侧兜底为 50000（配置下限不校验，见 config.go validate 注释）。
+# 0 = 使用默认值 50000；负值启动失败。等待者仍占在途名额。
 max_inflight = 50000
+# 首次派发前遇用户、Key 或账号并发满才排队（含 WS）；发现、管理、重试和已建立的 WS 后续轮次不排队。
+# 以下是调优起点，不增加执行并发。两个时限均为 0 或 1ms..30s；读体、等首帧不消耗排队预算。
+# 累计总预算，0 关闭所有等待；满队或超时返回 429，关停唤醒返回 503。
+concurrency_wait_timeout = "2s"
+# 首选缓存域满时跨域前仅等一次，最多耗用剩余总预算；0 只关闭此宽限。
+affinity_wait_timeout = "150ms"
+# 本实例等待上限 1..65536，实际不超过有效 max_inflight。用户/Key/账号按执行上限一半向上取整，
+# 各至少 1、最多 16/8/16；等待输入缓冲合计 ≤64 MiB；单票/全实例订阅 ≤8192/65536。
+# 不是分布式队列或严格 FIFO。跨实例借位依赖 500ms 同步，混合版本、故障和过期有延迟；
+# 旧视图过期不会自行唤醒，新请求可按本地上限进入时，已等待请求仍可能超时。
+# 观察 /api/admin/ops/workers 的 admission：admission_waiting、admission_wait_bytes、
+# user_wait_total、key_wait_total、account_wait_total、admission_wait_admitted_total、
+# admission_wait_timeout_total、admission_queue_full_total、admission_wait_cancelled_total、
+# admission_wait_duration_ms_total、affinity_wait_hit_total、affinity_spill_total。
+max_waiting = 512
 # upstream_timeout 保留段名（改名 proxy_timeout 会使旧键无字段对应 → ErrorUnused
 # 启动报错）；同源供 http.Server.ReadTimeout（slowloris 截断，见 main.go）。
 upstream_timeout = "120s"

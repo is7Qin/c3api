@@ -23,6 +23,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/continuation"
@@ -58,6 +59,10 @@ type Config struct {
 	// 映射；默认 10s，0 = 关闭通用定时心跳）。五路 + images 经 Output 的保活由它
 	// 驱动（images 自身 SDK 保活不受影响）。
 	StreamKeepaliveInterval time.Duration
+	// 仅在总预算和等待位都为正时启用；亲和等待包含在总预算内。
+	ConcurrencyWaitTimeout time.Duration
+	AffinityWaitTimeout    time.Duration
+	MaxWaiting             int
 }
 
 // streamBudgetFunc 是「流式上游预算 ctx」的构造缝（包内类型；nil = 生产默认）。
@@ -102,6 +107,8 @@ type Proxy struct {
 	// contBind 区分。
 	contBinder *ContBindWorker
 	inflight   atomic.Int64
+	waiting    *admission.Queue
+	admission  admissionCounters
 	// observationRejected 被观测面拒绝的终态尝试累计（Validate 拒收的非法
 	// outcome，如零业务帧的 sent_ambiguous；只可能是编程错误）。进程内、自启动起。
 	// 不导出、不设 public 访问器：唯一读者是同包的 DispatchObserverStats
@@ -188,6 +195,9 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		codex: deps.Codex, bps: deps.BPS, conversations: deps.Conversations, qualityRecorder: deps.Recorder, cont: deps.Continuation, contBinder: deps.ContBind,
 		wsHeartbeatInterval: responsesWSHeartbeatInterval,
 		wsConns:             newWSRegistry(),
+	}
+	if cfg.ConcurrencyWaitTimeout > 0 && cfg.MaxWaiting > 0 {
+		p.waiting = admission.New(cfg.MaxWaiting)
 	}
 	// 注册表：每格式一 caller，New 时一次性构造（per-request 零分配）。
 	// 新格式（Gemini/Grok/ollama 等）= 1 个 caller 文件 + 此处一行注册。
@@ -280,13 +290,11 @@ func (p *Proxy) QualityRecorder() *quality.Recorder { return p.qualityRecorder }
 
 func (p *Proxy) Inflight() int64 { return p.inflight.Load() }
 
-// CloseAllWS closes all hijacked WS client connections. Uses CloseNow
-// for immediate TCP close — shutdown path, no handshake. Closed sessions
-// unwind through existing classify→finish→rec.Record and inflight drops
-// naturally. Idempotent.
-func (p *Proxy) CloseAllWS() {
+// CloseAllWS force-closes hijacked connections after StopAdmission. Only
+// queued upgrades may finish their rejection within the shutdown budget.
+func (p *Proxy) CloseAllWS(ctx context.Context) {
 	if p.wsConns != nil {
-		p.wsConns.closeAll()
+		p.wsConns.closeAll(ctx)
 	}
 }
 
@@ -878,11 +886,11 @@ type ctxKeyTTFT struct{}
 
 type reqMeta struct {
 	meta         domain.KeyMeta
+	held         gatePermits          // 当前持有的实际计数器；等待期间为空。
+	wait         *admissionWait       // 只在首次受阻时创建；读体期间暂停预算。
+	format       domain.RequestFormat // 重验时只比较本客户端的有效转换方向。
 	tier         billing.Tier
-	hasTier      bool
-	freeOnly     bool // guardPipeline 仅靠免费倍率放行；与 payerID 一起冻结，含 WS 后续轮。
 	AffinityHash uint64
-	HasAffinity  bool
 	clientIP     string // 客户端 IP（guardPipeline 入口鉴权前提取；401 及全部拒绝路径带）
 	// payerID 付款主体决议结果（spec 2026-12-12-org-shared-balance §5，K4/K2）：
 	// 0 = 非组织（个人付款或仅限免费）；> 0 = 组织 id（组织共享余额）。
@@ -893,10 +901,15 @@ type reqMeta struct {
 	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
 	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
 	// 路由定稿后执行（零值 = 未命中/非延迟，语义与现状一致）。
-	forceTier  billing.Tier
-	forceWire  string
-	forceHit   bool
-	forceDefer bool
+	forceTier   billing.Tier
+	forceWire   string
+	forceHit    bool
+	forceDefer  bool
+	hasTier     bool
+	freeOnly    bool // guardPipeline 仅靠免费倍率放行；与 payerID 一起冻结，含 WS 后续轮。
+	HasAffinity bool
+	clamped     bool // 入口钱包决议冻结；重新应用于当前上限。
+	tierAction  tierAction
 	// 对话标识（设计 §2，spec §5.1）：入口按六个来源取第一个非空并只记录来源——
 	// convHeader 是头值（本身是 string，零复制），convBody 是体/首帧中原始字符串值
 	// 的切片（含引号；引用请求体或 WS 首帧，二者在请求期间存活且不是池化缓冲）。

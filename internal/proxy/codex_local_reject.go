@@ -101,10 +101,10 @@ func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Co
 	return writeCodexInvalidBodyFrame(ctx, client, map[string]string{"type": "invalid_request_error", "message": msg})
 }
 
-// rejectCodexWSInvalidBody 拨号/首帧落点的本地拒绝：写错误帧并正常关闭客户端，
+// rejectCodexWSInvalidBody 拨号/首帧落点的本地拒绝：写错误帧并按 relay 前错误策略关闭客户端，
 // 记录 400。
 func (p *Proxy) rejectCodexWSInvalidBody(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, err error) {
 	p.finishCodexInvalidBody(r.Context(), reqID, groupID, start, sel, reqModel, sel.Format)
 	_ = writeCodexInvalidBodyFrame(context.Background(), client, codexRejectDetail(err))
-	_ = client.Close(websocket.StatusNormalClosure, "")
+	wsCloseAfterError(client, pendingWSRead(r.Context()) != nil)
 }

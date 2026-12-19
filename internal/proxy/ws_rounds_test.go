@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -38,7 +39,7 @@ type wsRoundSession struct {
 	*roundBillingEnv
 	client, peer *websocket.Conn
 	flow         *flowCapture
-	done         chan struct{}
+	done         <-chan struct{}
 }
 
 func startWSRounds(t *testing.T, cred credential.Type) *wsRoundSession {
@@ -46,7 +47,7 @@ func startWSRounds(t *testing.T, cred credential.Type) *wsRoundSession {
 	return startWSRoundsWithTransport(t, cred, nil)
 }
 
-func startWSRoundsWithTransport(t *testing.T, cred credential.Type, wrap func(wsRelayTransport) wsRelayTransport) *wsRoundSession {
+func newWSRoundSession(t *testing.T, cred credential.Type, slots int) (*wsRoundSession, <-chan *websocket.Conn) {
 	t.Helper()
 	peers := make(chan *websocket.Conn, 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -65,20 +66,33 @@ func startWSRoundsWithTransport(t *testing.T, cred credential.Type, wrap func(ws
 	p, _ := newTestCodexRespProxy(t, cred,
 		map[int64]*domain.AccountExt{10: ext}, up.URL,
 		map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: "upstream-b", Mode: domain.ModelMappingModeExplicit}}, nil, logs,
-		func(tpl *domain.Template, _ *domain.Account, _ *scheduler.Config) {
+		withCodexIdentitySlots(slots), func(tpl *domain.Template, _ *domain.Account, _ *scheduler.Config) {
 			tpl.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIResponsesWS}
 		})
-	p.codexWSTransportWrap = wrap
 	p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, errs, nil)
 	_, flow := wireObserverHarness(t, p)
-	s := &wsRoundSession{roundBillingEnv: &roundBillingEnv{p: p, usage: logs, errs: errs}, flow: flow, done: make(chan struct{})}
+	return &wsRoundSession{roundBillingEnv: &roundBillingEnv{p: p, usage: logs, errs: errs}, flow: flow}, peers
+}
+
+func startWSRoundsWithTransport(t *testing.T, cred credential.Type, wrap func(wsRelayTransport) wsRelayTransport) *wsRoundSession {
+	t.Helper()
+	s, peers := newWSRoundSession(t, cred, 4)
+	s.p.codexWSTransportWrap = wrap
+	done := make(chan struct{})
+	s.done = done
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(s.done)
-		p.HandleResponsesWS(w, r)
+		defer close(done)
+		s.p.HandleResponsesWS(w, r)
 	}))
 	t.Cleanup(srv.Close)
 	s.client = wsDialInbound(t, srv)
 	t.Cleanup(func() { _ = s.client.CloseNow() })
+	s.acceptFirst(t, peers)
+	return s
+}
+
+func (s *wsRoundSession) acceptFirst(t *testing.T, peers <-chan *websocket.Conn) {
+	t.Helper()
 	select {
 	case s.peer = <-peers:
 		t.Cleanup(func() { _ = s.peer.CloseNow() })
@@ -86,7 +100,6 @@ func startWSRoundsWithTransport(t *testing.T, cred credential.Type, wrap func(ws
 		t.Fatal("no upstream connection")
 	}
 	require.Equal(t, "upstream-b", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "model").Str)
-	return s
 }
 
 func (s *wsRoundSession) create(t *testing.T) {
@@ -133,6 +146,71 @@ func (s *wsRoundSession) finish(t *testing.T, result AttemptResult) ([]*domain.U
 	require.Zero(t, ri.Concurrency)
 	s.p.sched.FlushRules()
 	return s.drain(t)
+}
+
+func TestAdmissionWSSIWCRounds(t *testing.T) {
+	park := func(t *testing.T, first string) (*wsRoundSession, <-chan *websocket.Conn, func()) {
+		t.Helper()
+		s, peers := newWSRoundSession(t, credential.TypeSIWC, 1)
+		f := &admissionFixture{Proxy: s.p}
+		f.cfg.ConcurrencyWaitTimeout = 10 * time.Second
+		f.waiting = admission.New(1)
+		f.key("ck-1", 1)
+		holder, _ := f.hold(t, domain.FormatOpenAIResponsesWS)
+		s.client, s.done = f.openWS(t, first)
+		require.Eventually(t, func() bool { return f.admission.account.Load() == 1 }, 2*time.Second, time.Millisecond)
+		require.Empty(t, peers)
+		return s, peers, holder.Handle.Release
+	}
+	t.Run("pending create", func(t *testing.T) {
+		s, peers, release := park(t, wsRoundCreate)
+		const next = `{"model":"gpt-4o","previous_response_id":"a","input":[]}`
+		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(next)))
+		release()
+		s.acceptFirst(t, peers)
+		// A terminal as the guarded first reply lets the SDK accept the pending
+		// create. No created for b: only its actual write can open round two.
+		s.reply(t, string(roundWireCompleted("a", 3, 2)))
+		got := gjson.ParseBytes(readResponsesWSFrame(t, s.peer))
+		require.Equal(t, "response.create", got.Get("type").Str)
+		require.Equal(t, "upstream-b", got.Get("model").Str)
+		require.Equal(t, "a", got.Get("previous_response_id").Str)
+		s.reply(t, string(roundWireCompleted("b", 7, 4)))
+		s.create(t) // normal Read resumes after the one pending message
+		s.reply(t, string(roundWireCompleted("c", 8, 5)))
+		ri, _ := s.p.sched.Runtime(10)
+		require.EqualValues(t, 1, ri.Concurrency)
+		u, e := s.finish(t, ResultSuccess)
+		require.Empty(t, e)
+		require.Len(t, u, 3)
+		for i, tokens := range []int64{5, 11, 13} {
+			require.Equal(t, tokens, roundRowOf(t, u, i+1).TotalTokens)
+		}
+		require.EqualValues(t, 1, s.p.admission.admitted.Load())
+	})
+	t.Run("typed pre-dial rejection", func(t *testing.T) {
+		s, peers, release := park(t, `{"type":"response.create","model":"gpt-4o",`+siwcStale+`}`)
+		release()
+		require.JSONEq(t, `{"type":"error","status":400,"error":`+siwcNotFound+`}`, string(readResponsesWSFrame(t, s.client)))
+		// Do not acknowledge a close: the idle admission reader must be joined.
+		waitAdmissionWSDone(t, s.done)
+		require.Empty(t, peers)
+		require.Empty(t, s.flow.snapshot())
+		require.Zero(t, s.p.sched.RuleEventsSubmitted())
+		require.EqualValues(t, 1, s.p.admission.admitted.Load())
+		require.Zero(t, s.p.Inflight())
+		require.Zero(t, s.p.auth.InFlightUsers()[1])
+		require.Zero(t, s.p.auth.gate.store.Load().keys[1].Load())
+		ri, ok := s.p.sched.Runtime(10)
+		require.True(t, ok)
+		require.Zero(t, ri.Concurrency)
+		u, e := s.drain(t)
+		require.Empty(t, u)
+		require.Len(t, e, 1)
+		require.Equal(t, 400, e[0].StatusCode)
+		require.NotNil(t, e[0].CommitState)
+		require.Equal(t, "not_sent", *e[0].CommitState)
+	})
 }
 
 func TestWSRoundOutcomes(t *testing.T) {
