@@ -127,6 +127,10 @@ func BenchmarkWSRounds(b *testing.B) {
 					}
 				}
 			}
+			b.StopTimer()
+			if !up.failed.Load() {
+				b.Fatal("last create did not reach transport.Write")
+			}
 		})
 	}
 }

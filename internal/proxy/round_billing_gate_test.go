@@ -90,11 +90,16 @@ type roundRelayOutcome struct {
 // roundBillingProxy 计费全开 + 额度 key 的 WS 代理与三个观测面（不起会话）。
 func roundBillingProxy(t *testing.T, logPath string) (*Proxy, *captureLogStore, *captureLogStore, *captureQuotaWriter, domain.KeyMeta) {
 	t.Helper()
+	return roundBillingProxyAt(t, logPath, "http://127.0.0.1:1")
+}
+
+func roundBillingProxyAt(t *testing.T, logPath, baseURL string) (*Proxy, *captureLogStore, *captureLogStore, *captureQuotaWriter, domain.KeyMeta) {
+	t.Helper()
 	usageRows := &captureLogStore{}
 	errRows := &captureLogStore{}
 	qw := &captureQuotaWriter{}
 	tpl := &domain.Template{
-		ID: 1, Name: "t", BaseURL: "http://127.0.0.1:1",
+		ID: 1, Name: "t", BaseURL: baseURL,
 		CredentialType:   credential.TypeAPIKey,
 		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponsesWS},
 		Models:           []string{"gpt-4o"},

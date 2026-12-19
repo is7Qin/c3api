@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -151,6 +152,7 @@ func (r *round) roll(now time.Time) {
 		r.ws.last = r.ws.active
 	}
 	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
+	r.ws.lifecycleID, r.ws.unsolicited = false, false
 	r.index++
 	r.StartedAt = now
 	r.state = RoundOpen
@@ -162,18 +164,20 @@ func (r *round) roll(now time.Time) {
 	r.businessN = 0
 }
 
+func (r *round) noteFirstBusinessFrame() {
+	if r.ttft == nil {
+		ms := time.Since(r.StartedAt).Milliseconds()
+		r.ttft = &ms
+	}
+}
+
 // observeTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
 // （带/不带 usage）；本轮已是 Completed* 的第二帧 → InvalidDuplicate（投递一次
 // Warn，不写行）；已 InvalidDuplicate → 静默吞掉（不再刷 Warn）。
 // 返回 true 表示本次观测**刚刚终结**本轮（调用方据此触发结算）。
 //
-// 入参 f 是**终态帧字节**（completed 或 incomplete，判据由调用方给出）：
-// 入口已判定 usageTerminal，无需再分类一次。
-func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
-	event, ok := wsLifecycleFields(f)
-	if !ok {
-		return false
-	}
+// 入口已判定 usageTerminal 并投影完整帧；早到的终态可复用同一个视图。
+func (r *round) observeTerminal(p *Proxy, event wsLifecycle, sel *api.Selection) bool {
 	if !r.acceptWS(event.id, false, true) {
 		if !r.completed() {
 			return false // 失败已结算，或与活动轮身份冲突。
@@ -193,6 +197,8 @@ func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
 	// 没有任何 done 帧」也计到（`counts.observeTerminalOutput` 整体取代 done 累加值），
 	// 且恒**早于** settleRound（调用点在 `round.observeTerminal` 返回 true 之后）——
 	// 结算读到的 counts 一定是终态帧之后的快照。
+	// 首帧也可能直接是终态；无论 Write 是否已返回，结算前先冻结 TTFT。
+	r.noteFirstBusinessFrame()
 	r.counts.observeTerminalOutput(event.output)
 	if raw, ok := usageValue(event.usage); ok {
 		r.usage = usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes)
@@ -219,7 +225,11 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 		return
 	}
 	r.billingSettled = true
-	p.applyBilling(l)
+	// ACK 或首次下行写失败时，已观测到工具计数也不代表本轮已交付。
+	billable := logBillable(l)
+	if billable {
+		p.applyBilling(l)
+	}
 	if p.cfg.UsageCapture {
 		// 日志面脱敏（spec custom-request-patch §8）：与 recordAttemptLog 同一
 		// 唯一实现——上游回显的当次 attempt key 落库前替换为 [redacted]。
@@ -229,7 +239,7 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 		p.stampSupplier(sel, l)
 		p.routeLog(l) // usage_logs（可计费）/ err_logs（全错误）唯一路由点
 	}
-	if p.cfg.BillingCapture {
+	if billable && p.cfg.BillingCapture {
 		delta := p.auth.DeductQuota(l.KeyID, l.Cost)
 		if delta > 0 && p.rec != nil {
 			p.rec.AddQuota(l.KeyID, delta)
@@ -277,6 +287,14 @@ func (p *Proxy) buildRoundLog(r *round, groupID, accountID int64, reqModel, mapp
 // 轮边界成本（§9 非功能约束）：一次 buildRoundLog（栈上组装 + 一次 ctx 查表）+
 // 一次 routeLog 入队 + 一次内存扣减。无逐帧开销——本函数只在终态帧上跑。
 func (p *Proxy) settleRound(ctx context.Context, r *round, sel *api.Selection, reqModel string, groupID int64) {
+	// 只发布 SDK 仍可续的那一个成功基点；无票的独立 created 可以结算，但
+	// 不会推进 SDK 基点。失败、取消、写撤回均不经过此处。
+	if !r.ws.unsolicited && sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform {
+		r.ws.siwcBase = wsResponseID{}
+		if r.ws.lifecycleID {
+			r.ws.siwcBase = r.ws.active
+		}
+	}
 	// 身份推进也只在确认写出后执行；本地拒绝不能消耗会话轮次。
 	if r.state == RoundCompletedWithUsage && !r.billingSettled {
 		sel.HandleOrDetached().StepIdentity()

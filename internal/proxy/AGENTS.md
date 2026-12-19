@@ -455,17 +455,24 @@
   - 后续 create 经 `wsCreates.write` 发布可撤回意图，确认后按写序消费；本地拒绝、写失败、控制帧
     不留票。独立 `response.created` 仍可开轮；缺 created 时，新票和新 ID 足以认领直接成功终态，
     无 ID 的后续直接成功不能凭空扣费。新票后的无 ID 错误可归本轮。冲突或重复的旧终态不抢新票。
-    仅记活动和最近结算 ID：解码后 ≤32 字节按原值和长度保存，更长的保存完整 SHA-256，
-    标记区分缺省、原值和摘要。回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退，
-    可暂留一个独立后继轮，再多则等写结果或取消；不持锁等 I/O、不跨帧留用缓冲。
+    OAuth/PAT 只有客户端 `response.interrupt` 不会被 SDK 整形成 create；静态出站票据按解码后的
+    `type` 判断，不改 `request_patch` 的裸字面匹配。仅记活动和最近结算 ID，**SIWC 另保留 SDK
+    仍可续的成功基点**（具名失败、取消、无票独立轮都不能覆盖它）；不查历史或新增绑定。
+    解码后 ≤32 字节按原值和长度保存，更长的保存完整 SHA-256，标记区分缺省、原值和摘要。
+    回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退：替换未终结的活动轮必须有已确认
+    的第二次写；待定时原绑定的终态仍可被认领。可暂留一个独立后继轮，再多则等写结果或取消；
+    不持锁等 I/O、不跨帧留用缓冲。
   - `completed` / `incomplete` 按本轮真实 usage 结算；`error` / `response.failed` / `response.rejected`
     一经确认即 `abortWSRound`，不等关闭。`classifyPayloadFailure` 优先 SDK 码表，**仅原生 WS**
-    允许顶层整数 `status` 400..599 兜底，不读 message 猜状态，不改 SSE。耗尽族 429 才有 10 分钟
-    下限。非 Codex 首轮无法定性的无状态码 `error` 仍由 `ws.legacy` 留待关闭判定。已归因的流内失败
+    允许顶层整数 `status` 400..599 兜底；超过 SSE 4 KiB 解析上限的 WS 错误声明只提取有界的
+    code/type，不读 message 猜状态，不改 SSE。耗尽族 429 才有 10 分钟下限。
+    非 Codex 首轮无法定性的无状态码 `error` 仍由 `ws.legacy` 留待关闭判定。已归因的流内失败
     胜过后续关闭码，关闭时客户端仍收 1000；`response.cancelled` 是轮取消，不是中断回执。
-  - `round.roll` 更新 `#rN` 轮号，清 usage、工具计数、TTFT、交付和结算状态。`round.settle` →
-    `routeLog` 仍是唯一轮级记录路径：零交付拒绝只记 `err_logs`；已交付失败按 `commitStateFor`
-    同 ID 进两表，不重复计费。已发新 create 无回复即断也独立记录，零交付客户端断开记 499、
+  - `round.roll` 更新 `#rN` 轮号，清 usage、工具计数、TTFT、交付和结算状态。TTFT 取首个合格业务
+    帧到达时刻，直接成功终态也在结算前记录。`round.settle` → `routeLog` 仍是唯一轮级记录路径：
+    计价和配额均由 `logBillable` 与 usage 入队同判。零交付拒绝只记 `err_logs`；已交付失败按
+    `commitStateFor` 同 ID 进两表，不重复计费。ACK 失败同样排空已确认的 create，不罚账号。
+    已发新 create 无回复即断也独立记录，零交付客户端断开记 499、
     不罚账号。`reportWSOutcome` 对确认的失败调用 `markDispatchHealth` 一次，连接收尾只完成一次
     派发观测，不重报失败或用 OK 覆盖；租约按连接释放，后续成功轮仍按正常策略处理。
   - **分配口径**：普通已开轮 delta 不做额外扫描、同步或分配。前轮已结算且新写已确认但缺 created

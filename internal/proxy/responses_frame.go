@@ -208,6 +208,24 @@ func classifyResponsesDataType(data []byte) (respFrameKind, []byte) {
 	return respFrameKindOf(typ), typ
 }
 
+// Only a missing literal selector needs the escaped-key fallback. Request
+// patches keep their independent, literal-only selector contract.
+func wsEscapedType(data []byte) []byte {
+	if !bytes.Contains(data, backslashUBytes) {
+		return nil
+	}
+	var field [1][]byte
+	scanUniqueTopLevelKeys(data, []string{"type"}, field[:])
+	return field[0]
+}
+
+func wsClientType(data []byte) []byte {
+	if start, end, ok := scanKeyValue(data, typeKeyBytes); ok {
+		return data[start:end]
+	}
+	return wsEscapedType(data)
+}
+
 // 仅 WS 识别 SDK 原生协议的转义选择器、拒绝、取消与中断回执。
 func classifyResponsesWSData(data []byte) respFrameKind {
 	kind, typ := classifyResponsesDataType(data)
@@ -215,21 +233,20 @@ func classifyResponsesWSData(data []byte) respFrameKind {
 		return kind
 	}
 	if typ == nil {
-		if !bytes.Contains(data, backslashUBytes) {
+		field := wsEscapedType(data)
+		if len(field) < 2 || field[0] != '"' {
 			return respFrameUnparsed
 		}
-		var field [1][]byte
-		scanUniqueTopLevelKeys(data, []string{"type"}, field[:])
-		if len(field[0]) < 2 || field[0][0] != '"' {
-			return respFrameUnparsed
-		}
-		typ = field[0][1 : len(field[0])-1]
+		typ = field[1 : len(field)-1]
 	}
 	if bytes.HasSuffix(typ, []byte(".delta")) {
 		return respFrameDelta
 	}
 	if kind == respFrameUnparsed || bytes.IndexByte(typ, '\\') >= 0 {
 		typ = decodeUnicodeEscapes(typ)
+		if bytes.HasSuffix(typ, []byte(".delta")) {
+			return respFrameDelta
+		}
 		kind = respFrameKindOf(typ)
 	}
 	switch string(typ) {

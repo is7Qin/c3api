@@ -235,9 +235,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				}
 			} else if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
 				// OAuth/PAT 的 Send 除 interrupt 外，一切成功写出均被整形成 create。
-				create = classifyResponsesWSData(f) != respFrameInterrupt
+				create = !modelStringEquals(wsClientType(f), "response.interrupt")
 			} else {
-				create = isResponseCreateFrame(f)
+				create = modelStringEquals(wsClientType(f), "response.create")
 			}
 			if create {
 				err = creates.write(relayCtx, up, typ, f)
@@ -292,8 +292,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			var f []byte
 			var err error
 			early := cur.ws.raced
-			if cur.pendingWSTerminal() || early != nil && early.advanced {
-				// 只有终态抢在写结果前才要同时等两侧：等写会挡关闭帧，等读会
+			if early != nil && (early.before.state == RoundOpen || early.advanced != nil || cur.pendingWSTerminal()) {
+				// 终态或替换活动轮的 created 抢在写结果前：等写会挡关闭帧，等读会
 				// 推迟结算。单个临时读者按需读一帧，不预取；写结果一到即退。
 				if early.read == nil {
 					early.read = make(chan context.Context)
@@ -353,9 +353,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			}
 			// 先归属并结算，再过 ACK 闸门。错误、回执和陈旧尾帧原样转发，不算交付。
 			business := cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
-			if business && cur.ttft == nil {
-				ms := time.Since(cur.StartedAt).Milliseconds()
-				cur.ttft = &ms
+			if business {
+				cur.noteFirstBusinessFrame()
 			}
 			out := f
 			if typ == websocket.MessageText && respModel != "" {
@@ -465,11 +464,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// 当前轮快照（连接级观测 + 未完成轮的失败行）。
 	// logWithCtx 不再用连接首帧时间覆盖本轮 TTFT。
 	logCtx := relayCtx
-	if contFail != nil {
-		p.relayWSContFail(client, up, &wg, logCtx, contFail, contAcked, cur, sel, groupID, reqModel, start)
-		return true, nil
-	}
-	if contTag != "" && !contAcked && len(contPending) > 0 {
+	if contFail == nil && contTag != "" && !contAcked && len(contPending) > 0 {
 		// 流结束而无 id 帧（无可续接身份）：缓冲字节安全放出（与 REST 闸门
 		// EOF 放行同轨——pending 恒无 id，放出零绑定泄漏）。
 		fctx, fcancel := context.WithTimeout(r.Context(), responsesWSCloseTimeout)
@@ -491,14 +486,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// relayCancel + endMu 的快照封住新写入；只等已取消的 create 写者撤回或提交，
 	// 不等仍在 client.Read 的循环。本轮已结算但下一个 create 没收到响应也要独立收尾。
 	creates.writing.Wait()
-	for creates.take() {
+	if contFail != nil {
+		p.relayWSContFail(client, up, &wg, logCtx, contFail, contAcked, cur, sel, groupID, reqModel, start)
+		return true, nil
+	}
+	for range creates.remaining() {
 		if cur.state == RoundOpen {
 			end, cause := cur.classifyClose(uc, ue, ce, pe)
 			failure := streamFailure{ET: domain.ErrAbort}
 			if end != relayEndClientAbort {
 				failure = classifyStreamFailure(cause)
 			}
-			cur.abortWSRound(p, logCtx, sel, reqModel, groupID, failure)
+			cur.abortWSRound(p, logCtx, sel, reqModel, groupID, failure, downstreamWriteFailed)
 		}
 		cur.roll(time.Now())
 		downstreamWriteFailed = false
@@ -697,18 +696,9 @@ func relayWSFirstFrame(up wsRelayTransport, r *http.Request, firstTyp websocket.
 
 // relayWSContFail 硬续接 fail-closed 收尾（relayWS 提取）：绑定权威不可用/冲突
 // ——缓冲帧弃置（未绑定 id 永不达客户端），错误帧可达后收尾；已消耗用量保留计费；
-// 网关侧失败不冷却账号（health=nil）。ACK 后新 id 绑定失败 = 帧已可见，走
-// sent_ambiguous 终态（与流中止同轨）。错误帧写出后 CloseNow 直拆（免库内 5s
-// 握手超时），wg.Wait 全 join。记录/字段/时机逐字一致。
-//
-// 轮归属（§6.2「两表同 ID」）：本收尾写的是**当前轮**（rd）——ID/created_at/
-// LatencyMS 全部由 rd 提供（buildRoundLog），不得另取 reqID/time.Now()。若本轮
-// 已是 Completed*（完成帧 = 吸收态，且已当场结算），这里不再写行。
+// 网关侧失败不冷却账号（health=nil）。此前轮次的 ACK 成功不等于本轮已交付；
+// 当前轮及所有已确认的待答 create 各按自己的交付事实结算，不重写终态轮。
 func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg *sync.WaitGroup, logCtx context.Context, contFail *formatError, contAcked bool, rd *round, sel *api.Selection, groupID int64, reqModel string, start time.Time) {
-	// 硬续接 fail-closed（WS create 面）：绑定权威不可用/冲突——缓冲帧
-	// 弃置（未绑定 id 永不达客户端），错误帧可达后收尾；已消耗用量保留
-	// 计费；网关侧失败不冷却账号（health=nil）。ACK 后新 id 绑定失败 =
-	// 帧已可见，走 sent_ambiguous 终态（与流中止同轨）。
 	// 错误帧写出后 CloseNow 直拆：空闲客户端不回关闭握手，优雅 Close 会把
 	// 收尾挂在库内握手超时上（5s）——relay 退出不得等客户端响应，主动
 	// 拆连接解除 client-loop 的阻塞 Read 后 wg.Wait 全 join。
@@ -726,7 +716,6 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 	//   - ACK 后（帧已可见）：与流中止同轨的派生归因——**不得再默认 abort**。
 	var f streamFailure
 	if contAcked {
-		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
 		f = classifyStreamFailure(contFail)
 	} else {
 		out.Result = ResultFailed
@@ -737,8 +726,6 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 		// 换号既取不到 previous_response_id，也会让客户端看到两段语义。这里
 		// 无法用「零字节」判定换号权——正确判据是续接绑定本身。
 		out.Terminal = true
-		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
-		out.Timing.TTFTMS = rd.ttft
 		f = streamFailure{
 			Status:  contFail.status,
 			ET:      domain.Err5xx,
@@ -746,22 +733,28 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 			Message: failureMessage(contFail),
 		}
 	}
-	// 网关侧失败不冷却账号（health=nil）：续接权威不可用是网关自身的问题。
-	p.observeDispatchOutcome(logCtx, out, nil)
-	// 交付事实（唯一折算入口）：framesSent = 本轮真实业务帧计数，在写终态错误帧
-	// **之前**就已冻结（businessN 只由 up-loop 写，这里读的是终值）。contFail 是
-	// 网关 fail-closed 收尾（绑定/缓冲/ACK 失败），不是客户端侧结束，也没有业务
-	// 帧写失败——writeFailed/clientCancel 恒 false；后续写 wsErrorFrame 的成败不
-	// 改变交付事实（错误帧不是业务帧）。
-	commit := commitStateFor(rd.businessN > 0, false, false)
-	if rd.state == RoundOpen {
-		rd.state = RoundAborted
-		l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
-		// 与其余中止/失败出口同口径：contFail 的文案就是网关给出的失败原因
-		// （续接权威不可用/绑定冲突），落盘后 err_logs 才有可读文本。
-		l.ErrorMessage = f.message()
-		rd.settle(p, sel, l)
+	// 写者已经退出。仅当前轮可能交付过业务帧；错误帧不改变交付事实。
+	for pending := rd.ws.creates.remaining(); ; pending-- {
+		if rd.state == RoundOpen {
+			rd.state = RoundAborted
+			commit := commitStateFor(rd.businessN > 0, false, false)
+			l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
+			l.ErrorMessage = f.message()
+			rd.settle(p, sel, l)
+		}
+		if pending == 0 {
+			break
+		}
+		rd.roll(time.Now())
 	}
+	// 网关侧失败不冷却账号（health=nil），只提交最后一轮的连接观测。
+	if contAcked {
+		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
+	} else {
+		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
+		out.Timing.TTFTMS = rd.ttft
+	}
+	p.observeDispatchOutcome(logCtx, out, nil)
 	sel.HandleOrDetached().Release() // CAS 幂等：收尾已释放过则为 no-op
 	up.CloseNow()
 	wg.Wait()

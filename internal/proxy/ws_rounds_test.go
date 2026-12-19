@@ -49,7 +49,7 @@ func startWSRounds(t *testing.T, cred credential.Type) *wsRoundSession {
 	return startWSRoundsWithTransport(t, cred, nil)
 }
 
-func newWSRoundSession(t *testing.T, cred credential.Type, slots int) (*wsRoundSession, <-chan *websocket.Conn) {
+func wsRoundUpstream(t *testing.T) (*httptest.Server, <-chan *websocket.Conn) {
 	t.Helper()
 	peers := make(chan *websocket.Conn, 1)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +58,16 @@ func newWSRoundSession(t *testing.T, cred credential.Type, slots int) (*wsRoundS
 		}
 	}))
 	t.Cleanup(up.Close)
+	return up, peers
+}
+
+func newWSRoundSession(t *testing.T, cred credential.Type, slots int) (*wsRoundSession, <-chan *websocket.Conn) {
+	t.Helper()
+	up, peers := wsRoundUpstream(t)
 	ext := codexPATExt(10, "pat")
+	if cred == credential.TypeCodexOAuth {
+		ext = codexOAuthExt(10, "at", "rt")
+	}
 	if cred == credential.TypeSIWC {
 		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 		t.Cleanup(func() { testEgressRoundTripper = nil })
@@ -346,19 +355,61 @@ func TestWSRoundCorrelation(t *testing.T) {
 }
 
 func TestWSRoundBackendNormalizedCreate(t *testing.T) {
-	s := startWSRounds(t, credential.TypeCodexPAT)
-	s.reply(t, string(roundWireCompleted("a", 3, 2)))
-	for _, f := range []string{`{"model":"gpt-4o"}`, `{"type":"custom.mid","model":"gpt-4o"}`} {
-		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(f)))
-		require.Equal(t, "response.create", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "type").Str)
-		s.reply(t, wsRoundBad)
+	for _, cred := range []credential.Type{credential.TypeCodexPAT, credential.TypeCodexOAuth} {
+		t.Run(string(cred), func(t *testing.T) {
+			s := startWSRounds(t, cred)
+			s.reply(t, string(roundWireCreated("a")))
+			const interrupt = `{"type":"response.interrupt","response_id":"a","mode":"discard_partial_items"}`
+			require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(interrupt)))
+			require.Equal(t, interrupt, string(readResponsesWSFrame(t, s.peer)))
+			s.reply(t, string(roundWireCompleted("a", 3, 2)))
+			s.reply(t, wsRoundBad) // no ticket for a real interrupt
+			for _, f := range []string{
+				`{"model":"gpt-4o"}`, `{"type":"custom.mid","model":"gpt-4o"}`,
+				`{"type":"response.interrupt.accepted","model":"gpt-4o"}`,
+				`{"type":"response.interrupt.failed","model":"gpt-4o"}`,
+			} {
+				require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(f)))
+				require.Equal(t, "response.create", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "type").Str)
+				s.reply(t, wsRoundBad)
+			}
+			u, e := s.finish(t, ResultFailed)
+			require.Len(t, u, 1)
+			require.Len(t, e, 4)
+			for _, n := range []int{2, 3, 4, 5} {
+				require.Equal(t, 400, roundRowOf(t, e, n).StatusCode)
+			}
+		})
 	}
-	u, e := s.finish(t, ResultFailed)
-	require.Len(t, u, 1)
-	require.Len(t, e, 2)
-	for _, n := range []int{2, 3} {
-		require.Equal(t, 400, roundRowOf(t, e, n).StatusCode)
+}
+
+func TestWSRoundStaticEscapedCreate(t *testing.T) {
+	ft := &fakeTransport{replyAfterWrite: make(chan struct{}, 1), readQueue: []fakeRead{
+		roundText(roundWireCompleted("a", 3, 2)), roundText([]byte(wsRoundBad)),
+		roundText(roundWireCompleted("c", 8, 5)), roundCloseNormal(),
+	}}
+	env, c, _ := newRoundBillingEnv(t, ft, []byte(wsRoundCreate), "")
+	require.Equal(t, roundWireCompleted("a", 3, 2), readResponsesWSFrame(t, c))
+	for _, f := range []string{
+		`{"ty` + string(byte(92)) + `u0070e":"response.create","model":"gpt-4o"}`,
+		`{"type":"response` + string(byte(92)) + `u002ecreate","model":"gpt-4o"}`,
+	} {
+		require.False(t, isResponseCreateFrame([]byte(f)), "request_patch keeps its literal selector")
+		require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(f)))
+		_ = readResponsesWSFrame(t, c)
+		ft.mu.Lock()
+		wire := ft.writes[len(ft.writes)-1]
+		ft.mu.Unlock()
+		require.Equal(t, f, string(wire))
 	}
+	ft.replyAfterWrite <- struct{}{}
+	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+	require.True(t, (<-env.out).handled)
+	u, e := env.drain(t)
+	require.Len(t, e, 1)
+	require.Equal(t, 400, roundRowOf(t, e, 2).StatusCode)
+	require.Len(t, u, 2)
+	require.EqualValues(t, 13, roundRowOf(t, u, 3).TotalTokens)
 }
 
 func TestWSRoundIDBoundary(t *testing.T) {
@@ -433,9 +484,157 @@ func TestWSRoundLifecycleFieldsZeroAllocs(t *testing.T) {
 	}
 }
 
+const (
+	wsPaidTool = `{"type":"web_search_call","id":"x","status":"completed"}`
+	wsPaidA    = `{"type":"response.completed","response":{"id":"a","output":[` + wsPaidTool + `]}}`
+	wsToolB    = `{"type":"response.output_item.done","response_id":"b","item":` + wsPaidTool + `}`
+)
+
+func TestWSRoundACKFailureDrainsConfirmedCreates(t *testing.T) {
+	for _, acked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("acked=%t", acked), func(t *testing.T) {
+			up, peers := wsRoundUpstream(t)
+			p, logs, errs, quota, _ := roundBillingProxyAt(t, "", up.URL)
+			env := &roundBillingEnv{p: p, usage: logs, errs: errs, quota: quota}
+			p.bill.Resolver.(*fakePriceLookup).entries = toolBillingPrices(t)
+			_, p.cont, _ = contFixture(t)
+			route := contRouteID(t, domain.FormatOpenAIResponsesWS, "gpt-4o", domain.OpResponsesWS)
+			_, err := p.cont.CreateOrRefresh(t.Context(), 1, 10, route, contProtocolWS, "b", 2, contFP(t, 2, "other"), 1)
+			require.NoError(t, err)
+			_, flow := wireObserverHarness(t, p)
+			done := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				p.HandleResponsesWS(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			c := wsDialInbound(t, srv)
+			defer c.CloseNow()
+			var peer *websocket.Conn
+			select {
+			case peer = <-peers:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no static upstream connection")
+			}
+			defer peer.CloseNow()
+			_ = readResponsesWSFrame(t, peer)
+			if acked {
+				require.NoError(t, peer.Write(t.Context(), websocket.MessageText, []byte(wsPaidA)))
+				require.Equal(t, wsPaidA, string(readResponsesWSFrame(t, c)))
+			}
+			for range 2 {
+				require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(wsRoundCreate)))
+				require.Equal(t, wsRoundCreate, string(readResponsesWSFrame(t, peer)))
+			}
+			require.NoError(t, peer.Write(t.Context(), websocket.MessageText, []byte(wsToolB)))
+			f := readResponsesWSFrame(t, c)
+			require.Equal(t, "error", gjson.GetBytes(f, "type").Str)
+			require.NotContains(t, string(f), "web_search_call")
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ACK failure did not close the relay")
+			}
+			u, e := env.drain(t)
+			var cost int64
+			first := 1
+			if acked {
+				cost, first = domain.DefaultWebSearchToolCallPriceMillis, 2
+				require.EqualValues(t, cost, roundRowOf(t, u, 1).Cost)
+			}
+			require.Equal(t, cost, env.consumed())
+			require.Equal(t, cost, roundQuotaSum(quota))
+			require.Len(t, u, first-1)
+			require.Len(t, e, 4-first)
+			for n := first; n <= 3; n++ {
+				row := roundRowOf(t, e, n)
+				requireCommitState(t, row, CommitUpstreamResponded)
+				if n > first {
+					require.Nil(t, row.TTFTMS)
+					require.Zero(t, row.CallCount)
+				}
+			}
+			require.Zero(t, p.sched.RuleEventsSubmitted())
+			require.Zero(t, p.observationRejected.Load())
+			got := flow.snapshot()
+			require.Len(t, got, 1)
+			require.Equal(t, ResultFailed, got[0].Result)
+		})
+	}
+}
+
+// Return an upstream frame already in hand after the real downstream reader
+// reports disconnect. The relay's client.Write must fail deterministically.
+type wsLateRead struct {
+	fakeTransport
+	late  []byte
+	ready chan struct{}
+}
+
+func (tr *wsLateRead) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+	if len(tr.readQueue) > 0 {
+		return tr.fakeTransport.Read(ctx)
+	}
+	close(tr.ready)
+	<-ctx.Done()
+	return websocket.MessageText, tr.late, nil
+}
+
+func TestWSRoundDownstreamWriteFailure(t *testing.T) {
+	for _, tc := range []struct{ name, first, late string }{
+		{"first B frame", wsPaidA, wsToolB},
+		{"pipelined A", `{"type":"response.output_item.done","response_id":"a","item":` + wsPaidTool + `}`, codexWSContentDeltaFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &wsLateRead{late: []byte(tc.late), ready: make(chan struct{})}
+			tr.replyAfterWrite = make(chan struct{}, 1)
+			tr.readQueue = []fakeRead{roundText([]byte(tc.first))}
+			env, c, _ := newRoundBillingEnv(t, tr, nil, "")
+			env.p.bill.Resolver.(*fakePriceLookup).entries = toolBillingPrices(t)
+			tr.replyAfterWrite <- struct{}{}
+			require.Equal(t, tc.first, string(readResponsesWSFrame(t, c)))
+			select {
+			case <-tr.ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("first downstream write did not finish")
+			}
+			require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(wsRoundCreate)))
+			select {
+			case <-tr.replyAfterWrite:
+			case <-time.After(5 * time.Second):
+				t.Fatal("create was not written")
+			}
+			// Reading a close frame closes the server socket before Read returns;
+			// TCP EOF alone can still allow a successful buffered Write.
+			require.NoError(t, c.Close(websocket.StatusNormalClosure, ""))
+			select {
+			case got := <-env.out:
+				require.True(t, got.handled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("relay did not exit")
+			}
+			u, e := env.drain(t)
+			require.Len(t, u, 1)
+			require.EqualValues(t, domain.DefaultWebSearchToolCallPriceMillis, roundRowOf(t, u, 1).Cost)
+			require.EqualValues(t, domain.DefaultWebSearchToolCallPriceMillis, env.consumed())
+			require.Equal(t, env.consumed(), roundQuotaSum(env.quota))
+			b := roundRowOf(t, e, 2)
+			require.Equal(t, 499, b.StatusCode)
+			requireCommitState(t, b, CommitNotSent)
+			if tc.late == wsToolB {
+				require.Len(t, e, 1)
+				require.NotNil(t, b.TTFTMS)
+			} else {
+				require.Len(t, e, 2)
+				requireCommitState(t, roundRowOf(t, e, 1), CommitSentAmbiguous)
+				require.Nil(t, b.TTFTMS)
+			}
+			require.Zero(t, env.p.sched.RuleEventsSubmitted())
+		})
+	}
+}
+
 func TestWSRoundStaleItemDoneDoesNotSettleNextCreate(t *testing.T) {
-	const item = `{"type":"web_search_call","id":"x","status":"completed"}`
-	const completed = `{"type":"response.completed","response":{"id":"a","output":[` + item + `]}}`
 	for _, tc := range []struct {
 		name, id string
 		created  bool
@@ -445,9 +644,9 @@ func TestWSRoundStaleItemDoneDoesNotSettleNextCreate(t *testing.T) {
 		{"wrong active", `"response_id":"wrong"`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			done := `{"type":"response.output_item.done",` + tc.id + `,"item":` + item + `}`
+			done := `{"type":"response.output_item.done",` + tc.id + `,"item":` + wsPaidTool + `}`
 			ft := &fakeTransport{replyAfterWrite: make(chan struct{}, 3)}
-			ft.readQueue = []fakeRead{roundText([]byte(completed))}
+			ft.readQueue = []fakeRead{roundText([]byte(wsPaidA))}
 			if tc.created {
 				ft.readQueue = append(ft.readQueue, roundText(roundWireCreated("b")))
 			}
@@ -455,7 +654,7 @@ func TestWSRoundStaleItemDoneDoesNotSettleNextCreate(t *testing.T) {
 			env, c, _ := newRoundBillingEnv(t, ft, nil, "")
 			env.p.bill.Resolver.(*fakePriceLookup).entries = toolBillingPrices(t)
 			ft.replyAfterWrite <- struct{}{} // release the pre-read first request
-			require.Equal(t, completed, string(readResponsesWSFrame(t, c)))
+			require.Equal(t, wsPaidA, string(readResponsesWSFrame(t, c)))
 			require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(wsRoundCreate)))
 			if tc.created {
 				require.Equal(t, roundWireCreated("b"), readResponsesWSFrame(t, c))
@@ -492,6 +691,7 @@ func TestWSRoundStaleItemDoneDoesNotSettleNextCreate(t *testing.T) {
 
 func TestWSRoundIdentifiedContentCreditsCommittedRound(t *testing.T) {
 	for _, content := range []string{
+		`{"type":"response.output_text` + string(byte(92)) + `u002edelta","response_id":"b","delta":"x"}`,
 		`{"type":"response.output_text.done","response_id":"b","text":"done"}`,
 		`{"type":"response.content_part.done","response_id":"b","part":{"type":"output_text","text":"done"}}`,
 	} {
@@ -568,6 +768,142 @@ func startWSRacedWrite(t *testing.T, sent bool) (*wsRoundSession, chan struct{})
 		t.Fatal("write did not start")
 	}
 	return s, w.release
+}
+
+func TestWSRoundTakeoverNeedsConfirmedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		cred             credential.Type
+		early, successor bool
+	}{
+		{"rejected", credential.TypeSIWC, false, false},
+		{"rejected during terminal", credential.TypeSIWC, true, false},
+		{"accepted", credential.TypeCodexPAT, true, false},
+		{"rejected with independent successor", credential.TypeSIWC, true, true},
+		{"accepted without another ticket", credential.TypeCodexPAT, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &wsGatedWrite{started: make(chan struct{}), release: make(chan struct{})}
+			s := startWSRoundsWithTransport(t, tc.cred, func(tr wsRelayTransport) wsRelayTransport {
+				w.wsRelayTransport = tr
+				return w
+			})
+			s.reply(t, string(roundWireCreated("a")))
+			accepted := tc.cred == credential.TypeCodexPAT
+			require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(wsRoundCreate)))
+			if accepted {
+				require.Equal(t, "response.create", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "type").Str)
+			}
+			select {
+			case <-w.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("overlap did not reach SDK")
+			}
+			s.reply(t, string(roundWireCreated("b")))
+			if tc.early {
+				s.reply(t, string(roundWireCompleted("a", 3, 2)))
+			}
+			if tc.successor {
+				// This created follows a's terminal, but cannot take over an open b.
+				s.reply(t, string(roundWireCreated("c")))
+				s.reply(t, string(roundWireCompleted("c", 10, 7)))
+			}
+			if accepted {
+				s.reply(t, string(roundWireCompleted("b", 8, 5)))
+			}
+			require.Zero(t, s.p.sched.RuleEventsSubmitted(), "unconfirmed takeover penalized the account")
+			require.Zero(t, s.p.errlog.Queued())
+			close(w.release)
+			if accepted {
+				s.waitIdleFailure(t)
+			} else {
+				require.EqualValues(t, 400, gjson.GetBytes(readResponsesWSFrame(t, s.client), "status").Int())
+			}
+			if !tc.early {
+				s.reply(t, string(roundWireCompleted("a", 3, 2)))
+			}
+			u, e := s.finish(t, ResultSuccess)
+			if accepted {
+				require.Len(t, u, 2)
+				require.Len(t, e, 1)
+				require.Equal(t, domain.ErrNetwork, roundRowOf(t, e, 1).ErrorType)
+				require.Zero(t, roundRowOf(t, u, 1).TotalTokens)
+				require.EqualValues(t, 13, roundRowOf(t, u, 2).TotalTokens)
+				require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+			} else {
+				require.Empty(t, e)
+				if tc.successor {
+					require.Len(t, u, 2)
+					require.EqualValues(t, 17, roundRowOf(t, u, 2).TotalTokens)
+				} else {
+					require.Len(t, u, 1)
+				}
+				require.EqualValues(t, 5, roundRowOf(t, u, 1).TotalTokens)
+				require.Zero(t, s.p.sched.RuleEventsSubmitted())
+			}
+		})
+	}
+}
+
+func TestWSRoundSIWCLiveBaseSurvivesFailures(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel=%t", cancel), func(t *testing.T) {
+			s := startWSRounds(t, credential.TypeSIWC)
+			a := string(roundWireCompleted("a", 3, 2))
+			s.reply(t, a)
+			s.create(t)
+			s.reply(t, string(roundWireCreated("b")))
+			s.reply(t, wsRoundBad)
+			last := 3
+			if cancel {
+				s.create(t)
+				s.reply(t, string(roundWireCreated("b2")))
+				s.reply(t, `{"type":"response.cancelled","response_id":"b2"}`)
+				last++
+			}
+			const continuation = `{"model":"gpt-4o","previous_response_id":"a","input":[]}`
+			require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(continuation)))
+			require.Equal(t, "a", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "previous_response_id").Str)
+			s.reply(t, a)
+			if cancel {
+				s.reply(t, string(roundWireCreated("c")))
+			}
+			s.reply(t, string(roundWireCompleted("c", 8, 5)))
+			u, e := s.finish(t, ResultSuccess)
+			require.Len(t, u, last)
+			require.Len(t, e, last-2)
+			require.EqualValues(t, 5, roundRowOf(t, u, 1).TotalTokens)
+			require.EqualValues(t, 13, roundRowOf(t, u, last).TotalTokens)
+			require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+		})
+	}
+	t.Run("independent created is not a continuation base", func(t *testing.T) {
+		s := startWSRounds(t, credential.TypeSIWC)
+		s.reply(t, string(roundWireCompleted("a", 3, 2)))
+		s.reply(t, string(roundWireCreated("extra")))
+		s.reply(t, string(roundWireCompleted("extra", 1, 1)))
+		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(`{"model":"gpt-4o","previous_response_id":"a","input":[]}`)))
+		require.Equal(t, "a", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "previous_response_id").Str)
+		s.reply(t, string(roundWireCompleted("a", 3, 2)))
+		s.reply(t, string(roundWireCompleted("c", 8, 5)))
+		u, e := s.finish(t, ResultSuccess)
+		require.Empty(t, e)
+		require.Len(t, u, 3)
+		require.EqualValues(t, 13, roundRowOf(t, u, 3).TotalTokens)
+	})
+	t.Run("early handoff", func(t *testing.T) {
+		s, release := startWSRacedWrite(t, true)
+		s.reply(t, `{"type":"error","response_id":"b","status":400}`)
+		s.reply(t, `{"type":"response.created","response":{}}`)
+		close(release)
+		s.waitIdleFailure(t)
+		s.reply(t, string(roundWireCompleted("a", 1, 1)))
+		s.reply(t, string(roundWireCompleted("c", 8, 5)))
+		u, e := s.finish(t, ResultSuccess)
+		require.Len(t, u, 2)
+		require.Len(t, e, 1)
+		require.EqualValues(t, 13, roundRowOf(t, u, 3).TotalTokens)
+	})
 }
 
 func TestWSRoundWriteRejectAndEarlyReply(t *testing.T) {
@@ -922,6 +1258,52 @@ func TestWSRoundDeliveredError(t *testing.T) {
 	require.Equal(t, roundRowOf(t, u, 2).RequestID, e[0].RequestID)
 	require.Equal(t, "sent_ambiguous", *e[0].CommitState)
 	require.Equal(t, uint64(1), s.p.sched.RuleEventsSubmitted())
+}
+
+func TestWSRoundLargeFailureDeclaration(t *testing.T) {
+	msg := strings.Repeat("x", 4100)
+	for _, tc := range []struct {
+		name, frame string
+		status      int
+		floor       time.Duration
+	}{
+		{"code", `{"type":"error","status":429,"error":{"message":"` + msg + `","code":"usage_limit_reached"}}`, 429, 10 * time.Minute},
+		{"nested type", `{"type":"response.failed","status":400,"response":{"error":{"type":"usage_limit_reached","message":"` + msg + `"}}}`, 429, 10 * time.Minute},
+		{"top-level code", `{"type":"error","status":500,"code":"context_length_exceeded","message":"` + msg + `"}`, 400, 0},
+		{"ordinary", `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"` + msg + `"}}`, 429, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHealthSink.reset()
+			s := startWSRounds(t, credential.TypeSIWC)
+			s.reply(t, string(roundWireCompleted("a", 3, 2)))
+			s.create(t)
+			s.reply(t, tc.frame)
+			s.waitIdleFailure(t)
+			u, e := s.finish(t, ResultFailed)
+			require.Len(t, u, 1)
+			require.Len(t, e, 1)
+			require.Equal(t, tc.status, e[0].StatusCode)
+			require.Nil(t, e[0].TTFTMS)
+			require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+			if tc.status == 429 {
+				events := testHealthSink.eventsFor(10)
+				require.Len(t, events, 1)
+				require.Equal(t, tc.floor, events[0].floor)
+			}
+		})
+	}
+}
+
+func TestWSRoundDirectTerminalTiming(t *testing.T) {
+	s, release := startWSRacedWrite(t, true)
+	s.reply(t, string(roundWireCompleted("b", 3, 2)))
+	close(release)
+	u, e := s.finish(t, ResultSuccess)
+	require.Empty(t, e)
+	require.Len(t, u, 2)
+	for _, n := range []int{1, 2} {
+		require.NotNil(t, roundRowOf(t, u, n).TTFTMS, "round %d", n)
+	}
 }
 
 func TestWSRoundFailures(t *testing.T) {

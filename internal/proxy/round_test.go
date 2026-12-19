@@ -36,13 +36,20 @@ func TestRoundRequestIDAndCreatedAt(t *testing.T) {
 	require.Equal(t, start.Add(2*time.Second), rd.createdAt())
 }
 
+func roundEvent(t *testing.T, f []byte) wsLifecycle {
+	t.Helper()
+	event, ok := wsLifecycleFields(f)
+	require.True(t, ok)
+	return event
+}
+
 // TestRoundFSMTransitions §6.1：Open → Completed*（带/不带 usage）；Completed* 是
 // 吸收态（第二次终态只进 InvalidDuplicate，不返回「刚终结」）。
 func TestRoundFSMTransitions(t *testing.T) {
 	p := &Proxy{} // observeTerminal 只在有 logger 时才打 Warn
 	sel := &api.Selection{}
 	rd := newRound("req-fsm", time.Now())
-	completed := roundWireCompleted("rsp_1", 3, 4)
+	completed := roundEvent(t, roundWireCompleted("rsp_1", 3, 4))
 
 	require.True(t, rd.observeTerminal(p, completed, sel), "首次终态帧 ⇒ 刚完成")
 	require.Equal(t, RoundCompletedWithUsage, rd.state)
@@ -63,7 +70,7 @@ func TestRoundFSMTransitions(t *testing.T) {
 	require.Equal(t, RoundInvalidDuplicate, rd.state)
 
 	rd.roll(time.Now())
-	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_2"), sel), "新一轮的无 usage 终态帧同样「刚完成」")
+	require.True(t, rd.observeTerminal(p, roundEvent(t, roundWireCompletedNoUsage("rsp_2")), sel), "新一轮的无 usage 终态帧同样「刚完成」")
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 }
 
@@ -73,7 +80,7 @@ func TestRoundObserveTerminalWithoutUsageIsCompletion(t *testing.T) {
 	p := &Proxy{}
 	sel := &api.Selection{}
 	rd := newRound("req-nu", time.Now())
-	require.True(t, rd.observeTerminal(p, roundWireCompletedNoUsage("rsp_1"), sel))
+	require.True(t, rd.observeTerminal(p, roundEvent(t, roundWireCompletedNoUsage("rsp_1")), sel))
 	require.Equal(t, RoundCompletedWithoutUsage, rd.state)
 	require.True(t, rd.completed())
 	require.Zero(t, rd.usage.it)

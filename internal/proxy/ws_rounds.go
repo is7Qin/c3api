@@ -35,7 +35,7 @@ type wsCreates struct {
 
 // Confirmed tickets always precede an in-flight intent. Only the latter
 // needs to rendezvous with the writer: the SDK may still reject it locally.
-func (c *wsCreates) claim(confirm bool) (bool, <-chan bool) {
+func (c *wsCreates) claim() (bool, <-chan bool) {
 	n := c.published.Load()
 	if n == c.consumed+1 {
 		c.mu.Lock()
@@ -43,9 +43,7 @@ func (c *wsCreates) claim(confirm bool) (bool, <-chan bool) {
 		n = c.published.Load()
 		if n == c.consumed+1 {
 			c.published.Store(c.consumed) // reserved here; Write must not post it again
-			if confirm {
-				c.verdict = make(chan bool, 1)
-			}
+			c.verdict = make(chan bool, 1)
 			return true, c.verdict
 		}
 	}
@@ -56,9 +54,9 @@ func (c *wsCreates) claim(confirm bool) (bool, <-chan bool) {
 	return true, nil
 }
 
-func (c *wsCreates) take() bool {
-	ok, _ := c.claim(false)
-	return ok
+// Only after cancellation and writing.Wait: there are no reversible intents left.
+func (c *wsCreates) remaining() uint64 {
+	return (c.published.Load() - c.consumed) / 2
 }
 
 func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte) error {
@@ -78,7 +76,7 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 		if c.verdict != nil {
 			c.verdict <- written
 			c.verdict = nil
-		} else if c.published.Load() != base { // intent not already claimed by created
+		} else {
 			if written {
 				base += 2
 			}
@@ -103,17 +101,63 @@ type wsResponseID struct {
 // reader's provisional round, but delay irreversible effects until confirmation.
 // The checkpoint contains no frame bytes or copied synchronization primitives.
 type wsRacedRound struct {
-	before        round // rollback checkpoint, reused for the provisional terminal on advance
-	verdict       <-chan bool
-	failure       streamFailure
-	advanced      bool
-	beforeFailure streamFailure
-	read          chan context.Context
-	reply         chan wsReadResult
+	before                   round // immutable: an open round here means a tentative takeover
+	verdict                  <-chan bool
+	failure                  streamFailure
+	independent              bool         // created after settlement can stand even if the Write fails
+	nextOnSend, nextOnReject bool         // which binding had ended when the successor arrived
+	advanced                 *wsHeldRound // provisional round while a successor is live
+	fallback                 *wsHeldRound // a reply to the still-open binding during takeover
+	read                     chan context.Context
+	reply                    chan wsReadResult
+}
+
+type wsHeldRound struct {
+	round
+	failure streamFailure
+}
+
+func (h *wsHeldRound) terminal() bool {
+	return h != nil && (h.completed() || h.failure.ET != "")
 }
 
 func (r *round) pendingWSTerminal() bool {
 	return r.ws.raced != nil && (r.completed() || r.ws.raced.failure.ET != "")
+}
+
+// A distinct created cannot displace a live binding until the second Write
+// succeeds. Project matching replies for the withdrawal path too; no frame is
+// retained or replayed. The original counters stay frozen for a real takeover.
+func (e *wsRacedRound) fallbackFor(id wsResponseID) *wsHeldRound {
+	if e == nil || e.before.state != RoundOpen {
+		return nil
+	}
+	// At most one held binding is live: if only the old one ended, the
+	// provisional one may still get a reply after an independent created.
+	h := e.fallback
+	if e.advanced != nil && !e.nextOnSend {
+		h = e.advanced
+	}
+	if h == nil && (id.size == 0 || id == e.before.ws.active) {
+		e.fallback = &wsHeldRound{round: e.before}
+		h = e.fallback
+	}
+	if h == nil || h.terminal() || id.size != 0 && id != h.ws.active {
+		return nil
+	}
+	return h
+}
+
+// A successor can follow either terminal, but not replace a still-open
+// binding. Freeze both eligibilities at created, not at the later verdict.
+func (e *wsRacedRound) advance(r *round, id wsResponseID) {
+	e.nextOnSend = r.pendingWSTerminal()
+	e.nextOnReject = e.before.state != RoundOpen || e.fallback.terminal()
+	e.advanced = &wsHeldRound{round: *r, failure: e.failure}
+	e.advanced.ws.raced = nil
+	e.failure = streamFailure{}
+	r.roll(time.Now())
+	r.ws.active, r.ws.created, r.ws.unsolicited = id, true, true
 }
 
 // The reader resolves an overlapping Write exactly once, including when a
@@ -128,19 +172,39 @@ func (r *round) resolveRaced(p *Proxy, ctx context.Context, sel *api.Selection, 
 		if rd.completed() {
 			p.settleRound(ctx, rd, sel, reqModel, groupID)
 		} else if failure.ET != "" {
-			rd.abortWSRound(p, ctx, sel, reqModel, groupID, failure)
+			rd.abortWSRound(p, ctx, sel, reqModel, groupID, failure, false)
 		}
 	}
-	switch {
-	case early.advanced && sent:
-		settle(&early.before, early.beforeFailure)
-	case early.advanced:
-		// A local rejection takes no ordinal, but the successor still counts.
-		r.index--
-		r.ws.last = early.before.ws.last
-	case !sent:
-		*r = early.before
-		return
+	prior := early.advanced
+	if !sent && !early.independent {
+		// Withdraw the provisional create. A still-open binding may itself have
+		// reached a terminal while the writer was returning a local rejection.
+		prev := &early.before
+		if a := early.fallback; a != nil {
+			prev = &a.round
+			settle(prev, a.failure)
+		}
+		if !early.nextOnReject {
+			*r = *prev
+			return
+		}
+		r.index-- // the independent successor keeps its place, not the failed write
+		r.ws.last, r.ws.siwcBase = prior.ws.last, prev.ws.siwcBase
+	} else {
+		if early.before.state == RoundOpen {
+			early.before.abortWSRound(p, ctx, sel, reqModel, groupID, classifyStreamFailure(io.ErrUnexpectedEOF), false)
+		}
+		if prior != nil {
+			prior.ws.unsolicited = !sent
+			settle(&prior.round, prior.failure)
+			if !early.nextOnSend {
+				*r = prior.round
+				return
+			}
+			r.ws.siwcBase = prior.ws.siwcBase
+		} else {
+			r.ws.unsolicited = !sent
+		}
 	}
 	settle(r, early.failure)
 }
@@ -155,7 +219,10 @@ type wsRounds struct {
 	creates      *wsCreates
 	raced        *wsRacedRound
 	active, last wsResponseID
+	siwcBase     wsResponseID // only a confirmed create's successful lifecycle can replace it
 	created      bool
+	lifecycleID  bool // ID seen in created or a success, not inferred from an item or delta
+	unsolicited  bool
 	result       AttemptResult          // settled failure/cancellation, never a second health event
 	legacy       *sserelay.PayloadError // ambiguous, statusless third-party first-round payload
 }
@@ -373,7 +440,7 @@ func wsFirstDeltaID(f []byte) (wsResponseID, bool) {
 // After an independent created, last may be provisional. Until Write resolves,
 // neither that ID nor the checkpoint's last confirmed ID can bind the successor.
 func (w *wsRounds) priorID(id wsResponseID) bool {
-	return id == w.last || w.raced != nil && w.raced.advanced && id == w.raced.before.ws.last
+	return id == w.last || id == w.siwcBase || w.raced != nil && w.raced.advanced != nil && id == w.raced.advanced.ws.last
 }
 
 // A distinct created remains sufficient without a ticket. A direct success
@@ -381,17 +448,18 @@ func (w *wsRounds) priorID(id wsResponseID) bool {
 func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 	named := id.size != 0
 	if r.state != RoundOpen {
-		if success && !named || named && (id == r.ws.active || r.ws.active.size == 0 && r.ws.priorID(id)) {
+		if success && !named || named && (id == r.ws.active || id == r.ws.siwcBase || r.ws.active.size == 0 && r.ws.priorID(id)) {
 			return false
 		}
-		ok, verdict := r.ws.creates.claim(!created)
+		ok, verdict := r.ws.creates.claim()
 		if !ok && !created {
 			return false
 		}
 		if verdict != nil {
-			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
+			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict, independent: created}
 		}
 		r.roll(time.Now())
+		r.ws.unsolicited = !ok
 	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
@@ -399,69 +467,129 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 	}
 	if named {
 		r.ws.active = id
+		if created || success {
+			r.ws.lifecycleID = true
+		}
 	}
 	return true
 }
 
 var wsErrorEvent = []byte("error")
 
+// Large native declarations have already passed lifecycle validation. SSE caps
+// parsing at 4 KiB; keep its no-message policy but don't lose the SDK selectors.
+func wsPayloadError(f []byte) *sserelay.PayloadError {
+	pe := sserelay.AsPayloadError(sserelay.Event{Event: wsErrorEvent, Data: f})
+	if len(f) <= 4<<10 {
+		return pe
+	}
+	var top [3][]byte
+	var inner [2][]byte
+	scanUniqueTopLevelKeys(f, []string{"code", "type", "error"}, top[:])
+	scanUniqueTopLevelKeys(top[2], []string{"code", "type"}, inner[:])
+	pe.Code = wsErrorSelector(inner[0], top[0])
+	pe.Type = wsErrorSelector(inner[1], top[1])
+	return pe
+}
+
+func wsErrorSelector(raw, fallback []byte) string {
+	if len(raw) <= 2 || raw[0] != '"' {
+		raw = fallback
+	}
+	// At most 64 escaped ASCII bytes; never truncate a longer value into a hit.
+	var scratch [6*64 + 2]byte
+	if len(raw) <= 2 || raw[0] != '"' || len(raw) > len(scratch) {
+		return ""
+	}
+	v, err := jsontext.AppendUnquote(scratch[:0], raw)
+	if err != nil || len(v) > 64 {
+		return ""
+	}
+	return string(v)
+}
+
 // observeWSFrame runs before the continuation ACK gate and before client.Write.
 // The return value is eligibility for the actual downstream delivery count.
 func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte) bool {
 	kind := classifyResponsesWSData(f)
-	if r.pendingWSTerminal() {
-		early := r.ws.raced
-		if kind != respFrameCreated {
+	early := r.ws.raced
+	if kind == respFrameDelta {
+		if r.state == RoundOpen {
+			return early == nil || early.failure.ET == ""
+		}
+		c := r.ws.creates
+		if early != nil || c.published.Load() == c.consumed {
 			return false
 		}
-		event, ok := wsLifecycleFields(f)
-		if !ok || event.id.size != 0 && (event.id == r.ws.active || r.ws.priorID(event.id)) {
-			return false
-		}
-		if early.advanced {
-			// Only a second unsolicited successor exhausts the checkpoint. Apply
-			// backpressure here rather than retain a queue or guess round numbers.
-			select {
-			case sent := <-early.verdict:
-				r.resolveRaced(p, ctx, sel, reqModel, groupID, sent)
-			case <-ctx.Done():
-				return false
-			}
-		} else {
-			// A distinct created starts its own round, not proof that the SDK sent
-			// the provisional one. Keep both outcomes until their ordinals are known.
-			early.before, early.beforeFailure = *r, early.failure
-			early.before.ws.raced = nil
-			early.advanced, early.failure = true, streamFailure{}
-		}
-		r.roll(time.Now())
-		r.ws.active, r.ws.created = event.id, true
-		return true
+		id, ok := wsFirstDeltaID(f)
+		return ok && r.acceptWS(id, false, false)
+	}
+	pending := r.pendingWSTerminal()
+	if pending && kind != respFrameCreated && early.before.state != RoundOpen {
+		return false
 	}
 	var pe *sserelay.PayloadError
 	switch kind {
 	case respFrameInterrupt:
 		return false
-	case respFrameDelta:
-		if r.state == RoundOpen {
-			return true
-		}
-		c := r.ws.creates
-		if c.published.Load() == c.consumed {
-			return false
-		}
-		id, ok := wsFirstDeltaID(f)
-		return ok && r.acceptWS(id, false, false)
 	case respFrameLifecycle:
-		return r.state == RoundOpen
+		return !pending && r.state == RoundOpen
 	case respFrameOther, respFrameUnparsed, respFrameOutputDone:
 		pe = sserelay.AsPayloadError(sserelay.Event{Data: f})
 		if pe == nil && kind != respFrameOutputDone {
-			return r.state == RoundOpen
+			return !pending && r.state == RoundOpen
 		}
 	}
+	event, ok := wsLifecycleFields(f)
+	if !ok {
+		return false
+	}
+	if kind == respFrameCreated {
+		if pending || early != nil && early.advanced == nil && early.fallback.terminal() {
+			if event.id.size != 0 && (event.id == r.ws.active || r.ws.priorID(event.id)) {
+				return false
+			}
+			if early.advanced == nil {
+				early.advance(r, event.id)
+				return true
+			}
+			// A second successor exhausts the checkpoint. After backpressure,
+			// recheck the recovered binding instead of unconditionally rolling it.
+			select {
+			case sent := <-early.verdict:
+				r.resolveRaced(p, ctx, sel, reqModel, groupID, sent)
+				early = nil
+			case <-ctx.Done():
+				return false
+			}
+		}
+		if !r.acceptWS(event.id, true, false) {
+			// Only a confirmed second create can retire an active binding. On a
+			// read-before-write race, keep both outcomes until the verdict.
+			if r.state != RoundOpen || r.ws.priorID(event.id) || early != nil {
+				return false
+			}
+			ok, verdict := r.ws.creates.claim()
+			if !ok {
+				return false
+			}
+			if verdict == nil {
+				r.abortWSRound(p, ctx, sel, reqModel, groupID, classifyStreamFailure(io.ErrUnexpectedEOF), false)
+			} else {
+				r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
+			}
+			r.roll(time.Now())
+			r.ws.active, r.ws.lifecycleID = event.id, true
+		}
+		r.ws.created = true
+		return true
+	}
+	fallback := early.fallbackFor(event.id)
 	if kind.usageTerminal() {
-		if !r.observeTerminal(p, f, sel) {
+		if fallback != nil {
+			fallback.observeTerminal(p, event, sel)
+		}
+		if pending || !r.observeTerminal(p, event, sel) {
 			return false
 		}
 		if r.ws.raced == nil {
@@ -469,36 +597,25 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		}
 		return true
 	}
-	event, ok := wsLifecycleFields(f)
-	if !ok {
-		return false
-	}
 	if kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
 		if kind == respFrameOutputDone && event.id.size == 0 {
-			return r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
+			return !pending && r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
 		}
-		if !r.acceptWS(event.id, false, false) {
-			return false
+		current := !pending && r.acceptWS(event.id, false, false)
+		if kind == respFrameItemDone && (current || fallback != nil) {
+			counts := countOutputElement(event.item, r.counts.imgOn)
+			if current {
+				r.counts.addItemDone(counts)
+			}
+			if fallback != nil {
+				fallback.counts.addItemDone(counts)
+			}
 		}
-		if kind == respFrameItemDone {
-			r.counts.addItemDone(countOutputElement(event.item, r.counts.imgOn))
-		}
-		return true
+		return current
 	}
-	created := kind == respFrameCreated
-	if !r.acceptWS(event.id, created, false) {
-		// Pipelined backend: the next distinct created supersedes the active
-		// binding. Its missing terminal cannot be supplied by a later stale frame.
-		if !created || r.state != RoundOpen || r.ws.priorID(event.id) || !r.ws.creates.take() {
-			return false
-		}
-		r.abortWSRound(p, ctx, sel, reqModel, groupID, classifyStreamFailure(io.ErrUnexpectedEOF))
-		r.roll(time.Now())
-		r.ws.active = event.id
-	}
-	if created {
-		r.ws.created = true
-		return true
+	current := !pending && r.acceptWS(event.id, false, false)
+	if !current && fallback == nil {
+		return false
 	}
 	failure := streamFailure{ET: domain.ErrAbort}
 	if kind != respFrameCancelled {
@@ -506,7 +623,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			if len(event.failure) != 0 && event.failure[0] == '{' {
 				f = event.failure // response.failed carries its declaration in response.error
 			}
-			pe = sserelay.AsPayloadError(sserelay.Event{Event: wsErrorEvent, Data: f})
+			pe = wsPayloadError(f)
 		}
 		failure = classifyPayloadFailure(pe, event.status, domain.TruncateErrMsg(pe.Error()))
 		if r.index == 1 && failure.Status == 0 && kind != respFrameFailed && kind != respFrameRejected && credential.ChannelOf(sel.CredentialType) != credential.ChannelCodex {
@@ -515,15 +632,21 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			return false
 		}
 	}
+	if fallback != nil {
+		fallback.failure = failure
+	}
+	if !current {
+		return false
+	}
 	if early := r.ws.raced; early != nil {
 		early.failure = failure
 		return false
 	}
-	r.abortWSRound(p, ctx, sel, reqModel, groupID, failure)
+	r.abortWSRound(p, ctx, sel, reqModel, groupID, failure, false)
 	return false
 }
 
-func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure) {
+func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
 	base := mergeDispatchBase(ctx, wsDispatchedBase(sel, reqModel, r.StartedAt))
 	sent := r.businessN > 0
 	var outcome AttemptOutcome
@@ -532,7 +655,7 @@ func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, 
 	} else {
 		outcome = wsOutcomeForUpstreamError(base, r.usageSnapshot(), r.ttft)
 	}
-	_ = p.reportWSOutcome(ctx, outcome, sel, r, groupID, reqModel, sent, false, nil, &failure)
+	_ = p.reportWSOutcome(ctx, outcome, sel, r, groupID, reqModel, sent, writeFailed, nil, &failure)
 }
 
 func (r *round) classifyClose(uc *websocket.CloseError, ue, ce, pe error) (relayEnd, error) {

@@ -775,7 +775,7 @@ func (p *Proxy) recordLog(l *domain.UsageLog) {
 //     （尚未双轨的失败）从 err_logs 重建（count 语义）；拒绝行随 err_logs 采样丢样
 //     （口径注释见 recordRejected）。
 func (p *Proxy) routeLog(l *domain.UsageLog) {
-	if l.ErrorType == domain.ErrNone || commitStateBillable(l.CommitState) { // 可计费
+	if logBillable(l) {
 		// 出生标记盖章（spec §一）：Billed = !(计费捕获开 && 有用户归属)。
 		// true = 出生即结算吸收态（计费关闭/匿名行本就不扣，游标零消费顺带
 		// 省一次循环）；false = 待对账，billing worker 游标消费。
@@ -785,6 +785,11 @@ func (p *Proxy) routeLog(l *domain.UsageLog) {
 	if l.ErrorType != domain.ErrNone {
 		p.enqueueErrLog(l) // 全部错误明细 → err_logs（豁免通道）
 	}
+}
+
+// WS 计价、配额扣减与 usage_logs 成员资格必须同判。
+func logBillable(l *domain.UsageLog) bool {
+	return l.ErrorType == domain.ErrNone || commitStateBillable(l.CommitState)
 }
 
 // commitStateBillable 报告一行是否已交付（可计费半支；error_type = none 的
