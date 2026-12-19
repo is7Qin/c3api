@@ -262,19 +262,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		defer close(upLoopDone)                   // 编排等本读者退出后再分类，保证记录可见性
 		defer relayRecover("up-loop", &clientErr) // panic 按身份入槽：本 goroutine 故障归客户端侧
 		resolveRaced := func(sent bool) {
-			early := cur.ws.raced
-			if early.read != nil {
-				close(early.read)
-			}
-			cur.ws.raced = nil
-			switch {
-			case !sent:
-				*cur = early.before
-			case cur.completed():
-				p.settleRound(relayCtx, cur, sel, reqModel, groupID)
-			case early.failure.ET != "":
-				cur.abortWSRound(p, relayCtx, sel, reqModel, groupID, early.failure)
-			}
+			cur.resolveRaced(p, relayCtx, sel, reqModel, groupID, sent)
 		}
 		defer func() {
 			if early := cur.ws.raced; early != nil {
@@ -294,8 +282,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			var f []byte
 			var err error
 			early := cur.ws.raced
-			terminalPending := early != nil && (cur.completed() || early.failure.ET != "")
-			if terminalPending {
+			if cur.pendingWSTerminal() || early != nil && early.advanced {
 				// 只有终态抢在写结果前才要同时等两侧：等写会挡关闭帧，等读会
 				// 推迟结算。单个临时读者按需读一帧，不预取；写结果一到即退。
 				if early.read == nil {
@@ -355,7 +342,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				frameHook(f) // codex 路径：判死帧 → FatalAuth（唯一跨边界点，判死帧照常透传客户端）
 			}
 			// 先归属并结算，再过 ACK 闸门。错误、回执和陈旧尾帧原样转发，不算交付。
-			business := (!terminalPending || cur.ws.raced == nil) && cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
+			business := cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
 			if business && cur.ttft == nil {
 				ms := time.Since(cur.StartedAt).Milliseconds()
 				cur.ttft = &ms

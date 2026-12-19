@@ -26,34 +26,33 @@ import (
 // Only subsequent creates publish tickets. FIFO consumption needs a count, not
 // a list of requests, and the client loop has at most one Write in progress.
 type wsCreates struct {
-	mu      sync.Mutex // relay's endMu; never held over I/O
-	writing sync.WaitGroup
-	pending atomic.Int64 // unanswered creates, including the intent at the tail
-	sending bool         // the one unclaimed Write in progress
-	verdict chan bool
+	mu        sync.Mutex // relay's endMu; never held over I/O
+	writing   sync.WaitGroup
+	published atomic.Uint64 // two units per confirmed create; low bit = pending Write
+	consumed  uint64        // same units, owned by the upstream reader
+	verdict   chan bool
 }
 
-// A reply racing the only outstanding Write cannot prove it was sent: the
-// SDK may still reject it locally. Reserve that exact verdict, not a later send.
+// Confirmed tickets always precede an in-flight intent. Only the latter
+// needs to rendezvous with the writer: the SDK may still reject it locally.
 func (c *wsCreates) claim(confirm bool) (bool, <-chan bool) {
-	if c.pending.Load() == 0 { // unrequested tails, including deltas, never lock
+	n := c.published.Load()
+	if n == c.consumed+1 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		n = c.published.Load()
+		if n == c.consumed+1 {
+			c.published.Store(c.consumed) // reserved here; Write must not post it again
+			if confirm {
+				c.verdict = make(chan bool, 1)
+			}
+			return true, c.verdict
+		}
+	}
+	if n == c.consumed {
 		return false, nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := c.pending.Load()
-	if n == 0 {
-		return false, nil
-	}
-	c.pending.Store(n - 1)
-	if n > 1 || !c.sending { // FIFO: older committed tickets have priority.
-		return true, nil
-	}
-	c.sending = false
-	if confirm {
-		c.verdict = make(chan bool, 1)
-		return true, c.verdict
-	}
+	c.consumed += 2
 	return true, nil
 }
 
@@ -70,8 +69,8 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 		return err
 	}
 	c.writing.Add(1)
-	c.sending = true
-	c.pending.Add(1)
+	base := c.published.Load()
+	c.published.Store(base + 1)
 	c.mu.Unlock()
 	written := false
 	defer func() {
@@ -79,10 +78,12 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 		if c.verdict != nil {
 			c.verdict <- written
 			c.verdict = nil
-		} else if c.sending && !written {
-			c.pending.Add(-1)
+		} else if c.published.Load() != base { // intent not already claimed by created
+			if written {
+				base += 2
+			}
+			c.published.Store(base)
 		}
-		c.sending = false
 		c.mu.Unlock()
 		c.writing.Done()
 	}()
@@ -97,11 +98,46 @@ type wsResponseID [sha256.Size]byte
 // reader's provisional round, but delay irreversible effects until confirmation.
 // The checkpoint contains no frame bytes or copied synchronization primitives.
 type wsRacedRound struct {
-	before  round
-	verdict <-chan bool
-	failure streamFailure
-	read    chan context.Context
-	reply   chan wsReadResult
+	before        round // rollback checkpoint, reused for the provisional terminal on advance
+	verdict       <-chan bool
+	failure       streamFailure
+	advanced      bool
+	beforeFailure streamFailure
+	read          chan context.Context
+	reply         chan wsReadResult
+}
+
+func (r *round) pendingWSTerminal() bool {
+	return r.ws.raced != nil && (r.completed() || r.ws.raced.failure.ET != "")
+}
+
+// The reader resolves an overlapping Write exactly once, including when a
+// distinct created has already moved the live delivery counters to its successor.
+func (r *round) resolveRaced(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, sent bool) {
+	early := r.ws.raced
+	if early.read != nil {
+		close(early.read)
+	}
+	r.ws.raced = nil
+	settle := func(rd *round, failure streamFailure) {
+		if rd.completed() {
+			p.settleRound(ctx, rd, sel, reqModel, groupID)
+		} else if failure.ET != "" {
+			rd.abortWSRound(p, ctx, sel, reqModel, groupID, failure)
+		}
+	}
+	switch {
+	case early.advanced && sent:
+		settle(&early.before, early.beforeFailure)
+	case early.advanced:
+		// A local rejection takes no ordinal, but the successor still counts.
+		r.index--
+		r.ws.last = early.before.ws.last
+	case !sent:
+		*r = early.before
+		return
+	}
+	settle(r, early.failure)
 }
 
 type wsReadResult struct {
@@ -150,16 +186,39 @@ func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
 		scanUniqueTopLevelKeys(top[0], []string{"id", "error", "usage", "output"}, nested[:]) != "" {
 		return wsLifecycle{}, false
 	}
-	a, valid := wsID(nested[0])
-	b, validB := wsID(top[1])
-	if !valid || !validB || a != (wsResponseID{}) && b != (wsResponseID{}) && a != b {
+	id, ok := wsFrameID(top[1], nested[0])
+	if !ok {
 		return wsLifecycle{}, false
+	}
+	n, _ := parseStrictIntToken(top[2])
+	return wsLifecycle{id: id, status: int(n), failure: nested[1], usage: nested[2], output: nested[3], item: top[3]}, true
+}
+
+func wsFrameID(direct, nested []byte) (wsResponseID, bool) {
+	if nested == nil {
+		return wsID(direct)
+	}
+	a, valid := wsID(nested)
+	b, validB := wsID(direct)
+	if !valid || !validB || a != (wsResponseID{}) && b != (wsResponseID{}) && a != b {
+		return wsResponseID{}, false
 	}
 	if a == (wsResponseID{}) {
 		a = b
 	}
-	n, _ := parseStrictIntToken(top[2])
-	return wsLifecycle{id: a, status: int(n), failure: nested[1], usage: nested[2], output: nested[3], item: top[3]}, true
+	return a, true
+}
+
+// A first delta replacing created only needs stale-ID discrimination. Skip
+// content and unrelated values; do not validate the entire delta as a terminal.
+func wsFirstDeltaID(f []byte) (wsResponseID, bool) {
+	var top [2][]byte
+	var nested [1][]byte
+	if scanUniqueTopLevelKeys(f, []string{"response_id", "response"}, top[:]) != "" ||
+		scanUniqueTopLevelKeys(top[1], []string{"id"}, nested[:]) != "" {
+		return wsResponseID{}, false
+	}
+	return wsFrameID(top[0], nested[0])
 }
 
 // A distinct created remains sufficient without a ticket. A direct success
@@ -199,6 +258,35 @@ var wsErrorEvent = []byte("error")
 // The return value is eligibility for the actual downstream delivery count.
 func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte) bool {
 	kind := classifyResponsesWSData(f)
+	if r.pendingWSTerminal() {
+		early := r.ws.raced
+		if kind != respFrameCreated {
+			return false
+		}
+		event, ok := wsLifecycleFields(f)
+		if !ok || event.id != (wsResponseID{}) && (event.id == r.ws.active || event.id == r.ws.last) {
+			return false
+		}
+		if early.advanced {
+			// Only a second unsolicited successor exhausts the checkpoint. Apply
+			// backpressure here rather than retain a queue or guess round numbers.
+			select {
+			case sent := <-early.verdict:
+				r.resolveRaced(p, ctx, sel, reqModel, groupID, sent)
+			case <-ctx.Done():
+				return false
+			}
+		} else {
+			// A distinct created starts its own round, not proof that the SDK sent
+			// the provisional one. Keep both outcomes until their ordinals are known.
+			early.before, early.beforeFailure = *r, early.failure
+			early.before.ws.raced = nil
+			early.advanced, early.failure = true, streamFailure{}
+		}
+		r.roll(time.Now())
+		r.ws.active, r.ws.created = event.id, true
+		return true
+	}
 	var pe *sserelay.PayloadError
 	switch kind {
 	case respFrameInterrupt:
@@ -207,10 +295,12 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		if r.state == RoundOpen {
 			return true
 		}
-		// Only a possible round boundary needs an ID, never an open-round delta.
-		if r.ws.creates.pending.Load() == 0 {
+		c := r.ws.creates
+		if c.published.Load() == c.consumed {
 			return false
 		}
+		id, ok := wsFirstDeltaID(f)
+		return ok && r.acceptWS(id, false, false)
 	case respFrameLifecycle:
 		return r.state == RoundOpen
 	case respFrameOther, respFrameUnparsed, respFrameOutputDone:
@@ -232,7 +322,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 	if !ok {
 		return false
 	}
-	if kind == respFrameDelta || kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
+	if kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
 		if kind == respFrameOutputDone && event.id == (wsResponseID{}) {
 			return r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
 		}
