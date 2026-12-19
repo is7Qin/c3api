@@ -385,17 +385,27 @@
   平台面照常拿到首帧）。
   WS 首帧按当次 `sel` 改写模型，同一份字节同时给拨号（`WithConversation`/`WithFirstFrame`）
   与 relay 写出——二者必须逐字节相同。
-- 续接 Redis 只在 Responses 带 `previous_response_id` 且**选中账号不是 BPS** 时发生
-  （BPS 选中时只跳过解析、不删字段，见下）；普通请求续接零 Redis
-  （`TestContinuationOrdinaryRequestsZeroRedis`）。Codex 会话路径的 Redis 访问由 SDK
+- **SIWC 的同连接前驱不是持久续接**：`store=false`、`SupportsContinuation=false`，不启用会话簿。
+  仅原生 WS 可带本连接最近可续响应的 `previous_response_id`（包括返回有效 ID 的 `generate:false`
+  预热和 `response.incomplete`）；失败、取消和本地拒绝不推进基点，增量可只带工具结果。
+  重连或 `previous_response_not_found` 后由客户端去掉前驱、重发完整输入；网关不缓存历史、
+  不替客户端重放。HTTP 和 HTTP→WS 仍由 SDK 过滤前驱。
+  只有有效 `configuration_update` 的选档覆盖随匹配前驱沿用；完整输入重新计算，未更新则重置。
+  `siwcClientCreate` 只对后续 create（含省略 type）校验原客户端模型，再由 `wsFirstFrameForSel`
+  复用首帧映射；换模型须重连。SIWC 不能重叠 create。SDK 校验匹配活动 ID 的 `response.interrupt`
+  （`discard_partial_items`）；转发不代表平台一定接受，`accepted` / `failed` 回执均不是生成终态。
+- **SIWC 输入兼容仅由 SDK 整形**（HTTP、HTTP→WS、原生 WS 同源）：兼容的明文 `agent_message`
+  和成对旧 shell / 客户端工具搜索历史转为标明来源的 user 数据，不新增可执行声明。支持的延迟工具
+  立即可见；`tool_choice` 按最终可见集合检查，无法保真的限制或内容拒绝，不能静默删任务或放宽选择。
+- 普通请求续接零 Redis（`TestContinuationOrdinaryRequestsZeroRedis`）；带 `previous_response_id`
+  的首请求按计划和 `Selection.SkipContinuation` 决定是否查绑定。Codex 会话路径的 Redis 访问由 SDK
   会话簿按设计 §3 发生（本副本命中零 Redis，`TestCodexConversationLocalHitZeroRedis`），
   回写由 `ConversationWorker` 异步批量完成，不在续接代码里。
 - 硬续接（API key 账号）：missing/expired/Redis 不可用一律 fail-closed（410/503/409），
   零上游拨号；钉选后 `hardContinuation=true`，绝不迁移到其他账号。
-- **BPS 选中时不解析续接**：REST/WS 共用 `admitContinuation`，在 `bpsSkipsContinuation` 为真时直接
-  跳过 Redis；body/首帧保持原样，`previous_response_id` 由 SDK 的 normalize 丢弃
-  （c3api 不做任何额外的 body 扫描/复制；BPS→非 BPS 的 failover 会携带未解析的 id）。
-  判据是**选中账号**，不是计划里是否存在 BPS 候选。
+- **BPS / SIWC 选中时不查续接绑定**：REST/WS 共用 `admitContinuation`，`bpsSkipsContinuation`
+  虽沿用旧名，实际只读调度器按选中账号装配的 `Selection.SkipContinuation`。跳过解析不等于
+  网关删除字段；BPS 由 SDK 过滤，SIWC 见上。判据不是计划里是否存在某一类候选。
 - **Codex 不写续接绑定**：没有任何 Codex 传输写续接绑定（W1/W2/W4/W5 在 Codex 分流之后、
   W6/W7 的 `contTag` 对 Codex 为空，均不可达，代码处有注释）。`resolveContinuationBinding`
   （HTTP 与 WS 共用）：`plan.ContinuationIncompatible()` 为 false（全员原生支持续接）时不做
@@ -411,17 +421,13 @@
   （客户端看不到该 id），其 `response.id` 仍已异步绑定到失败账号（TTL 24h 自动过期；
   客户端不可引用 ⇒ 24h 孤儿键；若上游两跳复用同一 response id，第二跳绑定会 conflict）。
   正常 hold 窗内每流只入队一次；收紧（推迟到 id 帧真正写出）另立切片。
-- **SDK 本地拒绝**（`codexsdk.ErrInvalidRequestBody`，请求体不能整形：非 JSON 对象、缺字符串
-  `model`、`input` 形态错、`service_tier` 含控制字节等）是客户端错误：四个落点——HTTP 两个
-  core 的 SDK 错误分支、`handleCodexDialError` 开头、`codexFirstFrameFailed`（首帧）、
-  `relayWS` client-loop（后续帧）——一律 `errors.Is` 识别，记录 400/`Err4xx`，**不 Classify、
-  不 MarkResult、不 emitCodexOutcome、不故障转移**。HTTP 回 OpenAI 形态
-  `{"error":{"message":"invalid request body","type":"invalid_request_error"}}`（转换车道同样）；
-  例外：wire 已被前跳网关心跳提交（spec sse-predelivery-failover §13 B1）时不写该 JSON，
-  改一组 Responses 错误帧（`codexInvalidBodyMsg` 文案，`TestResponsesCommittedLocalReject`）；
-  WS 回 `{"type":"error","status":400,"error":{…}}`，拨号/首帧落点随后关闭，后续帧落点丢弃
-  该帧、会话继续、不写错误槽。识别只在错误分支做，热路径零开销；`sdkbridge` 必须保留
-  错误链。
+- **SDK 本地拒绝**：`sdkbridge.IsInvalidBody` 识别错误链，`sdkbridge.CodexLocalReject` 是专属
+  `error.code` 与固定文案的唯一映射：前驱失效 `previous_response_not_found`、输入或工具不兼容
+  `unsupported_request`。其它形态错误沿用无 code 的 `invalid_request_error`，禁止按文案猜重放码。
+  HTTP 未提交时回 400 `{"error":{…}}`，已提交只写一组 Responses 错误帧（`TestResponsesCommittedLocalReject`）；
+  WS 回 `{"type":"error","status":400,"error":{…}}`。HTTP、WS 拨号/首帧由 `finishCodexInvalidBody`
+  记录 400/`Err4xx`/`not_sent`，WS 随后关闭。**后续帧**本地拒绝只计 `conv_local_rejects`、回错误帧，
+  不消耗在途轮、不建失败轮、连接继续。各处均不冷却、不换号、不把本地拒绝当上游派发结果。
 - **流内账号级终止必须上报失效链**（spec `upstream-error-attribution` §2 A1）：
   `streamCodexResponsesCore`（HTTP 入口 + codex 通道）在 `sserelay.Relay` 返回后、
   `terminalCloseOut` 改写 `err` **之前**做一次
@@ -442,40 +448,28 @@
   `TestStreamFatalQuotaFrameNotReported`（V4 配额帧不上报、仍 429+10m）/
   `TestStreamFatalNoReportOnClose1011Only`（V5 仅 1011：零内容 ⇒ 5xx+10m，内容之后 ⇒
   network + 无健康事件）。
-- **入站 WS 归因：流内载荷优先 + 已完成轮门**（spec `upstream-error-attribution` §2
-  A2/A3）：`relayWS` 收尾的改判条件由「只在 `end == relayEndUpstreamClosed`」扩到
-  `upPayloadErr != nil && end ∈ {relayEndUpstreamClosed, relayEndUpstreamError} &&
-  !cur.completed()`——上游**错误**关闭（1011 等）同办：流内载荷是上游对失败原因的明确
-  表态，比关闭码更有信息量（429/4xx/5xx 按既有码表归因）。**用户可见变化（已声明）**：
-  错误分支的客户端关闭码由 BASE 的「传播上游关闭码（1011）」变为 **1000**
-  （`relayWSPropagate` 的 `*sserelay.PayloadError` 分支——上游确实在带内声明失败，不
-  虚构 1011）。**已完成轮门**（用户裁决）的**实际生效点是两处更早的门**：① A2 收尾改判
-  里的 `!cur.completed()` ⇒ 终态（completed/incomplete）之后到达的错误帧是轮外陈旧载荷，
-  不覆盖归因（客户端在两支都是 **1000**——陈旧载荷被压制 ⇒ `relayEndUpstreamClosed` 的
-  `client.Close(1000)`；载荷优先 ⇒ `PayloadError` 分支把码钉成 1000。唯一可见差别在**上游
-  侧**：`up.Close(1000)` vs `up.CloseNow()`）；② BASE 既有的
-  `relayClassify` completed-first（`case completed` **恒**返回 `relayEndUpstreamClosed`
-  ⇒ 终态轮一律按成功分类）。`reportWSOutcome` 里 `rd.completed() && ResultFailed ⇒
-  health=nil` 的那条门是**防御性冗余、unreachable-by-construction**（在 `reportWSOutcome`
-  的三个调用点里，`ResultFailed` 只由 `relayEndUpstreamError` 分支产生，而该分支只有在
-  `relayClassify` 的 completed==false 分支 / A2 的 `!cur.completed()` 守卫下才可能出现；
-  上游读者此时已退出、轮状态不再变），保留为防御（将来若有新出口产出「终态轮 + 失败结果」，
-  也不得冷却已交付的那一轮）。
-  `upPayloadErr` 的跨轮清零**只有一个机制**：**翻轮处清零**（终态之后的
-  `response.created` ⇒ `cur.roll`）——roll 只会在本轮终态后发生，此刻在位的载荷必是上一轮
-  的陈旧载荷，不得跨轮（否则「incomplete → 错误帧 → created」之后的干净 1011 会被改判成
-  429）。**终态帧处不清零**（A3，避免两套清零并存）：终态（completed/incomplete）之后、
-  翻轮之前到达的错误帧由 A2 的 `!cur.completed()` 门覆盖——不采用它归因，也不清零。用例锚：
-  `ws_error_payload_attribution_test.go` 的 `TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose`
-  （V6 载荷优先 ⇒ 429 + `StateRetryAfter` + ≥10m + err_logs 原文 + 客户端 1000；
-  **BASE 对照 = network + 5s + 客户端 1011**）、
-  `TestWSErrorPayloadAttributionCompletedRoundGate`（V7 ①completed/②incomplete 之后的
-  陈旧载荷不覆盖归因也不冷却，观测面是上游关闭传播 `up.Close(1000)` vs `CloseNow`；
-  ③终态 → **quota 错误帧 → created 翻轮** → 1011 无载荷 ⇒ network/`KindNetwork`/
-  `StateOPEN`，复合钉**翻轮清零**：错误帧落在终态之后（无终态帧清零可用）且落在 created
-  之前，唯一能清掉它的是 roll——无 roll 清零时陈旧载荷跨轮把第 2 轮的干净 1011 归成
-  429/`StateRetryAfter`）、`TestWSErrorPayloadAttributionNoPayload1011Truncation`
-  （V8 无载荷 1011 文案回归，与既有 `TestRelayWSUpstreamError` 同守分类路径③）。
+- **原生 Responses WS 一轮一结算**（`ws_relay.go` / `ws_rounds.go` / `round.go` / `ws_report.go`）：
+  - `relayWS` 上游读循环单写轮状态，先 `round.observeWSFrame` 再过续接 ACK 闸门。返回值只决定
+    交付资格，不是丢帧指令；只有合格且实际写出的帧计入 `businessN`（包括 `response.created`，
+    不含错误、中断回执、陈旧尾帧）。首轮已打开，包括 `first=nil` 的首帧已发送路径。
+  - 后续 create 经 `wsCreates.write` 发布可撤回意图，确认后按写序消费；本地拒绝、写失败、控制帧
+    不留票。独立 `response.created` 仍可开轮；缺 created 时，新票和新 ID 足以认领直接成功终态，
+    无 ID 的后续直接成功不能凭空扣费。新票后的无 ID 错误可归本轮。冲突或重复的旧终态不抢新票。
+    仅记活动和最近结算 ID 摘要；回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退，
+    可暂留一个独立后继轮，再多则等写结果或取消；不持锁等 I/O、不跨帧留用缓冲。
+  - `completed` / `incomplete` 按本轮真实 usage 结算；`error` / `response.failed` / `response.rejected`
+    一经确认即 `abortWSRound`，不等关闭。`classifyPayloadFailure` 优先 SDK 码表，**仅原生 WS**
+    允许顶层整数 `status` 400..599 兜底，不读 message 猜状态，不改 SSE。耗尽族 429 才有 10 分钟
+    下限。非 Codex 首轮无法定性的无状态码 `error` 仍由 `ws.legacy` 留待关闭判定。已归因的流内失败
+    胜过后续关闭码，关闭时客户端仍收 1000；`response.cancelled` 是轮取消，不是中断回执。
+  - `round.roll` 更新 `#rN` 轮号，清 usage、工具计数、TTFT、交付和结算状态。`round.settle` →
+    `routeLog` 仍是唯一轮级记录路径：零交付拒绝只记 `err_logs`；已交付失败按 `commitStateFor`
+    同 ID 进两表，不重复计费。已发新 create 无回复即断也独立记录，零交付客户端断开记 499、
+    不罚账号。`reportWSOutcome` 对确认的失败调用 `markDispatchHealth` 一次，连接收尾只完成一次
+    派发观测，不重报失败或用 OK 覆盖；租约按连接释放，后续成功轮仍按正常策略处理。
+  - **分配口径**：普通已开轮 delta 不做额外扫描、同步或分配。前轮已结算且新写已确认但缺 created
+    的首 delta 需要区分旧 ID，单列匿名 / 具名基准，两者同样零分配。TTFT、派生 ID 与日志构造是
+    每轮成本，不能混进逐帧口径。
 - `ConversationWorker`：`worker.Loop` 驱动节拍（默认 50ms，可注入）调 `book.Flush`，Flush
   串行（`flushMu`）。节拍 Flush 用 `context.WithoutCancel`（SDK 每批自带 2s 预算；失败批
   不回队，取消即丢），循环只由 `Close` 停止、只在两次 Flush 之间检查退出（SIGTERM 后的
@@ -484,8 +478,9 @@
   扁平键：`conv_*` = `ConversationStats` 全部字段 + `conv_local_rejects`，`shape_*` =
   `ShapeStatsSnapshot()` 全部字段；改字段须同步 `openapi.yaml` `WorkerStatus.stats` 注释与
   `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`（`TestConversationWorkerStatsKeys` 对齐 SDK 字段）。
-- 客户端断连记 499，不进 failover 分类；上游错误原文不透给客户端；Codex WS 面不喂任何
-  客户端头（握手头只来自 SDK）；客户端会话类头与体中的对话标识、`client_metadata` 不出网
+- 客户端断连不进 failover 分类，未交付记 499（WS 已交付后中止沿用 200/abort）。网关本地错误
+  不回显上游原文；原生 WS 的上游事件仍逐帧转发。Codex WS 面不喂任何客户端头（握手头只来自
+  SDK）；客户端会话类头与体中的对话标识、`client_metadata` 不出网
   （`TestCodexClientIdentityNeverEgress`）。
 - **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
@@ -583,11 +578,10 @@
     `scanTools` 语义不动，工具检测必须**按 `"type"` 键锚定**扫描（不能全文搜
     `web_search`——工具参数/引文里出现该词即虚高，`TestToolCountsExtractedWithoutImageSubstring`）。
   - **流式优先级**：`respStreamCounts` 里 done 帧累加、**终态帧取代**（仅当
-    `response.output` 定位成功；≥2 个终态帧取最后一个）；末帧无空行（`ev.Raw`）不计
-    calls（token 照计）。取代函数是 `counts.observeTerminal`（A 裁 A-Minor-4 的改名：
-    WS 轮的 `round.observeTerminal` 会把 **completed 与 incomplete** 两种终态帧都转发
-    进来，HTTP 车道目前只从 `onFrame` 的 `respFrameCompleted` 分支进来、incomplete 帧
-    保留 done 累加值——**改名不改行为**，两个入口的差别是既有事实）。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
+    `response.output` 定位成功）。HTTP 的 `onFrame` 只从 `respFrameCompleted` 调 `observeTerminal`
+    （多次取最后一次），incomplete 保留 done 累加值；末帧无空行（`ev.Raw`）不计 calls（token 照计）。
+    WS 的 `round.observeTerminal` 对本轮首个 **completed 或 incomplete** 直接将已定位的 output
+    交给共用的 `observeTerminalOutput`。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
     `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
     `tools` 合并进落库行。
   - **每个 `usageTuple` 字面量必须同时带 `calls:` 与 `tools:`**——**16 个**构造点
@@ -597,36 +591,29 @@
   - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
     `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
     `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
-  - **一帧只解析一次 type**（spec §4.10）：`responses_frame.go` 的
-    `classifyResponsesFrame`/`classifyResponsesData` 是帧分类**唯一实现**（wire 前缀
-    快路 + `scanKeyValue` 回退 + 空行门 + event 名终态回退，零分配）；四个车道
-    （`caller_responses` / `codex_responses_http` / `caller_converted` / `ws_relay`）
-    只许接 `info.Kind` / `info.Completed` / `info.Incomplete` / `info.Terminal` /
-    `info.Content` / `info.usageTerminal()` 与 `respStreamCounts.onFrame`，**禁止**再写
-    `isResponses*` 逐谓词调用（旧谓词只留作等价性 oracle；`isResponsesItemDone` 已删除）。
+  - **一帧只分类一次**：`responses_frame.go` 的 `classifyResponsesDataType` 共用 wire 前缀快路和
+    `scanKeyValue` 回退。HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）
+    经 `classifyResponsesFrame` 取 `info`，复用 `info.usageTerminal()` 与 `respStreamCounts.onFrame`。
+    原生 WS 的 `classifyResponsesWSData` 复用同次定位的 type，补识别转义选择器、delta、控制和
+    拒绝等事件，不套 SSE 空行门。**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作等价性 oracle）。
     空行门作用于计数与终态，**不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧
     token 照计，#35；`response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——
     spec gemini-to-resp §6.3）。
     **终态有两条口径，别混**（spec `backlog-behavior-fixes` S2）：
     `Terminal` = 三终态（`respFrameKind.terminal()`：completed / failed / incomplete）
     供客户端收尾与「已到终态」判定；`usageTerminal()` = **completed | incomplete**，
-    **不含 failed**——`response.failed` 的帧体也带 `response.usage`，但那一轮没有可交付
-    产出，记账走错误行（`RoundAborted` / err_logs），不是 usage_logs。同一事实写两处
-    就会漂移（incomplete 就是这样漏了一整个切片的），所以 `usageTerminal()` 是**唯一**
-    谓词：`respFrameKind.usageTerminal()` 给只有 kind 的站点（`ws_relay` 的轮状态机），
-    `responsesFrameInfo.usageTerminal()` 给已有 info 的站点。**`Terminal` 永远不能当用量门**（拿它当门会把 `failed` 帧的 `response.usage` 计进 usage_logs，或把 `incomplete` 漏成 0）：问「这一轮该不该记账」只许问 `usageTerminal()`。**消费点五个**，新增第六个
-    必须同批复核计费口径：`caller_responses.go`（REST 原生透传）、`caller_converted.go`
-    （转换车道）、`codex_responses_http.go`（codex HTTP）、`ws_relay.go` 的轮终态
-    （`kind.usageTerminal()` → `round.observeTerminal`）与 `round.go` 的
-    `observeTerminal` 内部取值。
+    **不含 failed**。`response.failed` 即使带 `response.usage` 也不采信；WS 失败轮是否另有
+    usage 行只取决于真实交付，不是失败帧里的 token。**`Terminal` 永远不能当用量门**。
+    HTTP 三车道用 `responsesFrameInfo.usageTerminal()`；`ws_rounds.go` 的 `observeWSFrame`
+    用 `kind.usageTerminal()` → `round.observeTerminal`，复用 `wsLifecycleFields` 的 usage / output
+    视图，不再分类。新增消费点必须同批复核计费口径。
     **重复终态三面口径有意不同，别统一**：WS 轮只在**首个**终态结算，第二次终态
     落 `RoundInvalidDuplicate` → 不重复结算、投递**一条** Warn、之后静默（`round.go`
     `observeTerminal`）；REST 原生透传**后到覆盖**（每帧命中就覆写 `it/ot/cr/cc`，
     最后一次赢，无守卫）；codex HTTP **取首个**（`usageTaken` 置位后不再读）。
     三条车道的账目点不同（轮终态 / 字节流 / 会话），统一任一口径都会造出第二份判据。
-    只有**裸字节**的站点（`round.observeTerminal(f []byte)`）走
-    `usage_extract.go` 的 `responsesTerminalUsage(data)`——它复用 `classifyResponsesData`
-    再读 `response.usage`；已有 `info`/`kind` 的站点**禁止**调它（同一帧会被分类两次）。
+    `usage_extract.go` 的裸字节入口 `responsesTerminalUsage(data)` 只供测试对照；已有 `info` /
+    `kind` 的站点**禁止**调它（同一帧会被分类两次）。
     `sniffResponsesCompletedUsage` 这个名字已删除（无别名）：它的入口有
     `completedTypeBytes` 硬门，incomplete 帧恒返 false。
     **边界：两套词汇、两个用途，都不许改成对方**——`responses_frame.go` 是**逐帧字节
@@ -732,9 +719,9 @@
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
     `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error` 之类
     静默升格成 429）。字段只服务网关侧归类，**不进** `RawJSON`/客户端错误体（§6）。
-    ③ 归因与出口共用同一判据：`classifyStreamFailure` 序 1 **码优先于 status**
-    （命中 ⇒ `failureFromStatus(码表状态)`；未命中 ⇒ 维持 `{0,5xx,5xx}` 并**直接
-    返回，绝不回落 `statusOf`**——未知即"上游坏了"，保留换号），序 2–5 也走
+    ③ 归因与出口共用同一判据：**SSE** 的 `classifyStreamFailure` 序 1 向 `classifyPayloadFailure`
+    传入状态 0（原生 WS 才传顶层状态）。命中 SDK 码表 ⇒ `failureFromStatus(码表状态)`；未命中
+    ⇒ SSE 维持 `{0,5xx,5xx}`，**绝不回落 `statusOf`**。序 2–5 也走
     `failureFromStatus`（状态→档的唯一映射，别新增第二套 switch）；8 处未提交出口
     （`caller_anthropic` / `caller_chat` / `caller_converted` / `caller_gemini` /
     `caller_images` / `caller_images_stream` / `caller_responses` /
@@ -1163,8 +1150,10 @@ go test ./internal/proxy/ -run 'TestUpstreamRejectObserve' -count=1 -v
 TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
 # 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
 go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
-# 流内 fatal 上报 + 入站 WS 载荷优先/完成轮门（spec upstream-error-attribution 切片 A）
-go test ./internal/proxy/ -run 'TestStreamFatal|TestWSErrorPayloadAttribution' -count=1
+# 流内 fatal 上报、原生 WS 轮归属/结算、排队交接与 SIWC 客户端合同
+go test -count=1 -run 'TestStreamFatal|TestWSErrorPayloadAttribution|TestWSRound|TestAdmissionWSSIWCRounds|TestSIWC(Native|Reject)' ./internal/proxy/
+# 普通 delta / 完整轮次 / 省略 created 的首 delta（匿名与具名分开）
+go test -run '^$' -bench '^BenchmarkWSRound(s|FirstDelta)$' -benchmem ./internal/proxy/
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```

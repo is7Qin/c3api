@@ -19,6 +19,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/admission"
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -731,6 +732,46 @@ func TestWSRoundConfirmedDeltaDoesNotWaitForWriter(t *testing.T) {
 		require.Equal(t, 2, r.index)
 	case <-time.After(2 * time.Second):
 		t.Fatal("a confirmed ticket waited on the writer lock")
+	}
+}
+
+// Follow the relay's same-model SIWC client loop, including ticket publication.
+func (r *round) writeNextWSCreate(ctx context.Context, up wsRelayTransport, sel *api.Selection, frame []byte) error {
+	if create, msg := siwcClientCreate(frame, sel.Model); !create || msg != "" {
+		return fmt.Errorf("expected SIWC create, got %q", msg)
+	}
+	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model))
+}
+
+func TestWSRoundFirstDeltaZeroAlloc(t *testing.T) {
+	ctx, p, sel := t.Context(), &Proxy{}, selForWSReport()
+	sel.CredentialType = credential.TypeSIWC
+	r := newRound("ws", time.Now())
+	require.True(t, r.observeWSFrame(p, ctx, sel, sel.Model, 10, roundWireCompleted("a", 3, 4)))
+	require.True(t, r.billingSettled)
+	prior := *r
+	create, up := []byte(wsRoundCreate), &firstWriteFailTransport{}
+	for _, tc := range []struct {
+		name, frame string
+		named       bool
+	}{
+		{"anonymous", codexWSContentDeltaFrame, false},
+		{"named", `{"type":"response.output_text.delta","response_id":"b","delta":"hi"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := []byte(tc.frame)
+			require.Zero(t, testing.AllocsPerRun(1000, func() {
+				*r = prior
+				up.failed.Store(false) // no-op Write, no per-frame capture
+				if err := r.writeNextWSCreate(ctx, up, sel, create); err != nil {
+					t.Fatal(err)
+				}
+				if !r.observeWSFrame(p, ctx, sel, sel.Model, 10, frame) || r.index != 2 || r.state != RoundOpen || r.billingSettled {
+					t.Fatal("first delta did not open the confirmed second round")
+				}
+			}))
+			require.Equal(t, tc.named, r.ws.active != (wsResponseID{}))
+		})
 	}
 }
 
