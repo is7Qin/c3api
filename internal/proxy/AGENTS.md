@@ -455,7 +455,8 @@
   - 后续 create 经 `wsCreates.write` 发布可撤回意图，确认后按写序消费；本地拒绝、写失败、控制帧
     不留票。独立 `response.created` 仍可开轮；缺 created 时，新票和新 ID 足以认领直接成功终态，
     无 ID 的后续直接成功不能凭空扣费。新票后的无 ID 错误可归本轮。冲突或重复的旧终态不抢新票。
-    仅记活动和最近结算 ID 摘要；回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退，
+    仅记活动和最近结算 ID：解码后 ≤32 字节按原值和长度保存，更长的保存完整 SHA-256，
+    标记区分缺省、原值和摘要。回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退，
     可暂留一个独立后继轮，再多则等写结果或取消；不持锁等 I/O、不跨帧留用缓冲。
   - `completed` / `incomplete` 按本轮真实 usage 结算；`error` / `response.failed` / `response.rejected`
     一经确认即 `abortWSRound`，不等关闭。`classifyPayloadFailure` 优先 SDK 码表，**仅原生 WS**

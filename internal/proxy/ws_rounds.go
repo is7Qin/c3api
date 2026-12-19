@@ -92,7 +92,12 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 	return err
 }
 
-type wsResponseID [sha256.Size]byte
+// A short decoded ID fits in the digest slot itself. The tag distinguishes
+// lengths (including embedded NULs), absent IDs and full SHA-256 digests.
+type wsResponseID struct {
+	value [sha256.Size]byte
+	size  uint8 // 0 absent, 1..32 literal, 33 digest
+}
 
 // Only allocated when a reply races Write. Keep counting real delivery on the
 // reader's provisional round, but delay irreversible effects until confirmation.
@@ -155,16 +160,46 @@ type wsRounds struct {
 	legacy       *sserelay.PayloadError // ambiguous, statusless third-party first-round payload
 }
 
+// wsPlainEnd only consumes a complete ASCII string with no escape or control
+// characters. Everything else needs jsontext's full Unicode/escape checks.
+func wsPlainEnd(f []byte, quote int) int {
+	for i := quote + 1; i < len(f); i++ {
+		c := f[i]
+		if c == '"' {
+			return i + 1
+		}
+		if c == '\\' || c < ' ' || c >= 0x80 {
+			break
+		}
+	}
+	return -1
+}
+
 func wsID(raw []byte) (wsResponseID, bool) {
 	if raw == nil || string(raw) == "null" {
 		return wsResponseID{}, true
 	}
+	if len(raw) >= 2 && raw[0] == '"' && wsPlainEnd(raw, 0) == len(raw) {
+		return wsDecodedID(raw[1 : len(raw)-1])
+	}
 	var scratch [386]byte
 	v, err := jsontext.AppendUnquote(scratch[:0], raw)
-	if err != nil || len(bytes.TrimSpace(v)) == 0 {
+	if err != nil {
 		return wsResponseID{}, false
 	}
-	return sha256.Sum256(v), true
+	return wsDecodedID(v)
+}
+
+func wsDecodedID(v []byte) (wsResponseID, bool) {
+	if len(bytes.TrimSpace(v)) == 0 {
+		return wsResponseID{}, false
+	}
+	if len(v) > sha256.Size {
+		return wsResponseID{sha256.Sum256(v), sha256.Size + 1}, true
+	}
+	var id wsResponseID
+	id.size = uint8(copy(id.value[:], v))
+	return id, true
 }
 
 // Only lifecycle frames need identity. Keep the usage and output views from the
@@ -176,6 +211,117 @@ type wsLifecycle struct {
 }
 
 func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
+	// Small, compact envelopes can be checked and projected in one walk. Don't
+	// speculatively walk a large output that will need the general decoder.
+	if len(f) > 0 && len(f) <= 4096 && f[0] == '{' {
+		var event wsLifecycle
+		var ids [2][]byte
+		if event.compactObject(f, 0, 0, &ids) == len(f) {
+			id, ok := wsFrameID(ids[0], ids[1])
+			if !ok {
+				return wsLifecycle{}, false
+			}
+			event.id = id
+			return event, true
+		}
+	}
+	return wsStrictLifecycleFields(f)
+}
+
+// compactObject accepts only plain ASCII strings, unsigned integers, literals,
+// validated arrays and shallow compact objects. Any uncertainty restarts jsontext
+// on the original frame. Level 0 is the envelope, 1 its response, 2+ ignored.
+func (e *wsLifecycle) compactObject(f []byte, start, level int, ids *[2][]byte) int {
+	if level > 3 {
+		return -1
+	}
+	i := start + 1
+	if i < len(f) && f[i] == '}' {
+		return i + 1
+	}
+	var seen [4]uint64
+	for i < len(f) && f[i] == '"' {
+		end := wsPlainEnd(f, i)
+		if end <= i+2 || end+1 >= len(f) || f[end] != ':' {
+			return -1
+		}
+		key := f[i+1 : end-1]
+		// Identical names always collide; a false positive just takes the
+		// strict path. Escaped names never reach this check.
+		h := key[0]*33 + key[len(key)/2] + byte(len(key))
+		bit := uint64(1) << (h & 63)
+		if seen[h>>6]&bit != 0 {
+			return -1
+		}
+		seen[h>>6] |= bit
+		v := end + 1
+		switch f[v] {
+		case '"':
+			i = wsPlainEnd(f, v)
+		case '{':
+			next := level + 1
+			if level == 0 && string(key) != "response" {
+				next = 2
+			}
+			i = e.compactObject(f, v, next, ids)
+		case '[':
+			// Arrays are opaque here. Keep duplicate-name/UTF-8 checks for
+			// their entire contents without parsing the envelope again.
+			i = skipValue(f, v)
+			if i < 0 || !jsontext.Value(f[v:i]).IsValid() {
+				return -1
+			}
+		case 'n', 't', 'f':
+			i = skipValue(f, v)
+		default:
+			if f[v] < '0' || f[v] > '9' {
+				return -1
+			}
+			i = v + 1
+			if f[v] != '0' {
+				for i < len(f) && f[i] >= '0' && f[i] <= '9' {
+					i++
+				}
+			}
+		}
+		if i < 0 || i >= len(f) {
+			return -1
+		}
+		if level == 0 {
+			switch string(key) {
+			case "response_id":
+				ids[0] = f[v:i]
+			case "status":
+				n, _ := parseStrictIntToken(f[v:i])
+				e.status = int(n)
+			case "item":
+				e.item = f[v:i]
+			}
+		} else if level == 1 {
+			switch string(key) {
+			case "id":
+				ids[1] = f[v:i]
+			case "error":
+				e.failure = f[v:i]
+			case "usage":
+				e.usage = f[v:i]
+			case "output":
+				e.output = f[v:i]
+			}
+		}
+		switch f[i] {
+		case '}':
+			return i + 1
+		case ',':
+			i++
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+func wsStrictLifecycleFields(f []byte) (wsLifecycle, bool) {
 	// 与 SDK 原生事件同口径：type 前缀不等于完整消息。截断、尾随垃圾或
 	// 任意层重复键都不能绑定 ID、消费票据或计费。普通 delta 不进此路径。
 	if !jsontext.Value(f).IsValid() {
@@ -198,12 +344,15 @@ func wsFrameID(direct, nested []byte) (wsResponseID, bool) {
 	if nested == nil {
 		return wsID(direct)
 	}
+	if direct == nil {
+		return wsID(nested)
+	}
 	a, valid := wsID(nested)
 	b, validB := wsID(direct)
-	if !valid || !validB || a != (wsResponseID{}) && b != (wsResponseID{}) && a != b {
+	if !valid || !validB || a.size != 0 && b.size != 0 && a != b {
 		return wsResponseID{}, false
 	}
-	if a == (wsResponseID{}) {
+	if a.size == 0 {
 		a = b
 	}
 	return a, true
@@ -230,9 +379,9 @@ func (w *wsRounds) priorID(id wsResponseID) bool {
 // A distinct created remains sufficient without a ticket. A direct success
 // needs both a ticket and a new ID; failures need only the ticket.
 func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
-	named := id != (wsResponseID{})
+	named := id.size != 0
 	if r.state != RoundOpen {
-		if success && !named || named && (id == r.ws.active || r.ws.active == (wsResponseID{}) && r.ws.priorID(id)) {
+		if success && !named || named && (id == r.ws.active || r.ws.active.size == 0 && r.ws.priorID(id)) {
 			return false
 		}
 		ok, verdict := r.ws.creates.claim(!created)
@@ -243,7 +392,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
 		}
 		r.roll(time.Now())
-	} else if named && (r.ws.priorID(id) || r.ws.active != (wsResponseID{}) && id != r.ws.active) {
+	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
 		return false
@@ -266,7 +415,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			return false
 		}
 		event, ok := wsLifecycleFields(f)
-		if !ok || event.id != (wsResponseID{}) && (event.id == r.ws.active || r.ws.priorID(event.id)) {
+		if !ok || event.id.size != 0 && (event.id == r.ws.active || r.ws.priorID(event.id)) {
 			return false
 		}
 		if early.advanced {
@@ -325,7 +474,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		return false
 	}
 	if kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
-		if kind == respFrameOutputDone && event.id == (wsResponseID{}) {
+		if kind == respFrameOutputDone && event.id.size == 0 {
 			return r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
 		}
 		if !r.acceptWS(event.id, false, false) {

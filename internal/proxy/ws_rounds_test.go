@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -358,6 +359,67 @@ func TestWSRoundBackendNormalizedCreate(t *testing.T) {
 	for _, n := range []int{2, 3} {
 		require.Equal(t, 400, roundRowOf(t, e, n).StatusCode)
 	}
+}
+
+func TestWSRoundIDBoundary(t *testing.T) {
+	for _, n := range []int{1, 31, 32, 33, 512} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			prefix := strings.Repeat("a", n-1)
+			raw := []byte(`"` + prefix + `b"`)
+			id, ok := wsID(raw)
+			require.True(t, ok)
+			escaped, ok := wsID(fmt.Appendf(nil, `"%s\u%04x"`, prefix, 'b'))
+			require.True(t, ok)
+			require.Equal(t, id, escaped)
+			raw[n] = 'c'
+			other, ok := wsID(raw)
+			require.True(t, ok)
+			require.NotEqual(t, id, other)
+			require.Equal(t, id, escaped, "identity must not alias the source buffer")
+			require.Zero(t, testing.AllocsPerRun(100, func() { _, _ = wsID(raw) }))
+		})
+	}
+	_, ok := wsFrameID([]byte(`"a"`), []byte(`"a\u0000"`))
+	require.False(t, ok, "a trailing NUL is part of the ID")
+	_, ok = wsFrameID([]byte(`"雪"`), fmt.Appendf(nil, `"\u%04x"`, '雪'))
+	require.True(t, ok, "escaped and unescaped Unicode IDs must agree")
+	for _, raw := range []string{`""`, `"\t "`, `"\ud800"`, `"a\x20"`, `false`, `"ok"1`, "\"\xff\""} {
+		_, ok := wsID([]byte(raw))
+		require.False(t, ok, "%q", raw)
+	}
+}
+
+// Exercise the same envelope with escaped, colliding, malformed and truncated
+// fields. The strict JSON path is authoritative even for fields we don't read.
+func FuzzWSRoundLifecycleFields(f *testing.F) {
+	f.Add(roundWireCreated("rsp_1"))
+	f.Add(roundWireCompleted("rsp_1", 3, 2))
+	f.Add(respToolCompletedFrame(respToolItemsOutput))
+	f.Add(respToolCompletedFrame(`[{"type":"message","content":[{"type":"output_text","text":"hello","annotations":[]}]}]`))
+	f.Add(respToolCompletedFrame(`[{"id":"a","id":"b"}]`))
+	f.Add(respToolCompletedFrame(`[{"id":"a"},]`))
+	for _, raw := range []string{
+		`{"response_id":"a","response":{"id":"a","error":null,"usage":{"input_tokens":2},"output":[]},"item":{},"status":429}`,
+		`{"response":{"id":"a","usage":{"n":1,"n":2}}}`,
+		`{"response":{"id":"a","unread":{"a":0,"a":1}}}`,
+		`{"response_id":"a","response":{"id":"b","usage":{"input_tokens":5}}}`,
+		`{"response_id":"a","response":{"id":"a\u0000"}}`,
+		`{"response":{"id":"a","id":"b"}}`,
+		`{"abc":0,"abd":1,"response":{"id":"b"}}`,
+		`{"response":{"id":null},"response_id":"b"}`,
+		`{"response":{"id":"a","usage":{"a":0,"b":1}},"extra":true}`,
+		`{"response":{"id":"a"} } garbage`,
+		`{"a":"ok","b":00}`, `{"a":1,}`, `{"x":{},"y":{"a":"\x"}}`,
+		"{\"response\":{\"id\":\"\xff\"}}",
+	} {
+		f.Add([]byte(raw))
+	}
+	f.Fuzz(func(t *testing.T, frame []byte) {
+		want, valid := wsStrictLifecycleFields(frame)
+		got, ok := wsLifecycleFields(frame)
+		require.Equal(t, valid, ok)
+		require.Equal(t, want, got)
+	})
 }
 
 func TestWSRoundLifecycleFieldsZeroAllocs(t *testing.T) {

@@ -147,7 +147,7 @@ func (r *round) completed() bool {
 //
 // 翻轮须有独立 created 或已发出的下一次 create，不能仅凭上一轮的尾帧。
 func (r *round) roll(now time.Time) {
-	if r.ws.active != (wsResponseID{}) {
+	if r.ws.active.size != 0 {
 		r.ws.last = r.ws.active
 	}
 	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil

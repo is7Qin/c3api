@@ -1384,9 +1384,15 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 			if valEnd < 0 {
 				return ""
 			}
+			name := body[i+1 : next-1]
+			escaped := bytes.IndexByte(name, '\\') >= 0
 			for ki, k := range keys {
-				// 按 JSON 解码后的键比较，转义拼写也不分配。
-				if !modelStringEquals(body[i:next], k) {
+				// 普通键按原字节匹配；转义拼写仍按解码后的键比较。
+				if escaped {
+					if !modelStringEquals(body[i:next], k) {
+						continue
+					}
+				} else if string(name) != k {
 					continue
 				}
 				bit := uint64(1) << uint(ki)
