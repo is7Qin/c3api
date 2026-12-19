@@ -53,6 +53,7 @@ const (
 	respFrameCancelled
 	respFrameInterrupt
 	respFrameDelta
+	respFrameOutputDone
 )
 
 // 结构帧（Lifecycle）与不可解析载荷的字面量。**只**在本文件使用；`strip_scan.go`
@@ -240,6 +241,10 @@ func classifyResponsesWSData(data []byte) respFrameKind {
 		return respFrameCancelled
 	case "response.interrupt", "response.interrupt.accepted", "response.interrupt.failed":
 		return respFrameInterrupt
+	}
+	// output_text.done、content_part.done 等携带内容；response.done 本身是尾帧。
+	if kind == respFrameOther && len(typ) > len("response.done") && bytes.HasSuffix(typ, []byte(".done")) && bytes.HasPrefix(typ, []byte("response.")) {
+		return respFrameOutputDone
 	}
 	return kind
 }

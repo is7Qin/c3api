@@ -1122,7 +1122,11 @@ func (c *respStreamCounts) onFrame(kind respFrameKind, data []byte) {
 // observeItemDone output_item.done 帧累加（item 类型/status/result 语义见
 // parseOutputItem + classifyOutputItem）。
 func (c *respStreamCounts) observeItemDone(data []byte) {
-	oc := respItemDoneCounts(data, c.imgOn)
+	c.addItemDone(respItemDoneCounts(data, c.imgOn))
+}
+
+// WS 已在关联 response_id 时取到 item；与 HTTP 共用同一累加入口。
+func (c *respStreamCounts) addItemDone(oc outputCounts) {
 	c.doneWeb += oc.Web
 	c.doneFile += oc.File
 	c.doneImg += oc.Img

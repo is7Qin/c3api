@@ -26,35 +26,64 @@ import (
 // Only subsequent creates publish tickets. FIFO consumption needs a count, not
 // a list of requests, and the client loop has at most one Write in progress.
 type wsCreates struct {
-	pending atomic.Int64
+	mu      sync.Mutex // relay's endMu; never held over I/O
 	writing sync.WaitGroup
+	pending atomic.Int64 // unanswered creates, including the intent at the tail
+	sending bool         // the one unclaimed Write in progress
+	verdict chan bool
+}
+
+// A reply racing the only outstanding Write cannot prove it was sent: the
+// SDK may still reject it locally. Reserve that exact verdict, not a later send.
+func (c *wsCreates) claim(confirm bool) (bool, <-chan bool) {
+	if c.pending.Load() == 0 { // unrequested tails, including deltas, never lock
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := c.pending.Load()
+	if n == 0 {
+		return false, nil
+	}
+	c.pending.Store(n - 1)
+	if n > 1 || !c.sending { // FIFO: older committed tickets have priority.
+		return true, nil
+	}
+	c.sending = false
+	if confirm {
+		c.verdict = make(chan bool, 1)
+		return true, c.verdict
+	}
+	return true, nil
 }
 
 func (c *wsCreates) take() bool {
-	for n := c.pending.Load(); n > 0; n = c.pending.Load() {
-		if c.pending.CompareAndSwap(n, n-1) {
-			return true
-		}
-	}
-	return false
+	ok, _ := c.claim(false)
+	return ok
 }
 
-func (c *wsCreates) write(ctx context.Context, endMu *sync.Mutex, up wsRelayTransport, typ websocket.MessageType, frame []byte) error {
-	// Fence registration against the final snapshot after cancellation. Never
-	// hold endMu over I/O or wait for a write while processing a response.
-	endMu.Lock()
+func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte) error {
+	// Fence registration against the final snapshot after cancellation.
+	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
-		endMu.Unlock()
+		c.mu.Unlock()
 		return err
 	}
 	c.writing.Add(1)
-	endMu.Unlock()
+	c.sending = true
 	c.pending.Add(1)
+	c.mu.Unlock()
 	written := false
 	defer func() {
-		if !written {
-			c.take() // withdraw on rejection/error/panic unless already answered
+		c.mu.Lock()
+		if c.verdict != nil {
+			c.verdict <- written
+			c.verdict = nil
+		} else if c.sending && !written {
+			c.pending.Add(-1)
 		}
+		c.sending = false
+		c.mu.Unlock()
 		c.writing.Done()
 	}()
 	err := up.Write(ctx, typ, frame)
@@ -64,8 +93,26 @@ func (c *wsCreates) write(ctx context.Context, endMu *sync.Mutex, up wsRelayTran
 
 type wsResponseID [sha256.Size]byte
 
+// Only allocated when a reply races Write. Keep counting real delivery on the
+// reader's provisional round, but delay irreversible effects until confirmation.
+// The checkpoint contains no frame bytes or copied synchronization primitives.
+type wsRacedRound struct {
+	before  round
+	verdict <-chan bool
+	failure streamFailure
+	read    chan context.Context
+	reply   chan wsReadResult
+}
+
+type wsReadResult struct {
+	typ websocket.MessageType
+	f   []byte
+	err error
+}
+
 type wsRounds struct {
-	creates      wsCreates
+	creates      *wsCreates
+	raced        *wsRacedRound
 	active, last wsResponseID
 	created      bool
 	result       AttemptResult          // settled failure/cancellation, never a second health event
@@ -87,9 +134,9 @@ func wsID(raw []byte) (wsResponseID, bool) {
 // Only lifecycle frames need identity. Keep the usage and output views from the
 // same scan for settlement; none of these slices survives the frame.
 type wsLifecycle struct {
-	id                     wsResponseID
-	status                 int
-	failure, usage, output []byte
+	id                           wsResponseID
+	status                       int
+	failure, usage, output, item []byte
 }
 
 func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
@@ -99,7 +146,7 @@ func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
 		return wsLifecycle{}, false
 	}
 	var top, nested [4][]byte
-	if scanUniqueTopLevelKeys(f, []string{"response", "response_id", "status", "type"}, top[:]) != "" ||
+	if scanUniqueTopLevelKeys(f, []string{"response", "response_id", "status", "item"}, top[:]) != "" ||
 		scanUniqueTopLevelKeys(top[0], []string{"id", "error", "usage", "output"}, nested[:]) != "" {
 		return wsLifecycle{}, false
 	}
@@ -112,7 +159,7 @@ func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
 		a = b
 	}
 	n, _ := parseStrictIntToken(top[2])
-	return wsLifecycle{id: a, status: int(n), failure: nested[1], usage: nested[2], output: nested[3]}, true
+	return wsLifecycle{id: a, status: int(n), failure: nested[1], usage: nested[2], output: nested[3], item: top[3]}, true
 }
 
 // A distinct created remains sufficient without a ticket. A direct success
@@ -127,8 +174,12 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 		if named && id == last || success && !named {
 			return false
 		}
-		if !r.ws.creates.take() && !created {
+		ok, verdict := r.ws.creates.claim(!created)
+		if !ok && !created {
 			return false
+		}
+		if verdict != nil {
+			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
 		}
 		r.roll(time.Now())
 	} else if named && (id == r.ws.last || r.ws.active != (wsResponseID{}) && id != r.ws.active) {
@@ -152,22 +203,19 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 	switch kind {
 	case respFrameInterrupt:
 		return false
-	case respFrameDelta, respFrameItemDone:
-		if r.state != RoundOpen {
-			if !r.ws.creates.take() {
-				return false
-			}
-			r.roll(time.Now())
+	case respFrameDelta:
+		if r.state == RoundOpen {
+			return true
 		}
-		if kind == respFrameItemDone {
-			r.counts.observeItemDone(f)
+		// Only a possible round boundary needs an ID, never an open-round delta.
+		if r.ws.creates.pending.Load() == 0 {
+			return false
 		}
-		return true
 	case respFrameLifecycle:
 		return r.state == RoundOpen
-	case respFrameOther, respFrameUnparsed:
+	case respFrameOther, respFrameUnparsed, respFrameOutputDone:
 		pe = sserelay.AsPayloadError(sserelay.Event{Data: f})
-		if pe == nil {
+		if pe == nil && kind != respFrameOutputDone {
 			return r.state == RoundOpen
 		}
 	}
@@ -175,12 +223,26 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		if !r.observeTerminal(p, f, sel) {
 			return false
 		}
-		p.settleRound(ctx, r, sel, reqModel, groupID)
+		if r.ws.raced == nil {
+			p.settleRound(ctx, r, sel, reqModel, groupID)
+		}
 		return true
 	}
 	event, ok := wsLifecycleFields(f)
 	if !ok {
 		return false
+	}
+	if kind == respFrameDelta || kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
+		if kind == respFrameOutputDone && event.id == (wsResponseID{}) {
+			return r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
+		}
+		if !r.acceptWS(event.id, false, false) {
+			return false
+		}
+		if kind == respFrameItemDone {
+			r.counts.addItemDone(countOutputElement(event.item, r.counts.imgOn))
+		}
+		return true
 	}
 	created := kind == respFrameCreated
 	if !r.acceptWS(event.id, created, false) {
@@ -212,6 +274,10 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			return false
 		}
 	}
+	if early := r.ws.raced; early != nil {
+		early.failure = failure
+		return false
+	}
 	r.abortWSRound(p, ctx, sel, reqModel, groupID, failure)
 	return false
 }
@@ -229,12 +295,10 @@ func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, 
 }
 
 func (r *round) classifyClose(uc *websocket.CloseError, ue, ce, pe error) (relayEnd, error) {
-	switch r.ws.result {
-	case ResultFailed:
+	if r.ws.result == ResultFailed {
 		return relayEndUpstreamError, nil
-	case ResultClientCancel:
-		return relayEndClientAbort, nil
 	}
+	// response.cancelled 只声明轮结果；客户端仍在线，按真实关闭方向传播握手。
 	end, cause := relayClassify(uc, ue, ce, pe, r.completed())
 	if r.state == RoundOpen && end != relayEndClientAbort {
 		if r.ws.legacy != nil {

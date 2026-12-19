@@ -116,7 +116,6 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	endCh := make(chan struct{}, 3)
 	var (
 		wg                        sync.WaitGroup
-		endMu                     sync.Mutex
 		upClose                   *websocket.CloseError // 上游关闭帧（分类最高权威，仅 up-loop 写入）
 		upErr, clientErr, pingErr error
 	)
@@ -127,6 +126,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// `<-upLoopDone` 之后读快照（close 建 happens-before）——与旧 businessN/
 	// roundCompleted 同款，故 billingSettled 用普通 bool（无跨 goroutine 结算者）。
 	cur := newRound(reqID, start)
+	creates := cur.ws.creates // 只有这份连接级证据与写者共享；轮快照回退不改它。
+	endMu := &creates.mu
 	// 图片检测门是**连接级**不变量（R5.2）：赋值一次，roll 只 reset 计数不清它。
 	cur.counts.imgOn = respImageDetectOn(sel)
 	// setErr 记录单侧退出错误（首写生效；取消副作用不记录）。dst 指针即
@@ -229,7 +230,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				create = isResponseCreateFrame(f)
 			}
 			if create {
-				err = cur.ws.creates.write(relayCtx, &endMu, up, typ, f)
+				err = creates.write(relayCtx, up, typ, f)
 			} else {
 				err = up.Write(relayCtx, typ, f)
 			}
@@ -260,6 +261,27 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 上游 → 客户端（热路径：预筛嗅探 response.completed 取 usage）
 		defer close(upLoopDone)                   // 编排等本读者退出后再分类，保证记录可见性
 		defer relayRecover("up-loop", &clientErr) // panic 按身份入槽：本 goroutine 故障归客户端侧
+		resolveRaced := func(sent bool) {
+			early := cur.ws.raced
+			if early.read != nil {
+				close(early.read)
+			}
+			cur.ws.raced = nil
+			switch {
+			case !sent:
+				*cur = early.before
+			case cur.completed():
+				p.settleRound(relayCtx, cur, sel, reqModel, groupID)
+			case early.failure.ET != "":
+				cur.abortWSRound(p, relayCtx, sel, reqModel, groupID, early.failure)
+			}
+		}
+		defer func() {
+			if early := cur.ws.raced; early != nil {
+				relayCancel()
+				resolveRaced(<-early.verdict) // 写者已取消，只等该次写的最终结果。
+			}
+		}()
 		for {
 			// ACK 前读上限：停滞上游不得无限扣住未绑定帧（无 ACKed 绑定时
 			// 生效；ACK 后恢复无总体流超时的既有设计）。
@@ -268,7 +290,50 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if contTag != "" && !contAcked {
 				readCtx, readCancel = context.WithTimeout(relayCtx, contWSAckTimeout)
 			}
-			typ, f, err := up.Read(readCtx)
+			var typ websocket.MessageType
+			var f []byte
+			var err error
+			early := cur.ws.raced
+			terminalPending := early != nil && (cur.completed() || early.failure.ET != "")
+			if terminalPending {
+				// 只有终态抢在写结果前才要同时等两侧：等写会挡关闭帧，等读会
+				// 推迟结算。单个临时读者按需读一帧，不预取；写结果一到即退。
+				if early.read == nil {
+					early.read = make(chan context.Context)
+					early.reply = make(chan wsReadResult, 1)
+					wg.Go(func() {
+						defer close(early.reply)
+						defer relayRecover("up-loop", &clientErr)
+						for ctx := range early.read {
+							kind, data, readErr := up.Read(ctx)
+							early.reply <- wsReadResult{kind, data, readErr}
+						}
+					})
+				}
+				early.read <- readCtx
+				var read wsReadResult
+				var ok bool
+				select {
+				case sent := <-early.verdict:
+					resolveRaced(sent)
+					read, ok = <-early.reply
+				case read, ok = <-early.reply:
+				}
+				typ, f, err = read.typ, read.f, read.err
+				if !ok {
+					err = context.Canceled // Read panic，已由 relayRecover 记槽。
+				}
+			} else {
+				typ, f, err = up.Read(readCtx)
+			}
+			if cur.ws.raced != nil {
+				// 下一次真实写出/回复前，前一写者已发布结果，须先解开归属。
+				select {
+				case sent := <-early.verdict:
+					resolveRaced(sent)
+				default:
+				}
+			}
 			if readCancel != nil {
 				readCancel()
 			}
@@ -290,7 +355,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				frameHook(f) // codex 路径：判死帧 → FatalAuth（唯一跨边界点，判死帧照常透传客户端）
 			}
 			// 先归属并结算，再过 ACK 闸门。错误、回执和陈旧尾帧原样转发，不算交付。
-			business := cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
+			business := (!terminalPending || cur.ws.raced == nil) && cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
 			if business && cur.ttft == nil {
 				ms := time.Since(cur.StartedAt).Milliseconds()
 				cur.ttft = &ms
@@ -428,8 +493,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	endMu.Unlock()
 	// relayCancel + endMu 的快照封住新写入；只等已取消的 create 写者撤回或提交，
 	// 不等仍在 client.Read 的循环。本轮已结算但下一个 create 没收到响应也要独立收尾。
-	cur.ws.creates.writing.Wait()
-	for cur.ws.creates.take() {
+	creates.writing.Wait()
+	for creates.take() {
 		if cur.state == RoundOpen {
 			end, cause := cur.classifyClose(uc, ue, ce, pe)
 			failure := streamFailure{ET: domain.ErrAbort}

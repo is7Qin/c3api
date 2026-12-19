@@ -112,7 +112,7 @@ type round struct {
 
 // newRound 连接的第 1 轮：轮起点 = 连接开始时刻（单轮 WS 车道因此与旧行为同值）。
 func newRound(base string, start time.Time) *round {
-	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen}
+	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen, ws: wsRounds{creates: &wsCreates{}}}
 }
 
 // requestID 本轮派生的 request_id（§6.2）：index==1 → base；index>=2 → base#rK。
@@ -197,9 +197,6 @@ func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
 	if raw, ok := usageValue(event.usage); ok {
 		r.usage = usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes)
 		r.state = RoundCompletedWithUsage
-		// codex 会话轮次推进（成功取到 usage 时 Step 一次；非 codex
-		// Selection 无会话 → no-op）。多轮语义：每轮各 Step 一次。
-		sel.HandleOrDetached().StepIdentity()
 		return true
 	}
 	r.state = RoundCompletedWithoutUsage
@@ -280,6 +277,10 @@ func (p *Proxy) buildRoundLog(r *round, groupID, accountID int64, reqModel, mapp
 // 轮边界成本（§9 非功能约束）：一次 buildRoundLog（栈上组装 + 一次 ctx 查表）+
 // 一次 routeLog 入队 + 一次内存扣减。无逐帧开销——本函数只在终态帧上跑。
 func (p *Proxy) settleRound(ctx context.Context, r *round, sel *api.Selection, reqModel string, groupID int64) {
+	// 身份推进也只在确认写出后执行；本地拒绝不能消耗会话轮次。
+	if r.state == RoundCompletedWithUsage && !r.billingSettled {
+		sel.HandleOrDetached().StepIdentity()
+	}
 	l := withCommit(
 		logWithCtx(ctx, p.buildRoundLog(r, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, r.usage)),
 		CommitResponseStarted,

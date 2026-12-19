@@ -203,6 +203,10 @@ func wsOutcomeForUpstreamStatus(base AttemptOutcome, status int, u usageTuple, t
 
 // frame 非 nil：上游已声明本轮终态失败。立即结算并上报健康，仍由连接收尾完成观测。
 func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, rd *round, groupID int64, reqModel string, sent, writeFailed bool, cause error, frame *streamFailure) error {
+	if frame == nil && rd.ws.result == ResultClientCancel {
+		// 上游正常关闭不抹去已经结算的取消；握手方向由 relayClassify 独立决定。
+		outcome = wsOutcomeForClientAbort(outcome, rd.businessN > 0, rd.usageSnapshot(), rd.ttft)
+	}
 	if err := outcome.Validate(); err != nil {
 		return err
 	}
