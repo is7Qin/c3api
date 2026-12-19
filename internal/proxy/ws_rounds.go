@@ -221,16 +221,18 @@ func wsFirstDeltaID(f []byte) (wsResponseID, bool) {
 	return wsFrameID(top[0], nested[0])
 }
 
+// After an independent created, last may be provisional. Until Write resolves,
+// neither that ID nor the checkpoint's last confirmed ID can bind the successor.
+func (w *wsRounds) priorID(id wsResponseID) bool {
+	return id == w.last || w.raced != nil && w.raced.advanced && id == w.raced.before.ws.last
+}
+
 // A distinct created remains sufficient without a ticket. A direct success
 // needs both a ticket and a new ID; failures need only the ticket.
 func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 	named := id != (wsResponseID{})
 	if r.state != RoundOpen {
-		last := r.ws.active
-		if last == (wsResponseID{}) {
-			last = r.ws.last
-		}
-		if named && id == last || success && !named {
+		if success && !named || named && (id == r.ws.active || r.ws.active == (wsResponseID{}) && r.ws.priorID(id)) {
 			return false
 		}
 		ok, verdict := r.ws.creates.claim(!created)
@@ -241,7 +243,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
 		}
 		r.roll(time.Now())
-	} else if named && (id == r.ws.last || r.ws.active != (wsResponseID{}) && id != r.ws.active) {
+	} else if named && (r.ws.priorID(id) || r.ws.active != (wsResponseID{}) && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
 		return false
@@ -264,7 +266,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			return false
 		}
 		event, ok := wsLifecycleFields(f)
-		if !ok || event.id != (wsResponseID{}) && (event.id == r.ws.active || event.id == r.ws.last) {
+		if !ok || event.id != (wsResponseID{}) && (event.id == r.ws.active || r.ws.priorID(event.id)) {
 			return false
 		}
 		if early.advanced {
@@ -338,7 +340,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 	if !r.acceptWS(event.id, created, false) {
 		// Pipelined backend: the next distinct created supersedes the active
 		// binding. Its missing terminal cannot be supplied by a later stale frame.
-		if !created || r.state != RoundOpen || event.id == r.ws.last || !r.ws.creates.take() {
+		if !created || r.state != RoundOpen || r.ws.priorID(event.id) || !r.ws.creates.take() {
 			return false
 		}
 		r.abortWSRound(p, ctx, sel, reqModel, groupID, classifyStreamFailure(io.ErrUnexpectedEOF))

@@ -525,6 +525,33 @@ func TestWSRoundIndependentCreatedBeforeVerdict(t *testing.T) {
 	}
 }
 
+func TestWSRoundAnonymousSuccessorRejectsConfirmedID(t *testing.T) {
+	for _, stale := range []struct{ name, frame string }{
+		{"completed", string(roundWireCompleted("a", 1, 1))},
+		{"item", `{"type":"response.output_item.done","response_id":"a","item":{"type":"web_search_call","id":"x"}}`},
+		{"failed", `{"type":"response.failed","response":{"id":"a"},"status":429}`},
+		{"created", string(roundWireCreated("a"))},
+	} {
+		t.Run(stale.name, func(t *testing.T) {
+			s, release := startWSRacedWrite(t, false)
+			s.reply(t, string(roundWireCompleted("b", 4, 1)))
+			s.reply(t, `{"type":"response.created","response":{}}`)
+			s.reply(t, stale.frame)
+			s.reply(t, string(roundWireCompleted("c", 8, 5)))
+			close(release)
+			require.JSONEq(t, siwcNotFound, gjson.GetBytes(readResponsesWSFrame(t, s.client), "error").Raw)
+			u, e := s.finish(t, ResultSuccess)
+			require.Empty(t, e)
+			require.Len(t, u, 2)
+			require.Equal(t, int64(2), roundRowOf(t, u, 1).TotalTokens)
+			c := roundRowOf(t, u, 2)
+			require.Equal(t, int64(13), c.TotalTokens)
+			require.Zero(t, c.CallCount)
+			require.Zero(t, s.p.sched.RuleEventsSubmitted())
+		})
+	}
+}
+
 func TestWSRoundIndependentCreatedOverflow(t *testing.T) {
 	for _, mode := range []string{"accepted", "withdrawn", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
@@ -553,6 +580,10 @@ func TestWSRoundIndependentCreatedOverflow(t *testing.T) {
 				require.True(t, observe(roundWireCompleted("c", 8, 5)))
 				require.False(t, observe(roundWireCreated("c")), "duplicates never wait")
 				got := make(chan bool, 1)
+				go func() { got <- observe(roundWireCreated("a")) }()
+				synctest.Wait()
+				require.Len(t, got, 1, "the last confirmed ID must not trigger overflow backpressure")
+				require.False(t, <-got)
 				go func() { got <- observe(roundWireCreated("d")) }()
 				synctest.Wait()
 				require.Empty(t, got, "a second successor must wait, not disappear")
