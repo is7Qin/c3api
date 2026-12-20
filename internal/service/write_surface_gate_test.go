@@ -180,6 +180,7 @@ var allowedServiceMethods = []string{
 	"ListPaymentProviders",
 	"ListPriceEntries",
 	"ListPriceVariants",
+	"ListProbeRuleGrid",
 	"ListProbeRuleStates",
 	"ListProbeRules",
 	"ListProxies",
@@ -367,6 +368,7 @@ var allowedServiceMethods = []string{
 	"CreateSubscriptionPlan",
 	"DeleteSubscriptionPlan",
 	"GetSubscription",
+	"GetSubscriptionPage",
 	"GetSubscriptionPlan",
 	// GetSubscriptionReport 是订阅**运营报表**的唯一读入口（spec subscription-reports
 	// §4.2）：纯只读（七段 SELECT，无写库路径），登记在此表是为了让方法面变更仍然
@@ -378,6 +380,7 @@ var allowedServiceMethods = []string{
 	"ListSubscriptionPlans",
 	"ListSubscriptions",
 	"ListUserSubscriptions",
+	"ListUserSubscriptionsPage",
 	"PatchSubscriptionCycle",
 	"PatchSubscriptionTerms",
 	"RevokeSubscription",

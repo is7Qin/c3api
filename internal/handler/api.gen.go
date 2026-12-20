@@ -275,11 +275,28 @@ const (
 	ProbeRuleFormatOpenaiResponsesWs ProbeRuleFormat = "openai-responses-ws"
 )
 
+// Defines values for ProbeRuleGridView.
+const (
+	ProbeRuleGridAll      ProbeRuleGridView = "all"
+	ProbeRuleGridCurrent  ProbeRuleGridView = "current"
+	ProbeRuleGridDisabled ProbeRuleGridView = "disabled"
+	ProbeRuleGridHistory  ProbeRuleGridView = "history"
+	ProbeRuleGridIssues   ProbeRuleGridView = "issues"
+)
+
 // Defines values for ProbeRuleKind.
 const (
 	ProbeRuleKindAnswer       ProbeRuleKind = "answer"
 	ProbeRuleKindLatency      ProbeRuleKind = "latency"
 	ProbeRuleKindReachability ProbeRuleKind = "reachability"
+)
+
+// Defines values for ProbeRuleStateAccountStatus.
+const (
+	ProbeAccountActive   ProbeRuleStateAccountStatus = "active"
+	ProbeAccountDeleted  ProbeRuleStateAccountStatus = "deleted"
+	ProbeAccountDisabled ProbeRuleStateAccountStatus = "disabled"
+	ProbeAccountFailed   ProbeRuleStateAccountStatus = "failed"
 )
 
 // Defines values for Provider.
@@ -1101,8 +1118,13 @@ type AdminTempBalanceRow struct {
 
 // AdminTempBalancesResponse defines model for AdminTempBalancesResponse.
 type AdminTempBalancesResponse struct {
-	Rows  []AdminTempBalanceRow `json:"rows"`
-	Total int64                 `json:"total"`
+	Rows []AdminTempBalanceRow `json:"rows"`
+
+	// Total 筛选后总行数（含过期、用尽和负额，分页前）
+	Total int64 `json:"total"`
+
+	// TotalUsd 筛选后全部有效正额合计 USD（未过期或永久，分页前）
+	TotalUsd float64 `json:"total_usd"`
 }
 
 // AttemptChainHop defines model for AttemptChainHop.
@@ -2633,6 +2655,9 @@ type ProbeRule struct {
 // ProbeRuleFormat 探测请求的文本格式（四值）。`openai-images`/`openai-search` 不进规则面
 type ProbeRuleFormat string
 
+// ProbeRuleGridView defines model for ProbeRuleGridView.
+type ProbeRuleGridView string
+
 // ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
 type ProbeRuleInput struct {
 	// Enabled 缺省 true
@@ -2695,6 +2720,9 @@ type ProbeRuleState struct {
 	// AccountName 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。
 	AccountName string `json:"account_name"`
 
+	// AccountStatus 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+	AccountStatus *ProbeRuleStateAccountStatus `json:"account_status,omitempty"`
+
 	// AssertionStatus 该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在 probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。
 	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
 
@@ -2708,7 +2736,10 @@ type ProbeRuleState struct {
 	ConsecutiveFailures int `json:"consecutive_failures"`
 
 	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串。**不新增**自由文本
-	ErrorClass       string `json:"error_class"`
+	ErrorClass string `json:"error_class"`
+
+	// Historical 仅 grid 返回；账号已删除或停用、规则停用、身份或规则版本已变。历史格的 labels 不是当前信号。
+	Historical       *bool  `json:"historical,omitempty"`
 	IdentityRevision *int64 `json:"identity_revision,omitempty"`
 
 	// Labels **服务端派生值，从不落库**：该行所属规则**声明的** labels 在这一行事实上的 求值结果（`domain.ProbeLabels.Match`）。判据随规则声明走，同一账号在两条规则下 可以有完全不同的 label 集合。不参与路由/调度，不摘账号。 本面**不判新鲜度**（状态格快照面，与现状一致）——与 `/accounts/{id}/conditions` 的 `labels`（坐在 fresh 片段上）是两套新鲜度语义。
@@ -2736,10 +2767,15 @@ type ProbeRuleState struct {
 	StatusCode int `json:"status_code"`
 }
 
+// ProbeRuleStateAccountStatus 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+type ProbeRuleStateAccountStatus string
+
 // ProbeRuleStateListResponse defines model for ProbeRuleStateListResponse.
 type ProbeRuleStateListResponse struct {
 	Items []ProbeRuleState `json:"items"`
-	Total int64            `json:"total"`
+
+	// Total 过滤后的状态格数；指定 grid 时为过滤后的账号数
+	Total int64 `json:"total"`
 }
 
 // ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `labels`——没有 outcome/reason：结论在读取时由事实与该规则声明的 label 派生。
@@ -2909,6 +2945,9 @@ type ProxyImportRowResultReason string
 // ProxyListResponse defines model for ProxyListResponse.
 type ProxyListResponse struct {
 	Rows []Proxy `json:"rows"`
+
+	// Total 当前作用域内符合筛选的总条数（分页前）
+	Total int64 `json:"total"`
 }
 
 // RedemptionCode defines model for RedemptionCode.
@@ -3822,10 +3861,19 @@ type SubscriptionCyclePeriodKind string
 // SubscriptionDetail defines model for SubscriptionDetail.
 type SubscriptionDetail struct {
 	Cycles []SubscriptionCycle `json:"cycles"`
-	Events []SubscriptionEvent `json:"events"`
 
-	// Grant 当前未收口周期的授信（无未收口周期 / 0 额周期 = null）
+	// CyclesTotal 全部周期段数
+	CyclesTotal int64               `json:"cycles_total"`
+	Events      []SubscriptionEvent `json:"events"`
+
+	// EventsTotal 当前保留的事件总数
+	EventsTotal int64 `json:"events_total"`
+
+	// Grant 最近关联了授信的未收口段的余额，与历史窗口无关；关联行缺失时为 null，不回退
 	Grant *SubscriptionGrant `json:"grant"`
+
+	// OpenCycle 最新未收口的周期段，与历史窗口无关
+	OpenCycle *SubscriptionCycle `json:"open_cycle"`
 
 	// Plan 套餐目录行（软删仍返回；行缺失 = null，存量订阅按已记录条款继续）
 	Plan         *SubscriptionPlan `json:"plan"`
@@ -4517,6 +4565,12 @@ type ListOrder string
 // ListSort defines model for ListSort.
 type ListSort = string
 
+// ProbeRuleGrid defines model for ProbeRuleGrid.
+type ProbeRuleGrid = ProbeRuleGridView
+
+// ProbeRuleStateLimit defines model for ProbeRuleStateLimit.
+type ProbeRuleStateLimit = int
+
 // StatsFrom defines model for StatsFrom.
 type StatsFrom = time.Time
 
@@ -4788,13 +4842,25 @@ type PutPriceVariantsParams struct {
 
 // GetProbeRuleStatesParams defines parameters for GetProbeRuleStates.
 type GetProbeRuleStatesParams struct {
-	RuleId    *int64 `form:"rule_id,omitempty" json:"rule_id,omitempty"`
-	AccountId *int64 `form:"account_id,omitempty" json:"account_id,omitempty"`
+	// Grid 省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。 指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。 current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号； disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。 按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。 空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。
+	Grid      *ProbeRuleGrid `form:"grid,omitempty" json:"grid,omitempty"`
+	RuleId    *int64         `form:"rule_id,omitempty" json:"rule_id,omitempty"`
+	AccountId *int64         `form:"account_id,omitempty" json:"account_id,omitempty"`
 
 	// Label 只看命中该 label 的格子（`key=value`）。判据 = 该行所属规则**声明的** labels 在这一行状态事实上成立（与 `Match` 同一份语义：`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer` 前置项）。非法文法 ⇒ 400
-	Label  *string `form:"label,omitempty" json:"label,omitempty"`
-	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset *int    `form:"offset,omitempty" json:"offset,omitempty"`
+	Label *string `form:"label,omitempty" json:"label,omitempty"`
+
+	// Limit 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。
+	Limit  *ProbeRuleStateLimit `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *ListOffset          `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// GetProxiesParams defines parameters for GetProxies.
+type GetProxiesParams struct {
+	// Limit 每页条数（上限 200，超限裁剪到 200）
+	Limit  *ListLimit  `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *ListOffset `form:"offset,omitempty" json:"offset,omitempty"`
+	Search *string     `form:"search,omitempty" json:"search,omitempty"`
 }
 
 // GetRedemptionCodesParams defines parameters for GetRedemptionCodes.
@@ -5056,6 +5122,14 @@ type GetSubscriptionsParams struct {
 
 // GetSubscriptionsParamsStatus defines parameters for GetSubscriptions.
 type GetSubscriptionsParamsStatus string
+
+// GetSubscriptionParams defines parameters for GetSubscription.
+type GetSubscriptionParams struct {
+	CyclesLimit  *int `form:"cycles_limit,omitempty" json:"cycles_limit,omitempty"`
+	CyclesOffset *int `form:"cycles_offset,omitempty" json:"cycles_offset,omitempty"`
+	EventsLimit  *int `form:"events_limit,omitempty" json:"events_limit,omitempty"`
+	EventsOffset *int `form:"events_offset,omitempty" json:"events_offset,omitempty"`
+}
 
 // GetAdminSupplierBalancesParams defines parameters for GetAdminSupplierBalances.
 type GetAdminSupplierBalancesParams struct {
@@ -5567,7 +5641,7 @@ type ServerInterface interface {
 	// 创建探测规则（owner 由作用域决定，请求体不携带）
 	// (POST /probe-rules)
 	PostProbeRules(w http.ResponseWriter, r *http.Request)
-	// 账号×规则状态格（分页；可按规则/账号/降智筛选）
+	// 账号×规则状态格（按格或按账号分页）
 	// (GET /probe-rules/states)
 	GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams)
 	// 删除探测规则（状态格随外键级联消失）
@@ -5582,9 +5656,9 @@ type ServerInterface interface {
 	// 规则测试（原样回执 + 判定旁注；**不落库、不推进状态机**）
 	// (POST /probe-rules/{id}/run)
 	PostProbeRulesIdRun(w http.ResponseWriter, r *http.Request, id int64)
-	// 代理条目列表（无分页，id 升序稳定序）
+	// 代理条目列表
 	// (GET /proxies)
-	GetProxies(w http.ResponseWriter, r *http.Request)
+	GetProxies(w http.ResponseWriter, r *http.Request, params GetProxiesParams)
 	// 新建代理条目（name 唯一；冲突 → 409；缺省 enabled=true）
 	// (POST /proxies)
 	PostProxies(w http.ResponseWriter, r *http.Request)
@@ -5692,7 +5766,7 @@ type ServerInterface interface {
 	PostSubscriptions(w http.ResponseWriter, r *http.Request)
 	// 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
 	// (GET /subscriptions/{id})
-	GetSubscription(w http.ResponseWriter, r *http.Request, id int64)
+	GetSubscription(w http.ResponseWriter, r *http.Request, id int64, params GetSubscriptionParams)
 	// 改条款（七字段全量替换，影响后续每期；不改当前周期与授信；缺失 ⇒ 404）
 	// (PATCH /subscriptions/{id})
 	PatchSubscription(w http.ResponseWriter, r *http.Request, id int64)
@@ -6230,7 +6304,7 @@ func (_ Unimplemented) PostProbeRules(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 账号×规则状态格（分页；可按规则/账号/降智筛选）
+// 账号×规则状态格（按格或按账号分页）
 // (GET /probe-rules/states)
 func (_ Unimplemented) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -6260,9 +6334,9 @@ func (_ Unimplemented) PostProbeRulesIdRun(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 代理条目列表（无分页，id 升序稳定序）
+// 代理条目列表
 // (GET /proxies)
-func (_ Unimplemented) GetProxies(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetProxies(w http.ResponseWriter, r *http.Request, params GetProxiesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -6478,7 +6552,7 @@ func (_ Unimplemented) PostSubscriptions(w http.ResponseWriter, r *http.Request)
 
 // 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
 // (GET /subscriptions/{id})
-func (_ Unimplemented) GetSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+func (_ Unimplemented) GetSubscription(w http.ResponseWriter, r *http.Request, id int64, params GetSubscriptionParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -8951,6 +9025,14 @@ func (siw *ServerInterfaceWrapper) GetProbeRuleStates(w http.ResponseWriter, r *
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetProbeRuleStatesParams
 
+	// ------------- Optional query parameter "grid" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "grid", r.URL.Query(), &params.Grid)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "grid", Err: err})
+		return
+	}
+
 	// ------------- Optional query parameter "rule_id" -------------
 
 	err = runtime.BindQueryParameter("form", true, false, "rule_id", r.URL.Query(), &params.RuleId)
@@ -9105,8 +9187,37 @@ func (siw *ServerInterfaceWrapper) PostProbeRulesIdRun(w http.ResponseWriter, r 
 // GetProxies operation middleware
 func (siw *ServerInterfaceWrapper) GetProxies(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetProxiesParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "search" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "search", r.URL.Query(), &params.Search)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "search", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetProxies(w, r)
+		siw.Handler.GetProxies(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -10490,8 +10601,43 @@ func (siw *ServerInterfaceWrapper) GetSubscription(w http.ResponseWriter, r *htt
 		return
 	}
 
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetSubscriptionParams
+
+	// ------------- Optional query parameter "cycles_limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "cycles_limit", r.URL.Query(), &params.CyclesLimit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cycles_limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "cycles_offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "cycles_offset", r.URL.Query(), &params.CyclesOffset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cycles_offset", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "events_limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "events_limit", r.URL.Query(), &params.EventsLimit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "events_limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "events_offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "events_offset", r.URL.Query(), &params.EventsOffset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "events_offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetSubscription(w, r, id)
+		siw.Handler.GetSubscription(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {

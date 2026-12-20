@@ -29,11 +29,107 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/handler/supplier"
 )
+
+func TestProbeRuleGridRoutes(t *testing.T) {
+	repos, pool := probePGBase(t)
+	api := New(probePGService(t, repos, &probeStub{}))
+	admin := Handler(api)
+	sup := supplier.Handler(supplierSurface{api: api})
+	ctx := context.Background()
+	tpl := probePGTemplate(t, repos)
+	owner := probePGUser(t, repos, "first@example.org").ID
+	other := probePGUser(t, repos, "second@example.org").ID
+	a := probePGAccount(t, repos, tpl.ID, owner, "mine")
+	b := probePGAccount(t, repos, tpl.ID, other, "other")
+	rule := func(uid int64, name string) domain.ProbeRule {
+		t.Helper()
+		r, err := repos.ProbeRules.CreateProbeRule(domain.WithAccountScope(ctx, domain.SupplierAccountScope(uid)), domainRuleForLabels(0, name))
+		require.NoError(t, err)
+		return r
+	}
+	first, second, foreign := rule(owner, "first"), rule(owner, "second"), rule(other, "foreign")
+	at := time.Date(2026, 8, 9, 10, 0, 0, 0, time.UTC)
+	for _, cell := range []domain.ProbeRuleState{
+		{RuleID: first.ID, AccountID: a.ID, AssertionStatus: "false", ConsecutiveAnswerFailures: 3},
+		{RuleID: second.ID, AccountID: a.ID, AssertionStatus: "true", RuleRevision: 42},
+		{RuleID: foreign.ID, AccountID: a.ID, ErrorClass: "timeout"},
+		{RuleID: first.ID, AccountID: b.ID, ErrorClass: "timeout"},
+		{RuleID: foreign.ID, AccountID: b.ID, AssertionStatus: "true"},
+	} {
+		cell.ProbedAt, cell.NextDueAt, cell.ObservedAt = &at, at, at
+		cell.IdentityRevision, cell.RuleRevision = 1, max(cell.RuleRevision, 1)
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, cell))
+	}
+	get := func(uid int64, query string, want int) (int, []map[string]any) {
+		t.Helper()
+		router, path, scope := admin, "", domain.PlatformAccountScope()
+		if uid != 0 {
+			router, path, scope = sup, SupplierSurfaceBaseURL, domain.SupplierAccountScope(uid)
+		}
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(domain.WithAccountScope(ctx, scope), http.MethodGet, path+"/probe-rules/states?"+query, nil)
+		router.ServeHTTP(rec, req)
+		require.Equal(t, want, rec.Code, query)
+		var body struct {
+			Total int
+			Items []map[string]any
+		}
+		if want == http.StatusOK {
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			require.NotNil(t, body.Items)
+		}
+		return body.Total, body.Items
+	}
+	for _, query := range []string{"grid=", "grid=invalid", "grid=all&rule_id=0", "grid=current&account_id=1", "grid=issues&label=probe.quality%3Ddegraded", "grid=all&limit=0", "grid=all&limit=-1", "grid=history&offset=-1"} {
+		get(0, query, http.StatusBadRequest)
+		get(owner, query, http.StatusBadRequest)
+	}
+	total, cells := get(owner, "grid=issues&limit=1&owner_uid=0", http.StatusOK)
+	require.Equal(t, 1, total)
+	require.Len(t, cells, 2)
+	require.Equal(t, "mine", cells[0]["account_name"])
+	require.Equal(t, "first", cells[0]["rule_name"])
+	require.Equal(t, "active", cells[0]["account_status"])
+	require.Equal(t, false, cells[0]["historical"])
+	require.Equal(t, map[string]any{"probe.quality": "degraded"}, cells[0]["labels"])
+	require.Equal(t, "second", cells[1]["rule_name"])
+	require.Equal(t, true, cells[1]["historical"])
+	total, cells = get(owner, "grid=all&limit=1&offset=1", http.StatusOK)
+	require.Equal(t, 1, total)
+	require.Empty(t, cells)
+	total, cells = get(other, "grid=issues", http.StatusOK)
+	require.Zero(t, total)
+	require.Empty(t, cells)
+	total, cells = get(0, "grid=all", http.StatusOK)
+	require.Equal(t, 2, total)
+	require.Len(t, cells, 5)
+	// Without grid, only rule ownership applies and a limit can still split an account.
+	total, cells = get(owner, "limit=1&offset=1", http.StatusOK)
+	require.Equal(t, 3, total)
+	require.Len(t, cells, 1)
+	require.Equal(t, "other", cells[0]["account_name"])
+	require.NotContains(t, cells[0], "historical")
+	require.NotContains(t, cells[0], "account_status")
+
+	_, err := pool.Exec(ctx, `WITH extra AS (
+		INSERT INTO accounts (name, template_id, upstream_key, created_at, updated_at)
+		SELECT 'extra-' || n, $1, '', $2, $2 FROM generate_series(1, 101) n RETURNING id
+	) INSERT INTO probe_rule_state (rule_id, account_id, identity_revision, rule_revision, next_due_at, observed_at)
+	  SELECT $3, id, 1, 1, $2, $2 FROM extra`, tpl.ID, at, first.ID)
+	require.NoError(t, err)
+	// Two probed accounts come first and carry three extra sibling cells.
+	for query, n := range map[string]int{"": 100, "grid=current": 23, "grid=all&limit=500": 103} {
+		_, cells := get(0, query, http.StatusOK)
+		require.Len(t, cells, n, query)
+	}
+}
 
 // labelsRuleBody 渲染写面 body（`labels` 为 nil 时**省略键**，即 PUT 的「什么都没改」
 // 形态；否则发出显式对象）。

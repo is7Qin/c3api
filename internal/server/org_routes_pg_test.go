@@ -846,6 +846,49 @@ func TestOwnerAuditRouteA8(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 }
 
+func TestOrgInviteOwnerPagingHTTP(t *testing.T) {
+	f := newOrgRouteFixture(t)
+	ctx := context.Background()
+	other, err := f.svc.CreateOrganization(ctx, "other-org", f.outsiderID)
+	require.NoError(t, err)
+	// 另一组织的最新行既不能占本页位置，也不能计入 total。
+	_, err = f.pool.Exec(ctx, `INSERT INTO org_invites
+		(id, org_id, email_normalized, invited_by, status, token_hash, expires_at)
+		SELECT n, CASE WHEN n = 206 THEN $1::bigint ELSE $2::bigint END,
+		       n || '@example.com', $3,
+		       (ARRAY['pending','accepted','declined','revoked','expired'])[1 + (n-1)%5],
+		       'private-hash-' || n, '2026-08-31 00:00:00+00'
+		FROM generate_series(1,206) n`, other.ID, f.orgID, f.ownerID)
+	require.NoError(t, err)
+
+	const path = "/api/user/org/invites"
+	page := func(query string, count int) []orgapi.OrgInvite {
+		t.Helper()
+		rec := f.do(t, http.MethodGet, path+query, f.ownerTok, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NotContains(t, rec.Body.String(), "token")
+		require.NotContains(t, rec.Body.String(), "private-hash-")
+		var body orgapi.OrgInviteList
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.NotNil(t, body.Invites)
+		require.Equal(t, count, len(body.Invites), query)
+		require.Equal(t, int64(205), body.Total)
+		return body.Invites
+	}
+	last := page("?limit=20&offset=200", 5)
+	for i, status := range []string{"expired", "revoked", "declined", "accepted", "pending"} {
+		require.Equal(t, int64(5-i), last[i].Id)
+		require.Equal(t, status, string(last[i].Status))
+	}
+	require.Equal(t, int64(205), page("", 200)[0].Id)
+	require.Equal(t, int64(4), page("?limit=1&offset=201", 1)[0].Id)
+	require.Equal(t, int64(6), page("?limit=999&offset=-5", 200)[199].Id)
+	require.Equal(t, int64(204), page(fmt.Sprintf("?limit=1&offset=1&org_id=%d", other.ID), 1)[0].Id)
+	page("?limit=20&offset=220", 0)
+	require.Equal(t, http.StatusNotFound, f.do(t, http.MethodGet, path, f.memberTok, nil).Code)
+	require.Equal(t, http.StatusUnauthorized, f.do(t, http.MethodGet, path, "", nil).Code)
+}
+
 // TestOrgLedgerOffsetPagingHTTP S3.1（org-member-selfservice）的**路由面**证据：
 // `GET /api/user/org/ledger` 与 `/transfers` 的 `offset` 真分页（A5）。
 //

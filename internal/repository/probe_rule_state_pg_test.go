@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -1332,6 +1335,119 @@ func TestProbeRuleListStatesSupplierScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "供应商面只能看到自己规则的格子")
 	require.Equal(t, supplierRule.ID, rows[0].RuleID)
+}
+
+func TestProbeRuleGridAccountPages(t *testing.T) {
+	ctx := context.Background()
+	repos := newPGRepos(t)
+	pool := probeRuleFixturePool(t)
+	tpl := seedPGTemplate(t, repos)
+	main := seedProbeRule(t, repos, "main", domain.ProbeTargets{})
+	alt := seedProbeRule(t, repos, "alt", domain.ProbeTargets{})
+	off := seedProbeRule(t, repos, "off", domain.ProbeTargets{})
+	_, err := pool.Exec(ctx, `UPDATE probe_rules SET enabled = false WHERE id = $1`, off.ID)
+	require.NoError(t, err)
+	ids := map[string]int64{}
+	for _, name := range []string{"mix", "healthy", "availability", "error", "old", "disabled", "deleted", "failed", "null", "paused", "unseen"} {
+		ids[name] = seedPGAccount(t, repos, tpl.ID, name).ID
+	}
+	at := time.Date(2026, 8, 8, 0, 0, 0, 0, time.UTC)
+	_, err = pool.Exec(ctx, `UPDATE accounts SET enabled = name <> 'disabled' AND name <> 'deleted',
+		failed_at = $1, deleted_at = CASE WHEN name = 'deleted' THEN $1::timestamptz END
+		WHERE name IN ('failed', 'disabled', 'deleted')`, at)
+	require.NoError(t, err)
+	save := func(name string, rule domain.ProbeRule, hour int, s domain.ProbeRuleState) {
+		t.Helper()
+		s.AccountID, s.RuleID = ids[name], rule.ID
+		s.IdentityRevision, s.RuleRevision = max(1, s.IdentityRevision), max(rule.Revision, s.RuleRevision)
+		probe := at.Add(time.Duration(hour) * time.Hour)
+		if hour > 0 {
+			s.ProbedAt = &probe
+		}
+		// A skip can advance both clocks independently of the last real probe.
+		s.ObservedAt = at.Add(time.Duration(48-hour) * time.Hour)
+		s.NextDueAt = s.ObservedAt.Add(time.Hour)
+		require.NoError(t, repos.ProbeRuleStates.SaveState(ctx, s))
+	}
+	save("mix", main, 2, domain.ProbeRuleState{AssertionStatus: "false"})
+	save("mix", alt, 5, domain.ProbeRuleState{AssertionStatus: "true"})
+	save("mix", off, 16, domain.ProbeRuleState{ErrorClass: "timeout"})
+	save("healthy", main, 6, domain.ProbeRuleState{PreviewTruncated: true, ConsecutiveAnswerFailures: 3})
+	save("healthy", alt, 18, domain.ProbeRuleState{RuleRevision: 2, AssertionStatus: "false"})
+	save("availability", main, 5, domain.ProbeRuleState{AvailabilityStatus: "false"})
+	save("error", main, 4, domain.ProbeRuleState{ErrorClass: "timeout"})
+	save("old", main, 17, domain.ProbeRuleState{IdentityRevision: 2, AssertionStatus: "false"})
+	save("disabled", main, 15, domain.ProbeRuleState{})
+	save("deleted", main, 14, domain.ProbeRuleState{})
+	save("failed", main, 19, domain.ProbeRuleState{RuleRevision: 2})
+	save("null", main, 0, domain.ProbeRuleState{AssertionStatus: "false", ErrorClass: "timeout"})
+	save("paused", off, 7, domain.ProbeRuleState{AssertionStatus: "false"})
+
+	// * = historical. Each window counts accounts, not the returned cells.
+	for _, tc := range []struct {
+		view          string
+		limit, offset int
+		total         int64
+		want          []string
+	}{
+		{"current", 2, 0, 6, []string{"healthy/main", "healthy/alt*", "availability/main"}},
+		{"current", 2, 2, 6, []string{"mix/main", "mix/alt", "mix/off*", "error/main"}},
+		{"current", 2, 4, 6, []string{"null/main", "failed/main*"}},
+		{"current", 2, 9, 6, nil},
+		{"issues", 10, 0, 4, []string{"availability/main", "mix/main", "mix/alt", "mix/off*", "error/main", "failed/main*"}},
+		{"disabled", 10, 0, 1, []string{"disabled/main*"}},
+		{"history", 10, 0, 7, []string{"failed/main*", "healthy/main", "healthy/alt*", "old/main*", "mix/main", "mix/alt", "mix/off*", "disabled/main*", "deleted/main*", "paused/off*"}},
+		{"all", 10, 0, 10, []string{"failed/main*", "healthy/main", "healthy/alt*", "old/main*", "mix/main", "mix/alt", "mix/off*", "disabled/main*", "deleted/main*", "paused/off*", "availability/main", "error/main", "null/main"}},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.view, tc.offset), func(t *testing.T) {
+			cells, total, err := repos.ProbeRuleStates.ListProbeRuleGrid(ctx, tc.view, tc.limit, tc.offset)
+			require.NoError(t, err)
+			require.Equal(t, tc.total, total)
+			var got []string
+			for _, cell := range cells {
+				status := "active"
+				switch cell.AccountName {
+				case "failed", "disabled", "deleted":
+					status = cell.AccountName
+				case "null":
+					require.Nil(t, cell.ProbedAt)
+				}
+				require.Equal(t, status, cell.AccountStatus)
+				key := cell.AccountName + "/" + cell.RuleName
+				if cell.Historical {
+					key += "*"
+				}
+				got = append(got, key)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("empty tail snapshot", func(t *testing.T) {
+		// 在第二条读语句前停用另一账号。若空页另查总数，就会返回空页却声称还有一行。
+		db := stdlib.OpenDBFromPool(pool)
+		defer db.Close()
+		reads := 0
+		drv := dialect.Debug(entsql.OpenDB(dialect.Postgres, db), func(...any) {
+			reads++
+			if reads == 2 {
+				_, err := pool.Exec(ctx, `UPDATE accounts SET enabled = false WHERE id = $1`, ids["healthy"])
+				require.NoError(t, err)
+			}
+		})
+		reader, err := repository.New(drv, false)
+		require.NoError(t, err)
+		cells, total, err := reader.ListProbeRuleGrid(ctx, "disabled", 1, 1)
+		require.NoError(t, err)
+		require.Empty(t, cells)
+		require.Equal(t, int64(1), total)
+
+		cells, total, err = reader.ListProbeRuleGrid(ctx, "disabled", 1, 1)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), total)
+		require.Len(t, cells, 1)
+		require.Equal(t, ids["disabled"], cells[0].AccountID)
+	})
 }
 
 // ---- 本文件的小助手 ----

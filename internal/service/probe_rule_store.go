@@ -53,6 +53,8 @@ type ProbeRuleStore interface {
 	AdvanceDueBulk(ctx context.Context, rows []repository.AdvanceDue) (int64, error)
 	// ListProbeRuleStates 分页列出状态格 + 总数。
 	ListProbeRuleStates(ctx context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error)
+	// ListProbeRuleGrid 按账号分页，返回整行状态格及账号总数。
+	ListProbeRuleGrid(ctx context.Context, grid string, limit, offset int) ([]repository.ProbeRuleGridCell, int64, error)
 	// AcquireRuleTickLock 跨实例互斥（按规则）。
 	AcquireRuleTickLock(ctx context.Context, ruleID int64) (release func(), ok bool, err error)
 	// CountProbeTargetMatches 每个目标引用在该 owner 作用域内命中的账号数

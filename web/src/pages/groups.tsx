@@ -368,7 +368,9 @@ export default function Groups() {
   const [assignQuery, setAssignQuery] = useState('')
   const [assignOffset, setAssignOffset] = useState(0)
   const [assignLimit, setAssignLimit] = useState(20)
-  // 预填充态：prefilled = 已成功回显当前授予；prefillFailed = 读端点不可用（空预填充 + toast，不阻塞弹窗）
+  // 完整替换只能基于本次打开后成功返回的授予。
+  const [assignPickedEmails, setAssignPickedEmails] = useState<Record<number, string>>({})
+  const [confirmAssignClear, setConfirmAssignClear] = useState(false)
   const [assignPrefilled, setAssignPrefilled] = useState(false)
   const [assignPrefillFailed, setAssignPrefillFailed] = useState(false)
   // 批量倍率输入值（勾选 2+ 用户时显示批量行）
@@ -384,6 +386,8 @@ export default function Groups() {
     setAssignChecked([])
     setAssignMult({})
     setAssignPrefillUids([])
+    setAssignPickedEmails({})
+    setConfirmAssignClear(false)
     setAssignQuery('')
     setAssignOffset(0)
     setAssignPrefilled(false)
@@ -393,7 +397,6 @@ export default function Groups() {
     // 预填充：并行读当前授予 → 勾选态 = 已授予 user_ids，倍率输入框初值 = multipliers 正常值。
     // public 分支：公开组天然所有用户可用，无「授予」概念 → 初始勾选 = multipliers 非 null
     // 键（已配置专属倍率的用户），不用 user_ids（可能含清除残留行，不代表配置态）。
-    // 读端点不可用（后端未实现 404/网络）→ 优雅降级：空预填充 + toast，弹窗正常打开。
     const gid = g.ID!
     const fetchId = ++assignFetchId.current
     api.getGroupAssignments(gid)
@@ -427,15 +430,23 @@ export default function Groups() {
         toast.add({ title: t('groups.assignPrefillFailed'), type: 'error' })
       })
   }
-  const toggleAssignUser = (id: number, on: boolean) =>
+  const assignClear = assignPrefillUids.length > 0 && assignChecked.length === 0
+  const toggleAssignUser = (id: number, on: boolean, email?: string) => {
+    setConfirmAssignClear(false)
     setAssignChecked(s => (on ? (s.includes(id) ? s : [...s, id]) : s.filter(x => x !== id)))
+    setAssignPickedEmails(prev => {
+      if (on || assignPrefillUids.includes(id)) return email ? { ...prev, [id]: email } : prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
   const assignIsPublic = assignTarget?.Visibility === 'public'
   // 空搜索时默认列表 = 预填充的已授予/已配置用户 ∪ 当前勾选（搜索新增的也保留）：
   // public = 已配置专属倍率的用户；private = 已授予权限的用户。不拉全量用户列表，
   // 只有搜索才显示用户列表（勾选 = 新增）。
   const assignDefaultIds = Array.from(new Set([...assignPrefillUids, ...assignChecked])).sort((a, b) => a - b)
-  // 默认列表的邮箱尽力解析：预填充响应只有 uid（读端点不返回邮箱），
-  // 用全量用户查询按 id 匹配（accounts 弹窗 listGroups(100) 同款先例）；未命中回退 #uid。
+  // 初始回显只有 uid；保留首屏邮箱提示。搜索选中的姓名优先，未命中回退 #uid。
   const assignUsersLookup = useQuery({
     queryKey: ['users', 'assign-lookup'],
     queryFn: () => api.listUsers({ limit: 100 }),
@@ -967,12 +978,14 @@ export default function Groups() {
             {assignTarget?.Visibility === 'private' && (
               <p className="text-xs text-muted-foreground">{t('groups.assignPrivateHint')}</p>
             )}
-            {/* 读端点不可用时才显示「无法回显」提示：正常路径已由预填充替代 */}
-            {assignPrefillFailed && (
-              <p className="text-xs text-amber-600 dark:text-amber-400">{t('groups.assignEchoNote')}</p>
-            )}
+            {assignTarget && !assignPrefilled && (assignPrefillFailed ? (
+              <div className="flex items-center gap-2">
+                <p className="text-xs text-destructive">{t('groups.assignEchoNote')}</p>
+                <Button variant="outline" size="sm" onClick={() => openAssign(assignTarget)}>{t('common.retry')}</Button>
+              </div>
+            ) : <p className="text-xs text-muted-foreground">{t('common.loading')}</p>)}
           </DialogHeader>
-          <div className="space-y-3">
+          <div className="space-y-3" inert={!assignPrefilled || assign.isPending}>
             <Input
               value={assignQuery}
               placeholder={t('groups.assignSearchPlaceholder')}
@@ -1013,7 +1026,7 @@ export default function Groups() {
                     <AssignUserRow
                       key={uid}
                       uid={uid}
-                      label={assignEmailMap.get(uid) ?? `#${uid}`}
+                      label={assignPickedEmails[uid] || assignEmailMap.get(uid) || `#${uid}`}
                       checked={assignChecked.includes(uid)}
                       row={assignMult[uid]}
                       onToggle={toggleAssignUser}
@@ -1041,10 +1054,10 @@ export default function Groups() {
                     <AssignUserRow
                       key={u.ID}
                       uid={u.ID!}
-                      label={u.Email ?? ''}
+                      label={u.Email || `#${u.ID}`}
                       checked={assignChecked.includes(u.ID!)}
                       row={assignMult[u.ID!]}
-                      onToggle={toggleAssignUser}
+                      onToggle={(uid, on) => toggleAssignUser(uid, on, u.Email)}
                       onMult={setRowMult}
                       onClear={clearRowMult}
                       t={t}
@@ -1055,13 +1068,19 @@ export default function Groups() {
                 <Pagination total={assignTotal} limit={assignLimit} offset={assignOffset} onOffsetChange={setAssignOffset} onLimitChange={l => { setAssignLimit(l); setAssignOffset(0) }} />
               </>
             )}
+            {assignClear && (
+              <label className="flex items-center gap-2 text-sm">
+                <Checkbox checked={confirmAssignClear} onCheckedChange={v => setConfirmAssignClear(v === true)} />
+                {t('groups.confirmAssignClear')}
+              </label>
+            )}
             {assign.isError && errMsg(assign.error) && (
               <p className="text-sm text-destructive">{errMsg(assign.error)}</p>
             )}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setAssignTarget(null)} disabled={assign.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={() => assign.mutate()} disabled={assign.isPending}>
+            <Button onClick={() => assign.mutate()} disabled={!assignPrefilled || assign.isPending || (assignClear && !confirmAssignClear)}>
               {assign.isPending ? t('common.saving') : t('common.save')}
             </Button>
           </DialogFooter>

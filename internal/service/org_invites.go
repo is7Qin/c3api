@@ -128,15 +128,19 @@ func newOrgInviteToken() (plain, shaHex string, err error) {
 }
 
 // ListOrgInvites 组织邀请列表（owner 面 GET /api/user/org/invites）。
-func (s *Service) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
+func (s *Service) ListOrgInvites(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgInvite, int64, error) {
 	if orgID <= 0 {
-		return nil, ErrNotFound
+		return nil, 0, ErrNotFound
 	}
-	rows, err := s.store.ListOrgInvites(ctx, orgID)
+	const maxLimit = 200 // 无参数时保持原先的 200 条窗口。
+	if limit <= 0 || limit > maxLimit {
+		limit = maxLimit
+	}
+	rows, total, err := s.store.ListOrgInvites(ctx, orgID, limit, max(0, offset))
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, 0, mapRepoErr(err)
 	}
-	return rows, nil
+	return rows, total, nil
 }
 
 // CreateOrgInvite 创建邀请（POST /api/user/org/invites）。返回 (邀请, 邮件是否投递成功)。

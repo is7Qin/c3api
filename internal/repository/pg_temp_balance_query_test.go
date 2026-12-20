@@ -59,8 +59,11 @@ func TestPGListUserTempBalances(t *testing.T) {
 		{amount: -100000, expiresAt: new(now.AddDate(0, 0, 30)), note: &noteRedeem}, // 负扣减记录 → 隐藏
 	})
 
-	rows, err := repos.ListUserTempBalances(ctx, u.ID)
+	page, err := repos.ListUserTempBalances(ctx, u.ID, 0, 0)
 	require.NoError(t, err)
+	require.EqualValues(t, 3, page.Total)
+	require.EqualValues(t, 950000, page.ActiveAmount)
+	rows := page.Rows
 	require.Len(t, rows, 3, "仅有效行：过期/用尽/负扣减隐藏")
 	// FEFO：expires_at 升序 + 永久最后
 	require.Equal(t, int64(150000), rows[0].Amount, "2 天后到期先")
@@ -70,9 +73,13 @@ func TestPGListUserTempBalances(t *testing.T) {
 
 	// 其他用户（无行）→ 空列表不报错
 	u2 := seedPGUser(t, repos, "tb2@example.com")
-	empty, err := repos.ListUserTempBalances(ctx, u2.ID)
+	empty, err := repos.ListUserTempBalances(ctx, u2.ID, 20, 0)
 	require.NoError(t, err)
-	require.Empty(t, empty)
+	require.Empty(t, empty.Rows)
+	require.Zero(t, empty.Total)
+	require.Zero(t, empty.ActiveAmount)
+	_, err = repos.ListUserTempBalances(ctx, 0, 20, 0)
+	require.ErrorIs(t, err, repository.ErrInvalidInput)
 }
 
 // TestPGListTempBalances 管理侧全量视角：过期/用尽/负扣减行可见；user_id 筛选；
@@ -105,9 +112,11 @@ func TestPGListTempBalances(t *testing.T) {
 
 	// 全量视角：两用户 5 行全可见，默认 expires_at asc（-1d 最早 → 30d →
 	// NULLS LAST：u1 负扣减永久行后、u2 永久行最后）。
-	rows, total, err := repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "expires_at", Order: "asc"}, 0)
+	page, err := repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "expires_at", Order: "asc"}, 0)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), total)
+	require.Equal(t, int64(5), page.Total)
+	require.EqualValues(t, 170000, page.ActiveAmount)
+	rows := page.Rows
 	require.Len(t, rows, 5)
 	require.Equal(t, int64(200000), rows[0].Amount, "过期行可见且最早到期在前")
 	require.Equal(t, int64(100000), rows[1].Amount)
@@ -117,32 +126,34 @@ func TestPGListTempBalances(t *testing.T) {
 	require.Equal(t, int64(70000), rows[4].Amount, "u2 永久行")
 
 	// user_id 筛选（0 = 全部；>0 = 单用户）
-	rows, total, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "expires_at", Order: "asc"}, u2.ID)
+	page, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "expires_at", Order: "asc"}, u2.ID)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), total)
-	require.Len(t, rows, 1)
-	require.Equal(t, u2.ID, rows[0].UserID)
+	require.Equal(t, int64(1), page.Total)
+	require.EqualValues(t, 70000, page.ActiveAmount)
+	require.Len(t, page.Rows, 1)
+	require.Equal(t, u2.ID, page.Rows[0].UserID)
 
 	// sort 白名单 + order：amount desc
-	rows, total, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "amount", Order: "desc"}, 0)
+	page, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "amount", Order: "desc"}, 0)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), total)
-	require.Equal(t, int64(200000), rows[0].Amount, "amount desc 最大在前")
+	require.Equal(t, int64(5), page.Total)
+	require.Equal(t, int64(200000), page.Rows[0].Amount, "amount desc 最大在前")
 
 	// created_at 白名单键可用
-	_, _, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "created_at", Order: "desc"}, 0)
+	_, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "created_at", Order: "desc"}, 0)
 	require.NoError(t, err)
 
 	// 非法 sort → ErrInvalidSort；非法 order → 错误
-	_, _, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "id"}, 0)
+	_, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "id"}, 0)
 	require.ErrorIs(t, err, repository.ErrInvalidSort, "白名单不含 id")
-	_, _, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "amount", Order: "sideways"}, 0)
+	_, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 20, Sort: "amount", Order: "sideways"}, 0)
 	require.Error(t, err)
 
 	// 分页：page_size=2 → 行集 2、total 恒 5（满足筛选总数）
-	rows, total, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 2, Offset: 2, Sort: "expires_at", Order: "asc"}, 0)
+	page, err = repos.ListTempBalances(ctx, repository.ListQuery{Limit: 2, Offset: 2, Sort: "expires_at", Order: "asc"}, 0)
 	require.NoError(t, err)
-	require.Equal(t, int64(5), total)
-	require.Len(t, rows, 2)
-	require.Equal(t, int64(0), rows[0].Amount, "偏移 2 后首行 = 用尽行")
+	require.Equal(t, int64(5), page.Total)
+	require.EqualValues(t, 170000, page.ActiveAmount)
+	require.Len(t, page.Rows, 2)
+	require.Equal(t, int64(0), page.Rows[0].Amount, "偏移 2 后首行 = 用尽行")
 }

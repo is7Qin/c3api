@@ -7,6 +7,7 @@ import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } f
 import { Plus, Pencil, Play, Trash2, Activity } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
+import { Pagination } from '@/components/pagination'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -27,6 +28,7 @@ import { useDebounced } from '@/lib/use-debounced'
 import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 import {
+  ACCOUNT_STATUS_LABEL_KEY,
   CONDITION_STATUS_LABEL_KEY,
   PROBE_LABEL_FACT_HINT_KEY,
   PROBE_LABEL_FACT_LABEL_KEY,
@@ -76,6 +78,7 @@ import {
 type ProbeRule = components['schemas']['ProbeRule']
 type ProbeRuleInput = components['schemas']['ProbeRuleInput']
 type ProbeRuleState = components['schemas']['ProbeRuleState']
+type ProbeRuleGridView = components['schemas']['ProbeRuleGridView']
 type ProbeRuleRunResult = components['schemas']['ProbeRuleRunResult']
 
 // 格子的 i18n key 用**字面量联合**而不是拼接字符串：`t()` 的 key 参数是生成的
@@ -402,6 +405,8 @@ function TargetPicker({
   )
 }
 
+const EMPTY_GRID_ITEMS = [] as const
+
 export default function ProbeRules() {
   const { t } = useTranslation()
   const qc = useQueryClient()
@@ -419,17 +424,31 @@ export default function ProbeRules() {
     queryFn: () => api.listProbeRules(),
     refetchInterval: 15_000,
   })
-  const statesQuery = useQuery({
-    queryKey: ['probe-rule-states'],
-    queryFn: () => api.listProbeRuleStates({ limit: 500 }),
-    refetchInterval: 15_000,
+  const [gridPage, setGridPage] = useState<{ grid: ProbeRuleGridView; offset: number; limit: number }>({
+    grid: 'current', offset: 0, limit: 20,
   })
-  const rules = rulesQuery.data?.items ?? []
-  const states = statesQuery.data?.items ?? []
-  const gridRows = useMemo(() => groupStatesByAccount(states), [states])
+  const statesQuery = useQuery({
+    queryKey: ['probe-rule-states', gridPage],
+    queryFn: () => api.listProbeRuleStates(gridPage),
+    refetchInterval: gridPage.offset === 0 ? 15_000 : false,
+  })
+  const gridTotal = statesQuery.isSuccess ? statesQuery.data.total : undefined
+  if (statesQuery.fetchStatus === 'idle' && gridTotal !== undefined && gridPage.offset > 0 && gridPage.offset >= gridTotal) {
+    setGridPage({ ...gridPage, offset: 0 })
+  }
+  const rules = rulesQuery.data?.items ?? EMPTY_GRID_ITEMS
+  const states = statesQuery.data?.items ?? EMPTY_GRID_ITEMS
+  const gridRows = useMemo(() => groupStatesByAccount(states, rules), [states, rules])
   // 截断占比是**规则健康度**指标（不是账号健康度）：持续偏高说明 prompt 让模型
   // 输出过长，应改 prompt 而不是怀疑账号（spec §6）。
-  const truncatedShare = truncationShare(states)
+  const truncatedShare = statesQuery.isSuccess ? truncationShare(states) : null
+  const gridViews = {
+    current: t('probeRules.grid.current'),
+    issues: t('probeRules.grid.issues'),
+    disabled: t('status.disabled'),
+    history: t('probeRules.grid.history'),
+    all: t('probeRules.grid.all'),
+  } satisfies Record<ProbeRuleGridView, string>
 
   // 选择器的 `id → name` 缓存（每维一张：不同维度的 id 空间互相独立）。放在页面级而
   // 不是 TargetPicker 内部：对话框关闭时子组件会被卸载，名字缓存若跟着走，每次开窗
@@ -521,7 +540,7 @@ export default function ProbeRules() {
     </div>
   )
 
-  if (rulesQuery.isLoading || statesQuery.isLoading) {
+  if (rulesQuery.isLoading) {
     return (
       <div className="space-y-4">
         {heading}
@@ -530,8 +549,8 @@ export default function ProbeRules() {
     )
   }
 
-  if (rulesQuery.isError || statesQuery.isError) {
-    const err = (rulesQuery.error ?? statesQuery.error) as Error
+  if (rulesQuery.isError) {
+    const err = rulesQuery.error
     return (
       <div className="space-y-4">
         {heading}
@@ -778,7 +797,7 @@ export default function ProbeRules() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t('probeRules.summary.truncated')}</CardDescription>
-            <CardTitle className="text-2xl">{(truncatedShare * 100).toFixed(0)}%</CardTitle>
+            <CardTitle className="text-2xl">{truncatedShare === null ? '—' : `${(truncatedShare * 100).toFixed(0)}%`}</CardTitle>
             {/* 分子/分母必须写出来：占比是**规则健康度**（prompt 让模型输出过长），
                 不是账号健康度；读成「账号有问题」会让人去查错对象。 */}
             <p className="text-xs text-muted-foreground">{t('probeRules.summary.truncatedHint')}</p>
@@ -866,17 +885,51 @@ export default function ProbeRules() {
       {/* —— 状态格矩阵：行 = 账号，列 = 规则 —— */}
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Activity className="h-4 w-4" />
-            {t('probeRules.grid.title')}
-          </CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <CardTitle className="flex items-center gap-2 text-base">
+              <Activity className="h-4 w-4" />
+              {t('probeRules.grid.title')}
+            </CardTitle>
+            <Select<ProbeRuleGridView>
+              items={gridViews}
+              value={gridPage.grid}
+              onValueChange={grid => setGridPage({ ...gridPage, grid, offset: 0 })}
+            >
+              <SelectTrigger size="sm" aria-label={t('probeRules.grid.view')}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                {Object.entries(gridViews).map(([value, label]) => (
+                  <SelectItem key={value} value={value} label={label}>{label}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {gridTotal !== undefined && (
+              <span className="text-sm text-muted-foreground tabular-nums">{t('probeRules.grid.accounts', { total: gridTotal })}</span>
+            )}
+            <Button variant="outline" size="sm" className="ml-auto" disabled={statesQuery.isFetching} onClick={() => void statesQuery.refetch()}>
+              {statesQuery.isError ? t('probeRules.grid.retry') : t('probeRules.grid.refresh')}
+            </Button>
+          </div>
           <CardDescription>{t('probeRules.grid.subtitle')}</CardDescription>
           {/* tone 判据写在页面上：格子的颜色是判据的可见结果，解释放在别处等于让
               读者自己从颜色反推口径（而口径已经不含 outcome/reason）。 */}
           <p className="text-xs text-muted-foreground">{t('probeRules.grid.toneHint')}</p>
         </CardHeader>
-        <CardContent>
-          {states.length === 0 ? (
+        <CardContent className="min-w-0">
+          {gridTotal !== undefined && gridTotal > 0 && (
+            <Pagination
+              total={gridTotal}
+              limit={gridPage.limit}
+              offset={gridPage.offset}
+              pageSizes={[10, 20, 50, 100]}
+              onOffsetChange={offset => setGridPage({ ...gridPage, offset })}
+              onLimitChange={limit => setGridPage({ ...gridPage, limit, offset: 0 })}
+            />
+          )}
+          {statesQuery.isPending ? (
+            <p role="status" className="py-8 text-center text-sm text-muted-foreground">{t('common.loading')}</p>
+          ) : statesQuery.isError ? (
+            <Alert variant="destructive"><AlertTitle>{t('probeRules.grid.loadFailed')}</AlertTitle></Alert>
+          ) : states.length === 0 ? (
             <p className="py-8 text-center text-sm text-muted-foreground">{t('probeRules.grid.empty')}</p>
           ) : (
             <div className="overflow-x-auto">
@@ -892,18 +945,17 @@ export default function ProbeRules() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {[...gridRows.entries()].map(([accountID, cells]) => (
+                  {[...gridRows.entries()].map(([accountID, { name, status, cells }]) => (
                     <TableRow key={accountID}>
-                      <TableCell className="text-xs">
-                        {/* 账号名来自状态行的冗余投影（JOIN accounts）。为空时退回 #id：
-                            账号被软删或状态行早于该字段时仍要能定位，而不是留白。 */}
-                        {cells[0]?.account_name || <span className="font-mono">#{accountID}</span>}
+                      <TableCell className="text-xs align-top">
+                        <div className="flex flex-col items-start gap-1">
+                          <span>{name || `#${accountID}`}</span>
+                          {status && <Badge variant={status === 'failed' ? 'destructive' : 'outline'}>{t(ACCOUNT_STATUS_LABEL_KEY[status])}</Badge>}
+                        </div>
                       </TableCell>
                       {rules.map((rule) => {
-                        const cell = cells.find((c) => c.rule_id === rule.id)
+                        const cell = cells.get(rule.id)
                         if (!cell) {
-                          // 没有状态行 = 还没探过（新账号/新规则）。显式画成「未探测」
-                          // 而不是留空——留空会被误读成「探过且没问题」。
                           return (
                             <TableCell key={rule.id} className="text-center">
                               <span className="text-xs text-muted-foreground">{t('probeRules.grid.noState')}</span>
@@ -915,10 +967,11 @@ export default function ProbeRules() {
                         // label 的格子仍然按事实取色（本轮没测出来就是琥珀）。前端不在
                         // 这里复算判据（不比较 consecutive_answer_failures）。
                         const tone = cellTone(cell)
-                        const cellLabels = labelEntries(cell.labels)
+                        const cellLabels = cell.historical ? [] : labelEntries(cell.labels)
                         return (
                           <TableCell key={rule.id} className="text-center align-top">
                             <div className="flex flex-col items-center gap-1">
+                              {cell.historical && <Badge variant="secondary">{t('probeRules.grid.historical')}</Badge>}
                               <span
                                 className={cn('inline-block rounded px-2 py-1 text-xs', cellToneClass(tone))}
                                 title={[

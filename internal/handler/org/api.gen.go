@@ -191,6 +191,9 @@ type OrgInviteCreated struct {
 // OrgInviteList defines model for OrgInviteList.
 type OrgInviteList struct {
 	Invites []OrgInvite `json:"invites"`
+
+	// Total 本组织邀请总数（含终态）
+	Total int64 `json:"total"`
 }
 
 // OrgMemberRemoval defines model for OrgMemberRemoval.
@@ -585,6 +588,12 @@ type GetUserOrgAuditParams struct {
 	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
+// GetUserOrgInvitesParams defines parameters for GetUserOrgInvites.
+type GetUserOrgInvitesParams struct {
+	Limit  *int `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *int `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
 // GetUserOrgLedgerParams defines parameters for GetUserOrgLedger.
 type GetUserOrgLedgerParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
@@ -648,7 +657,7 @@ type ServerInterface interface {
 	GetUserOrgAudit(w http.ResponseWriter, r *http.Request, params GetUserOrgAuditParams)
 	// 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
 	// (GET /api/user/org/invites)
-	GetUserOrgInvites(w http.ResponseWriter, r *http.Request)
+	GetUserOrgInvites(w http.ResponseWriter, r *http.Request, params GetUserOrgInvitesParams)
 	// 创建邀请（owner）：邮箱折叠 + pending 部分唯一（重复 ⇒ 409）；邮件失败不阻断
 	// (POST /api/user/org/invites)
 	PostUserOrgInvites(w http.ResponseWriter, r *http.Request)
@@ -714,7 +723,7 @@ func (_ Unimplemented) GetUserOrgAudit(w http.ResponseWriter, r *http.Request, p
 
 // 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
 // (GET /api/user/org/invites)
-func (_ Unimplemented) GetUserOrgInvites(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetUserOrgInvites(w http.ResponseWriter, r *http.Request, params GetUserOrgInvitesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -871,8 +880,29 @@ func (siw *ServerInterfaceWrapper) GetUserOrgAudit(w http.ResponseWriter, r *htt
 // GetUserOrgInvites operation middleware
 func (siw *ServerInterfaceWrapper) GetUserOrgInvites(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserOrgInvitesParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetUserOrgInvites(w, r)
+		siw.Handler.GetUserOrgInvites(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {

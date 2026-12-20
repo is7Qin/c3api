@@ -45,7 +45,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toast'
-import { formatDateTime, formatRemaining } from '@/components/fmt'
+import { fmtUSD, formatDateTime, formatRemaining } from '@/components/fmt'
 import { cn } from '@/lib/utils'
 import {
   activeTabs,
@@ -153,25 +153,17 @@ export default function UserWallet() {
   }, [qc])
 
   // —— 余额摘要（余额 / 并发上限 / 临时余额）——
-  // 数据源沿用既有 query 键：`['user','me']` 与 `['user','temp-balances']`（个人中心同键，
-  // 共用缓存）。失败时 react-query 保留旧值，页面给"重试"，不清空已展示的数字。
+  // 与个人中心共用失效前缀，钱包只读首笔有效额度；失败时保留已展示的数字并提供重试。
   const meQ = useQuery({ queryKey: ['user', 'me'], queryFn: () => userApi.me() })
-  const tempQ = useQuery({ queryKey: ['user', 'temp-balances'], queryFn: () => userApi.getTempBalances() })
-  const tempTotal = tempQ.data?.total_usd ?? 0
-  // 临时余额的"到期"只取**有效额度**的最早一笔：金额 > 0 且未过期（永久额度不参与取最早）。
-  // 全部是永久额度 → permanent（渲染成"永久"）；一笔有效额度都没有 → undefined（不显示后缀，
-  // 已过期的桶不该在余额卡上冒充"当前额度"的到期时间）。
-  const tempExpiry = useMemo<{ kind: 'at'; iso: string } | { kind: 'permanent' } | undefined>(() => {
-    const now = Date.now()
-    const valid = (tempQ.data?.rows ?? []).filter(r => r.amount_usd > 0)
-    if (valid.length === 0) return undefined
-    const dated = valid
-      .map(r => r.expires_at)
-      .filter((v): v is string => typeof v === 'string' && v !== '' && new Date(v).getTime() > now)
-    if (dated.length === 0) return { kind: 'permanent' }
-    const iso = dated.reduce((a, b) => (new Date(a).getTime() <= new Date(b).getTime() ? a : b))
-    return { kind: 'at', iso }
-  }, [tempQ.data])
+  const tempParams = { page: 1, page_size: 1 }
+  const tempQ = useQuery({
+    queryKey: ['user', 'temp-balances', meQ.data?.ID, tempParams],
+    queryFn: () => userApi.getTempBalances(tempParams),
+    enabled: (meQ.data?.ID ?? 0) > 0,
+  })
+  const tempTotal = tempQ.data?.total_usd
+  // 服务端 FEFO，永久排最后：首笔 null = 全部永久；无首笔则没有到期信息。
+  const tempExpiry = tempQ.data?.rows[0]?.expires_at
 
   // —— 渠道列表（三层开关已在服务端过滤）——
   // 支付关闭时 `enabled: false`：请求根本不发，充值相关内容全部由渲染分支移除。
@@ -392,25 +384,25 @@ export default function UserWallet() {
                   <p className="text-2xl font-semibold tabular-nums">{concurrencyText}</p>
                 )}
               </div>
-              {tempQ.isLoading ? (
+              {meQ.isLoading || tempQ.isLoading ? (
                 <div className="space-y-1">
                   <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Timer className="size-3.5" /> {t('user.wallet.temporaryBalanceLabel')}
                   </p>
                   <Skeleton className="h-8 w-20" />
                 </div>
-              ) : tempTotal > 0 ? (
+              ) : tempTotal != null && tempTotal > 0 ? (
                 <div className="space-y-1">
                   <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Timer className="size-3.5" /> {t('user.wallet.temporaryBalanceLabel')}
                   </p>
                   <p className="text-2xl font-semibold tabular-nums">
-                    ${tempTotal.toFixed(2)}
-                    {tempExpiry && (
+                    {fmtUSD(tempTotal)}
+                    {tempExpiry !== undefined && (
                       <span className="ml-2 text-xs font-normal text-muted-foreground">
-                        {tempExpiry.kind === 'at'
-                          ? `${t('user.wallet.expiresAtLabel')} ${formatDateTime(tempExpiry.iso)}`
-                          : t('user.profile.tempPermanent')}
+                        {tempExpiry === null
+                          ? t('user.profile.tempPermanent')
+                          : `${t('user.wallet.expiresAtLabel')} ${formatDateTime(tempExpiry)}`}
                       </span>
                     )}
                   </p>
@@ -424,7 +416,7 @@ export default function UserWallet() {
                 size="sm"
                 onClick={() => {
                   void meQ.refetch()
-                  void tempQ.refetch()
+                  if (tempQ.isEnabled) void tempQ.refetch()
                 }}
               >
                 <RefreshCw /> {t('user.wallet.retry')}

@@ -31,15 +31,21 @@ import {
   downgradeHintFor,
   errorStatus,
   fetchPlanChoices,
+  isCurrentSubscriptionRead,
   parseUSDInput,
   periodCountMax,
   periodLabel,
+  sameSubscriptionCycle,
+  sameSubscriptionTerms,
   statusTone,
   subscriptionErrorKey,
+  subscriptionTermsForm,
   termsOfPlan,
   termsOfSubscription,
   type PeriodKind,
 } from '@/lib/subscription'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
+import { Pagination } from '@/components/pagination'
 import { PagePagination } from '@/components/page-pagination'
 import { DateTimePicker } from '@/components/ui/date-picker'
 import { Badge } from '@/components/ui/badge'
@@ -171,13 +177,30 @@ export default function Subscriptions() {
 
   // —— 详情（抽屉语义的 Dialog：处置动作要能看着信号做，做完就地刷新）——
   const [detailId, setDetailId] = useState<number | null>(null)
-  const detailQ = useQuery({
-    queryKey: [...SUBSCRIPTION_QUERY_KEY, 'detail', detailId],
-    queryFn: () => api.getSubscription(detailId as number),
+  const [cyclesPage, setCyclesPage] = useState(FIRST_DETAIL_PAGE)
+  const [eventsPage, setEventsPage] = useState(FIRST_DETAIL_PAGE)
+  const openDetail = (id: number) => {
+    setCyclesPage(FIRST_DETAIL_PAGE)
+    setEventsPage(FIRST_DETAIL_PAGE)
+    setDetailId(id)
+  }
+  const detailParams = {
+    cycles_limit: cyclesPage.limit, cycles_offset: cyclesPage.offset,
+    events_limit: eventsPage.limit, events_offset: eventsPage.offset,
+  }
+  const detailQuery = {
+    queryKey: [...SUBSCRIPTION_QUERY_KEY, 'detail', detailId, detailParams],
+    queryFn: () => api.getSubscription(detailId as number, detailParams),
     enabled: detailId != null,
-  })
-  const detail = detailQ.data
+  }
+  const detailQ = useQuery(detailQuery)
+  const detailFailure = detailQ.isError && <LoadFailed onRetry={() => detailQ.refetch()} />
+  const detail = detailQ.isSuccess && detailQ.fetchStatus === 'idle' ? detailQ.data : undefined
+  const detailIsCurrent = () => isCurrentSubscriptionRead(qc.getQueryState(detailQuery.queryKey), detail)
   const sub = detail?.subscription
+  const { isSuccess, fetchStatus } = detailQ
+  const cyclesPager = detailPager(cyclesPage, setCyclesPage, { isSuccess, fetchStatus, data: { total: detail?.cycles_total ?? 0 } })
+  const eventsPager = detailPager(eventsPage, setEventsPage, { isSuccess, fetchStatus, data: { total: detail?.events_total ?? 0 } })
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: SUBSCRIPTION_QUERY_KEY })
@@ -190,7 +213,7 @@ export default function Subscriptions() {
     onSuccess: (created) => {
       refresh()
       setCreateOpen(false)
-      setDetailId(created.id)
+      openDetail(created.id)
       toast.add({ title: t('subscriptions.create.done'), type: 'success' })
     },
   })
@@ -212,7 +235,7 @@ export default function Subscriptions() {
     mutationFn: (v: { id: number; body: PatchSubscriptionRequest }) => api.patchSubscription(v.id, v.body),
     onSuccess: () => {
       refresh()
-      setTermsOpen(false)
+      setTermsFor(null)
       toast.add({ title: t('subscriptions.patchTerms.done'), type: 'success' })
     },
   })
@@ -221,7 +244,7 @@ export default function Subscriptions() {
       api.patchSubscriptionCycle(v.id, v.index, { granted_amount_usd: v.grantedUsd }),
     onSuccess: () => {
       refresh()
-      setCycleOpen(false)
+      setEditingCycle(null)
       toast.add({ title: t('subscriptions.patchCycle.done'), type: 'success' })
     },
   })
@@ -251,18 +274,11 @@ export default function Subscriptions() {
   const [createAutoRenew, setCreateAutoRenew] = useState(true)
   const [createErr, setCreateErr] = useState<string | null>(null)
   const [grantFor, setGrantFor] = useState<Subscription | null>(null)
-  const [termsOpen, setTermsOpen] = useState(false)
-  const [termsForm, setTermsForm] = useState({
-    period_kind: 'days' as PeriodKind,
-    period_count: '30',
-    price_usd: '0',
-    allowance_usd: '0',
-    group_id: '',
-    concurrency_floor: '0',
-    grace_days: '0',
-  })
+  // 开框快照与可编辑草稿分别保留；重试和历史纠偏不重置它们。
+  const [termsFor, setTermsFor] = useState<Subscription | null>(null)
+  const [termsForm, setTermsForm] = useState(subscriptionTermsForm)
   const [termsErr, setTermsErr] = useState<string | null>(null)
-  const [cycleOpen, setCycleOpen] = useState(false)
+  const [editingCycle, setEditingCycle] = useState<components['schemas']['SubscriptionCycle'] | null>(null)
   const [cycleAmount, setCycleAmount] = useState('')
   const [cycleErr, setCycleErr] = useState<string | null>(null)
   const [revokeFor, setRevokeFor] = useState<Subscription | null>(null)
@@ -283,38 +299,33 @@ export default function Subscriptions() {
   }
 
   // 当前未收口周期（改本期只作用于它；已收口/0 额 ⇒ 服务端 409）。
-  const openCycle = detail?.cycles.find((c) => c.settled_at == null)
-  const openGranted = openCycle?.granted_amount_usd ?? null
+  const openCycle = detail?.open_cycle
+  const termsMatch = !!termsFor && !!sub && sameSubscriptionTerms(termsFor, sub)
+  const cycleMatches = !!editingCycle && !!openCycle && sameSubscriptionCycle(editingCycle, openCycle)
+  const canSaveTerms = termsMatch && !termsMut.isPending
+  const canSaveCycle = cycleMatches && !cycleMut.isPending
 
   // 开框入口一律先 `reset()`（照 pages/user/keys.tsx 先例）：mutation 的 error 会跨次保留，
   // 不 reset 就会在下一次打开时把「上一次的失败」当成这一次的结果展示。
   const openGrant = () => {
-    if (!sub) return
+    if (!sub || !detailIsCurrent()) return
     grantMut.reset()
     setGrantFor(sub)
   }
   const openRevoke = () => {
-    if (!sub) return
+    if (!sub || !detailIsCurrent()) return
     revokeMut.reset()
     setRevokeFor(sub)
   }
   const openTerms = () => {
-    if (!sub) return
+    if (!sub || !detailIsCurrent()) return
     termsMut.reset()
-    setTermsForm({
-      period_kind: sub.period_kind,
-      period_count: String(sub.period_count),
-      price_usd: String(sub.price_usd),
-      allowance_usd: String(sub.allowance_usd),
-      group_id: sub.group_id == null ? '' : String(sub.group_id),
-      concurrency_floor: String(sub.concurrency_floor),
-      grace_days: String(sub.grace_days),
-    })
+    setTermsForm(subscriptionTermsForm(sub))
     setTermsErr(null)
-    setTermsOpen(true)
+    setTermsFor(sub)
   }
   const submitTerms = () => {
-    if (!sub) return
+    if (!sub || !canSaveTerms || !detailIsCurrent()) return
     const count = parseIntInput(termsForm.period_count)
     if (count == null || count < 1 || count > periodCountMax(termsForm.period_kind)) {
       setTermsErr(t('subscriptions.plans.invalidPeriodCount'))
@@ -359,13 +370,14 @@ export default function Subscriptions() {
     })
   }
   const openCycleEditor = () => {
+    if (!openCycle || !detailIsCurrent()) return
     cycleMut.reset()
-    setCycleAmount(openGranted == null ? '' : String(openGranted))
+    setCycleAmount(String(openCycle.granted_amount_usd))
     setCycleErr(null)
-    setCycleOpen(true)
+    setEditingCycle(openCycle)
   }
   const submitCycle = () => {
-    if (!sub || !openCycle) return
+    if (!sub || !openCycle || !canSaveCycle || !detailIsCurrent()) return
     const amount = parseUSDInput(cycleAmount)
     if (amount == null) {
       setCycleErr(t('subscriptions.plans.invalidAllowance'))
@@ -486,7 +498,7 @@ export default function Subscriptions() {
               </TableHeader>
               <TableBody className="[&_td]:py-3">
                 {rows.map((row) => (
-                  <TableRow key={row.id} className="cursor-pointer" onClick={() => setDetailId(row.id)}>
+                  <TableRow key={row.id} className="cursor-pointer" onClick={() => openDetail(row.id)}>
                     <TableCell className="tabular-nums">{row.id}</TableCell>
                     <TableCell className="tabular-nums">#{row.user_id}</TableCell>
                     <TableCell className="tabular-nums">#{row.plan_id}</TableCell>
@@ -518,9 +530,7 @@ export default function Subscriptions() {
             <DialogTitle>{t('subscriptions.detail.title', { id: detailId ?? '' })}</DialogTitle>
             <DialogDescription>{t('subscriptions.detail.desc')}</DialogDescription>
           </DialogHeader>
-          {detailQ.isError ? (
-            <LoadFailed onRetry={() => detailQ.refetch()} />
-          ) : detailQ.isLoading || !detail || !sub ? (
+          {detailFailure || (detailQ.isLoading || !detail || !sub ? (
             <div className="space-y-2">{Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10" />)}</div>
           ) : (
             <ScrollArea className="max-h-[60vh]">
@@ -580,7 +590,7 @@ export default function Subscriptions() {
                   {detail.cycles.length === 0 ? (
                     <p className="text-xs text-muted-foreground">{t('subscriptions.detail.cyclesEmpty')}</p>
                   ) : (
-                    <ScrollArea className="max-h-56 rounded-lg border">
+                    <ScrollArea className="max-h-56 rounded-lg border" showHorizontal>
                       <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
                         <TableHeader>
                           <TableRow>
@@ -613,6 +623,7 @@ export default function Subscriptions() {
                       </Table>
                     </ScrollArea>
                   )}
+                  <div className="overflow-x-auto"><Pagination {...cyclesPager} /></div>
                 </div>
 
                 {/* 事件时间线（action 是**开放词表**：原样展示，不建 i18n 词表） */}
@@ -621,7 +632,7 @@ export default function Subscriptions() {
                   {detail.events.length === 0 ? (
                     <p className="text-xs text-muted-foreground">{t('subscriptions.detail.eventsEmpty')}</p>
                   ) : (
-                    <ScrollArea className="max-h-56 rounded-lg border">
+                    <ScrollArea className="max-h-56 rounded-lg border" showHorizontal>
                       <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
                         <TableHeader>
                           <TableRow>
@@ -653,10 +664,11 @@ export default function Subscriptions() {
                       </Table>
                     </ScrollArea>
                   )}
+                  <div className="overflow-x-auto"><Pagination {...eventsPager} /></div>
                 </div>
               </div>
             </ScrollArea>
-          )}
+          ))}
           <DialogFooter className="sm:justify-between">
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" onClick={openGrant} disabled={!sub}>
@@ -665,10 +677,13 @@ export default function Subscriptions() {
               <Button variant="outline" size="sm" onClick={openTerms} disabled={!sub}>
                 <SlidersHorizontal /> {t('subscriptions.actions.patchTerms')}
               </Button>
-              <Button variant="outline" size="sm" onClick={openCycleEditor} disabled={!sub || !openCycle}>
+              <Button variant="outline" size="sm" onClick={openCycleEditor} disabled={!sub || !openCycle || fetchStatus !== 'idle'}>
                 <Repeat /> {t('subscriptions.actions.patchCycle')}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => { changeMut.reset(); setTargetPlanId(''); setChangeOpen(true) }} disabled={!sub}>
+              <Button variant="outline" size="sm" disabled={!sub} onClick={() => {
+                if (!detailIsCurrent()) return
+                changeMut.reset(); setTargetPlanId(''); setChangeOpen(true)
+              }}>
                 <CalendarClock /> {t('subscriptions.actions.change')}
               </Button>
               <Button variant="destructive" size="sm" onClick={openRevoke} disabled={!sub}>
@@ -739,13 +754,13 @@ export default function Subscriptions() {
           {grantMut.error && <p className="text-sm text-destructive">{t(subscriptionErrorKey(errorStatus(grantMut.error)))}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setGrantFor(null)} disabled={grantMut.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={() => grantFor && grantMut.mutate(grantFor.id)} disabled={grantMut.isPending}>{t('subscriptions.actions.grant')}</Button>
+            <Button onClick={() => grantFor && grantFor.id === sub?.id && detailIsCurrent() && grantMut.mutate(grantFor.id)} disabled={!sub || grantMut.isPending}>{t('subscriptions.actions.grant')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* —— 改条款（七字段全量替换；只影响后续每期）—— */}
-      <Dialog open={termsOpen} onOpenChange={(o) => { if (!o && !termsMut.isPending) setTermsOpen(false) }}>
+      <Dialog open={termsFor != null} onOpenChange={(o) => { if (!o && !termsMut.isPending) setTermsFor(null) }}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{t('subscriptions.patchTerms.title')}</DialogTitle>
@@ -792,17 +807,19 @@ export default function Subscriptions() {
             </div>
           </div>
           <p className="text-xs text-muted-foreground">{t('subscriptions.patchTerms.notice')}</p>
+          {detailFailure}
           {termsErr && <p className="text-sm text-destructive">{termsErr}</p>}
+          {sub && termsFor && !termsMatch && <p className="text-sm text-destructive">{t('subscriptions.errors.conflict')}</p>}
           {termsMut.error && <p className="text-sm text-destructive">{t(subscriptionErrorKey(errorStatus(termsMut.error)))}</p>}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setTermsOpen(false)} disabled={termsMut.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={submitTerms} disabled={termsMut.isPending}>{termsMut.isPending ? t('common.saving') : t('common.save')}</Button>
+            <Button variant="outline" onClick={() => setTermsFor(null)} disabled={termsMut.isPending}>{t('common.cancel')}</Button>
+            <Button onClick={submitTerms} disabled={!canSaveTerms}>{termsMut.isPending ? t('common.saving') : t('common.save')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
       {/* —— 改本期（只改这一期授信；下一期回到条款值）—— */}
-      <Dialog open={cycleOpen} onOpenChange={(o) => { if (!o && !cycleMut.isPending) setCycleOpen(false) }}>
+      <Dialog open={editingCycle != null} onOpenChange={(o) => { if (!o && !cycleMut.isPending) setEditingCycle(null) }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
             <DialogTitle>{t('subscriptions.patchCycle.title')}</DialogTitle>
@@ -813,11 +830,15 @@ export default function Subscriptions() {
             <Input id="cycle-amount" type="number" min={0} value={cycleAmount} onChange={(e) => { setCycleAmount(e.target.value); setCycleErr(null) }} />
             <p className="text-xs text-muted-foreground">{t('subscriptions.patchCycle.amountHint')}</p>
           </div>
+          {detailFailure}
           {cycleErr && <p className="text-sm text-destructive">{cycleErr}</p>}
+          {detail && editingCycle && !cycleMatches && (
+            <p className="text-sm text-destructive">{openCycle ? t('subscriptions.errors.conflict') : t('subscriptions.patchCycle.rejected')}</p>
+          )}
           {cycleMut.error && <p className="text-sm text-destructive">{t(cycleErrorKey)}</p>}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCycleOpen(false)} disabled={cycleMut.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={submitCycle} disabled={cycleMut.isPending}>{cycleMut.isPending ? t('common.saving') : t('common.save')}</Button>
+            <Button variant="outline" onClick={() => setEditingCycle(null)} disabled={cycleMut.isPending}>{t('common.cancel')}</Button>
+            <Button onClick={submitCycle} disabled={!canSaveCycle}>{cycleMut.isPending ? t('common.saving') : t('common.save')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -832,7 +853,7 @@ export default function Subscriptions() {
           {revokeMut.error && <p className="text-sm text-destructive">{t(subscriptionErrorKey(errorStatus(revokeMut.error)))}</p>}
           <DialogFooter>
             <Button variant="outline" onClick={() => setRevokeFor(null)} disabled={revokeMut.isPending}>{t('common.cancel')}</Button>
-            <Button variant="destructive" onClick={() => revokeFor && revokeMut.mutate(revokeFor.id)} disabled={revokeMut.isPending}>
+            <Button variant="destructive" onClick={() => revokeFor && revokeFor.id === sub?.id && detailIsCurrent() && revokeMut.mutate(revokeFor.id)} disabled={!sub || revokeMut.isPending}>
               {revokeMut.isPending ? t('common.saving') : t('subscriptions.revoke.confirm')}
             </Button>
           </DialogFooter>
@@ -883,7 +904,7 @@ export default function Subscriptions() {
           <DialogFooter>
             <Button variant="outline" onClick={() => { setChangeOpen(false); changeMut.reset() }} disabled={changeMut.isPending}>{t('common.cancel')}</Button>
             <Button
-              onClick={() => sub && canChange && choicesAreCurrent() && changeMut.mutate({ id: sub.id, targetPlanId: Number(targetPlanId) })}
+              onClick={() => detailIsCurrent() && sub && canChange && choicesAreCurrent() && changeMut.mutate({ id: sub.id, targetPlanId: Number(targetPlanId) })}
               disabled={!canChange}
             >
               {changeMut.isPending ? t('common.saving') : t('subscriptions.actions.change')}

@@ -135,15 +135,18 @@ func (s *Service) LoginUser(ctx context.Context, email, password string, captcha
 
 // ListUserTempBalances 当前用户有效临时额度（/api/user/temp-balances；userID 由
 // handler 强制 = 当前用户，无 user_id 参数防越权——对齐 /api/user/stats 模式）。
-func (s *Service) ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error) {
-	return s.store.ListUserTempBalances(ctx, userID)
+func (s *Service) ListUserTempBalances(ctx context.Context, userID int64, limit, offset int) (domain.TempBalancePage, error) {
+	if userID <= 0 {
+		return domain.TempBalancePage{}, ErrInvalidInput
+	}
+	return s.store.ListUserTempBalances(ctx, userID, limit, offset)
 }
 
 // ListTempBalances 管理侧临时额度全量列表（/api/admin/temp-balances；userID 0 =
 // 全部用户；sort/order 白名单校验——非法 → ErrInvalidInput 400）。
-func (s *Service) ListTempBalances(ctx context.Context, q inputmodel.ListQuery, userID int64) ([]*domain.TempBalance, int64, error) {
+func (s *Service) ListTempBalances(ctx context.Context, q inputmodel.ListQuery, userID int64) (domain.TempBalancePage, error) {
 	if err := validateListQuery(q, listSortFields["temp_balances"]); err != nil {
-		return nil, 0, err
+		return domain.TempBalancePage{}, err
 	}
 	return s.store.ListTempBalances(ctx, q, userID)
 }

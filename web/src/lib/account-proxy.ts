@@ -22,6 +22,7 @@ import { proxyOptionLabel } from './proxy-form.ts'
 
 export type AccountConfigPatch = components['schemas']['AccountConfigPatch']
 export type ProxyPickerItem = components['schemas']['Proxy']
+export type ProxyEcho = Pick<components['schemas']['Account'], 'proxy_id' | 'proxy_name'>
 
 // 单条编辑的选择（Select 的语义值）：直连 或 绑定某条代理。
 export type ProxySelection = { kind: 'direct' } | { kind: 'bind'; id: number }
@@ -85,16 +86,30 @@ export function buildBatchProxyFields(sel: ProxySelection | null): Pick<AccountC
 // 但必须在选项上就看得出来——否则用户会把「账号忽然不接流量」当成平台 bug。
 export function proxySelectItems(
   proxies: readonly ProxyPickerItem[],
-  opts?: { directLabel?: string; unchangedLabel?: string; disabledSuffix?: string },
-): Record<string, string> {
+  opts?: { directLabel?: string; unchangedLabel?: string; disabledSuffix?: string; value?: string; echo?: ProxyEcho | null; picked?: ProxyPickerItem },
+): { items: Record<string, string>; values: string[]; offPage?: string } {
   const items: Record<string, string> = {}
-  if (opts?.unchangedLabel !== undefined) items[PROXY_UNCHANGED_VALUE] = opts.unchangedLabel
-  items[PROXY_DIRECT_VALUE] = opts?.directLabel ?? PROXY_DIRECT_VALUE
-  for (const p of proxies) {
-    const suffix = p.enabled === false && opts?.disabledSuffix ? opts.disabledSuffix : ''
-    items[String(p.id)] = proxyOptionLabel(p) + suffix
+  const values: string[] = []
+  if (opts?.unchangedLabel !== undefined) {
+    items[PROXY_UNCHANGED_VALUE] = opts.unchangedLabel
+    values.push(PROXY_UNCHANGED_VALUE)
   }
-  return items
+  items[PROXY_DIRECT_VALUE] = opts?.directLabel ?? PROXY_DIRECT_VALUE
+  values.push(PROXY_DIRECT_VALUE)
+  const label = (p: ProxyPickerItem) => `#${p.id} ${proxyOptionLabel(p)}${p.enabled === false ? opts?.disabledSuffix ?? '' : ''}`
+  for (const p of proxies) {
+    items[String(p.id)] = label(p)
+    values.push(String(p.id))
+  }
+  const selected = opts?.value
+  if (selected && items[selected] === undefined && parseProxySelectValue(selected).kind === 'bind') {
+    // Base UI 在已选项注销时会回退到初始值。离页项单独注册，不加入可选的 values。
+    const { picked, echo } = opts
+    const name = echo?.proxy_id != null && String(echo.proxy_id) === selected ? echo.proxy_name : null
+    items[selected] = picked && String(picked.id) === selected ? label(picked) : name || `#${selected}`
+    return { items, values, offPage: selected }
+  }
+  return { items, values }
 }
 
 // 回显不可信提示的判据：供应商面 + 回显为 null ⇒ 可能被管理员绑了平台代理（不可见）。

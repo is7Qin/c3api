@@ -1093,7 +1093,10 @@ type TempBalanceRow struct {
 type TempBalancesResponse struct {
 	Rows []TempBalanceRow `json:"rows"`
 
-	// TotalUsd 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
+	// Total 本人有效额度总行数（分页前）
+	Total int64 `json:"total"`
+
+	// TotalUsd 本人全部有效额度合计 USD（分页前；0 = 无有效额度）
 	TotalUsd float64 `json:"total_usd"`
 }
 
@@ -1317,9 +1320,12 @@ type UserStatus string
 
 // UserSubscription 用户面「我的订阅」：不含 events/actor/detail 等运维面字段
 type UserSubscription struct {
-	Cycles       []SubscriptionCycle `json:"cycles"`
-	Grant        *SubscriptionGrant  `json:"grant"`
-	Subscription Subscription        `json:"subscription"`
+	Cycles []SubscriptionCycle `json:"cycles"`
+
+	// CyclesTotal 请求周期分页时返回全部周期段数
+	CyclesTotal  *int64             `json:"cycles_total,omitempty"`
+	Grant        *SubscriptionGrant `json:"grant"`
+	Subscription Subscription       `json:"subscription"`
 }
 
 // UserSubscriptionList defines model for UserSubscriptionList.
@@ -1547,9 +1553,25 @@ type GetUserSubscriptionPlansParams struct {
 
 // GetUserSubscriptionsParams defines parameters for GetUserSubscriptions.
 type GetUserSubscriptionsParams struct {
-	Page *int `form:"page,omitempty" json:"page,omitempty"`
+	Page     *int `form:"page,omitempty" json:"page,omitempty"`
+	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
 
-	// PageSize 每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400）
+	// SubscriptionId 本人订阅 ID；其他用户或不存在的订阅返回空列表
+	SubscriptionId *int64 `form:"subscription_id,omitempty" json:"subscription_id,omitempty"`
+
+	// ActiveOnly 仅 pending、active、grace 状态的订阅
+	ActiveOnly *bool `form:"active_only,omitempty" json:"active_only,omitempty"`
+
+	// CyclesLimit 逐订阅的周期条数；任一周期参数启用倒序分页（默认 20 条），都不传则保留全量升序历史
+	CyclesLimit *int `form:"cycles_limit,omitempty" json:"cycles_limit,omitempty"`
+
+	// CyclesOffset 逐订阅的周期偏移量（默认 0）
+	CyclesOffset *int `form:"cycles_offset,omitempty" json:"cycles_offset,omitempty"`
+}
+
+// GetUserTempBalancesParams defines parameters for GetUserTempBalances.
+type GetUserTempBalancesParams struct {
+	Page     *int `form:"page,omitempty" json:"page,omitempty"`
 	PageSize *int `form:"page_size,omitempty" json:"page_size,omitempty"`
 }
 
@@ -1757,9 +1779,9 @@ type ServerInterface interface {
 	// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409；订阅总开关关闭 ⇒ 503，任何写之前）
 	// (POST /api/user/subscriptions/{id}/auto-renew)
 	PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *http.Request, id int64)
-	// 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权）
+	// 我的临时额度（仅本人有效正额，按 expires_at、id 升序，永久最后）
 	// (GET /api/user/temp-balances)
-	GetUserTempBalances(w http.ResponseWriter, r *http.Request)
+	GetUserTempBalances(w http.ResponseWriter, r *http.Request, params GetUserTempBalancesParams)
 	// 我的用量明细（usage_logs 纯计费明细；强制 user_id = 当前用户，防越权；error_type 值域 none/abort）
 	// (GET /api/user/usage_logs)
 	GetUserUsageLogs(w http.ResponseWriter, r *http.Request, params GetUserUsageLogsParams)
@@ -2039,9 +2061,9 @@ func (_ Unimplemented) PostUserSubscriptionAutoRenew(w http.ResponseWriter, r *h
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权）
+// 我的临时额度（仅本人有效正额，按 expires_at、id 升序，永久最后）
 // (GET /api/user/temp-balances)
-func (_ Unimplemented) GetUserTempBalances(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetUserTempBalances(w http.ResponseWriter, r *http.Request, params GetUserTempBalancesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -3099,6 +3121,38 @@ func (siw *ServerInterfaceWrapper) GetUserSubscriptions(w http.ResponseWriter, r
 		return
 	}
 
+	// ------------- Optional query parameter "subscription_id" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "subscription_id", r.URL.Query(), &params.SubscriptionId)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "subscription_id", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "active_only" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "active_only", r.URL.Query(), &params.ActiveOnly)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "active_only", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "cycles_limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "cycles_limit", r.URL.Query(), &params.CyclesLimit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cycles_limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "cycles_offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "cycles_offset", r.URL.Query(), &params.CyclesOffset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "cycles_offset", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetUserSubscriptions(w, r, params)
 	}))
@@ -3152,8 +3206,29 @@ func (siw *ServerInterfaceWrapper) PostUserSubscriptionAutoRenew(w http.Response
 // GetUserTempBalances operation middleware
 func (siw *ServerInterfaceWrapper) GetUserTempBalances(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetUserTempBalancesParams
+
+	// ------------- Optional query parameter "page" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page", r.URL.Query(), &params.Page)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "page_size" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "page_size", r.URL.Query(), &params.PageSize)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "page_size", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetUserTempBalances(w, r)
+		siw.Handler.GetUserTempBalances(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {

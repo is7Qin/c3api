@@ -141,10 +141,10 @@ type UserStore interface {
 	// ListUserTempBalances 用户侧有效临时额度（/api/user/temp-balances：amount > 0
 	// 且未过期，expires_at 升序——PG ASC 默认 NULLS LAST，永久最后，与
 	// SettleFefoBatch 扣费顺序同源）。
-	ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error)
+	ListUserTempBalances(ctx context.Context, userID int64, limit, offset int) (domain.TempBalancePage, error)
 	// ListTempBalances 管理侧全量临时额度（/api/admin/temp-balances：含过期/用尽/
 	// 负扣减行——全量视角；userID 0 = 全部；sort 白名单 + 分页）。
-	ListTempBalances(ctx context.Context, q inputmodel.ListQuery, userID int64) ([]*domain.TempBalance, int64, error)
+	ListTempBalances(ctx context.Context, q inputmodel.ListQuery, userID int64) (domain.TempBalancePage, error)
 	// ListUserEmails 批量取邮箱（/api/admin/users-top TopN 回填；id IN 一次查询）。
 	ListUserEmails(ctx context.Context, ids []int64) (map[int64]string, error)
 }
@@ -223,7 +223,7 @@ type TemplateStore interface {
 // read-modify-write 窗口，把并发的另一次改密码静默回滚）。
 type ProxyStore interface {
 	CreateProxy(ctx context.Context, in repository.ProxyCreate) (int64, error)
-	ListProxies(ctx context.Context) ([]domain.Proxy, error)
+	ListProxies(ctx context.Context, q *inputmodel.ListQuery) ([]domain.Proxy, int64, error)
 	// GetProxy 已软删视同不存在（repository.ErrNotFound → service.ErrNotFound）。
 	GetProxy(ctx context.Context, id int64) (domain.Proxy, error)
 	UpdateProxy(ctx context.Context, in repository.ProxyUpdate) error

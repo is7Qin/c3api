@@ -44,8 +44,8 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
-// SubscriptionStore 是订阅制在**常驻面**的方法集（spec §4.2「读（非 tx）」+ 套餐目录
-// 写面；嵌入 `Store`）。事务写在 WithTx + `repository.TxStore` 的
+// SubscriptionStore 是订阅制的读面（含分页历史只读快照）和套餐目录写面，嵌入 Store。
+// 事务写在 WithTx + `repository.TxStore` 的
 // `SubscriptionTxStore` 面（锁序 + 多语句同事务）。
 //
 // 同时登记在事务面的有 `GetPlan`（续费取价）、`InsertEvent`（审计与状态迁移同事务）、
@@ -54,25 +54,19 @@ import (
 // 同连接读）。同一份实现（`*repository.Repository`），两处声明，**不是一个方法两个
 // 语义**。
 type SubscriptionStore interface {
+	repository.SubscriptionDetailReader
+	WithSubscriptionSnapshot(ctx context.Context, read func(repository.SubscriptionDetailReader) error) error
+
 	// --- 套餐目录（管理面含停用/软删；用户面由 service 收口过滤） ---
 	ListPlans(ctx context.Context, q inputmodel.PlanListQuery) ([]*domain.SubscriptionPlan, int64, error)
-	GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error)
 	CreatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error)
 	UpdatePlan(ctx context.Context, p *domain.SubscriptionPlan) (*domain.SubscriptionPlan, error)
 	SoftDeletePlan(ctx context.Context, id int64) error
 
 	// --- 订阅 / 周期 / 事件 / 授信 ---
-	ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error)
-	GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error)
 	GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error)
-	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
-	ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []int64) (map[int64][]*domain.SubscriptionCycle, error)
-	GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error)
 	GetCycle(ctx context.Context, subID int64, cycleIndex, segment int) (*domain.SubscriptionCycle, error)
-	ListEvents(ctx context.Context, subID int64, limit int) ([]*domain.SubscriptionEvent, error)
 	InsertEvent(ctx context.Context, e *domain.SubscriptionEvent) error
-	// GetTempBalance 授信行按 id 读（详情面的「授信余额」）。
-	GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error)
 
 	// --- 订阅订单（orders 四列，ent 读不到） ---
 	GetPendingOrderBySubscription(ctx context.Context, subID int64) (*domain.Order, error)
@@ -354,46 +348,114 @@ type SubscriptionDetail struct {
 	Subscription *domain.Subscription
 	Plan         *domain.SubscriptionPlan
 	Cycles       []*domain.SubscriptionCycle
+	CyclesTotal  int64
 	Events       []*domain.SubscriptionEvent
-	// Grant 当前未收口周期的授信行（nil = 没有未收口周期，或该周期是 0 额周期）。
+	EventsTotal  int64
+	OpenCycle    *domain.SubscriptionCycle
+	// Grant 最新未收口且有关联的段的授信，不一定来自 OpenCycle。
 	Grant *domain.TempBalance
 }
 
-// GetSubscription 订阅详情。`Grant` 取「最近未收口周期」的授信行——它才是用户此刻
-// 还能花的订阅额度；已收口周期的 `unused_amount` 只是报表快照（设计 §6.1）。
+func subscriptionHistoryWindow(w inputmodel.SubscriptionHistoryWindow) (int, int, error) {
+	limit, offset := 20, 0
+	if w.Limit != nil {
+		limit = *w.Limit
+	}
+	if w.Offset != nil {
+		offset = *w.Offset
+	}
+	if limit < 1 || limit > 100 || offset < 0 {
+		return 0, 0, ErrInvalidInput
+	}
+	return limit, offset, nil
+}
+
+// GetSubscription 保留完整周期和最新 100 条事件，供无窗口读和自动续费写后重读。
 func (s *Service) GetSubscription(ctx context.Context, id int64) (*SubscriptionDetail, error) {
-	sub, err := s.store.GetSubscription(ctx, id)
+	return s.GetSubscriptionPage(ctx, id, inputmodel.SubscriptionHistoryWindow{}, inputmodel.SubscriptionHistoryWindow{})
+}
+
+// GetSubscriptionPage 任一历史参数启用两组独立窗口，当前段和授信不受翻页影响。
+func (s *Service) GetSubscriptionPage(ctx context.Context, id int64, cycles, events inputmodel.SubscriptionHistoryWindow) (*SubscriptionDetail, error) {
+	cl, co, err := subscriptionHistoryWindow(cycles)
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, err
 	}
-	cycles, err := s.store.ListCycles(ctx, id)
+	el, eo, err := subscriptionHistoryWindow(events)
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, err
 	}
-	events, err := s.store.ListEvents(ctx, id, 0)
-	if err != nil {
-		return nil, mapRepoErr(err)
-	}
-	detail := &SubscriptionDetail{Subscription: sub, Cycles: cycles, Events: events}
-	// 套餐面是**附加信息**：`plan_id` 有 NO ACTION 外键 ⇒ 行理论上一定在，但历史/人工
-	// 清理可能缺失；只有 NotFound 才降级（`Plan` 留 nil），其余错误必须传播——把连接
-	// 故障吞成"没有套餐"会让详情页静默丢掉条款，排查时无从下手。
-	switch plan, planErr := s.store.GetPlan(ctx, sub.PlanID); {
-	case planErr == nil:
-		detail.Plan = plan
-	case errors.Is(planErr, storeerr.ErrNotFound):
-		// 套餐行缺失：详情仍可读（存量订阅按已记录条款继续，spec §1 的软删语义）。
-	default:
-		return nil, mapRepoErr(planErr)
-	}
-	if grantID := openSubscriptionGrantID(cycles); grantID != nil {
-		grant, grantErr := s.store.GetTempBalance(ctx, *grantID)
-		if grantErr != nil && !errors.Is(grantErr, storeerr.ErrNotFound) {
-			return nil, mapRepoErr(grantErr)
+	paged := cycles != (inputmodel.SubscriptionHistoryWindow{}) || events != (inputmodel.SubscriptionHistoryWindow{})
+	var detail SubscriptionDetail
+	read := func(store repository.SubscriptionDetailReader) error {
+		sub, err := store.GetSubscription(ctx, id)
+		if err != nil {
+			return err
 		}
-		detail.Grant = grant
+		detail.Subscription = sub
+		var grantID *int64
+		if paged {
+			pages, err := store.ListCyclePages(ctx, []int64{id}, cl, co)
+			if err != nil {
+				return err
+			}
+			page := pages[id]
+			detail.Cycles, detail.CyclesTotal, grantID = page.Cycles, page.Total, page.GrantID
+			detail.OpenCycle, err = store.GetOpenCycle(ctx, id)
+			if err != nil {
+				return err
+			}
+		} else {
+			el = 100
+			detail.Cycles, err = store.ListCycles(ctx, id)
+			if err != nil {
+				return err
+			}
+			detail.CyclesTotal = int64(len(detail.Cycles))
+			grantID = openSubscriptionGrantID(detail.Cycles)
+			for i := len(detail.Cycles) - 1; i >= 0; i-- {
+				if detail.Cycles[i].SettledAt == nil {
+					detail.OpenCycle = detail.Cycles[i]
+					break
+				}
+			}
+		}
+		detail.Events, detail.EventsTotal, err = store.ListEventsPage(ctx, id, el, eo)
+		if err != nil {
+			return err
+		}
+		// 套餐是附加信息；只有缺行才降级，连接故障等必须传播。
+		switch plan, planErr := store.GetPlan(ctx, sub.PlanID); {
+		case planErr == nil:
+			detail.Plan = plan
+		case errors.Is(planErr, storeerr.ErrNotFound):
+			// 仍可按订阅快照条款读取。
+		default:
+			return planErr
+		}
+		if grantID != nil {
+			grant, grantErr := store.GetTempBalance(ctx, *grantID)
+			if grantErr != nil && !errors.Is(grantErr, storeerr.ErrNotFound) {
+				return grantErr
+			}
+			if grant != nil && grant.UserID == sub.UserID {
+				detail.Grant = grant
+			}
+		}
+		return nil
 	}
-	return detail, nil
+	if err := s.readSubscriptionDetails(ctx, paged, read); err != nil {
+		return nil, mapRepoErr(err)
+	}
+	return &detail, nil
+}
+
+// 分页时从订阅到授信共用一个快照；无窗口的完整历史沿用原读路径。
+func (s *Service) readSubscriptionDetails(ctx context.Context, paged bool, read func(repository.SubscriptionDetailReader) error) error {
+	if paged {
+		return s.store.WithSubscriptionSnapshot(ctx, read)
+	}
+	return read(s.store)
 }
 
 // 详情和用户列表都按 (cycle_index, segment) 升序取回周期。先选最近未收口且
@@ -421,9 +483,13 @@ func validSubscriptionStatus(st domain.SubscriptionStatus) bool {
 
 // --- 用户面读 ---
 
-// ListUserSubscriptions 只取当前身份的一页（含终态，id 倒序），再批读完整周期和
-// 本人授信。不读取只供管理详情展示的套餐和事件。
+// ListUserSubscriptions 不指定周期窗口时仍批读完整历史。
 func (s *Service) ListUserSubscriptions(ctx context.Context, userID int64, limit, offset int) ([]SubscriptionDetail, int64, error) {
+	return s.ListUserSubscriptionsPage(ctx, userID, inputmodel.UserSubscriptionQuery{Limit: limit, Offset: offset})
+}
+
+// ListUserSubscriptionsPage 只取当前身份的一页，再各批读一次周期和本人授信。
+func (s *Service) ListUserSubscriptionsPage(ctx context.Context, userID int64, q inputmodel.UserSubscriptionQuery) ([]SubscriptionDetail, int64, error) {
 	// 管理面 UserID=0 表示不筛选，必须在构造共享查询前拒绝缺失的身份。
 	if userID <= 0 {
 		return nil, 0, fmt.Errorf("%w: missing user", ErrInvalidInput)
@@ -431,41 +497,71 @@ func (s *Service) ListUserSubscriptions(ctx context.Context, userID int64, limit
 	if !s.SubscriptionEnabled() {
 		return nil, 0, fmt.Errorf("%w: %s", ErrFeatureDisabled, domain.SettingSubscriptionEnabled)
 	}
-	subs, total, err := s.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{
-		UserID: userID, Limit: limit, Offset: offset,
-	})
+	if q.Limit > 20 || q.SubscriptionID != nil && *q.SubscriptionID <= 0 {
+		return nil, 0, ErrInvalidInput
+	}
+	limit, offset, err := subscriptionHistoryWindow(q.Cycles)
 	if err != nil {
 		return nil, 0, err
 	}
-	page := make([]SubscriptionDetail, len(subs))
-	if len(subs) == 0 {
-		return page, total, nil
-	}
-	subIDs := make([]int64, len(subs))
-	for i, sub := range subs {
-		subIDs[i] = sub.ID
-	}
-	cycles, err := s.store.ListCyclesBySubscriptionIDs(ctx, subIDs)
-	if err != nil {
-		return nil, 0, mapRepoErr(err)
-	}
-	grantIDs := make([]int64, 0, len(subs))
-	grantRows := make([]int, 0, len(subs))
-	for i, sub := range subs {
-		page[i] = SubscriptionDetail{Subscription: sub, Cycles: cycles[sub.ID]}
-		if id := openSubscriptionGrantID(page[i].Cycles); id != nil {
-			grantIDs = append(grantIDs, *id)
-			grantRows = append(grantRows, i)
-		}
-	}
-	if len(grantIDs) != 0 {
-		grants, err := s.store.GetUserTempBalancesByIDs(ctx, userID, grantIDs)
+	paged := q.Cycles != (inputmodel.SubscriptionHistoryWindow{})
+	var page []SubscriptionDetail
+	var total int64
+	read := func(store repository.SubscriptionDetailReader) error {
+		subs, count, err := store.ListSubscriptions(ctx, inputmodel.SubscriptionListQuery{
+			UserID: userID, Limit: q.Limit, Offset: q.Offset,
+			SubscriptionID: q.SubscriptionID, ActiveOnly: q.ActiveOnly,
+		})
 		if err != nil {
-			return nil, 0, mapRepoErr(err)
+			return err
 		}
-		for j, i := range grantRows {
-			page[i].Grant = grants[grantIDs[j]]
+		total = count
+		page = make([]SubscriptionDetail, len(subs))
+		if len(subs) == 0 {
+			return nil
 		}
+		subIDs := make([]int64, len(subs))
+		for i, sub := range subs {
+			subIDs[i] = sub.ID
+		}
+		var cycles map[int64][]*domain.SubscriptionCycle
+		var histories map[int64]domain.SubscriptionCyclePage
+		if paged {
+			histories, err = store.ListCyclePages(ctx, subIDs, limit, offset)
+		} else {
+			cycles, err = store.ListCyclesBySubscriptionIDs(ctx, subIDs)
+		}
+		if err != nil {
+			return err
+		}
+		grantIDs := make([]int64, 0, len(subs))
+		grantRows := make([]int, 0, len(subs))
+		for i, sub := range subs {
+			history := histories[sub.ID]
+			if !paged {
+				history.Cycles = cycles[sub.ID]
+				history.Total = int64(len(history.Cycles))
+				history.GrantID = openSubscriptionGrantID(history.Cycles)
+			}
+			page[i] = SubscriptionDetail{Subscription: sub, Cycles: history.Cycles, CyclesTotal: history.Total}
+			if id := history.GrantID; id != nil {
+				grantIDs = append(grantIDs, *id)
+				grantRows = append(grantRows, i)
+			}
+		}
+		if len(grantIDs) != 0 {
+			grants, err := store.GetUserTempBalancesByIDs(ctx, userID, grantIDs)
+			if err != nil {
+				return err
+			}
+			for j, i := range grantRows {
+				page[i].Grant = grants[grantIDs[j]]
+			}
+		}
+		return nil
+	}
+	if err := s.readSubscriptionDetails(ctx, paged, read); err != nil {
+		return nil, 0, mapRepoErr(err)
 	}
 	return page, total, nil
 }

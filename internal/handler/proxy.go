@@ -11,6 +11,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
+	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/service"
 )
 
@@ -21,9 +22,20 @@ import (
 // （internal/service/proxy.go，M1b 已实现）——在 handler 再写一份只会得到两套
 // 判据，第二套迟早和第一套不一致。
 
-// GetProxies 代理条目列表（无分页：条目数是十到百量级的小表，按 id 稳定序）。
-func (h *AdminAPI) GetProxies(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.svc.ListProxies(r.Context())
+// GetProxies 只有未提供任何列表参数的旧客户端才读全表。
+func (h *AdminAPI) GetProxies(w http.ResponseWriter, r *http.Request, params GetProxiesParams) {
+	var q *inputmodel.ListQuery
+	if params.Limit != nil || params.Offset != nil || params.Search != nil {
+		q = &inputmodel.ListQuery{Limit: 20, Offset: httpface.Deref(params.Offset), Name: httpface.Deref(params.Search)}
+		if params.Limit != nil {
+			q.Limit = httpface.ClampLimit(*params.Limit)
+		}
+		if q.Limit <= 0 || q.Offset < 0 {
+			httpface.WriteErr(w, http.StatusBadRequest, "limit must be positive and offset non-negative")
+			return
+		}
+	}
+	rows, total, err := h.svc.ListProxies(r.Context(), q)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -32,7 +44,7 @@ func (h *AdminAPI) GetProxies(w http.ResponseWriter, r *http.Request) {
 	for _, p := range rows {
 		out = append(out, toAPIProxy(p))
 	}
-	httpface.WriteJSON(w, http.StatusOK, ProxyListResponse{Rows: out})
+	httpface.WriteJSON(w, http.StatusOK, ProxyListResponse{Rows: out, Total: total})
 }
 
 // PostProxies 新建代理条目：service 落库返回 id，再读一次回显（探测三列初值也

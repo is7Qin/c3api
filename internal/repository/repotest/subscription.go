@@ -16,7 +16,9 @@ import (
 func ListSubscriptions(subs map[int64]*domain.Subscription, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error) {
 	out := make([]*domain.Subscription, 0, len(subs))
 	for _, s := range subs {
-		if q.UserID != 0 && s.UserID != q.UserID || q.Status != nil && s.Status != *q.Status {
+		if q.UserID != 0 && s.UserID != q.UserID || q.Status != nil && s.Status != *q.Status ||
+			q.SubscriptionID != nil && s.ID != *q.SubscriptionID ||
+			q.ActiveOnly && s.Status != domain.SubscriptionStatusPending && s.Status != domain.SubscriptionStatusActive && s.Status != domain.SubscriptionStatusGrace {
 			continue
 		}
 		c := *s
@@ -88,6 +90,33 @@ func ListCyclesBySubscriptionIDs(cycles map[int64]*domain.SubscriptionCycle, sub
 		out[id] = Cycles(cycles, id)
 	}
 	return out
+}
+
+func ListCyclePages(cycles map[int64]*domain.SubscriptionCycle, ids []int64, limit, offset int) map[int64]domain.SubscriptionCyclePage {
+	out := make(map[int64]domain.SubscriptionCyclePage, len(ids))
+	for _, id := range ids {
+		rows := Cycles(cycles, id)
+		slices.Reverse(rows)
+		start := min(len(rows), offset)
+		p := domain.SubscriptionCyclePage{Total: int64(len(rows)), Cycles: rows[start:min(len(rows), start+limit)]}
+		for _, c := range rows {
+			if c.SettledAt == nil && c.GrantTempBalanceID != nil {
+				p.GrantID = c.GrantTempBalanceID
+				break
+			}
+		}
+		out[id] = p
+	}
+	return out
+}
+
+func GetOpenCycle(cycles map[int64]*domain.SubscriptionCycle, id int64) *domain.SubscriptionCycle {
+	for _, c := range slices.Backward(Cycles(cycles, id)) {
+		if c.SettledAt == nil {
+			return c
+		}
+	}
+	return nil
 }
 
 func GetUserTempBalancesByIDs(grants map[int64]*domain.TempBalance, userID int64, ids []int64) map[int64]*domain.TempBalance {

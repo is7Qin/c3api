@@ -43,7 +43,7 @@
 // **不出现**「自上线起」之类回填提示（K18）。
 
 import { useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { Building2, Gauge, History, LogOut, Mail, Pencil, Plus, ReceiptText, Scale, Send, Trash2, UserRoundCog, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
@@ -80,6 +80,7 @@ import {
   orgBudgetState,
 } from '@/lib/org-budget'
 import { ORG_SEARCH_DEBOUNCE_MS, clampPageWindow } from '@/lib/org-admin'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
 import { defaultStatsDays } from '@/lib/stats-days'
 import { useStatsWindow } from '@/lib/stats-window'
 import { useDebounced } from '@/lib/use-debounced'
@@ -129,6 +130,16 @@ export default function UserOrganization() {
 
   const meQ = useQuery({ queryKey: ['user', 'me', 'org'], queryFn: () => userApi.getMyOrgMembership() })
   const isOwner = meQ.data?.role === 'owner'
+  // /me/org 不含组织 ID；复用 owner 摘要区分邀请缓存，不向邀请接口传组织标识。
+  const summaryQ = useQuery({
+    queryKey: ['user', 'org', 'summary'],
+    queryFn: () => userApi.getUserOrgSummary(),
+    enabled: meQ.isSuccess && isOwner,
+    retry: ownerOrgRetry,
+    retryDelay: OWNER_ORG_RETRY_DELAY,
+    gcTime: 0,
+  })
+  const orgID = summaryQ.data?.organization.ID
 
   // —— 自建组织（无组织时才有入口；成功后 /me/org 与 owner 面全部失效重取）——
   const [createOpen, setCreateOpen] = useState(false)
@@ -250,9 +261,10 @@ export default function UserOrganization() {
       {/* —— owner 管理面（成员看不到这些字段，K10）—— */}
       {isOwner && (
         <div className="space-y-6">
-          <OwnerOverview />
+          <OwnerOverview summaryQ={summaryQ} />
           <MembersSection />
-          <InvitesSection />
+          {summaryQ.isPending && <Skeleton className="h-40" />}
+          {!!orgID && <InvitesSection key={orgID} orgID={orgID} />}
           <LedgerSection />
           <AuditSection />
           <OwnerUsageAndReconciliation />
@@ -391,15 +403,9 @@ function MemberBudgetCard({ me }: { me: MyOrgMembership }) {
 }
 
 // OwnerOverview 组织卡（余额/应收 + 改名 + 转账入口）与对账卡。
-function OwnerOverview() {
+function OwnerOverview({ summaryQ }: { summaryQ: UseQueryResult<components['schemas']['OrgOwnerSummary'], unknown> }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
-  const summaryQ = useQuery({
-    queryKey: ['user', 'org', 'summary'],
-    queryFn: () => userApi.getUserOrgSummary(),
-    retry: ownerOrgRetry,
-    retryDelay: OWNER_ORG_RETRY_DELAY,
-  })
   const reconQ = useQuery({
     queryKey: ['user', 'org', 'reconciliation'],
     queryFn: () => userApi.getUserOrgReconciliation(),
@@ -448,7 +454,10 @@ function OwnerOverview() {
         </CardHeader>
         <CardContent>
           {summaryQ.isError ? (
-            <p className="text-sm text-destructive">{errMsg(summaryQ.error)}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-sm text-destructive">{errMsg(summaryQ.error)}</p>
+              <Button variant="outline" size="sm" onClick={() => summaryQ.refetch()}>{t('common.retry')}</Button>
+            </div>
           ) : summaryQ.isLoading ? (
             <Skeleton className="h-12" />
           ) : (
@@ -843,15 +852,18 @@ function MemberFundsDialog({
 }
 
 // InvitesSection 邀请：列表 + 新建 + 撤回（确认）+ 重发。
-function InvitesSection() {
+function InvitesSection({ orgID }: { orgID: number }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
+  const [invitesPage, setInvitesPage] = useState(FIRST_DETAIL_PAGE)
   const invitesQ = useQuery({
-    queryKey: ['user', 'org', 'invites'],
-    queryFn: () => userApi.listUserOrgInvites(),
+    queryKey: ['user', 'org', 'invites', orgID, invitesPage],
+    queryFn: () => userApi.listUserOrgInvites(invitesPage),
     retry: ownerOrgRetry,
     retryDelay: OWNER_ORG_RETRY_DELAY,
+    gcTime: 0,
   })
+  const invitesPager = detailPager(invitesPage, setInvitesPage, invitesQ)
   const rows = invitesQ.data?.invites ?? []
 
   const [email, setEmail] = useState('')
@@ -863,6 +875,7 @@ function InvitesSection() {
         type: r.email_sent ? 'success' : 'error',
       })
       setEmail('')
+      setInvitesPage(prev => ({ ...prev, offset: 0 }))
       void qc.invalidateQueries({ queryKey: ['user', 'org'] })
     },
     onError: (err: unknown) => {
@@ -929,8 +942,11 @@ function InvitesSection() {
       <CardContent className="space-y-3">
         {createMut.isError && <p className="text-sm text-destructive">{errMsg(createMut.error)}</p>}
         {invitesQ.isError ? (
-          <p className="text-sm text-destructive">{t('common.loadFailed', { message: errMsg(invitesQ.error) })}</p>
-        ) : invitesQ.isLoading ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: errMsg(invitesQ.error) })}</p>
+            <Button variant="outline" size="sm" onClick={() => invitesQ.refetch()}>{t('common.retry')}</Button>
+          </div>
+        ) : invitesQ.isPending ? (
           <div className="space-y-2">
             {Array.from({ length: 2 }).map((_, i) => <Skeleton key={i} className="h-9" />)}
           </div>
@@ -986,6 +1002,7 @@ function InvitesSection() {
             </TableBody>
           </Table>
         )}
+        {invitesQ.isSuccess && <div className="overflow-x-auto"><Pagination {...invitesPager} /></div>}
 
         <Dialog open={!!revoking} onOpenChange={o => { if (!o && !revokeMut.isPending) setRevoking(null) }}>
           <DialogContent className="sm:max-w-sm">

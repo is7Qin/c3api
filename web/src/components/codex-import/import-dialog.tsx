@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Upload, FileText, FolderOpen, Files, CheckCircle2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -16,17 +16,17 @@ import { PreviewTable } from './preview-table'
 import { ResultView } from './result-view'
 import { getAdapter, type SourceId } from '@/lib/codex-import/adapters'
 import { parseMultiplier, validCacheDomain } from '@/lib/account-config'
-import { PROXY_DIRECT_VALUE, parseProxySelectValue, proxySelectItems } from '@/lib/account-proxy'
+import { PROXY_DIRECT_VALUE, parseProxySelectValue } from '@/lib/account-proxy'
+import { ProxyPicker } from '@/components/proxy-picker'
 import { importSequential } from '@/lib/codex-import/chunk'
 import type { CredentialKind, NormalizedRow } from '@/lib/codex-import/normalize'
 import type { components } from '@/lib/api/schema'
 import { useScopedApi } from '@/lib/api/scope'
+import { CatalogSelect } from '@/components/account-choices'
+import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
+import { nameChoice } from '@/lib/account-choices'
 
-type Template = components['schemas']['Template']
-type Group = components['schemas']['Group']
-type Proxy = components['schemas']['Proxy']
-
-export function CodexImportDialog({ open, onOpenChange, templates, groups, proxies, onDone }: { open: boolean; onOpenChange: (open: boolean) => void; templates: Template[]; groups: Group[]; proxies: Proxy[]; onDone: () => void }) {
+export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolean; onOpenChange: (open: boolean) => void; onDone: () => void }) {
   // 作用域客户端：管理面 /api/admin、供应商面 /api/user/supplier（spec §6.1 复用）。
   const api = useScopedApi()
   const { t } = useTranslation()
@@ -58,12 +58,9 @@ export function CodexImportDialog({ open, onOpenChange, templates, groups, proxi
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
 
-  const availableTemplates = useMemo(() => templates.filter(tp => tp.CredentialType === kind), [templates, kind])
-  // 代理选项（与账号编辑表单同源拼法；导入面没有「不变」态，故不传 unchangedLabel）
-  const proxyItems = useMemo(
-    () => proxySelectItems(proxies, { directLabel: t('accounts.proxy.direct'), disabledSuffix: t('accounts.proxy.disabledSuffix') }),
-    [proxies, t],
-  )
+  const templateWindow = useTemplateWindow(open && step === 3, templateId)
+  const groupWindow = useGroupWindow(open && step === 3, groupId)
+  const availableTemplates = templateWindow.rows.filter(tp => tp.CredentialType === kind)
   const validRows = parseState.rows.filter((row: any) => row.item)
   const invalidCount = parseState.rows.length - validRows.length
 
@@ -280,8 +277,23 @@ export function CodexImportDialog({ open, onOpenChange, templates, groups, proxi
                 </TabsContent>
               </Tabs>
               <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2"><Label className="text-sm">{t('accounts.import.templateLabel')}</Label><Select items={Object.fromEntries(availableTemplates.map(tp => [String(tp.ID), tp.Name ?? `#${tp.ID}`]))} value={templateId || null} onValueChange={v => setTemplateId(String(v ?? ''))}><SelectTrigger className="h-10 w-full"><SelectValue placeholder={t('accounts.import.templatePlaceholder')} /></SelectTrigger><SelectContent>{availableTemplates.map(tp => <SelectItem key={tp.ID} value={String(tp.ID)} label={tp.Name ?? `#${tp.ID}`}>{tp.Name ?? `#${tp.ID}`}</SelectItem>)}</SelectContent></Select>{availableTemplates.length === 0 && <p className="text-xs text-destructive">{t('accounts.import.templateEmpty', { type: kind })}</p>}</div>
-                <div className="space-y-2"><Label className="text-sm">{t('accounts.import.groupLabel')}</Label><Select items={Object.fromEntries([['__none', t('accounts.import.groupNone')], ...groups.map(g => [String(g.ID), g.Name ?? `#${g.ID}`])])} value={groupId ? groupId : '__none'} onValueChange={v => setGroupId(v === '__none' ? '' : String(v ?? ''))}><SelectTrigger className="h-10 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="__none" label={t('accounts.import.groupNone')}>{t('accounts.import.groupNone')}</SelectItem>{groups.map(g => <SelectItem key={g.ID} value={String(g.ID)} label={g.Name ?? `#${g.ID}`}>{g.Name ?? `#${g.ID}`}</SelectItem>)}</SelectContent></Select></div>
+                <div className="space-y-2">
+                  <Label className="text-sm">{t('accounts.import.templateLabel')}</Label>
+                  <CatalogSelect
+                    label={t('accounts.import.templateLabel')} page={templateWindow}
+                    options={availableTemplates.map(nameChoice)} count={availableTemplates.length}
+                    empty={t('accounts.import.templateEmpty', { type: kind })} placeholder={t('accounts.import.templatePlaceholder')}
+                    value={templateId || null} onValueChange={setTemplateId} disabled={isPending}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label className="text-sm">{t('accounts.import.groupLabel')}</Label>
+                  <CatalogSelect
+                    label={t('accounts.import.groupLabel')} page={groupWindow}
+                    options={[['__none', t('accounts.import.groupNone')], ...groupWindow.rows.map(nameChoice)]}
+                    value={groupId || '__none'} onValueChange={v => setGroupId(v === '__none' ? '' : v)} disabled={isPending}
+                  />
+                </div>
               </div>
               {/* 账号配置（可选，body 级）——只作用于本次新建账号；留默认 = 取后端创建默认 */}
               <div className="space-y-3 rounded-lg border bg-card px-4 py-3">
@@ -319,14 +331,7 @@ export function CodexImportDialog({ open, onOpenChange, templates, groups, proxi
                   {/* 出口代理（body 级，仅作用于本次新建账号；默认直连 = 不发 proxy_id） */}
                   <div className="space-y-2">
                     <Label className="text-sm">{t('accounts.proxy.label')}</Label>
-                    <Select items={proxyItems} value={cfgProxy} onValueChange={v => setCfgProxy(v ?? PROXY_DIRECT_VALUE)}>
-                      <SelectTrigger className="h-10 w-full"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {Object.entries(proxyItems).map(([v, label]) => (
-                          <SelectItem key={v} value={v} label={label}>{label}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    {open && <ProxyPicker value={cfgProxy} onValueChange={setCfgProxy} disabled={isPending} />}
                     <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
                   </div>
                 </div>

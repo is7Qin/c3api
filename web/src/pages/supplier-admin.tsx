@@ -13,6 +13,8 @@ import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { ApiError, ApiUnauthorized } from '@/lib/api/client'
 import { useFundsErrHandler } from '@/lib/api/funds-error'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
+import { Pagination } from '@/components/pagination'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -64,10 +66,12 @@ export default function SupplierAdmin() {
     refetchInterval: 15_000,
   })
 
+  const [balancesPage, setBalancesPage] = useState(FIRST_DETAIL_PAGE)
   const balancesQ = useQuery({
-    queryKey: ['admin-supplier-balances'],
-    queryFn: () => api.listSupplierBalances({ limit: 100 }),
+    queryKey: ['admin-supplier-balances', balancesPage],
+    queryFn: () => api.listSupplierBalances(balancesPage),
   })
+  const balancesPager = detailPager(balancesPage, setBalancesPage, balancesQ)
 
   const fundsErr = useFundsErrHandler()
   const afterMutate = (msg: string) => {
@@ -232,9 +236,14 @@ export default function SupplierAdmin() {
         <TabsContent value="balances">
           <Card>
             <CardContent className="pt-4">
-              {balancesQ.isLoading ? (
+              {balancesQ.isError ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: balancesQ.error.message })}</p>
+                  <Button variant="outline" size="sm" onClick={() => balancesQ.refetch()}>{t('common.retry')}</Button>
+                </div>
+              ) : balancesQ.isPending ? (
                 <Skeleton className="h-48" />
-              ) : (balancesQ.data?.items?.length ?? 0) === 0 ? (
+              ) : balancesQ.data.items.length === 0 ? (
                 <p className="py-8 text-center text-sm text-muted-foreground">{t('supplierAdmin.balances.empty')}</p>
               ) : (
                 <Table>
@@ -251,7 +260,7 @@ export default function SupplierAdmin() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {balancesQ.data!.items.map(b => (
+                    {balancesQ.data.items.map(b => (
                       <TableRow key={b.supplier_user_id}>
                         <TableCell className="tabular-nums">#{b.supplier_user_id}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatQuotaMillis(b.available)}</TableCell>
@@ -266,6 +275,7 @@ export default function SupplierAdmin() {
                   </TableBody>
                 </Table>
               )}
+              {balancesQ.isSuccess && <div className="overflow-x-auto"><Pagination {...balancesPager} /></div>}
             </CardContent>
           </Card>
         </TabsContent>

@@ -2,126 +2,155 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 路由流 Sankey 呈现层：节点按层着色（CSS 变量走 style，SVG 呈现属性不解析 var()）；
-// 迁移拓扑（reason/prev outcome/prev account）在 lane→account 到达链的 tooltip 上。
-
-import { type ComponentProps } from 'react'
+import { useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { SankeyLinkProps, SankeyNode, SankeyNodeProps } from 'recharts'
-import { ChartTooltipContent } from '@/components/ui/chart'
-import type { FlowSankeyLink, FlowSankeyNode, FlowSankeyNodeKind } from '@/lib/routing-sankey'
+import { Sankey, type SankeyLinkProps, type SankeyNode, type SankeyNodeProps } from 'recharts'
+import { truncate } from '@/components/fmt'
+import { Button } from '@/components/ui/button'
+import { ChartContainer, ChartTooltip, type ChartTooltipContent } from '@/components/ui/chart'
+import { FLOW_LANE_PAGE_SIZE, FLOW_LAYOUT, type FlowSankeyData, type FlowSankeyLink, type FlowSankeyNode } from '@/lib/routing-sankey'
 
-const SANKEY_KIND_COLOR: Record<FlowSankeyNodeKind, string> = {
-  route: 'var(--chart-1)',
-  lane: 'var(--chart-2)',
-  account: 'var(--chart-3)',
-  outcome: 'var(--chart-4)',
-  terminal: 'var(--chart-5)',
-}
+const dispatch = 'var(--flow-dispatch)'
+const continuing = 'var(--chart-4)'
+const nodeColor = (node: SankeyNode) => (node as SankeyNode & FlowSankeyNode).kind === 'outcome' ? continuing : dispatch
 
-const isFlowSankeyNode = (n: SankeyNode): n is SankeyNode & FlowSankeyNode =>
-  typeof (n as Partial<FlowSankeyNode>).kind === 'string'
-
-const isFlowSankeyLink = (p: unknown): p is FlowSankeyLink & { source: SankeyNode; target: SankeyNode } =>
-  typeof p === 'object' && p !== null && 'sourceId' in p && 'targetId' in p && 'reasons' in p
-
-export function FlowSankeyNodeShape(props: SankeyNodeProps) {
-  const { x, y, width, height, payload } = props
-  const kind = isFlowSankeyNode(payload) ? payload.kind : 'account'
-  const labelOnRight = kind !== 'outcome' && kind !== 'terminal'
+function FlowNode({ x, y, width, height, payload }: SankeyNodeProps) {
+  const root = payload.depth === 0
+  const clickable = !root && (payload as SankeyNode & FlowSankeyNode).kind === 'lane'
+  const labelX = root ? x + width + 6 : x - 6
+  const center = y + height / 2
+  const count = Number(payload.value).toLocaleString()
   return (
-    <g>
-      <rect x={x} y={y} width={width} height={height} rx={2} style={{ fill: SANKEY_KIND_COLOR[kind], fillOpacity: 0.9 }} />
+    <g role="img" aria-label={`${payload.name}: ${count}`} className={clickable ? 'cursor-pointer hover:underline' : undefined}>
+      <rect x={x} y={y} width={width} height={height} rx={2} style={{ fill: nodeColor(payload) }} />
+      {/* Very small flows keep their true height; only the pointer target grows. */}
+      <rect x={x - 6} y={center - 8} width={width + 12} height={16} fill="transparent" />
       <text
-        x={labelOnRight ? x + width + 6 : x - 6}
-        y={y + height / 2}
-        textAnchor={labelOnRight ? 'start' : 'end'}
-        dominantBaseline="central"
-        style={{ fill: 'var(--foreground)', fontSize: 10 }}
+        x={labelX} y={root ? center - 8 : center}
+        textAnchor={root ? 'start' : 'end'} dominantBaseline="central"
+        className="fill-foreground text-xs tabular-nums"
+        style={{ stroke: 'var(--background)', strokeWidth: 3, paintOrder: 'stroke' }}
       >
-        {payload.name}
+        {root ? (
+          <>{truncate(payload.name, 18)}<tspan x={labelX} dy={16} className="font-medium">{count}</tspan></>
+        ) : (
+          <>{payload.name}<tspan dx={6} className="font-medium">{count}</tspan></>
+        )}
       </text>
     </g>
   )
 }
 
-export function FlowSankeyLinkShape(props: SankeyLinkProps) {
-  const { sourceX, sourceY, targetX, targetY, sourceControlX, targetControlX, linkWidth, payload } = props
-  const kind = isFlowSankeyNode(payload.target) ? payload.target.kind : 'outcome'
+function FlowLink({ sourceX, sourceY, targetX, targetY, sourceControlX, targetControlX, linkWidth, payload }: SankeyLinkProps) {
+  const d = `M${sourceX},${sourceY} C${sourceControlX},${sourceY} ${targetControlX},${targetY} ${targetX},${targetY}`
   return (
     <path
-      className="recharts-sankey-link"
-      d={`M${sourceX},${sourceY} C${sourceControlX},${sourceY} ${targetControlX},${targetY} ${targetX},${targetY}`}
-      fill="none"
-      strokeWidth={linkWidth}
-      style={{ stroke: SANKEY_KIND_COLOR[kind], strokeOpacity: 0.28 }}
+      className="recharts-sankey-link opacity-25 hover:opacity-50" d={d} fill="none"
+      strokeWidth={linkWidth} style={{ stroke: nodeColor(payload.target) }}
     />
   )
 }
 
-export function FlowSankeyTooltip({ active, payload }: ComponentProps<typeof ChartTooltipContent>) {
+function preview<T>(values: T[], format: (value: T) => string) {
+  const shown = values.slice(0, 3).map(value => truncate(format(value), 24)).join(', ')
+  return values.length > 3 ? `${shown} +${values.length - 3}` : shown
+}
+
+function FlowTooltip({ active, payload }: ComponentProps<typeof ChartTooltipContent>) {
   const { t } = useTranslation()
-  if (!active || !payload?.length) return null
-  const entry = payload[0]
-  // Sankey 的 searcher 返回 {payload,name,value} 包装对象，recharts 再原样塞进
-  // entry.payload——真正的链路对象在 entry.payload.payload。
-  const wrapped = entry?.payload as { payload?: unknown } | undefined
-  const inner = wrapped?.payload ?? wrapped
-  const link = isFlowSankeyLink(inner) ? inner : null
-  const value = Number(entry?.value ?? 0)
+  const entry = payload?.[0]
+  if (!active || !entry) return null
+  // Recharts wraps the link once more and resolves its numeric endpoints to nodes.
+  const item = (entry.payload?.payload ?? entry.payload) as {
+    source?: SankeyNode; target?: SankeyNode; arrival?: FlowSankeyLink['arrival']
+  }
+  const arrival = item?.arrival
+  const context = arrival ? [
+    [t('stats.routing.sankey.reasons'), preview(arrival.reasons, reason => reason)],
+    [t('stats.routing.sankey.prevOutcomes'), preview(arrival.prevOutcomes, o => t(`stats.routing.outcome.${o}`, { defaultValue: o }))],
+    [t('stats.routing.sankey.prevAccounts'), preview(arrival.prevAccounts, id => `A${id}`)],
+  ] : []
   return (
-    <div className="grid min-w-40 max-w-72 items-start gap-1 rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl">
-      <div className="font-medium">{link ? `${link.source.name} → ${link.target.name}` : entry?.name}</div>
-      <div className="flex items-center justify-between gap-4">
-        <span className="text-muted-foreground">{t('stats.routing.sankey.chains')}</span>
-        <span className="font-mono font-medium tabular-nums">{value.toLocaleString()}</span>
+    <div className="grid min-w-40 max-w-72 gap-1 rounded-lg border bg-background px-2.5 py-2 text-xs wrap-anywhere shadow-lg">
+      <div className="font-medium">{item?.source && item.target ? `${item.source.name} → ${item.target.name}` : entry.name}</div>
+      <div className="flex justify-between gap-4">
+        <span className="text-muted-foreground">{t('stats.routing.table.attempts')}</span>
+        <span className="font-medium tabular-nums">{Number(entry.value).toLocaleString()}</span>
       </div>
-      {link && (
-        <>
-          {link.reasons.length > 0 && (
-            <div className="flex items-start justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{t('stats.routing.sankey.reasons')}</span>
-              <span className="text-right">{link.reasons.join(', ')}</span>
-            </div>
-          )}
-          {link.prevOutcomes.length > 0 && (
-            <div className="flex items-start justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{t('stats.routing.sankey.prevOutcomes')}</span>
-              <span className="text-right">{link.prevOutcomes.join(', ')}</span>
-            </div>
-          )}
-          {link.prevAccounts.length > 0 && (
-            <div className="flex items-start justify-between gap-4">
-              <span className="shrink-0 text-muted-foreground">{t('stats.routing.sankey.prevAccounts')}</span>
-              <span className="text-right font-mono tabular-nums">{link.prevAccounts.map(id => `A${id}`).join(', ')}</span>
-            </div>
-          )}
-          {link.hasFirstDispatch && (
-            <div className="text-muted-foreground">{t('stats.routing.sankey.firstArrival')}</div>
-          )}
-        </>
-      )}
+      {arrival?.hasFirstDispatch && <span>{t('stats.routing.sankey.firstArrival')}</span>}
+      {context.map(([label, value]) => value && (
+        <div key={label} className="flex justify-between gap-3">
+          <span className="shrink-0 text-muted-foreground">{label}</span>
+          <span className="text-right">{value}</span>
+        </div>
+      ))}
     </div>
   )
 }
 
-export function FlowSankeyLegend() {
+export function RoutingFlowSankey({ data, onSelect }: {
+  data: FlowSankeyData
+  onSelect: (id: string | null) => void
+}) {
   const { t } = useTranslation()
-  const items: ReadonlyArray<{ kind: FlowSankeyNodeKind; label: string }> = [
-    { kind: 'route', label: t('stats.routing.sankey.kind.route') },
-    { kind: 'lane', label: t('stats.routing.sankey.kind.lane') },
-    { kind: 'account', label: t('stats.routing.sankey.kind.account') },
-    { kind: 'outcome', label: t('stats.routing.sankey.kind.outcome') },
-    { kind: 'terminal', label: t('stats.routing.sankey.kind.terminal') },
-  ]
+  const { lanes, selectedId } = data
+  // After a detail-page fetch remounts the chart, keep the selected control in view.
+  const [lanePage, setLanePage] = useState(() => selectedId
+    ? Math.floor(lanes.findIndex(lane => lane.id === selectedId) / FLOW_LANE_PAGE_SIZE)
+    : 0)
+  const totalPages = Math.ceil(lanes.length / FLOW_LANE_PAGE_SIZE)
+  const page = Math.min(lanePage, totalPages - 1)
+  const start = page * FLOW_LANE_PAGE_SIZE
   return (
-    <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-      {items.map(({ kind, label }) => (
-        <span key={kind} className="flex items-center gap-1.5">
-          <span className="size-2 shrink-0 rounded-[2px]" style={{ backgroundColor: SANKEY_KIND_COLOR[kind] }} />
-          {label}
-        </span>
-      ))}
+    <div className="space-y-3 [--flow-dispatch:var(--primary)] dark:[--flow-dispatch:var(--chart-1)]">
+      <div role="group" aria-label={t('stats.routing.sankey.kind.lane')} className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant={selectedId ? 'outline' : 'default'} aria-pressed={!selectedId} onClick={() => onSelect(null)}>
+          {t('stats.routing.sankey.overview')}
+        </Button>
+        {lanes.slice(start, start + FLOW_LANE_PAGE_SIZE).map(lane => (
+          <Button
+            key={lane.id} size="sm" variant={lane.id === selectedId ? 'default' : 'outline'}
+            aria-pressed={lane.id === selectedId} onClick={() => onSelect(lane.id)}
+          >
+            {lane.name} <span className="ml-1 font-normal tabular-nums">{lane.count.toLocaleString()}</span>
+          </Button>
+        ))}
+      </div>
+      {totalPages > 1 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {t('list.pageInfo', { page: page + 1, totalPages, total: lanes.length })}
+          <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setLanePage(page - 1)}>{t('list.prev')}</Button>
+          <Button variant="outline" size="sm" disabled={page + 1 >= totalPages} onClick={() => setLanePage(page + 1)}>{t('list.next')}</Button>
+        </div>
+      )}
+      {data.nodes.length > 0 && (
+        <>
+          <div className="overflow-x-auto">
+            {/* ResponsiveContainer must measure the new height before laying out the new columns. */}
+            <ChartContainer
+              key={`${selectedId}:${data.height}`} config={{}} style={{ height: data.height }}
+              className="w-full min-w-[880px] focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring"
+            >
+              <Sankey
+                accessibilityLayer data={data} {...FLOW_LAYOUT}
+                node={FlowNode} link={FlowLink}
+                onClick={(item, type) => {
+                  const node = data.nodes[item.index]
+                  if (type === 'node' && !selectedId && node.kind === 'lane') onSelect(node.id)
+                }}
+                title={t('stats.routing.sankey.title')}
+                desc={selectedId ? t('stats.routing.sankey.detailDesc') : t('stats.routing.sankey.desc')}
+              >
+                <ChartTooltip content={<FlowTooltip />} isAnimationActive={false} />
+              </Sankey>
+            </ChartContainer>
+          </div>
+          <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs text-foreground">
+            <span className="flex items-center gap-1.5"><span className="size-2 rounded-xs" style={{ backgroundColor: dispatch }} />{t('stats.routing.sankey.kind.dispatch')}</span>
+            <span className="flex items-center gap-1.5"><span className="size-2 rounded-xs" style={{ backgroundColor: continuing }} />{t('stats.routing.sankey.kind.outcome')}</span>
+          </div>
+        </>
+      )}
     </div>
   )
 }

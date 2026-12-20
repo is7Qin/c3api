@@ -91,6 +91,30 @@ func (h *AdminAPI) DeleteProbeRulesId(w http.ResponseWriter, r *http.Request, id
 // 替换被删的 `degraded` 布尔参数）。判据本身（这一行的 label 是否成立）不在 handler：
 // 它在 SQL 谓词（数据层）与 `domain.ProbeLabels.Match`（投影层）两处落地。
 func (h *AdminAPI) GetProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetProbeRuleStatesParams) {
+	if params.Grid != nil {
+		if params.RuleId != nil || params.AccountId != nil || params.Label != nil {
+			httpface.WriteErr(w, http.StatusBadRequest, "grid cannot be combined with rule_id, account_id or label")
+			return
+		}
+		limit := 20
+		if params.Limit != nil {
+			limit = *params.Limit
+		}
+		cells, total, err := h.svc.ListProbeRuleGrid(r.Context(), string(*params.Grid), limit, httpface.Deref(params.Offset))
+		if err != nil {
+			httpface.WriteServiceErr(w, err)
+			return
+		}
+		items := make([]ProbeRuleState, len(cells))
+		for i := range cells {
+			cell := &cells[i]
+			items[i] = probeRuleStateView(cell.ProbeRuleState)
+			items[i].AccountStatus = (*ProbeRuleStateAccountStatus)(&cell.AccountStatus)
+			items[i].Historical = &cell.Historical
+		}
+		httpface.WriteJSON(w, http.StatusOK, ProbeRuleStateListResponse{Items: items, Total: total})
+		return
+	}
 	query := service.ProbeRuleStateQuery{}
 	if params.Label != nil {
 		label, err := domain.ParseLabelKeyValue(*params.Label)

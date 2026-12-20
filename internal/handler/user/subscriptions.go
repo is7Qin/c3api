@@ -11,14 +11,14 @@ package user
 //
 // # 三条纪律（照 orders.go 的用户面先例）
 //
-//  1. **归属在 handler 判**：列表不接任何 user_id 参数（service 的
-//     `ListUserSubscriptions` 只有一条入口）；`auto-renew` 把当前用户 id
+//  1. **归属在 handler 判**：列表不接任何 user_id 参数（subscription_id 只收窄本人范围）；
+//     `auto-renew` 把当前用户 id
 //     传进 service，他人订阅由 service 判 NotFound ⇒ 404（与"不存在"同形，不泄露
 //     存在性）；`checkout` 同理。
-//  2. **运维字段不下发**：`UserSubscription` 只有 `{subscription, cycles, grant}`——
+//  2. **运维字段不下发**：`UserSubscription` 只有订阅、周期（分页时含总数）、授信——
 //     没有 events / actor / detail / raw_notify / fail_reason / credit_milli。
 //     用户只需要"买了什么 / 还能花多少 / 什么时候到期"。
-//  3. **分页上限 20**：每条订阅带完整周期历史，`page_size > 20` 直接 400，
+//  3. **分页上限 20**：未传周期参数时仍带完整历史，`page_size > 20` 直接 400，
 //     不静默截断。
 //
 // 金额：契约面 USD（`number` + `format: double`），内部恒「单位」，只用
@@ -33,6 +33,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
+	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/service"
 )
 
@@ -43,6 +44,11 @@ const maxUserSubscriptionPageSize = 20
 // 缺省 20、上限 **20**：与 `pageToQuery`（上限 100）分成两个函数是刻意的——两者
 // 的上限来自不同的成本理由（订阅列表每行附完整周期历史），共用一个常量会让
 // 「调大模型目录页大小」顺手放宽订阅列表的成本上界。
+func subscriptionPageToQuery(page, pageSize *int) (limit, offset int, err error) {
+	return checkedPageToQuery(page, pageSize, maxUserSubscriptionPageSize)
+}
+
+// checkedPageToQuery 缺省每页 20 条，上限由端点指定。
 //
 // # page 越界的两种处置（刻意不对称）
 //
@@ -50,16 +56,16 @@ const maxUserSubscriptionPageSize = 20
 //     页码"最常见的意图是"第一页"，报 400 只会让前端多一次往返）。
 //   - **上界**（`(p-1)*size` 会溢出的极大 page）：乘前用商判溢出 ⇒ **400**，
 //     避免回绕成负 offset 被仓储钳为第一页。可表示但越界的 offset 仍由 SQL 返回空页。
-func subscriptionPageToQuery(page, pageSize *int) (limit, offset int, err error) {
+func checkedPageToQuery(page, pageSize *int, maxSize int) (limit, offset int, err error) {
 	p := 1
 	if page != nil && *page > 1 {
 		p = *page
 	}
-	size := maxUserSubscriptionPageSize
+	size := 20
 	if pageSize != nil {
 		size = *pageSize
 	}
-	if size < 1 || size > maxUserSubscriptionPageSize {
+	if size < 1 || size > maxSize {
 		return 0, 0, service.ErrInvalidInput
 	}
 	// 乘前溢出守卫（见上）：商比较不会溢出，乘积会。
@@ -139,7 +145,10 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	page, total, err := h.svc.ListUserSubscriptions(r.Context(), currentUserID(r), limit, offset)
+	page, total, err := h.svc.ListUserSubscriptionsPage(r.Context(), currentUserID(r), inputmodel.UserSubscriptionQuery{
+		Limit: limit, Offset: offset, SubscriptionID: params.SubscriptionId, ActiveOnly: httpface.Deref(params.ActiveOnly),
+		Cycles: inputmodel.SubscriptionHistoryWindow{Limit: params.CyclesLimit, Offset: params.CyclesOffset},
+	})
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -147,6 +156,9 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 	items := make([]UserSubscription, len(page))
 	for i := range page {
 		items[i] = toAPIUserSubscriptionFromDetail(&page[i])
+		if params.CyclesLimit != nil || params.CyclesOffset != nil {
+			items[i].CyclesTotal = &page[i].CyclesTotal
+		}
 	}
 	httpface.WriteJSON(w, http.StatusOK, UserSubscriptionList{Items: items, Total: total})
 }

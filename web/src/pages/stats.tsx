@@ -3,10 +3,10 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 import { useEffect, useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import { BarChart3, Workflow } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, Sankey, Scatter, ScatterChart, XAxis, YAxis, ZAxis } from 'recharts'
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, Scatter, ScatterChart, XAxis, YAxis, ZAxis } from 'recharts'
 import { api } from '@/App'
 import type { components } from '@/lib/api/schema'
 import { ApiError } from '@/lib/api/client'
@@ -14,7 +14,7 @@ import { buildFoldedFlowSankey } from '@/lib/routing-sankey'
 import { observedWindowQuery, routingContentState } from '@/lib/routing-plan'
 import { useDebounced } from '@/lib/use-debounced'
 import { Pagination } from '@/components/pagination'
-import { FlowSankeyLegend, FlowSankeyLinkShape, FlowSankeyNodeShape, FlowSankeyTooltip } from '@/components/routing-flow-sankey'
+import { RoutingFlowSankey } from '@/components/routing-flow-sankey'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
 import { DateRangePicker } from '@/components/date-range-picker'
@@ -596,6 +596,7 @@ function RoutingPanel({ range, setRange }: {
         return (
           <>
             <FlowCard
+              key={JSON.stringify([activeRouteId, from, to])}
               flowQ={flowQ}
               offset={flowOffset}
               limit={flowLimit}
@@ -634,13 +635,9 @@ function RoutingPanel({ range, setRange }: {
   )
 }
 
-// flow 卡：守恒成立才画 transition-aware Sankey（route → (ordinal,lane) → account →
-// outcome/terminal，数据源为服务端 sankey.edges——分页与折叠解耦，翻页不改变图形）；
-// 违例 → 告警 + 边表格。
-type FlowQuery = { data?: components['schemas']['RoutingFlowResponse']; isLoading: boolean; isError: boolean; error: unknown }
-
+// 图和通道选择属于完整窗口；只有明细表读取当前页。守恒失败时只显示告警和明细。
 function FlowCard({ flowQ, offset, limit, onOffsetChange, onLimitChange }: {
-  flowQ: FlowQuery
+  flowQ: UseQueryResult<components['schemas']['RoutingFlowResponse']>
   offset: number
   limit: number
   onOffsetChange: (offset: number) => void
@@ -648,26 +645,39 @@ function FlowCard({ flowQ, offset, limit, onOffsetChange, onLimitChange }: {
 }) {
   const { t } = useTranslation()
   const data = flowQ.data
-  const lanes = useMemo(() => data?.lanes ?? [], [data])
-  const edges = useMemo(() => lanes.flatMap(l => l.edges), [lanes])
+  const [selectedLane, setSelectedLane] = useState<string | null>(null)
+  const [tableOpen, setTableOpen] = useState(false)
   const conserved = !!data && data.first_dispatch_chains === data.terminal_chains
   // 旧代际徽标：完整集上的服务端**精确布尔**（stale_generation_present），
   // 翻页不变；false / 未就绪 → 不渲染。合并层一行聚合多代际的链，链次占比只能
   // 给出上界，故服务端不再输出占比（见 openapi 描述）。
   const staleGeneration = data?.stale_generation_present === true
 
-  const sankeyEdges = useMemo(() => data?.sankey.edges ?? [], [data])
   const sankeyData = useMemo(() => {
-    if (!data) return null
-    return buildFoldedFlowSankey(sankeyEdges, {
-      route: truncate(data.route_class_id, 14),
+    if (!data || !conserved) return null
+    const outcome = (o: string) => t(`stats.routing.outcome.${o}`, { defaultValue: o })
+    return buildFoldedFlowSankey(data.sankey.edges, {
+      route: data.route_class_id,
       lane: (ordinal, lane) => `#${ordinal} ${t(`stats.routing.lane.${lane}`, { defaultValue: lane })}`,
       account: id => `A${id}`,
       foldedAccount: () => t('stats.routing.sankey.foldedNode'),
-      outcome: o => t(`stats.routing.outcome.${o}`, { defaultValue: o }),
-      terminal: o => `${t(`stats.routing.outcome.${o}`, { defaultValue: o })} · ${t('stats.routing.table.finalBadge')}`,
-    })
-  }, [data, sankeyEdges, t])
+      outcome: o => `${outcome(o)} · ${t('stats.routing.sankey.kind.outcome')}`,
+      terminal: o => `${outcome(o)} · ${t('stats.routing.table.finalBadge')}`,
+    }, selectedLane)
+  }, [data, conserved, selectedLane, t])
+  // 翻页时可能先命中缺少该通道的旧缓存；等刷新成功后再清除选择。
+  if (flowQ.isSuccess && flowQ.fetchStatus === 'idle' && selectedLane && !sankeyData?.selectedId) setSelectedLane(null)
+
+  const table = data && (data.total_edges > 0 || offset > 0 || !conserved) && (
+    <FlowEdgeTable
+      edges={data.lanes.flatMap(lane => lane.edges)}
+      total={data.total_edges}
+      offset={offset}
+      limit={limit}
+      onOffsetChange={onOffsetChange}
+      onLimitChange={onLimitChange}
+    />
+  )
 
   return (
     <Card>
@@ -685,15 +695,9 @@ function FlowCard({ flowQ, offset, limit, onOffsetChange, onLimitChange }: {
       </CardHeader>
       <CardContent className="space-y-4">
         {flowQ.isError ? (
-          <p className="text-sm text-destructive">{t('common.loadFailed', { message: (flowQ.error as Error).message })}</p>
-        ) : flowQ.isLoading ? (
+          <p className="text-sm text-destructive">{t('common.loadFailed', { message: flowQ.error.message })}</p>
+        ) : flowQ.isLoading || !data ? (
           <Skeleton className="h-[320px] w-full" />
-        ) : lanes.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
-            <Workflow className="size-10" />
-            <p className="font-medium">{t('stats.routing.flowEmptyTitle')}</p>
-            <p className="text-sm">{t('stats.routing.flowEmptyDesc')}</p>
-          </div>
         ) : (
           <>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
@@ -709,55 +713,29 @@ function FlowCard({ flowQ, offset, limit, onOffsetChange, onLimitChange }: {
                 <AlertDescription>{t('stats.routing.conservationAlertDesc', { first: data?.first_dispatch_chains.toLocaleString() ?? '', terminal: data?.terminal_chains.toLocaleString() ?? '' })}</AlertDescription>
               </Alert>
             )}
-            {conserved && sankeyData ? (
-              <div className="space-y-3">
-                {/* folded 标注不含计数：folded_accounts 按层重复计数（同账号在两层
-                    被折叠计两次），不是去重账号数，故文案不得声称"其余 N 个账号"。 */}
-                {data?.sankey.folded && (
+            {sankeyData && sankeyData.lanes.length > 0 && (
+              <>
+                <RoutingFlowSankey data={sankeyData} onSelect={setSelectedLane} />
+                {data.sankey.folded && (
                   <p className="text-xs text-muted-foreground">{t('stats.routing.sankey.foldedNote', { limit: data.sankey.account_limit })}</p>
                 )}
-                <ScrollArea showHorizontal>
-                  <ChartContainer config={{}} className="h-[320px] w-full min-w-[640px]">
-                    <Sankey
-                      accessibilityLayer
-                      data={sankeyData}
-                      node={FlowSankeyNodeShape}
-                      link={FlowSankeyLinkShape}
-                      nodeWidth={10}
-                      nodePadding={14}
-                      margin={{ top: 8, right: 8, bottom: 8, left: 8 }}
-                      title={t('stats.routing.sankey.title')}
-                      desc={t('stats.routing.sankey.desc')}
-                    >
-                      <ChartTooltip content={<FlowSankeyTooltip />} />
-                    </Sankey>
-                  </ChartContainer>
-                </ScrollArea>
-                <FlowSankeyLegend />
-                <details className="rounded-lg border border-border/50">
-                  <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-muted-foreground">
-                    {t('stats.routing.sankey.tableToggle')}
-                  </summary>
-                  <FlowEdgeTable
-                    edges={edges}
-                    total={data?.total_edges ?? 0}
-                    offset={offset}
-                    limit={limit}
-                    onOffsetChange={onOffsetChange}
-                    onLimitChange={onLimitChange}
-                  />
-                </details>
-              </div>
-            ) : (
-              <FlowEdgeTable
-                edges={edges}
-                total={data?.total_edges ?? 0}
-                offset={offset}
-                limit={limit}
-                onOffsetChange={onOffsetChange}
-                onLimitChange={onLimitChange}
-              />
+              </>
             )}
+            {conserved && data.total_edges === 0 && data.sankey.edges.length === 0 && (
+              <div className="flex flex-col items-center gap-2 py-10 text-muted-foreground">
+                <Workflow className="size-10" />
+                <p className="font-medium">{t('stats.routing.flowEmptyTitle')}</p>
+                <p className="text-sm">{t('stats.routing.flowEmptyDesc')}</p>
+              </div>
+            )}
+            {table && (conserved ? (
+              <details open={tableOpen} onToggle={e => setTableOpen(e.currentTarget.open)} className="rounded-lg border border-border/50">
+                <summary className="cursor-pointer select-none px-3 py-2 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring">
+                  {t('stats.routing.sankey.tableToggle')}
+                </summary>
+                {table}
+              </details>
+            ) : table)}
           </>
         )}
       </CardContent>
@@ -779,6 +757,7 @@ function FlowEdgeTable({ edges, total, offset, limit, onOffsetChange, onLimitCha
     <div>
     <ScrollArea showHorizontal>
       <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
+        <caption className="sr-only">{t('stats.routing.sankey.tableToggle')}</caption>
         <TableHeader>
           <TableRow>
             <TableHead className="text-right">{t('stats.routing.table.ordinal')}</TableHead>
@@ -794,6 +773,9 @@ function FlowEdgeTable({ edges, total, offset, limit, onOffsetChange, onLimitCha
           </TableRow>
         </TableHeader>
         <TableBody className="[&_td]:py-2.5">
+          {edges.length === 0 && (
+            <TableRow><TableCell colSpan={10} className="text-muted-foreground">{t('stats.routing.sankey.emptyPage')}</TableCell></TableRow>
+          )}
           {edges.map((e, i) => (
             <TableRow key={i}>
               <TableCell className="text-right tabular-nums">{e.ordinal}</TableCell>

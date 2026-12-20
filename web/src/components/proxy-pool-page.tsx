@@ -23,13 +23,14 @@
 // 单条探测端点，逐行回填、末尾只刷一次列表——不加后端批量端点（探测不触发任何失效，
 // 没有「N 次单条 POST = N 次调度全量重载」那个理由）。
 import { useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useProxyWindow } from '@/lib/use-proxy-window'
+import { Pagination } from '@/components/pagination'
 import { motion } from 'framer-motion'
 import { Plus, Pencil, Trash2, Radar, Lock, Network, CircleCheck, Ban, Upload } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import { asPlainKey } from '@/lib/i18n'
-import { useAccountSurface } from '@/lib/api/scope'
 import { useFeatures } from '@/lib/use-features'
 import { ApiError, ApiUnauthorized } from '@/lib/api/client'
 import { mapWithConcurrency } from '@/lib/concurrency'
@@ -53,6 +54,7 @@ import {
   parseProxyImportLines,
   proxyDraftOf,
   proxyEndpoint,
+  selectedProxyIds,
   validateProxyForm,
   type ProxyConfig,
   type ProxyField,
@@ -121,7 +123,7 @@ function ProbeCell({ p, pending = false, live }: { p: ProxyView; pending?: boole
 }
 
 export default function ProxyPoolPage() {
-  const { kind, api } = useAccountSurface()
+  const { kind, api, q, queryKey, rows, total, pending, term, search, limit, offset, changeSearch, changeLimit, setOffset } = useProxyWindow()
   const isSupplier = kind === 'supplier'
   // 「归属」列只在管理面、且供应商功能开启时展示（加载中 / 失败按关闭）：关闭时供应商面
   // 不挂载，归属是供应商概念，与菜单、账号表单同一开关收口。
@@ -130,9 +132,6 @@ export default function ProxyPoolPage() {
   const { t } = useTranslation()
   const qc = useQueryClient()
 
-  // 查询键带作用域：同一浏览器里管理面/供应商面切换不得互相污染缓存。
-  const q = useQuery({ queryKey: ['proxies', kind], queryFn: () => api.listProxies() })
-  const rows = q.data?.rows ?? []
   const invalidate = () => qc.invalidateQueries({ queryKey: ['proxies', kind] })
   const errMsg = (e: unknown) => (e instanceof ApiUnauthorized ? null : (e as Error)?.message)
 
@@ -217,20 +216,22 @@ export default function ProxyPoolPage() {
   })
 
   // —— 批量探测（spec batch-probe §1）：前端有界并发扇出 ——
-  // 选中集按 id 保存，跑完**不清空**（失败的常常要重试）；行集合随刷新变化时按当前 rows
-  // 过滤（本页无分页，rows 即全集），已消失的 id 不会被送进请求。
-  // 不套 useMemo：rows 本身每次渲染都可能换身份，缓存不了，反而让每次渲染多一层。
+  // 选择跟随实际窗口（含自动回退）；搜索输入即复位，不等防抖。仅同页刷新时保留仍在页内的 id。
+  const windowKey = `${kind}:${limit}:${offset}:${term}`
+  const [selectedWindow, setSelectedWindow] = useState(windowKey)
   const [selected, setSelected] = useState<number[]>([])
-  const selectedIds = rows.filter(p => selected.includes(p.id)).map(p => p.id)
+  const selectedIds = selectedProxyIds(rows, selected)
+  if (selectedWindow !== windowKey) {
+    setSelectedWindow(windowKey)
+    setSelected([])
+  } else if (q.isSuccess && !pending && selectedIds.length !== selected.length) {
+    setSelected(selectedIds)
+  }
   const selectedSet = new Set(selectedIds)
   const allChecked = rows.length > 0 && rows.every(p => selectedSet.has(p.id))
   const someChecked = rows.some(p => selectedSet.has(p.id))
   const toggleRow = (id: number) => setSelected(s => (s.includes(id) ? s.filter(x => x !== id) : [...s, id]))
-  const toggleAll = (c: boolean) =>
-    setSelected(s => {
-      const ids = rows.map(p => p.id)
-      return c ? Array.from(new Set([...s, ...ids])) : s.filter(x => !ids.includes(x))
-    })
+  const toggleAll = (c: boolean) => setSelected(c ? rows.map(p => p.id) : [])
 
   // running 与进度、live 表、轮次令牌、批次快照都在上方声明（单条探测也要用它们）。
   // 单条探测：调用 + 页面侧上限；**永不 reject**（一切失败都转成 requestFailed 结论）。
@@ -283,8 +284,9 @@ export default function ProxyPoolPage() {
       // `invalidateQueries` 在 refetch 失败时**仍然 resolve**（query-core 对不抛错的重取吞掉
       // rejection）⇒ 判据只能是 query 的 error 状态。刷新失败时列表还是旧数据，这时清掉本轮
       // 结论会让行退回「从未探测」——结论比旧快照新，整份保留。
-      const refreshError = qc.getQueryState(['proxies', kind])?.error
-      if (refreshError == null) {
+      const refresh = qc.getQueryState(queryKey)
+      const refreshError = refresh?.error
+      if (refresh?.status === 'success' && !refresh.isInvalidated) {
         // 服务端已把 last_probe_* 落库 ⇒ 成功结论由列表取代；请求失败服务端没有，留在行内。
         // 轮次令牌兜底：若这期间又起了新一轮，这次收尾**不得动**它的条目。
         setLive(prev => pruneForRound(prev, myRun, runRef.current))
@@ -364,14 +366,14 @@ export default function ProxyPoolPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight">{t('proxies.title')}</h1>
           <p className="text-sm text-muted-foreground text-pretty">
             {t(isSupplier ? 'proxies.subtitleSupplier' : supplier ? 'proxies.subtitleAdmin' : 'proxies.subtitleAdminPlatform')}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             data-od-id="proxy-batch-probe"
             variant="outline"
@@ -388,13 +390,30 @@ export default function ProxyPoolPage() {
         </div>
       </div>
 
-      {q.isError ? (
-        <p className="text-sm text-destructive">{t('common.loadFailed', { message: (q.error as Error).message })}</p>
-      ) : q.isLoading ? (
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          className="max-w-sm"
+          type="search"
+          value={term}
+          onChange={e => changeSearch(e.target.value)}
+          aria-label={t('proxies.searchProxy')}
+          placeholder={t('proxies.searchProxy')}
+        />
+        <Button variant="outline" onClick={() => void q.refetch()} disabled={pending || q.isFetching}>
+          {t('proxies.refresh')}
+        </Button>
+        <span className="text-sm text-muted-foreground">{t('proxies.selectPage')}</span>
+      </div>
+      {q.isError && (
+        <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: q.error.message })}</p>
+      )}
+      {pending ? (
         <div className="space-y-2">
           {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-12" />)}
         </div>
-      ) : rows.length === 0 ? (
+      ) : !q.isError && rows.length === 0 ? search ? (
+        <p className="text-sm text-muted-foreground">{t('proxies.noProxyMatches')}</p>
+      ) : (
         <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.25 }}>
           <Card className="flex flex-col items-center gap-2 py-12 text-muted-foreground">
             <Network className="size-10" />
@@ -403,7 +422,7 @@ export default function ProxyPoolPage() {
             <Button className="mt-2" onClick={openCreate}><Plus /> {t('proxies.new')}</Button>
           </Card>
         </motion.div>
-      ) : (
+      ) : rows.length > 0 && (
         <ScrollArea data-od-id="table-scroll-proxies" className="rounded-[14px] border border-[rgba(19,45,83,0.26)] bg-[color:var(--glass-card-light)] shadow-[inset_0_1px_0_rgba(255,255,255,0.5),0_10px_36px_rgba(19,45,83,0.16)] backdrop-blur-[var(--glass-blur)] dark:bg-[color:var(--glass-card-dark)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.07),0_10px_36px_rgba(2,6,14,0.5)] dark:border-[rgba(148,180,220,0.32)]" showHorizontal>
           <Table className="min-w-[980px]" containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
             <TableHeader>
@@ -489,6 +508,17 @@ export default function ProxyPoolPage() {
             </TableBody>
           </Table>
         </ScrollArea>
+      )}
+
+      {!pending && q.data && (
+        <Pagination
+          total={total}
+          limit={limit}
+          offset={offset}
+          pageSizes={[10, 20, 50, 100, 200]}
+          onOffsetChange={setOffset}
+          onLimitChange={changeLimit}
+        />
       )}
 
       {probe.isError && errMsg(probe.error) && (

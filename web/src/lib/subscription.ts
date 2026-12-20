@@ -93,6 +93,42 @@ export async function fetchPlanChoices(list: ApiClient['listSubscriptionPlans'])
   return plans
 }
 
+// 点击可能早于重渲染。只采纳已完成、未失效且与画面同一份的查询结果。
+export function isCurrentSubscriptionRead(
+  entry: { status: string; fetchStatus: string; isInvalidated: boolean; data: unknown } | undefined,
+  shown: unknown,
+): boolean {
+  return entry?.status === 'success' && entry.fetchStatus === 'idle' && !entry.isInvalidated && shown != null && entry.data === shown
+}
+
+type SubscriptionTerms = components['schemas']['PatchSubscriptionRequest'] & { id: number }
+
+// 草稿初值与全量替换的比较字段同源。换历史窗口会换查询对象，不一定换条款。
+export function subscriptionTermsForm(sub?: SubscriptionTerms) {
+  return {
+    period_kind: sub?.period_kind ?? 'days',
+    period_count: String(sub?.period_count ?? 30),
+    price_usd: String(sub?.price_usd ?? 0),
+    allowance_usd: String(sub?.allowance_usd ?? 0),
+    group_id: sub?.group_id == null ? '' : String(sub.group_id),
+    concurrency_floor: String(sub?.concurrency_floor ?? 0),
+    grace_days: String(sub?.grace_days ?? 0),
+  }
+}
+
+const termFields = Object.keys(subscriptionTermsForm()) as (keyof SubscriptionTerms)[]
+export function sameSubscriptionTerms(initial: SubscriptionTerms, latest: SubscriptionTerms): boolean {
+  return initial.id === latest.id && termFields.every(key => initial[key] === latest[key])
+}
+
+type CycleTarget = Pick<components['schemas']['SubscriptionCycle'], 'subscription_id' | 'cycle_index' | 'id' | 'granted_amount_usd'>
+
+// 同一槽号可升级换段，同一段也可被另一次改本期写入新额度。
+export function sameSubscriptionCycle(initial: CycleTarget, latest: CycleTarget): boolean {
+  return initial.subscription_id === latest.subscription_id && initial.cycle_index === latest.cycle_index &&
+    initial.id === latest.id && initial.granted_amount_usd === latest.granted_amount_usd
+}
+
 // 刷新中、暂停或失败时 React Query 仍可能保留旧 data，不能据此开通或升级。
 export function canSelectPlan(
   query: { isSuccess: boolean; fetchStatus: 'idle' | 'fetching' | 'paused' },

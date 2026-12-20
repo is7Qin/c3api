@@ -602,8 +602,8 @@ func (r *Repository) CreateProxy(ctx context.Context, in ProxyCreate) (int64, er
 	return r.Proxies.CreateProxy(ctx, in)
 }
 
-func (r *Repository) ListProxies(ctx context.Context) ([]domain.Proxy, error) {
-	return r.Proxies.ListProxies(ctx)
+func (r *Repository) ListProxies(ctx context.Context, q *ListQuery) ([]domain.Proxy, int64, error) {
+	return r.Proxies.ListProxies(ctx, q)
 }
 
 func (r *Repository) GetProxy(ctx context.Context, id int64) (domain.Proxy, error) {
@@ -836,12 +836,12 @@ func (r *Repository) CreateTempBalance(ctx context.Context, userID int64, amount
 }
 
 // ListUserTempBalances 用户侧有效临时额度（UserRepo 扩展方法）。
-func (r *Repository) ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error) {
-	return r.Users.ListUserTempBalances(ctx, userID)
+func (r *Repository) ListUserTempBalances(ctx context.Context, userID int64, limit, offset int) (domain.TempBalancePage, error) {
+	return r.Users.ListUserTempBalances(ctx, userID, limit, offset)
 }
 
 // ListTempBalances 管理侧临时额度全量列表（UserRepo 扩展方法）。
-func (r *Repository) ListTempBalances(ctx context.Context, q ListQuery, userID int64) ([]*domain.TempBalance, int64, error) {
+func (r *Repository) ListTempBalances(ctx context.Context, q ListQuery, userID int64) (domain.TempBalancePage, error) {
 	return r.Users.ListTempBalances(ctx, q, userID)
 }
 

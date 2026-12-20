@@ -17,22 +17,26 @@ import (
 
 // GetUserTempBalances 我的临时额度（强制 user_id = 当前用户，无 user_id 参数
 // ——对齐 /api/user/stats 模式防越权，ServerInterface）。
-func (h *UserAPI) GetUserTempBalances(w http.ResponseWriter, r *http.Request) {
-	rows, err := h.svc.ListUserTempBalances(r.Context(), currentUserID(r))
+func (h *UserAPI) GetUserTempBalances(w http.ResponseWriter, r *http.Request, params GetUserTempBalancesParams) {
+	limit, offset, err := checkedPageToQuery(params.Page, params.PageSize, 100)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	// 合计先以单位整数 Σ 再一次性经 httpface.UnitsToUSD（避免逐行浮点累加误差）。
-	totalMillis := int64(0)
-	out := make([]TempBalanceRow, 0, len(rows))
-	for _, tb := range rows {
-		totalMillis += tb.Amount
+	if params.Page == nil && params.PageSize == nil {
+		limit = 0 // 兼容未分页的调用方
+	}
+	page, err := h.svc.ListUserTempBalances(r.Context(), currentUserID(r), limit, offset)
+	if err != nil {
+		httpface.WriteServiceErr(w, err)
+		return
+	}
+	out := make([]TempBalanceRow, 0, len(page.Rows))
+	for _, tb := range page.Rows {
 		out = append(out, toAPITempBalance(tb))
 	}
 	httpface.WriteJSON(w, http.StatusOK, TempBalancesResponse{
-		TotalUsd: httpface.UnitsToUSD(totalMillis),
-		Rows:     out,
+		Total: page.Total, TotalUsd: httpface.UnitsToUSD(page.ActiveAmount), Rows: out,
 	})
 }
 

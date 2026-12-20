@@ -24,10 +24,13 @@ import { useFeatures } from '@/lib/use-features'
 import {
   checkoutErrorKey,
   errorStatus,
+  isCurrentSubscriptionRead,
   isSubscriptionActiveStatus,
   periodLabel,
   userSubscriptionListParams,
 } from '@/lib/subscription'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
+import { Pagination } from '@/components/pagination'
 import { fmtUSD } from '@/components/fmt'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -40,8 +43,6 @@ type SubscriptionPlan = components['schemas']['SubscriptionPlan']
 
 const USER_PLANS_QUERY_KEY = ['user', 'subscription-plans'] as const
 const PAYMENT_METHODS_QUERY_KEY = ['user', 'payment-methods'] as const
-// 用户面套餐列表：单页足够（服务端 page_size 上限 100），不做翻页。
-const USER_PLANS_PAGE = { page: 1, page_size: 100 } as const
 
 function LoadFailed({ onRetry }: { onRetry: () => void }) {
   const { t } = useTranslation()
@@ -59,10 +60,15 @@ export default function UserPlans() {
   // 支付开关决定「能不能买」；订阅开关由路由闸门管（到这里它一定是开着的）。
   const { payment } = useFeatures()
 
-  const plansQ = useQuery({
-    queryKey: [...USER_PLANS_QUERY_KEY, USER_PLANS_PAGE],
-    queryFn: () => userApi.listUserSubscriptionPlans(USER_PLANS_PAGE),
-  })
+  const [plansPage, setPlansPage] = useState(FIRST_DETAIL_PAGE)
+  const plansParams = { page: plansPage.offset / plansPage.limit + 1, page_size: plansPage.limit }
+  const plansQuery = {
+    queryKey: [...USER_PLANS_QUERY_KEY, plansParams],
+    queryFn: () => userApi.listUserSubscriptionPlans(plansParams),
+  }
+  const plansQ = useQuery(plansQuery)
+  const plansAreCurrent = () => isCurrentSubscriptionRead(qc.getQueryState(plansQuery.queryKey), plansQ.data)
+  const plansPager = detailPager(plansPage, setPlansPage, plansQ)
   const plans = plansQ.data?.items ?? []
 
   // 支付渠道：支付关闭时 `enabled: false`（请求根本不发），与钱包页同款开关纪律。
@@ -75,13 +81,17 @@ export default function UserPlans() {
   const methods = methodsReady ? methodsQ.data ?? [] : []
 
   // 已有活跃订阅 ⇒ 禁买（服务端 409 兜底；前端只是提前把话说清楚）。
-  const mineParams = userSubscriptionListParams(1, 20)
-  const mineQ = useQuery({
-    queryKey: ['user', 'subscriptions', mineParams],
+  const meQ = useQuery({ queryKey: ['user', 'me'], queryFn: () => userApi.me(), staleTime: 60_000 })
+  const userID = meQ.isSuccess ? meQ.data.ID : undefined
+  const mineParams = { ...userSubscriptionListParams(1, 1), active_only: true, cycles_limit: 1 }
+  const mineQuery = {
+    queryKey: ['user', 'subscriptions', userID, mineParams],
     queryFn: () => userApi.listUserSubscriptions(mineParams),
-  })
-  const hasActive = (mineQ.data?.items ?? []).some((item) => isSubscriptionActiveStatus(item.subscription.status))
-  const mineLoaded = mineQ.isSuccess
+    enabled: !!userID,
+  }
+  const mineQ = useQuery(mineQuery)
+  const mineLoaded = mineQ.isSuccess && mineQ.fetchStatus === 'idle' && !!userID
+  const hasActive = mineLoaded && mineQ.data.items.some((item) => isSubscriptionActiveStatus(item.subscription.status))
 
   const [payType, setPayType] = useState('')
   // 选中的渠道随列表收敛：未选/被移除时回落到第一个可用渠道（不在渲染期写 state）。
@@ -110,6 +120,7 @@ export default function UserPlans() {
         ? 'subscriptions.user.plans.alreadySubscribed'
         : null
   const canBuy = methodsReady && blockedKey == null && mineLoaded && effectivePayType !== ''
+    && plansQ.fetchStatus === 'idle' && plansAreCurrent()
 
   return (
     <div className="space-y-6">
@@ -132,13 +143,14 @@ export default function UserPlans() {
       {payment && methodsQ.isError && (
         <LoadFailed onRetry={() => methodsQ.refetch()} />
       )}
+      {(meQ.isError || (meQ.isSuccess && !userID)) && <LoadFailed onRetry={() => meQ.refetch()} />}
       {mineQ.isError && (
         <LoadFailed onRetry={() => mineQ.refetch()} />
       )}
 
       {plansQ.isError ? (
         <LoadFailed onRetry={() => plansQ.refetch()} />
-      ) : plansQ.isLoading ? (
+      ) : plansQ.isPending ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-44" />)}
         </div>
@@ -183,6 +195,8 @@ export default function UserPlans() {
                 pending={checkout.isPending}
                 onBuy={() => {
                   if (!canBuy || checkout.isPending) return
+                  if (!plansAreCurrent()) return
+                  if (!isCurrentSubscriptionRead(qc.getQueryState(mineQuery.queryKey), mineQ.data)) return
                   // 渠道可能在按钮重渲染前已失败或换代；仅后台刷新、数据未变时仍可下单。
                   const entry = qc.getQueryState(PAYMENT_METHODS_QUERY_KEY)
                   if (entry?.status !== 'success' || entry.data !== methods) return
@@ -194,6 +208,7 @@ export default function UserPlans() {
           </div>
         </>
       )}
+      {plansQ.isSuccess && <div className="overflow-x-auto"><Pagination {...plansPager} /></div>}
     </div>
   )
 }

@@ -48,8 +48,8 @@ func (f *fakeStore) LoadOrgMemberships(ctx context.Context) ([]domain.OrgMembers
 	return nil, nil
 }
 
-func (f *fakeStore) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
-	return nil, nil
+func (f *fakeStore) ListOrgInvites(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgInvite, int64, error) {
+	return nil, 0, nil
 }
 
 func (f *fakeStore) ListMyInvitations(ctx context.Context, emailNormalized string) ([]*domain.MyInvitation, error) {

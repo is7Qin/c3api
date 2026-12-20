@@ -141,7 +141,7 @@ func newHealthFace(d healthDeps) *healthFace {
 	// 启动期装配门（spec §4.7）：代理表里有启用条目、而调度器没拿到池 ⇒ 起不来。
 	// 热路径不写"代理是否可用"的分支，装配缺失只能在这里暴露；否则后果是绑了
 	// 代理的账号从本机 IP 出栈且无人知晓。
-	if proxies, perr := repos.ListProxies(startupCtx); perr != nil {
+	if proxies, _, perr := repos.ListProxies(startupCtx, nil); perr != nil {
 		fatalDB("proxy pool wiring check", perr)
 	} else {
 		enabled := 0

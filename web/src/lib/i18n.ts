@@ -45,6 +45,7 @@ i18n.use(initReactI18next).init({
   defaultNS,
   lng: detectLang(),
   fallbackLng: 'zh-CN',
+  returnEmptyString: true, // 英文 list.jumpPage 故意没有后缀。
   interpolation: { escapeValue: false },
   react: { useSuspense: false },
 })

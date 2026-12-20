@@ -29,8 +29,7 @@ import (
 
 // /api/admin/temp-balances 真实 PG 测试（spec 2026-08-15）：全量视角（含过期/
 // 用尽/负扣减行）+ user_id 筛选 + sort/order 白名单 + 分页 total + USD 换算。
-// 基座同 overview_pg_test.go：独立 schema + repository.New（本查询走 ent，
-// 无需 pool/分区表）。
+// 基座同 overview_pg_test.go：私有测试库 + repository.New。
 
 // tempBalancesPGTestDB 打开真实 PG（测试私有 clone）+ 迁移建表，返回仓库。
 func tempBalancesPGTestDB(t *testing.T) *repository.Repository {
@@ -133,6 +132,7 @@ func TestPGAdminTempBalances(t *testing.T) {
 	var resp AdminTempBalancesResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 	require.Equal(t, int64(4), resp.Total)
+	require.Equal(t, 3.5, resp.TotalUsd)
 	require.Len(t, resp.Rows, 4)
 	require.Equal(t, float64(2.0), resp.Rows[0].AmountUsd, "过期行可见且最早到期在前（2e9 单位 → USD 2.0）")
 	require.Equal(t, float64(3.0), resp.Rows[1].AmountUsd)
@@ -193,8 +193,38 @@ func TestPGAdminTempBalances(t *testing.T) {
 	var empty AdminTempBalancesResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &empty))
 	require.Equal(t, int64(0), empty.Total)
+	require.Zero(t, empty.TotalUsd)
 	require.Empty(t, empty.Rows)
 	require.Contains(t, rec.Body.String(), `"rows":[]`, "rows 序列化为空数组而非 null")
+
+	// 有历史、无有效额度：不能把 SQL 的空和报错或漏掉零值。
+	u3 := seedTempBalancesPG(t, repos, "spent@example.com")
+	require.NoError(t, repos.CreateTempBalance(t.Context(), u3, 0, nil, nil))
+	rec = do(http.MethodGet, fmt.Sprintf("/api/admin/temp-balances?user_id=%d", u3), "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"total_usd":0`)
+
+	// 同到期按 id 排序；管理面保留负额/过期/用尽行，合计只算筛选内全部有效正额。
+	require.NoError(t, repos.CreateTempBalance(t.Context(), u1, 1, new(now.AddDate(0, 0, 5)), nil))
+	require.NoError(t, repos.CreateTempBalance(t.Context(), u1, -1, nil, nil))
+	for _, tc := range []struct {
+		page    int
+		amounts []float64
+	}{
+		{1, []float64{2, 3}}, {2, []float64{0.000000001, 0}}, {3, []float64{-0.000000001}}, {4, []float64{}},
+	} {
+		rec = do(http.MethodGet, fmt.Sprintf("/api/admin/temp-balances?user_id=%d&page_size=2&page=%d", u1, tc.page), "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var page AdminTempBalancesResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+		require.EqualValues(t, 5, page.Total)
+		require.Equal(t, 3.000000001, page.TotalUsd)
+		require.NotNil(t, page.Rows)
+		require.Len(t, page.Rows, len(tc.amounts))
+		for i, amount := range tc.amounts {
+			require.Equal(t, amount, page.Rows[i].AmountUsd)
+		}
+	}
 }
 
 // ptrT 时间指针（nil = 永久额度）。

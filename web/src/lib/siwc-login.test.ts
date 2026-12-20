@@ -272,7 +272,8 @@ describe('登录弹窗的 SIWC 接线（源码形状）', () => {
 
 describe('账号页的 SIWC 边界（源码形状）', () => {
   it('isCodexCt 含 siwc（端点/凭据形态），isCodexExtCt 只含 oauth/pat（ext 写面）', () => {
-    assert.match(accounts, /const isCodexExtCt = \(ct\?: string \| null\) => ct === 'codex-oauth' \|\| ct === 'codex-pat'/)
+    assert.match(accounts, /import \{[^}]*isCodexExtCt[^}]*\} from '@\/lib\/account-choices'/)
+    assert.match(source('./account-choices.ts'), /const isCodexExtCt = \(ct\?: string \| null\) => ct === 'codex-oauth' \|\| ct === 'codex-pat'/)
     assert.match(accounts, /function isCodexCt\(ct\?: string \| null\) \{ return isCodexExtCt\(ct\) \|\| isSIWCCredentialType\(ct\) \}/)
     // 链式 ext 写只对 oauth/pat 生效：siwc 账号保存不得 PUT account_ext。
     assert.match(accounts, /if \(!\(id && isCodexExtCt\(ct\)\)\) return/)

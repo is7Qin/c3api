@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/auth"
+	"github.com/is7qin/c3api/internal/domain"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service"
@@ -129,6 +131,53 @@ func TestPGUserTempBalances(t *testing.T) {
 	// 无 token → 401
 	rec = do(http.MethodGet, "/api/user/temp-balances", "", "")
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	// 超出内部单位范围的有效合计必须失败，不能回绕成负数或被当作零。
+	require.NoError(t, repos.CreateTempBalance(ctx, uid, math.MaxInt64, nil, nil))
+	rec = do(http.MethodGet, "/api/user/temp-balances?page_size=1", "", token)
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+}
+
+func TestPGUserTempBalancesPage(t *testing.T) {
+	repos, do := newUserTempPGRouter(t)
+	token, uid := registerPGUser(t, do, "paged@example.com", "s3cret-pass")
+	other := seedTempBalancesPG(t, repos, "other@example.com")
+	require.NoError(t, repos.CreateTempBalance(t.Context(), other, 90_000_000_000, nil, nil))
+	// 先写永久额度，排序应在同到期的 20 笔之后。
+	require.NoError(t, repos.CreateTempBalance(t.Context(), uid, 1, nil, nil))
+	expires := time.Date(2099, 8, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 20 {
+		require.NoError(t, repos.CreateTempBalance(t.Context(), uid, int64(i+1)*domain.MoneyUnitsPerUSD, &expires, nil))
+	}
+	for _, tc := range []struct {
+		params string
+		count  int
+		first  float64
+	}{
+		{"&page=2&page_size=10", 10, 11}, {"&page=2", 1, 0.000000001},
+		{"&page_size=1", 1, 1}, {"&page=3", 0, 0}, {"", 21, 1},
+		{fmt.Sprintf("&page=%d&page_size=100", math.MaxInt/100+1), 0, 0},
+	} {
+		rec := do(http.MethodGet, fmt.Sprintf("/api/user/temp-balances?user_id=%d%s", other, tc.params), "", token)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var page userapi.TempBalancesResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+		require.NotNil(t, page.Rows)
+		require.Len(t, page.Rows, tc.count, tc.params)
+		require.EqualValues(t, 21, page.Total)
+		require.Equal(t, 210.000000001, page.TotalUsd)
+		if tc.count > 0 {
+			require.Equal(t, tc.first, page.Rows[0].AmountUsd)
+		}
+	}
+	for _, params := range []string{
+		"page_size=0", "page_size=101", "page=x",
+		fmt.Sprintf("page=%d", math.MaxInt), // 缺省每页 20，offset 不能回绕为 -40。
+		fmt.Sprintf("page=%d&page_size=100", math.MaxInt/100+2),
+	} {
+		rec := do(http.MethodGet, "/api/user/temp-balances?"+params, "", token)
+		require.Equal(t, http.StatusBadRequest, rec.Code, params)
+	}
 }
 
 // token2For 二次登录取 JWT（空结果断言用第二个用户）。

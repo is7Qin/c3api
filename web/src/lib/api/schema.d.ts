@@ -1428,7 +1428,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 代理条目列表（无分页，id 升序稳定序） */
+        /**
+         * 代理条目列表
+         * @description 无参数时兼容全量返回（id 升序）。提供任一列表参数时按 id 降序分页，默认 20 条， 超过 200 按 200；limit 非正或 offset 为负返回 400。search 按名称或主机名不区分大小写子串匹配，忽略首尾空白。
+         */
         get: operations["GetProxies"];
         put?: never;
         /** 新建代理条目（name 唯一；冲突 → 409；缺省 enabled=true） */
@@ -1588,7 +1591,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404） */
+        /**
+         * 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
+         * @description 不传窗口时返回全部周期（槽号、段号升序）及最新 100 条事件。传入任一窗口参数后，两组历史分别分页，默认各 20 条，周期与事件均为最新在前。
+         */
         get: operations["GetSubscription"];
         put?: never;
         post?: never;
@@ -2127,7 +2133,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权） */
+        /**
+         * 我的临时额度（仅本人有效正额，按 expires_at、id 升序，永久最后）
+         * @description page 和 page_size 均省略时返回全部有效额度；指定任一参数时分页，默认第 1 页、每页 20 条。
+         */
         get: operations["GetUserTempBalances"];
         put?: never;
         post?: never;
@@ -2299,7 +2308,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 邀请列表（owner）：status/email/过期时刻；**永不回显 token** */
+        /**
+         * 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
+         * @description 本组织全部状态的邀请，limit 缺省及上限 200，offset 缺省 0、负数归零。
+         */
         get: operations["GetUserOrgInvites"];
         put?: never;
         /** 创建邀请（owner）：邮箱折叠 + pending 部分唯一（重复 ⇒ 409）；邮件失败不阻断 */
@@ -2746,7 +2758,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 账号×规则状态格（分页；可按规则/账号/降智筛选） */
+        /** 账号×规则状态格（按格或按账号分页） */
         get: operations["GetProbeRuleStates"];
         put?: never;
         post?: never;
@@ -3576,7 +3588,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 自己的代理条目列表（无分页，id 升序；仅 owner_uid = JWT 本人） */
+        /**
+         * 自己的代理条目列表（仅 owner_uid = JWT 本人）
+         * @description 无参数时兼容全量返回（id 升序）。提供任一列表参数时按 id 降序分页，默认 20 条， 超过 200 按 200；limit 非正或 offset 为负返回 400。search 按名称或主机名不区分大小写子串匹配，忽略首尾空白。
+         */
         get: operations["GetSupplierProxies"];
         put?: never;
         /** 新建自己的代理条目（归属恒为 JWT 本人；同归属重名 → 409；私网/回环地址 → 400） */
@@ -3866,7 +3881,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 状态格（仅本人规则的格子） */
+        /** 状态格（仅本人规则；grid 还要求账号属于本人） */
         get: operations["GetSupplierProbeRuleStates"];
         put?: never;
         post?: never;
@@ -5662,8 +5677,13 @@ export interface components {
         };
         TempBalancesResponse: {
             /**
+             * Format: int64
+             * @description 本人有效额度总行数（分页前）
+             */
+            total: number;
+            /**
              * Format: double
-             * @description 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度）
+             * @description 本人全部有效额度合计 USD（分页前；0 = 无有效额度）
              */
             total_usd: number;
             rows: components["schemas"]["TempBalanceRow"][];
@@ -5688,8 +5708,16 @@ export interface components {
             created_at: string;
         };
         AdminTempBalancesResponse: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 筛选后总行数（含过期、用尽和负额，分页前）
+             */
             total: number;
+            /**
+             * Format: double
+             * @description 筛选后全部有效正额合计 USD（未过期或永久，分页前）
+             */
+            total_usd: number;
             rows: components["schemas"]["AdminTempBalanceRow"][];
         };
         /** @enum {string} */
@@ -7038,6 +7066,11 @@ export interface components {
             remark?: string | null;
         };
         ProxyListResponse: {
+            /**
+             * Format: int64
+             * @description 当前作用域内符合筛选的总条数（分页前）
+             */
+            total: number;
             rows: components["schemas"]["Proxy"][];
         };
         ProxyImportRequest: {
@@ -7507,6 +7540,8 @@ export interface components {
         ProbeRuleListResponse: {
             items: components["schemas"]["ProbeRule"][];
         };
+        /** @enum {string} */
+        ProbeRuleGridView: "current" | "issues" | "disabled" | "history" | "all";
         /** @description 一个「账号 × 规则」状态格。**只存最新观测事实**，不存历史、也不存结论。 它不影响路由、不影响调度、不摘账号——只是观测面上的一个格子。 两个计数 + 七个事实列（availability/assertion/latency/status_code/error_class/ preview_truncated/probed_at）是条件投影与 `labels` 派生的唯一输入； 0011_probe_legacy_contract 之后**没有** `outcome`/`reason` 镜像列。 */
         ProbeRuleState: {
             /** Format: int64 */
@@ -7517,6 +7552,13 @@ export interface components {
             rule_name: string;
             /** @description 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。 */
             account_name: string;
+            /**
+             * @description 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+             * @enum {string}
+             */
+            account_status?: "active" | "failed" | "disabled" | "deleted";
+            /** @description 仅 grid 返回；账号已删除或停用、规则停用、身份或规则版本已变。历史格的 labels 不是当前信号。 */
+            historical?: boolean;
             /** @description **所有** fail 的连续次数（含凭据/限流等未拿到答案的情形） */
             consecutive_failures: number;
             /** @description 只统计「模型答了但答错」的连续次数（assertion_status=false 的失败），且 **只由 kind=answer 的规则推进**。凭据过期、限流、超时等**不计入**——那些 情况下模型质量未知，标降智是报告一个没测过的结论。 */
@@ -7557,7 +7599,10 @@ export interface components {
         };
         ProbeRuleStateListResponse: {
             items: components["schemas"]["ProbeRuleState"][];
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 过滤后的状态格数；指定 grid 时为过滤后的账号数
+             */
             total: number;
         };
         /** @description 规则测试的可选覆盖（缺省 = 用规则自身字段；用于「改之前先试」） */
@@ -8322,6 +8367,11 @@ export interface components {
         };
         OrgInviteList: {
             invites: components["schemas"]["OrgInvite"][];
+            /**
+             * Format: int64
+             * @description 本组织邀请总数（含终态）
+             */
+            total: number;
         };
         OrgInviteCreate: {
             /** @description 被邀请邮箱（服务端折叠存储；未注册邮箱也可邀请） */
@@ -8853,16 +8903,33 @@ export interface components {
         };
         SubscriptionDetail: {
             subscription: components["schemas"]["Subscription"];
+            /**
+             * Format: int64
+             * @description 全部周期段数
+             */
+            cycles_total: number;
+            /**
+             * Format: int64
+             * @description 当前保留的事件总数
+             */
+            events_total: number;
+            /** @description 最新未收口的周期段，与历史窗口无关 */
+            open_cycle: components["schemas"]["SubscriptionCycle"] | null;
             /** @description 套餐目录行（软删仍返回；行缺失 = null，存量订阅按已记录条款继续） */
             plan: components["schemas"]["SubscriptionPlan"] | null;
             cycles: components["schemas"]["SubscriptionCycle"][];
             events: components["schemas"]["SubscriptionEvent"][];
-            /** @description 当前未收口周期的授信（无未收口周期 / 0 额周期 = null） */
+            /** @description 最近关联了授信的未收口段的余额，与历史窗口无关；关联行缺失时为 null，不回退 */
             grant: components["schemas"]["SubscriptionGrant"] | null;
         };
         /** @description 用户面「我的订阅」：不含 events/actor/detail 等运维面字段 */
         UserSubscription: {
             subscription: components["schemas"]["Subscription"];
+            /**
+             * Format: int64
+             * @description 请求周期分页时返回全部周期段数
+             */
+            cycles_total?: number;
             cycles: components["schemas"]["SubscriptionCycle"][];
             grant: components["schemas"]["SubscriptionGrant"] | null;
         };
@@ -8979,6 +9046,10 @@ export interface components {
         };
     };
     parameters: {
+        /** @description 省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。 指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。 current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号； disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。 按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。 空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。 */
+        ProbeRuleGrid: components["schemas"]["ProbeRuleGridView"];
+        /** @description 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。 */
+        ProbeRuleStateLimit: number;
         /** @description 每页条数（上限 200，超限裁剪到 200） */
         ListLimit: number;
         ListOffset: number;
@@ -11631,7 +11702,12 @@ export interface operations {
     };
     GetProxies: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 每页条数（上限 200，超限裁剪到 200） */
+                limit?: components["parameters"]["ListLimit"];
+                offset?: components["parameters"]["ListOffset"];
+                search?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -12016,7 +12092,12 @@ export interface operations {
     };
     GetSubscription: {
         parameters: {
-            query?: never;
+            query?: {
+                cycles_limit?: number;
+                cycles_offset?: number;
+                events_limit?: number;
+                events_offset?: number;
+            };
             header?: never;
             path: {
                 id: number;
@@ -12932,7 +13013,10 @@ export interface operations {
     };
     GetUserTempBalances: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                page_size?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -13215,14 +13299,17 @@ export interface operations {
     };
     GetUserOrgInvites: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description 邀请列表（id 降序） */
+            /** @description 邀请当前页（id 降序）及总数 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -13617,8 +13704,15 @@ export interface operations {
         parameters: {
             query?: {
                 page?: number;
-                /** @description 每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400） */
                 page_size?: number;
+                /** @description 本人订阅 ID；其他用户或不存在的订阅返回空列表 */
+                subscription_id?: number;
+                /** @description 仅 pending、active、grace 状态的订阅 */
+                active_only?: boolean;
+                /** @description 逐订阅的周期条数；任一周期参数启用倒序分页（默认 20 条），都不传则保留全量升序历史 */
+                cycles_limit?: number;
+                /** @description 逐订阅的周期偏移量（默认 0） */
+                cycles_offset?: number;
             };
             header?: never;
             path?: never;
@@ -13941,12 +14035,15 @@ export interface operations {
     GetProbeRuleStates: {
         parameters: {
             query?: {
+                /** @description 省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。 指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。 current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号； disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。 按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。 空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。 */
+                grid?: components["parameters"]["ProbeRuleGrid"];
                 rule_id?: number;
                 account_id?: number;
                 /** @description 只看命中该 label 的格子（`key=value`）。判据 = 该行所属规则**声明的** labels 在这一行状态事实上成立（与 `Match` 同一份语义：`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer` 前置项）。非法文法 ⇒ 400 */
                 label?: string;
-                limit?: number;
-                offset?: number;
+                /** @description 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。 */
+                limit?: components["parameters"]["ProbeRuleStateLimit"];
+                offset?: components["parameters"]["ListOffset"];
             };
             header?: never;
             path?: never;
@@ -15308,7 +15405,12 @@ export interface operations {
     };
     GetSupplierProxies: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 每页条数（上限 200，超限裁剪到 200） */
+                limit?: components["parameters"]["ListLimit"];
+                offset?: components["parameters"]["ListOffset"];
+                search?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -15855,12 +15957,15 @@ export interface operations {
     GetSupplierProbeRuleStates: {
         parameters: {
             query?: {
+                /** @description 省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。 指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。 current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号； disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。 按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。 空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。 */
+                grid?: components["parameters"]["ProbeRuleGrid"];
                 rule_id?: number;
                 account_id?: number;
                 /** @description 只看命中该 label 的格子（`key=value`；判据同管理面） */
                 label?: string;
-                limit?: number;
-                offset?: number;
+                /** @description 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。 */
+                limit?: components["parameters"]["ProbeRuleStateLimit"];
+                offset?: components["parameters"]["ListOffset"];
             };
             header?: never;
             path?: never;

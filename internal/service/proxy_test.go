@@ -97,7 +97,7 @@ func TestCreateProxyValidation(t *testing.T) {
 				require.ErrorIs(t, err, ErrInvalidInput, "校验失败一律 ErrInvalidInput（400）")
 				require.Zero(t, id)
 				require.Zero(t, rec.total(), "校验失败不得触发失效")
-				list, lerr := fs.ListProxies(ctx)
+				list, _, lerr := fs.ListProxies(ctx, nil)
 				require.NoError(t, lerr)
 				require.Empty(t, list, "校验失败不得落库")
 				return
@@ -296,7 +296,7 @@ func TestDeleteProxy(t *testing.T) {
 	_, err = svc.GetProxy(ctx, id)
 	require.ErrorIs(t, err, ErrNotFound, "删除后 GetProxy → 404")
 	require.ErrorIs(t, svc.DeleteProxy(ctx, id), ErrNotFound, "重复删除不静默成功")
-	list, err := svc.ListProxies(ctx)
+	list, _, err := svc.ListProxies(ctx, nil)
 	require.NoError(t, err)
 	require.Empty(t, list, "软删条目不出现在列表")
 
@@ -766,7 +766,7 @@ func TestCreateProxySupplierPrivateHostRejected(t *testing.T) {
 			if tc.forbidden {
 				require.ErrorIs(t, err, ErrInvalidInput, "供应商建私网出口 ⇒ 400")
 				require.Equal(t, before, rec.total(), "拒绝路径不触发失效")
-				list, lErr := svc.ListProxies(context.Background())
+				list, _, lErr := svc.ListProxies(context.Background(), nil)
 				require.NoError(t, lErr)
 				require.Empty(t, list, "拒绝路径不落库")
 			} else {

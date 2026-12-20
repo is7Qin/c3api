@@ -227,12 +227,12 @@ func (h *API) PostUserOrgMembersUserIdBudgetReset(w http.ResponseWriter, r *http
 }
 
 // GetUserOrgInvites 邀请列表（**永不回显 token**）。
-func (h *API) GetUserOrgInvites(w http.ResponseWriter, r *http.Request) {
+func (h *API) GetUserOrgInvites(w http.ResponseWriter, r *http.Request, params GetUserOrgInvitesParams) {
 	orgID, _, ok := scope(w, r)
 	if !ok {
 		return
 	}
-	rows, err := h.svc.ListOrgInvites(r.Context(), orgID)
+	rows, total, err := h.svc.ListOrgInvites(r.Context(), orgID, httpface.Deref(params.Limit), httpface.Deref(params.Offset))
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -241,7 +241,7 @@ func (h *API) GetUserOrgInvites(w http.ResponseWriter, r *http.Request) {
 	for _, inv := range rows {
 		out = append(out, toAPIOrgInvite(inv))
 	}
-	httpface.WriteJSON(w, http.StatusOK, OrgInviteList{Invites: out})
+	httpface.WriteJSON(w, http.StatusOK, OrgInviteList{Invites: out, Total: total})
 }
 
 // PostUserOrgInvites 创建邀请（重复 pending ⇒ 409；邮件失败不阻断）。

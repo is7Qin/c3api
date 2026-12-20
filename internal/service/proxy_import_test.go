@@ -59,7 +59,7 @@ func TestImportProxiesPartialSuccess(t *testing.T) {
 	require.Equal(t, "p1", out[2].Name)
 
 	// 落库事实：只有第 0 行进去了（预置那条 + 新的一条）。
-	list, err := svc.ListProxies(ctx)
+	list, _, err := svc.ListProxies(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, list, 2)
 	require.Equal(t, out[0].ID, list[1].ID)
@@ -124,7 +124,7 @@ func TestImportProxiesLimits(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidInput)
 	require.Contains(t, err.Error(), fmt.Sprintf("1..%d", proxyImportMaxRows))
 
-	list, err := svc.ListProxies(ctx)
+	list, _, err := svc.ListProxies(ctx, nil)
 	require.NoError(t, err)
 	require.Empty(t, list, "被拒的请求不得落库")
 	require.Zero(t, rec.total(), "被拒的请求不得触发重载")
@@ -156,7 +156,7 @@ func TestImportProxiesSupplierScope(t *testing.T) {
 	require.NoError(t, out[0].Err)
 	require.ErrorIs(t, out[1].Err, ErrInvalidInput, "供应商自建出口的私网拒绝逐行生效")
 
-	list, err := svc.ListProxies(ctx)
+	list, _, err := svc.ListProxies(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, list, 1)
 	require.Equal(t, "s-pub", list[0].Name)
@@ -179,7 +179,7 @@ func TestImportProxiesDefaults(t *testing.T) {
 	require.NoError(t, out[0].Err)
 	require.NoError(t, out[1].Err)
 
-	list, err := svc.ListProxies(ctx)
+	list, _, err := svc.ListProxies(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, list, 2)
 	require.True(t, list[0].Enabled, "缺省 enabled=true（与单条创建同）")
@@ -203,9 +203,9 @@ func TestImportProxiesMatchesCreateProxy(t *testing.T) {
 	require.NoError(t, singleErr)
 	require.NoError(t, out[0].Err)
 
-	singleList, err := single.ListProxies(context.Background())
+	singleList, _, err := single.ListProxies(context.Background(), nil)
 	require.NoError(t, err)
-	batchList, err := batch.ListProxies(context.Background())
+	batchList, _, err := batch.ListProxies(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, singleList, 1)
 	require.Len(t, batchList, 1)

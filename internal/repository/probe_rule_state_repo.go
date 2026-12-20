@@ -445,6 +445,31 @@ type ProbeRuleStateQuery struct {
 	Offset      int
 }
 
+const probeRuleStateColumns = `s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
+	s.consecutive_failures, s.consecutive_answer_failures,
+	s.next_due_at, s.observed_at, r.name AS rule_name, COALESCE(a.name, '') AS account_name,
+	s.availability_status, s.assertion_status, s.latency_ms, s.status_code,
+	s.error_class, s.preview_truncated, s.probed_at, r.labels, r.kind`
+
+const probeRuleStateFrom = `
+FROM public.probe_rule_state s
+JOIN public.probe_rules r ON r.id = s.rule_id`
+
+func (r *ProbeRuleStateRepo) queryCount(ctx context.Context, query string, args []any) (int64, error) {
+	rows, err := r.queryRows(ctx, query, args)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var total int64
+	if rows.Next() {
+		if err := rows.Scan(&total); err != nil {
+			return 0, err
+		}
+	}
+	return total, rows.Err()
+}
+
 // ListProbeRuleStates 分页列出状态格，返回本页行与**总行数**（供分页 UI）。
 //
 // owner 谓词拼在 **probe_rules** 上（状态表自己没有 owner 列——归属是规则的）：
@@ -455,22 +480,7 @@ func (r *ProbeRuleStateRepo) ListProbeRuleStates(ctx context.Context, q ProbeRul
 	where, whereArgs := probeRuleStateWhere(q, scope)
 
 	// 总数与页行走同一段 WHERE（否则分页器与列表不一致）。
-	countQuery := `SELECT count(*)
-FROM public.probe_rule_state s
-JOIN public.probe_rules r ON r.id = s.rule_id` + where
-	countRows, err := r.queryRows(ctx, countQuery, whereArgs)
-	if err != nil {
-		return nil, 0, err
-	}
-	var total int64
-	if countRows.Next() {
-		if err := countRows.Scan(&total); err != nil {
-			countRows.Close()
-			return nil, 0, err
-		}
-	}
-	err = countRows.Err()
-	countRows.Close()
+	total, err := r.queryCount(ctx, `SELECT count(*)`+probeRuleStateFrom+where, whereArgs)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -495,13 +505,7 @@ JOIN public.probe_rules r ON r.id = s.rule_id` + where
 	// **`r.kind` 是 label 判据的必需输入**（不是展示冗余）：`min_consecutive_answer_failures`
 	// 带 kind 前置项（§4.2 / 评审 C3），没有它 Match 无法区分「计数器有意义」与「陈旧值」。
 	// 这也是本 SELECT 相对上一版新增的两列——零额外往返（原来就 JOIN probe_rules）。
-	query := `SELECT s.rule_id, s.account_id, s.identity_revision, s.rule_revision,
-	s.consecutive_failures, s.consecutive_answer_failures,
-	s.next_due_at, s.observed_at, r.name, COALESCE(a.name, ''),
-	s.availability_status, s.assertion_status, s.latency_ms, s.status_code,
-	s.error_class, s.preview_truncated, s.probed_at, r.labels, r.kind
-FROM public.probe_rule_state s
-JOIN public.probe_rules r ON r.id = s.rule_id
+	query := `SELECT ` + probeRuleStateColumns + probeRuleStateFrom + `
 LEFT JOIN public.accounts a ON a.id = s.account_id` + where + `
 ORDER BY s.rule_id, s.account_id
 LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs)+2)
@@ -514,35 +518,8 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 	out := make([]domain.ProbeRuleState, 0, 32)
 	for rows.Next() {
 		var s domain.ProbeRuleState
-		// probed_at 可空（遗留行没有真观测时刻）⇒ 必须按 sql.NullTime 收，
-		// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
-		var probedAt sql.NullTime
-		// r.labels 随行带回并在**这里**解析（解析失败 ⇒ Labels 置空 + LabelsCorrupt
-		// 置位）。⚠ 它**不是** SQL 谓词那四道门的对称物：SQL 是**逐条 spec** 的形状门
-		// （①② 只兜 `spec`/`when` 非 object，③ 是 kind 前置项，④ 是阈值类型），而
-		// `ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒
-		// 整份声明都读不出来）。两条面的分叉点因此只可能在「顶层 object、但含未知
-		// 事实键/非法 value/超 8 条」这类脏值上：states 面给 `labels={}` +
-		// `LabelsCorrupt`，conditions 面仍按门内的 spec 产出 label。这是有意的取舍
-		// （SQL 表达不了封闭词表，硬塞就是第二套判据）：A7 的等价性只对**可解析**的
-		// 声明成立，别指望 Go 侧跟着 SQL 逐条降级。
-		var rawLabels []byte
-		if err := rows.Scan(&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
-			&s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
-			&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName,
-			&s.AvailabilityStatus, &s.AssertionStatus, &s.LatencyMS, &s.StatusCode,
-			&s.ErrorClass, &s.PreviewTruncated, &probedAt, &rawLabels, &s.Kind); err != nil {
+		if err := scanProbeRuleState(rows, &s); err != nil {
 			return nil, 0, err
-		}
-		labels, lerr := domain.ParseLabels(rawLabels)
-		if lerr != nil {
-			s.LabelsCorrupt = true
-		} else {
-			s.Labels = labels
-		}
-		if probedAt.Valid {
-			at := probedAt.Time
-			s.ProbedAt = &at
 		}
 		out = append(out, s)
 	}
@@ -550,6 +527,113 @@ LIMIT $` + fmt.Sprint(len(whereArgs)+1) + ` OFFSET $` + fmt.Sprint(len(whereArgs
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// ProbeRuleGridCell 仅供账号视图使用，不改变 worker 的状态模型。
+type ProbeRuleGridCell struct {
+	domain.ProbeRuleState
+	AccountStatus string
+	Historical    bool
+}
+
+// cells 内联到筛选与整行展开两处，共用归属围栏；按账号聚合时不物化名称和 labels。
+const probeRuleGridSQL = `WITH cells AS NOT MATERIALIZED (
+	SELECT ` + probeRuleStateColumns + `,
+		CASE WHEN a.deleted_at IS NOT NULL THEN 'deleted'
+		     WHEN NOT a.enabled THEN 'disabled'
+		     WHEN a.failed_at IS NOT NULL THEN 'failed'
+		     ELSE 'active' END AS account_status,
+		(a.deleted_at IS NOT NULL OR NOT a.enabled OR NOT r.enabled
+		 OR s.identity_revision <> a.identity_revision OR s.rule_revision <> r.revision) AS historical` + probeRuleStateFrom + `
+	JOIN public.accounts a ON a.id = s.account_id
+	WHERE $1::bigint IS NULL OR (r.owner_uid = $1 AND a.supplier_user_id = $1)
+), qualified AS (
+	SELECT account_id, MAX(probed_at) FILTER (
+		WHERE $2::text NOT IN ('current','issues') OR NOT historical
+	) AS latest
+	FROM cells
+	GROUP BY account_id
+	HAVING bool_or(CASE $2
+		WHEN 'current' THEN account_status = 'failed' OR NOT historical
+		WHEN 'issues' THEN account_status = 'failed' OR (NOT historical AND probed_at IS NOT NULL
+			AND (assertion_status = 'false' OR availability_status = 'false' OR error_class <> ''))
+		WHEN 'disabled' THEN account_status = 'disabled'
+		WHEN 'history' THEN historical
+		WHEN 'all' THEN true
+	END)
+), totals AS (
+	SELECT count(*) AS total FROM qualified
+), page AS (
+	SELECT account_id, latest FROM qualified
+	ORDER BY latest DESC NULLS LAST, account_id DESC LIMIT $3
+	OFFSET (SELECT LEAST($4, GREATEST(total - 1, 0)) FROM totals)
+)
+SELECT c.*, t.total FROM page p JOIN cells c ON c.account_id = p.account_id
+CROSS JOIN totals t
+ORDER BY p.latest DESC NULLS LAST, p.account_id DESC, c.rule_id`
+
+// ListProbeRuleGrid 先分页账号、后展开该页全部状态格。越界时末账号仅携带同一快照的总数，不入页。
+func (r *ProbeRuleStateRepo) ListProbeRuleGrid(ctx context.Context, grid string, limit, offset int) ([]ProbeRuleGridCell, int64, error) {
+	var owner any
+	if scope := domain.AccountScopeFrom(ctx); scope.Set {
+		owner = scope.OwnerUID
+	}
+	rows, err := r.queryRows(ctx, probeRuleGridSQL, []any{owner, grid, limit, offset})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var total int64
+	var out []ProbeRuleGridCell
+	for rows.Next() {
+		var cell ProbeRuleGridCell
+		if err := scanProbeRuleState(rows, &cell.ProbeRuleState, &cell.AccountStatus, &cell.Historical, &total); err != nil {
+			return nil, 0, err
+		}
+		if int64(offset) >= total {
+			return nil, total, nil
+		}
+		out = append(out, cell)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
+}
+
+func scanProbeRuleState(rows *probeRuleRows, s *domain.ProbeRuleState, extra ...any) error {
+	// probed_at 可空（遗留行没有真观测时刻）⇒ 必须按 sql.NullTime 收，
+	// 否则一行遗留数据会让整个列表 scan 失败（0008 之前写下的状态格全是 NULL）。
+	var probedAt sql.NullTime
+	// r.labels 随行带回并在**这里**解析（解析失败 ⇒ Labels 置空 + LabelsCorrupt
+	// 置位）。⚠ 它**不是** SQL 谓词那四道门的对称物：SQL 是**逐条 spec** 的形状门
+	// （①② 只兜 `spec`/`when` 非 object，③ 是 kind 前置项，④ 是阈值类型），而
+	// `ParseLabels` 是**整块** fail-closed（任一键未知/任一 value 非法/超 8 条 ⇒
+	// 整份声明都读不出来）。两条面的分叉点因此只可能在「顶层 object、但含未知
+	// 事实键/非法 value/超 8 条」这类脏值上：states 面给 `labels={}` +
+	// `LabelsCorrupt`，conditions 面仍按门内的 spec 产出 label。这是有意的取舍
+	// （SQL 表达不了封闭词表，硬塞就是第二套判据）：A7 的等价性只对**可解析**的
+	// 声明成立，别指望 Go 侧跟着 SQL 逐条降级。
+	var rawLabels []byte
+	fields := []any{&s.RuleID, &s.AccountID, &s.IdentityRevision, &s.RuleRevision,
+		&s.ConsecutiveFailures, &s.ConsecutiveAnswerFailures,
+		&s.NextDueAt, &s.ObservedAt, &s.RuleName, &s.AccountName,
+		&s.AvailabilityStatus, &s.AssertionStatus, &s.LatencyMS, &s.StatusCode,
+		&s.ErrorClass, &s.PreviewTruncated, &probedAt, &rawLabels, &s.Kind}
+	if err := rows.Scan(append(fields, extra...)...); err != nil {
+		return err
+	}
+	labels, lerr := domain.ParseLabels(rawLabels)
+	if lerr != nil {
+		s.LabelsCorrupt = true
+	} else {
+		s.Labels = labels
+	}
+	if probedAt.Valid {
+		at := probedAt.Time
+		s.ProbedAt = &at
+	}
+	return nil
 }
 
 // probeLabelFilterPredicate 是「这一行状态格命中某个 (label key, value)」的**唯一 SQL

@@ -41,16 +41,18 @@ func (h *AdminAPI) GetTempBalances(w http.ResponseWriter, r *http.Request, param
 	if params.UserId != nil {
 		userID = *params.UserId
 	}
-	rows, total, err := h.svc.ListTempBalances(r.Context(), q, userID)
+	page, err := h.svc.ListTempBalances(r.Context(), q, userID)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	out := make([]AdminTempBalanceRow, 0, len(rows))
-	for _, tb := range rows {
+	out := make([]AdminTempBalanceRow, 0, len(page.Rows))
+	for _, tb := range page.Rows {
 		out = append(out, toAPIAdminTempBalance(tb))
 	}
-	httpface.WriteJSON(w, http.StatusOK, AdminTempBalancesResponse{Total: total, Rows: out})
+	httpface.WriteJSON(w, http.StatusOK, AdminTempBalancesResponse{
+		Total: page.Total, TotalUsd: httpface.UnitsToUSD(page.ActiveAmount), Rows: out,
+	})
 }
 
 // toAPIAdminTempBalance 临时额度领域对象 → 契约类型（Amount 单位 → USD /1e9；

@@ -143,7 +143,7 @@ func TestSupplierProxyCreateOwnedByJWT(t *testing.T) {
 	require.Equal(t, "p1", row.Password, "凭据落库（读面仍不回显密码）")
 
 	// 管理面视角：看得到这条，且 owner_uid 回显 = 该供应商（§3.6 管理员可见全部）。
-	all, err := h.svc.ListProxies(context.Background())
+	all, _, err := h.svc.ListProxies(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, all, 1)
 	require.NotNil(t, all[0].OwnerUID)
@@ -177,9 +177,89 @@ func TestSupplierProxyListScopedToOwner(t *testing.T) {
 	require.Equal(t, []string{"others"}, rowsOf(otherUIDM4c))
 
 	// 管理面仍是全量（作用域缺省 = 全部）。
-	all, err := h.svc.ListProxies(context.Background())
+	all, _, err := h.svc.ListProxies(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, all, 3)
+}
+
+func TestProxyListWindowPG(t *testing.T) {
+	repos, _ := probePGBase(t)
+	api := New(probePGService(t, repos, &probeStub{}))
+	admin, supplier := Handler(api), api.SupplierSurfaceHandler()
+	ctx := context.Background()
+	mine, other := supplierCtx(supplierUIDM4c), supplierCtx(otherUIDM4c)
+	add := func(scope context.Context, name, host string, enabled bool) int64 {
+		t.Helper()
+		id, err := repos.CreateProxy(scope, repository.ProxyCreate{ProxyFields: repository.ProxyFields{
+			Name: name, Scheme: domain.ProxySchemeHTTP, Host: host, Port: 8080, Enabled: enabled, Remark: "not-searched",
+		}})
+		require.NoError(t, err)
+		return id
+	}
+	first := add(mine, "North", "a.example", false)
+	for i := range 199 {
+		add(mine, fmt.Sprintf("row-%d", i), "b.example", true)
+	}
+	last := add(mine, "end", "north.example", true)
+	require.NoError(t, repos.DeleteProxy(mine, add(mine, "deleted", "north.example", true)))
+	foreign := add(other, "North", "a.example", true)
+	platform := add(ctx, "North", "a.example", true)
+
+	for _, tc := range []struct {
+		name   string
+		router http.Handler
+		scope  context.Context
+		path   string
+	}{
+		{"supplier", supplier, mine, SupplierSurfaceBaseURL + "/proxies"},
+		{"admin", admin, ctx, "/proxies"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			get := func(query string, status int) *httptest.ResponseRecorder {
+				t.Helper()
+				rec := httptest.NewRecorder()
+				tc.router.ServeHTTP(rec, httptest.NewRequestWithContext(tc.scope, http.MethodGet, tc.path+query, nil))
+				require.Equal(t, status, rec.Code, query)
+				return rec
+			}
+			page := func(query string, total, size int) []Proxy {
+				t.Helper()
+				rec := get(query, http.StatusOK)
+				var body struct {
+					Rows  []Proxy
+					Total int
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+				require.NotNil(t, body.Rows)
+				require.Equal(t, size, len(body.Rows), query)
+				require.Equal(t, total, body.Total, query)
+				return body.Rows
+			}
+			if tc.name == "supplier" {
+				rows := page("?limit=1&offset=1&search=+NoRt+", 2, 1)
+				require.Equal(t, first, rows[0].Id)
+				require.False(t, rows[0].Enabled)
+				require.Equal(t, last, page("?search=north", 2, 2)[0].Id)
+				page("?offset=2&search=north", 2, 0)
+				page("?search=not-searched", 0, 0)
+				require.Equal(t, last, page("?search=+", 201, 20)[0].Id)
+				require.Equal(t, last, page("?search=", 201, 20)[0].Id)
+				require.Equal(t, first, page("?offset=200", 201, 1)[0].Id)
+				page("?limit=999", 201, 200)
+				rows = page("", 201, 201)
+				require.Equal(t, first, rows[0].Id)
+				require.Equal(t, last, rows[200].Id)
+			} else {
+				rows := page("?limit=2&search=north", 4, 2)
+				require.Equal(t, platform, rows[0].Id)
+				require.Equal(t, foreign, rows[1].Id)
+				require.Equal(t, first, page("", 203, 203)[0].Id)
+			}
+			for _, query := range []string{"?limit=-1", "?limit=0", "?offset=-1", "?offset=x", "?limit=x"} {
+				get(query, http.StatusBadRequest)
+			}
+		})
+	}
 }
 
 // TestSupplierProxyCrossScopeIs404 ③ 取/改/删/探测**别人的**或**平台代理** ⇒ 404，且
@@ -215,7 +295,7 @@ func TestSupplierProxyCrossScopeIs404(t *testing.T) {
 	}
 
 	// 无副作用：平台代理与别人的条目都还是原值，且没被探测过。
-	adminRows, err := h.svc.ListProxies(context.Background())
+	adminRows, _, err := h.svc.ListProxies(context.Background(), nil)
 	require.NoError(t, err)
 	require.Len(t, adminRows, 2)
 	for _, row := range adminRows {

@@ -22,7 +22,7 @@ import (
 // OrgInviteStore 组织邀请读面。
 type OrgInviteStore interface {
 	// ListOrgInvites 组织邀请列表（owner 面；id 降序，含已落终态的行）。
-	ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error)
+	ListOrgInvites(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgInvite, int64, error)
 	// ListMyInvitations 发给当前登录邮箱的 pending 邀请（本人面）。
 	ListMyInvitations(ctx context.Context, emailNormalized string) ([]*domain.MyInvitation, error)
 	// GetOrgInviteByToken 按 token_hash 读邀请（无锁；accept/decline 用它定位 org_id，

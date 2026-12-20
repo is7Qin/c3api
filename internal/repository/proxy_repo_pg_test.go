@@ -91,8 +91,9 @@ func TestPGProxyCRUD(t *testing.T) {
 	require.False(t, got.LastProbeOK)
 	require.Empty(t, got.LastProbeError)
 
-	list, err := repos.Proxies.ListProxies(ctx)
+	list, total, err := repos.Proxies.ListProxies(ctx, nil)
 	require.NoError(t, err)
+	require.Equal(t, int64(2), total)
 	require.Len(t, list, 2)
 	require.Equal(t, id, list[0].ID)
 	require.Equal(t, otherID, list[1].ID)
@@ -132,8 +133,9 @@ func TestPGProxyCRUD(t *testing.T) {
 
 	// 软删：列表不含、GET 不存在、重复删除也 NotFound。
 	require.NoError(t, repos.Proxies.DeleteProxy(ctx, id))
-	list, err = repos.Proxies.ListProxies(ctx)
+	list, total, err = repos.Proxies.ListProxies(ctx, nil)
 	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
 	require.Len(t, list, 1)
 	require.Equal(t, otherID, list[0].ID)
 	_, err = repos.Proxies.GetProxy(ctx, id)
@@ -468,14 +470,17 @@ func TestPGProxyScopeIsolation(t *testing.T) {
 	require.Equal(t, a.ID, *got.OwnerUID, "归属恒由作用域决定")
 
 	// ② 列表：供应商只出自己的；管理面看全部（含平台代理）。
-	listA, err := repos.Proxies.ListProxies(ctxA)
+	listA, total, err := repos.Proxies.ListProxies(ctxA, nil)
 	require.NoError(t, err)
+	require.Equal(t, int64(2), total)
 	require.Equal(t, []int64{proxyA, supplierOwned}, proxyIDsOf(listA), "A 只看得到自己的两条")
-	listB, err := repos.Proxies.ListProxies(ctxB)
+	listB, total, err := repos.Proxies.ListProxies(ctxB, nil)
 	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
 	require.Equal(t, []int64{proxyB}, proxyIDsOf(listB))
-	all, err := repos.Proxies.ListProxies(adminCtx)
+	all, total, err := repos.Proxies.ListProxies(adminCtx, nil)
 	require.NoError(t, err)
+	require.Equal(t, int64(4), total)
 	require.ElementsMatch(t, []int64{platformProxy, proxyA, proxyB, supplierOwned}, proxyIDsOf(all))
 
 	// ③ 单读：越域与平台代理 ⇒ 同码 404；管理面读得到，且 owner 回显正确。

@@ -271,11 +271,13 @@ func (h *AdminAPI) GetSubscriptions(w http.ResponseWriter, r *http.Request, para
 }
 
 // GetSubscription 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额）。
-func (h *AdminAPI) GetSubscription(w http.ResponseWriter, r *http.Request, id int64) {
+func (h *AdminAPI) GetSubscription(w http.ResponseWriter, r *http.Request, id int64, params GetSubscriptionParams) {
 	if !validSubscriptionID(w, id) {
 		return
 	}
-	detail, err := h.svc.GetSubscription(r.Context(), id)
+	detail, err := h.svc.GetSubscriptionPage(r.Context(), id,
+		inputmodel.SubscriptionHistoryWindow{Limit: params.CyclesLimit, Offset: params.CyclesOffset},
+		inputmodel.SubscriptionHistoryWindow{Limit: params.EventsLimit, Offset: params.EventsOffset})
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -594,8 +596,14 @@ func toAPISubscriptionDetail(d *service.SubscriptionDetail) SubscriptionDetail {
 	out := SubscriptionDetail{
 		Subscription: toAPISubscription(d.Subscription),
 		Cycles:       toAPISubscriptionCycles(d.Cycles),
+		CyclesTotal:  d.CyclesTotal,
 		Events:       toAPISubscriptionEvents(d.Events),
+		EventsTotal:  d.EventsTotal,
 		Grant:        subscriptionGrant(d.Grant),
+	}
+	if d.OpenCycle != nil {
+		c := toAPISubscriptionCycle(d.OpenCycle)
+		out.OpenCycle = &c
 	}
 	if d.Plan != nil {
 		plan := toAPISubscriptionPlan(d.Plan)

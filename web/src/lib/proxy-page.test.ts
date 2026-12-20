@@ -14,6 +14,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import * as proxyFormFns from './proxy-form.ts'
+import { retainOffPage } from './account-choices.ts'
 import {
   PROXY_DIRECT_VALUE,
   PROXY_UNCHANGED_VALUE,
@@ -80,7 +82,7 @@ describe('导航与路由', () => {
 
 describe('请求路径 ↔ schema 操作 id', () => {
   it('client.ts 只发相对路径，两个 base 分别落在管理面/供应商面', () => {
-    assert.match(client, /listProxies = \(\) => this\.request<[^>]+>\('\/proxies'\)/)
+    assert.ok(/listProxies = \(p: \{ limit: number; offset: number; search: string \}, signal: AbortSignal\) =>\s*this\.request<[^>]+>\('\/proxies', \{ params: toQuery\(p\), signal \}\)/.test(client))
     assert.match(client, /`\/proxies\/\$\{id\}`/)
     assert.match(client, /`\/proxies\/\$\{id\}\/probe`/)
     // base 常量：管理面 /api/admin、供应商面 /api/user/supplier
@@ -100,11 +102,12 @@ describe('请求路径 ↔ schema 操作 id', () => {
   })
 
   it('代理页不自己拼 URL（一律走 api.*），且探测不按失败处理', () => {
-    assert.match(proxyPage, /api\.listProxies\(\)/)
+    assert.match(proxyPage, /useProxyWindow\(\)/)
+    assert.match(read('./use-proxy-window.ts'), /api\.listProxies\(params, signal\)/)
     assert.match(proxyPage, /api\.probeProxy\(/)
     assert.match(proxyPage, /api\.createProxy\(|api\.updateProxy\(/)
     assert.match(proxyPage, /api\.deleteProxy\(/)
-    assert.ok(!/fetch\(/.test(proxyPage), '不要在页面里裸 fetch')
+    assert.ok(!/\bfetch\(/.test(proxyPage + read('./use-proxy-window.ts')), '不要在页面里裸 fetch')
   })
 })
 
@@ -147,27 +150,89 @@ describe('账号出口代理的三态投影（安全防线）', () => {
   })
 
   it('Select 哨兵与 label 同源（闭合态与弹出列表显示一致）', () => {
-    const items = proxySelectItems(
+    const { items } = proxySelectItems(
       [{ id: 4, name: 'hk', scheme: 'socks5', host: 'p.example.com', port: 1080 }],
       { directLabel: 'Direct', unchangedLabel: 'Unchanged' },
     )
     assert.equal(items[PROXY_DIRECT_VALUE], 'Direct')
     assert.equal(items[PROXY_UNCHANGED_VALUE], 'Unchanged')
-    assert.equal(items['4'], 'hk (socks5://p.example.com:1080)')
+    assert.equal(items['4'], '#4 hk (socks5://p.example.com:1080)')
     assert.equal(proxySelectValue(proxySelectionOf(4)), '4')
     assert.equal(proxySelectValue(proxySelectionOf(null)), PROXY_DIRECT_VALUE)
   })
 
   it('停用代理在选项上可见（绑定停用代理 ⇒ 账号不被调度，不能只靠后端报错解释）', () => {
-    const items = proxySelectItems(
+    const { items } = proxySelectItems(
       [
         { id: 4, name: 'on', scheme: 'socks5', host: 'p1.example.com', port: 1080, enabled: true },
         { id: 5, name: 'off', scheme: 'socks5', host: 'p2.example.com', port: 1080, enabled: false },
       ],
       { disabledSuffix: ' · disabled' },
     )
-    assert.equal(items['4'], 'on (socks5://p1.example.com:1080)')
-    assert.equal(items['5'], 'off (socks5://p2.example.com:1080) · disabled')
+    assert.equal(items['4'], '#4 on (socks5://p1.example.com:1080)')
+    assert.equal(items['5'], '#5 off (socks5://p2.example.com:1080) · disabled')
+  })
+
+  it('代理窗口：同名同址按服务器顺序区分，离页或查询失败保留选择但不冒充候选', () => {
+    const picked = { id: 31, name: 'edge', scheme: 'http', host: 'same', port: 80, enabled: false }
+    const opts = { value: '31', disabledSuffix: ' · off', unchangedLabel: 'Keep', picked }
+    const first = proxySelectItems([picked, { ...picked, id: 30 }], opts)
+    assert.deepEqual(first.values, ['__unchanged', '__direct', '31', '30'])
+    assert.equal(first.offPage, undefined)
+    assert.notEqual(first.items['30'], first.items['31'])
+    const second = proxySelectItems([{ ...picked, id: 1 }], opts)
+    assert.deepEqual(second.values, ['__unchanged', '__direct', '1'])
+    assert.equal(second.offPage, '31')
+    assert.equal(second.items[second.offPage], '#31 edge (http://same:80) · off')
+    const empty = proxySelectItems([], opts)
+    assert.deepEqual(empty.values, ['__unchanged', '__direct'])
+    assert.equal(empty.offPage, '31')
+    assert.equal(empty.items[empty.offPage], second.items['31'])
+    const echo = { proxy_id: 8, proxy_name: 'visible' }
+    const edit = proxySelectItems([], { value: '8', picked, echo })
+    assert.equal(edit.offPage, '8')
+    assert.equal(edit.items[edit.offPage], 'visible')
+    assert.equal(proxySelectItems([], { value: '9', picked, echo }).items['9'], '#9')
+    assert.deepEqual(proxySelectItems([], { value: '__direct', picked, echo }).values, ['__direct'])
+  })
+
+  it('代理窗口：跨页改绑保留旧注册直到新值提交，不把旧代理加入可选项', () => {
+    const proxy = { id: 27, name: 'new', scheme: 'http', host: 'same', port: 80 }
+    const previous = proxySelectItems([proxy], { value: '3', echo: { proxy_id: 3, proxy_name: 'old' } })
+    const current = proxySelectItems([proxy], { value: '27', unchangedLabel: 'Keep' })
+    const registered = retainOffPage(current, previous.offPage, previous.items['3'])
+    assert.equal(registered.offPage, '3')
+    assert.equal(registered.items['3'], 'old')
+    assert.equal(registered.items['27'], current.items['27'])
+    assert.deepEqual(current.values, ['__unchanged', '__direct', '27'])
+    assert.equal(retainOffPage(current).offPage, undefined)
+    assert.match(read('../components/proxy-picker.tsx'), /const \{ items, offPage \} = useRegisteredChoice\(choices\)/)
+  })
+
+  it('代理窗口：删除末页后回到有效偏移，当前页选择不改变在途快照', () => {
+    const { proxyPageOffset, selectedProxyIds } = proxyFormFns
+    assert.equal(proxyPageOffset(41, 20, 40), 40)
+    assert.equal(proxyPageOffset(40, 20, 40), 20)
+    assert.equal(proxyPageOffset(0, 20, 40), 0)
+    const batch = selectedProxyIds([{ id: 4 }, { id: 3 }, { id: 2 }], [2, 4, 1])
+    assert.deepEqual(selectedProxyIds([{ id: 2 }], batch), [2])
+    assert.deepEqual(selectedProxyIds([{ id: 1 }], batch), [])
+    assert.deepEqual(batch, [4, 2])
+  })
+
+  it('代理窗口：112 行缩到 14 行时第 12 页自动回退到第 2 页，同一批 id 也必须取消选中', () => {
+    const { proxyPageOffset, selectedProxyIds } = proxyFormFns
+    assert.equal(proxyPageOffset(14, 10, 110), 10)
+    const batch = [2, 1]
+    // 新页仍含两个 id，仅靠交集无法发现翻页；必须依据窗口本身而不是翻页事件复位。
+    assert.deepEqual(selectedProxyIds([{ id: 4 }, { id: 3 }, { id: 2 }, { id: 1 }], batch), [2, 1])
+    assert.ok(proxyPage.includes('const windowKey = `${kind}:${limit}:${offset}:${term}`'))
+    assert.ok(proxyPage.includes('const [selectedWindow, setSelectedWindow] = useState(windowKey)'))
+    assert.ok(/if \(selectedWindow !== windowKey\) \{\s*setSelectedWindow\(windowKey\)\s*setSelected\(\[\]\)/.test(proxyPage))
+    // 同页仅按成功返回的成员裁剪，空页也要剔除；不能因为重取就清空。
+    assert.deepEqual(selectedProxyIds([], batch), [])
+    assert.ok(proxyPage.includes('const selectedIds = selectedProxyIds(rows, selected)'))
+    assert.ok(/else if \(q\.isSuccess && !pending && selectedIds\.length !== selected\.length\) \{\s*setSelected\(selectedIds\)/.test(proxyPage))
   })
 
   it('回显可能藏绑定的提示只在供应商面 + 回显 null 时出现', () => {
@@ -207,16 +272,37 @@ describe('accounts 页面接线（源码形状）', () => {
   it('单条编辑的出口代理 Select 不按凭据类型置灰（codex 面 v7 已覆盖）', () => {
     const anchor = accounts.indexOf('accounts.proxy.label')
     assert.notEqual(anchor, -1, '找不到出口代理的 Label')
-    const block = accounts.slice(anchor, accounts.indexOf('</Select>', anchor))
+    const block = accounts.slice(anchor, accounts.indexOf('</div>', anchor))
+    assert.match(block, /dialogOpen && \([\s\S]*?<ProxyPicker[\s\S]*?echo=\{editing\}/)
     assert.ok(!/disabled=/.test(block), '出口代理选择器不得有 disabled（含 codex 置灰）')
     assert.ok(!/isCodex/.test(block), '出口代理选择器不得按 codex 类型分流')
-    // 候选列表带缓存键 + 作用域，避免两面互相污染
-    assert.match(accounts, /queryKey: \['proxies', kind\]/)
   })
 
   it('代理池页面用的作用域来自 useAccountSurface（不硬编码 admin）', () => {
-    assert.match(proxyPage, /useAccountSurface\(\)/)
-    assert.match(proxyPage, /queryKey: \['proxies', kind\]/)
+    const hook = read('./use-proxy-window.ts')
+    assert.match(hook, /useAccountSurface\(\)/)
+    assert.match(hook, /const queryKey = \['proxies', kind, params\]/)
+    assert.match(hook, /const params = \{ limit, offset, search \}/)
+    assert.match(hook, /useDebounced\(term\.trim\(\), 300\)/)
+    assert.match(hook, /\[limit, setLimit\] = useState\(20\)/)
+    assert.match(hook, /setTerm\(value\); setOffset\(0\)/)
+    assert.match(hook, /setLimit\(value\); setOffset\(0\)/)
+    assert.match(hook, /gcTime: 0/)
+    assert.match(hook, /enabled: !searching/)
+    assert.doesNotMatch(hook, /placeholderData|keepPreviousData|prefetchQuery/)
+    assert.match(hook, /const total = q\.data\?\.total \?\? 0/)
+    assert.match(hook, /proxyPageOffset\(total, limit, offset\)/)
+    assert.match(proxyPage, /<Pagination\s+total=\{total\}\s+limit=\{limit\}\s+offset=\{offset\}/)
+    assert.match(proxyPage, /setSelected\(c \? rows\.map\(p => p\.id\) : \[\]\)/)
+    assert.match(proxyPage, /invalidateQueries\(\{ queryKey: \['proxies', kind\] \}\)/)
+    assert.match(proxyPage, /pageSizes=\{\[10, 20, 50, 100, 200\]\}/)
+    assert.match(proxyPage, /onChange=\{e => changeSearch\(e\.target\.value\)\}/)
+    assert.match(proxyPage, /onOffsetChange=\{setOffset\}\s+onLimitChange=\{changeLimit\}/)
+    assert.match(proxyPage, /q\.isError[\s\S]*?pending[\s\S]*?!q\.isError && rows\.length === 0/)
+    assert.match(proxyPage, /q\.refetch\(\)/)
+    for (const locale of [enLocale, zhLocale]) {
+      for (const key of ['searchProxy', 'noProxyMatches', 'selectPage']) assert.ok(locale.includes(`"${key}"`))
+    }
     // 供应商面差异：无归属列、无「分配给账号」动作
     assert.match(proxyPage, /\{showOwner && <TableHead className="w-28">/)
   })
@@ -416,10 +502,11 @@ describe('批量探测接线（spec batch-probe §1）', () => {
 
   it('★ 刷新失败时保留已拿到的结论：按 query error 判定，不看 promise（P1-2）', () => {
     // invalidateQueries 在 refetch 失败时**仍然 resolve** ⇒ 判据只能是 query 的 error 状态。
-    assert.match(batchRunner, /const refreshError = qc\.getQueryState\(\['proxies', kind\]\)\?\.error/)
+    assert.match(batchRunner, /const refresh = qc\.getQueryState\(queryKey\)/)
+    assert.match(batchRunner, /const refreshError = refresh\?\.error/)
     assert.match(
       batchRunner,
-      /if \(refreshError == null\) \{[\s\S]{0,260}?pruneForRound\(prev, myRun, runRef\.current\)/,
+      /if \(refresh\?\.status === 'success' && !refresh\.isInvalidated\) \{[\s\S]{0,260}?pruneForRound\(prev, myRun, runRef\.current\)/,
       '只有刷新成功才丢成功结论',
     )
     assert.ok(!/\.then\(\(\) => setLive\(/.test(batchRunner), '不得只按 promise 收尾（失败也 resolve）')
@@ -521,13 +608,33 @@ describe('账号创建三条路径的代理接线（源码形状）', () => {
     assert.match(code, /\{editing && echoMayHideBinding\(kind, editing\.proxy_id\) && \(/)
   })
 
-  it('代理候选查询在两个导入/登录对话框打开时也会拉取，且候选是同一个 query', () => {
-    assert.match(accounts, /enabled: dialogOpen \|\| batchUpdateOpen \|\| importOpen \|\| loginOpen/)
-    // 候选以 prop 下发（不在对话框里另开一个 query key——那会抄第二份作用域逻辑）。
-    const handed = accounts.match(/proxies=\{proxiesQ\.data\?\.rows \?\? \[\]\}/g) ?? []
-    assert.equal(handed.length, 2, '登录与导入两个对话框都要拿到同一批候选')
+  it('代理窗口：四处只挂载当前对话框的同一选择器，全部可翻页搜索，忙时不改值', () => {
+    for (const [src, count] of [[accounts, 2], [importDialog, 1], [loginDialog, 1]] as const) {
+      assert.equal(src.match(/<ProxyPicker\b/g)?.length ?? 0, count)
+      assert.ok(!/listProxies\(|proxiesQ|proxySelectItems\(/.test(src))
+    }
+    assert.ok(/batchUpdateOpen && \(\s*<ProxyPicker\s+batch\b/.test(accounts))
+    assert.ok(/open && <ProxyPicker value=\{cfgProxy\} onValueChange=\{setCfgProxy\}/.test(importDialog))
+    assert.ok(/open && <ProxyPicker value=\{proxyId\} onValueChange=\{setProxyId\} disabled=\{pickersBusy\}/.test(loginDialog))
+    const picker = read('../components/proxy-picker.tsx')
+    assert.match(picker, /useProxyWindow\(\)/)
+    assert.match(picker, /changeSearch\(e\.target\.value\)/)
+    assert.match(picker, /values\.map\(/)
+    assert.doesNotMatch(picker, /Object\.entries\(/)
+    assert.match(picker, /!values\.includes\(next\)/)
+    assert.match(picker, /setOffset\(offset - limit\)/)
+    assert.match(picker, /setOffset\(offset \+ limit\)/)
+    assert.match(picker, /disabled=\{disabled \|\| pending \|\| offset \+ limit >= total\}/)
+    assert.match(picker, /q\.isError/)
+    assert.match(picker, /q\.refetch\(\)/)
     assert.equal(/useQuery/.test(importDialog), false, '导入对话框不自建 query')
     assert.equal(/useQuery/.test(loginDialog), false, '登录对话框不自建 query')
+  })
+
+  it('代理窗口：离页值仍须注册为禁选的 SelectItem，否则 Base UI 会回退到直连或不变', () => {
+    const picker = read('../components/proxy-picker.tsx')
+    assert.match(picker, /<SelectContent>\s*\{offPage && \(\s*<SelectItem value=\{offPage\} label=\{items\[offPage\]\} disabled>/)
+    assert.match(picker, /proxySelectItems\(q\.isError \? \[\] : rows,/, '刷新失败时不得把旧数据当作可选候选')
   })
 
   it('导入的 proxy_id 进的是 body 级配置（直连 = 不发键）', () => {

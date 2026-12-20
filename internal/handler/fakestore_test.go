@@ -1659,13 +1659,13 @@ func (f *fakeStore) CreateTempBalance(ctx context.Context, userID int64, amount 
 
 // ListUserTempBalances 用户侧有效临时额度（编译兜底：fake 不持久化 temps，
 // 恒空——临时额度行为断言走真实 PG 测试）。
-func (f *fakeStore) ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error) {
-	return nil, nil
+func (f *fakeStore) ListUserTempBalances(ctx context.Context, userID int64, limit, offset int) (domain.TempBalancePage, error) {
+	return domain.TempBalancePage{}, nil
 }
 
 // ListTempBalances 管理侧全量临时额度（编译兜底：同 ListUserTempBalances）。
-func (f *fakeStore) ListTempBalances(ctx context.Context, q repository.ListQuery, userID int64) ([]*domain.TempBalance, int64, error) {
-	return nil, 0, nil
+func (f *fakeStore) ListTempBalances(ctx context.Context, q repository.ListQuery, userID int64) (domain.TempBalancePage, error) {
+	return domain.TempBalancePage{}, nil
 }
 
 // ListUserBalanceLogs 某用户的余额变动记录（/api/admin/users/{id}/balance-logs；
@@ -3148,7 +3148,7 @@ func (f *fakeStore) CreateProxy(ctx context.Context, in repository.ProxyCreate) 
 	return p.ID, nil
 }
 
-func (f *fakeStore) ListProxies(ctx context.Context) ([]domain.Proxy, error) {
+func (f *fakeStore) ListProxies(ctx context.Context, q *repository.ListQuery) ([]domain.Proxy, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ids := make([]int64, 0, len(f.proxies))
@@ -3162,7 +3162,11 @@ func (f *fakeStore) ListProxies(ctx context.Context) ([]domain.Proxy, error) {
 			out = append(out, row.p)
 		}
 	}
-	return out, nil
+	if q != nil {
+		slices.Reverse(out)
+		return paginate(out, *q), int64(len(out)), nil
+	}
+	return out, int64(len(out)), nil
 }
 
 func (f *fakeStore) GetProxy(ctx context.Context, id int64) (domain.Proxy, error) {
@@ -3794,6 +3798,10 @@ func (f *fakeStore) ListSubscriptions(ctx context.Context, q inputmodel.Subscrip
 	return repotest.ListSubscriptions(f.subs, q)
 }
 
+func (f *fakeStore) WithSubscriptionSnapshot(_ context.Context, read func(repository.SubscriptionDetailReader) error) error {
+	return read(f)
+}
+
 func (f *fakeStore) GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -3815,6 +3823,24 @@ func (f *fakeStore) ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []in
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return repotest.ListCyclesBySubscriptionIDs(f.cycles, subIDs), nil
+}
+
+func (f *fakeStore) ListCyclePages(ctx context.Context, ids []int64, limit, offset int) (map[int64]domain.SubscriptionCyclePage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return repotest.ListCyclePages(f.cycles, ids, limit, offset), nil
+}
+
+func (f *fakeStore) GetOpenCycle(ctx context.Context, id int64) (*domain.SubscriptionCycle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return repotest.GetOpenCycle(f.cycles, id), nil
+}
+
+func (f *fakeStore) ListEventsPage(ctx context.Context, id int64, limit, offset int) ([]*domain.SubscriptionEvent, int64, error) {
+	rows, err := f.ListEvents(ctx, id, 0)
+	start := min(len(rows), offset)
+	return rows[start:min(len(rows), start+limit)], int64(len(rows)), err
 }
 
 func (f *fakeStore) GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error) {

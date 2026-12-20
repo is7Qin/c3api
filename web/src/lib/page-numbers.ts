@@ -20,3 +20,22 @@ export function pageNumbers(current: number, totalPages: number): (number | 'ell
   }
   return out
 }
+
+export const FIRST_DETAIL_PAGE = { limit: 20, offset: 0 }
+
+// 当前列表独占的窗口。只根据本页成功且已结束的请求纠正越界，不能用刷新中的缓存或错误态归零。
+export function detailPager(
+  { limit, offset }: typeof FIRST_DETAIL_PAGE,
+  setPage: (page: typeof FIRST_DETAIL_PAGE) => void,
+  query: { isSuccess: boolean; fetchStatus: string; data?: { total: number } },
+) {
+  const total = query.data?.total ?? 0
+  const onOffsetChange = (offset: number) => setPage({ limit, offset })
+  if (query.isSuccess && query.fetchStatus === 'idle' && offset > 0 && offset >= total) {
+    onOffsetChange(Math.max(0, Math.ceil(total / limit) - 1) * limit)
+  }
+  return {
+    limit, offset, total, pageSizes: [10, 20, 50, 100], onOffsetChange,
+    onLimitChange: (limit: number) => setPage({ limit, offset: 0 }),
+  }
+}

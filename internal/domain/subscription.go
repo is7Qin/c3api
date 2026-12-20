@@ -631,6 +631,13 @@ type SubscriptionCycle struct {
 	CloseReason *SubscriptionCloseReason
 }
 
+// SubscriptionCyclePage 一份订阅的历史窗口。GrantID 取全部未收口段中的最新关联，不限于本页。
+type SubscriptionCyclePage struct {
+	Cycles  []*SubscriptionCycle
+	Total   int64
+	GrantID *int64
+}
+
 // SubscriptionEvent 状态迁移审计行（设计 §6.1 `subscription_events`；只增、带保留期）。
 type SubscriptionEvent struct {
 	ID             int64

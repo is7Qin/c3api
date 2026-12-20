@@ -17,6 +17,14 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
+func TestUserTempBalancesRejectMissingIdentity(t *testing.T) {
+	svc := &Service{} // 不得访问仓储
+	for _, uid := range []int64{0, -1} {
+		_, err := svc.ListUserTempBalances(t.Context(), uid, 20, 0)
+		require.ErrorIs(t, err, ErrInvalidInput)
+	}
+}
+
 func TestCreateTemplateValidates(t *testing.T) {
 	svc := &Service{store: newFakeStore(), inv: &invRecorder{}, log: nil}
 	cases := []struct {

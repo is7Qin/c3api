@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, ExternalLink, Loader2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -6,9 +6,12 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { CatalogSelect } from '@/components/account-choices'
+import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
+import { nameChoice } from '@/lib/account-choices'
 import { copyText } from '@/components/key-box'
-import { PROXY_DIRECT_VALUE, parseProxySelectValue, proxySelectItems } from '@/lib/account-proxy'
+import { PROXY_DIRECT_VALUE, parseProxySelectValue } from '@/lib/account-proxy'
+import { ProxyPicker } from '@/components/proxy-picker'
 import { ApiError } from '@/lib/api/client'
 import { useScopedApi } from '@/lib/api/scope'
 import type { components } from '@/lib/api/schema'
@@ -25,8 +28,6 @@ import {
 } from '@/lib/siwc-login'
 
 type Template = components['schemas']['Template']
-type Group = components['schemas']['Group']
-type Proxy = components['schemas']['Proxy']
 type Challenge = components['schemas']['CodexDeviceLoginStart']
 
 // 登录目标 = 共享设备码（codex-oauth/bps）**或** SIWC（两段式授权）。
@@ -64,31 +65,27 @@ type Phase = 'idle' | 'starting' | 'code' | 'checking' | 'done' | 'expired' | 'd
 //
 // 出口代理与归组同层：两者都只影响 complete 时的落库（新账号的行属性），
 // 因此与 group 同生命周期（授权码还在时或才改），不需要冻结。
-export function CodexLoginDialog({ open, onOpenChange, templates, groups, proxies, onDone }: { open: boolean; onOpenChange: (open: boolean) => void; templates: Template[]; groups: Group[]; proxies: Proxy[]; onDone: () => void }) {
+export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean; onOpenChange: (open: boolean) => void; onDone: () => void }) {
   const api = useScopedApi()
   const { t } = useTranslation()
-  const loginTargets = useMemo<LoginTarget[]>(() => templates.flatMap((tp): LoginTarget[] => {
+  const loginTarget = (tp: Template): LoginTarget | null => {
     const provider = deviceLoginProvider(tp.CredentialType)
     if (provider) {
       const suffix = provider === 'bps' ? t('accounts.login.bpsTemplateSuffix') : t('accounts.login.codexTemplateSuffix')
-      return [{ templateId: tp.ID, mode: 'device' as const, provider, label: `${tp.Name ?? `#${tp.ID}`} · ${suffix}` }]
+      return { templateId: tp.ID, mode: 'device', provider, label: `${tp.Name ?? `#${tp.ID}`} · ${suffix}` }
     }
     // SIWC 模板只承载两段式授权登录（credential_type=siwc 是 loginOnly 类型，
     // 账号只能由这条流程产生 ⇒ 它是模板下拉里唯一能选到它的入口）。
     if (isSIWCCredentialType(tp.CredentialType)) {
-      return [{ templateId: tp.ID, mode: 'siwc' as const, label: `${tp.Name ?? `#${tp.ID}`} · ${t('accounts.login.siwcTemplateSuffix')}` }]
+      return { templateId: tp.ID, mode: 'siwc', label: `${tp.Name ?? `#${tp.ID}`} · ${t('accounts.login.siwcTemplateSuffix')}` }
     }
-    return []
-  }), [templates, t])
+    return null
+  }
   const [templateId, setTemplateId] = useState('')
   const [target, setTarget] = useState<LoginTarget | null>(null)
   const [groupId, setGroupId] = useState('')
   // 出口代理：哨兵值 = 直连（complete 体不带 proxy_id）
   const [proxyId, setProxyId] = useState(PROXY_DIRECT_VALUE)
-  const proxyItems = useMemo(
-    () => proxySelectItems(proxies, { directLabel: t('accounts.proxy.direct'), disabledSuffix: t('accounts.proxy.disabledSuffix') }),
-    [proxies, t],
-  )
   const [challenge, setChallenge] = useState<Challenge | null>(null)
   const [phase, setPhase] = useState<Phase>('idle')
   const [error, setError] = useState('')
@@ -144,8 +141,9 @@ export function CodexLoginDialog({ open, onOpenChange, templates, groups, proxie
     onOpenChange(next)
   }
 
-  const selectedTarget = loginTargets.find(tp => String(tp.templateId) === templateId)
-  const templateOptions = target ? [target] : loginTargets
+  const templateWindow = useTemplateWindow(open && !target, templateId)
+  const selectedTarget = templateWindow.picked && loginTarget(templateWindow.picked)
+  const templateOptions = target ? [target] : templateWindow.rows.map(loginTarget).filter(tp => tp !== null)
 
   const start = async () => {
     if (phase !== 'idle' || inFlight.current || !selectedTarget || selectedTarget.mode !== 'device') return
@@ -322,6 +320,7 @@ export function CodexLoginDialog({ open, onOpenChange, templates, groups, proxie
   const showPickers = siwcMode
     ? siwc.phase === 'idle' || siwc.phase === 'starting' || siwc.phase === 'await' || siwc.phase === 'completing'
     : phase === 'idle' || phase === 'starting' || phase === 'code' || phase === 'checking'
+  const groupWindow = useGroupWindow(open && showPickers, groupId)
   // 分组/代理只在请求在途时禁用：它们只影响 complete 时的落库，授权期间随时可改。
   const pickersBusy = siwcMode
     ? siwc.phase === 'starting' || siwc.phase === 'completing'
@@ -346,69 +345,32 @@ export function CodexLoginDialog({ open, onOpenChange, templates, groups, proxie
           <div className="space-y-4">
             <div className="space-y-1.5">
               <Label htmlFor="login-template">{t('accounts.login.template')}</Label>
-              <Select
-                items={Object.fromEntries(templateOptions.map(tp => [String(tp.templateId), tp.label]))}
+              <CatalogSelect
+                id="login-template" label={t('accounts.login.template')} page={templateWindow}
+                options={templateOptions.map(tp => [String(tp.templateId), tp.label])}
+                count={templateOptions.length} empty={t('accounts.login.noTemplate')}
+                placeholder={t('accounts.login.templatePlaceholder')} pickedLabel={selectedTarget?.label}
                 value={templateId || null}
                 onValueChange={v => {
                   if (!templateEditable || inFlight.current) return
-                  setTemplateId(String(v ?? ''))
+                  setTemplateId(v)
                 }}
                 disabled={!templateEditable}
-              >
-                <SelectTrigger id="login-template" className="h-10 w-full">
-                  <SelectValue placeholder={t('accounts.login.templatePlaceholder')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {templateOptions.map(tp => (
-                    <SelectItem key={tp.templateId} value={String(tp.templateId)} label={tp.label}>{tp.label}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {templateOptions.length === 0 && <p className="text-xs text-destructive">{t('accounts.login.noTemplate')}</p>}
+              />
             </div>
             <div className="space-y-1.5">
               <Label>{t('accounts.login.group')}</Label>
-              <Select
-                items={Object.fromEntries([['__none', t('accounts.login.groupNone')], ...groups.map(g => [String(g.ID), g.Name ?? `#${g.ID}`])])}
-                value={groupId || '__none'}
-                onValueChange={v => setGroupId(v === '__none' ? '' : String(v ?? ''))}
+              <CatalogSelect
+                label={t('accounts.login.group')} page={groupWindow}
+                options={[['__none', t('accounts.login.groupNone')], ...groupWindow.rows.map(nameChoice)]}
+                value={groupId || '__none'} onValueChange={v => setGroupId(v === '__none' ? '' : v)}
                 disabled={pickersBusy}
-              >
-                <SelectTrigger className="h-10 w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none" label={t('accounts.login.groupNone')}>
-                    {t('accounts.login.groupNone')}
-                  </SelectItem>
-                  {groups.map(g => (
-                    <SelectItem key={g.ID} value={String(g.ID)} label={g.Name ?? `#${g.ID}`}>
-                      {g.Name ?? `#${g.ID}`}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              />
             </div>
             {/* 出口代理：与 group 同层（都只影响 complete 时的落库）；默认直连 = 不绑定。 */}
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>
-              <Select
-                items={proxyItems}
-                value={proxyId}
-                onValueChange={v => setProxyId(v ?? PROXY_DIRECT_VALUE)}
-                disabled={pickersBusy}
-              >
-                <SelectTrigger className="h-10 w-full">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {Object.entries(proxyItems).map(([v, label]) => (
-                    <SelectItem key={v} value={v} label={label}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {open && <ProxyPicker value={proxyId} onValueChange={setProxyId} disabled={pickersBusy} />}
               <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
             </div>
             <Alert>

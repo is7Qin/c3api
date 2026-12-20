@@ -4,7 +4,7 @@
 
 // 薄 fetch 封装：token 注入、401 归一化、类型化返回（schema.d.ts 生成）。
 // 响应字段为 Go 大写风格（ID/Name/...），前端按此使用，不做 camelCase 转换。
-import type { components } from './schema.d.ts'
+import type { components, operations } from './schema.d.ts'
 import type { DeviceLoginCompleteFields } from '@/lib/device-login'
 import { userAuth } from '@/lib/auth'
 // 协议元数据（spec §18-2）的响应形状：字段元数据是 **UI 元数据**，`kind` 刻意是开集
@@ -183,7 +183,8 @@ export class ApiClient {
   // 完全相同**，故这里只写一份相对路径方法——切 base 即切作用域（与账号页同款惯例）。
   // 三态（password/username/enabled/remark 缺省 = 不变）由 lib/proxy-form 的
   // buildProxyPayload 投影，本层只负责发请求。
-  listProxies = () => this.request<components['schemas']['ProxyListResponse']>('/proxies')
+  listProxies = (p: { limit: number; offset: number; search: string }, signal: AbortSignal) =>
+    this.request<components['schemas']['ProxyListResponse']>('/proxies', { params: toQuery(p), signal })
   createProxy = (b: components['schemas']['ProxyConfig']) =>
     this.request<components['schemas']['Proxy']>('/proxies', { method: 'POST', body: JSON.stringify(b) })
   updateProxy = (id: number, b: components['schemas']['ProxyConfig']) =>
@@ -272,10 +273,8 @@ export class ApiClient {
     this.request<components['schemas']['ProbeRule']>(`/probe-rules/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
   // 204 无 body：request 已按状态码返回 undefined。
   deleteProbeRule = (id: number) => this.request<void>(`/probe-rules/${id}`, { method: 'DELETE' })
-  // 状态格的筛选参数只有三个（`rule_id`/`account_id`/`label`）：0011 之后 `outcome`
-  // 随列一起从契约删除；0013 之后 `degraded` 布尔参数也被 `label=key=value` 取代
-  // （label 是**规则声明的数据**，服务端按该行事实求值，前端不复制谓词）。
-  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; label?: string; limit?: number; offset?: number }) =>
+  // grid 按账号分页，与按格筛选的 rule_id / account_id / label 互斥。
+  listProbeRuleStates = (p: { rule_id?: number; account_id?: number; label?: string; grid?: components['schemas']['ProbeRuleGridView']; limit?: number; offset?: number }) =>
     this.request<components['schemas']['ProbeRuleStateListResponse']>('/probe-rules/states', { params: toQuery(p) })
   // 规则测试：不落库、不推进状态机。skipped=true 表示本轮没探（忙），不是 fail。
   runProbeRuleOnce = (id: number, b?: components['schemas']['ProbeRuleRunRequest']) =>
@@ -346,7 +345,8 @@ export class ApiClient {
   generateRedemptionCodes = (b: components['schemas']['GenerateRequest']) => this.request<components['schemas']['GenerateResponse']>('/redemption-codes', { method: 'POST', body: JSON.stringify(b) })
   deactivateRedemptionCode = (id: number) => this.request<components['schemas']['DeactivateResponse']>(`/redemption-codes/${id}/deactivate`, { method: 'POST' })
   deactivateRedemptionCodesBatch = (ids: number[]) => this.request<components['schemas']['BatchDeactivateResponse']>('/redemption-codes/batch-deactivate', { method: 'POST', body: JSON.stringify({ ids }) })
-  getRedemptionCodeUses = (id: number) => this.request<components['schemas']['RedemptionUseListResponse']>(`/redemption-codes/${id}/uses`)
+  getRedemptionCodeUses = (id: number, p?: { limit?: number; offset?: number }) =>
+    this.request<components['schemas']['RedemptionUseListResponse']>(`/redemption-codes/${id}/uses`, { params: toQuery(p) })
   // —— 定价（统一 prices API：mode token|call|image 覆盖旧三表）——
   syncPricing = () => this.request<components['schemas']['PricingSyncResponse']>('/pricing/sync', { method: 'POST' })
   syncPricingPreview = () => this.request<components['schemas']['PricingSyncPreviewResponse']>('/pricing/sync/preview', { method: 'POST' })
@@ -432,7 +432,7 @@ export class ApiClient {
     this.request<components['schemas']['UserKeyUsageReport']>('/stats/keys', { params: toQuery(p) })
   redeem = (code: string) => this.request<components['schemas']['RedeemResponse']>('/redemptions', { method: 'POST', body: JSON.stringify({ code }) })
   listUserRedemptions = (p?: { page?: number; page_size?: number; sort?: string; order?: 'asc' | 'desc' }) => this.request<components['schemas']['RedemptionRecordListResponse']>('/redemptions', { params: toQuery(p) })
-  getTempBalances = () => this.request<components['schemas']['TempBalancesResponse']>('/temp-balances')
+  getTempBalances = (p?: { page?: number; page_size?: number }) => this.request<components['schemas']['TempBalancesResponse']>('/temp-balances', { params: toQuery(p) })
   getBalanceWarningThreshold = () => this.request<components['schemas']['BalanceWarningThresholdResponse']>('/balance-warning-threshold')
   updateBalanceWarningThreshold = (b: components['schemas']['BalanceWarningThresholdUpdate']) => this.request<components['schemas']['BalanceWarningThresholdResponse']>('/balance-warning-threshold', { method: 'PUT', body: JSON.stringify(b) })
   changePassword = (b: components['schemas']['UserAuthChangePassword']) => this.request<components['schemas']['ChangePasswordResponse']>('/auth/change-password', { method: 'POST', body: JSON.stringify(b) })
@@ -567,8 +567,8 @@ export class ApiClient {
   createSubscription = (b: components['schemas']['PostSubscriptionsRequest']) =>
     this.request<components['schemas']['Subscription']>('/subscriptions', { method: 'POST', body: JSON.stringify(b) })
   // 详情 = 条款 + 周期历史 + 事件时间线 + 当前授信余额（plan 可为 null：软删/行缺失）。
-  getSubscription = (id: number) =>
-    this.request<components['schemas']['SubscriptionDetail']>(`/subscriptions/${id}`)
+  getSubscription = (id: number, p?: operations['GetSubscription']['parameters']['query']) =>
+    this.request<components['schemas']['SubscriptionDetail']>(`/subscriptions/${id}`, { params: toQuery(p) })
   // 改条款：七字段**全量替换**（影响后续每期，不改当前周期与授信）。
   patchSubscription = (id: number, b: components['schemas']['PatchSubscriptionRequest']) =>
     this.request<components['schemas']['Subscription']>(`/subscriptions/${id}`, { method: 'PATCH', body: JSON.stringify(b) })
@@ -597,9 +597,8 @@ export class ApiClient {
   // 可售套餐（仅 enabled 且未软删；订阅总开关关闭 ⇒ 503）。
   listUserSubscriptionPlans = (p?: { page?: number; page_size?: number }) =>
     this.request<components['schemas']['SubscriptionPlanList']>('/subscription-plans', { params: toQuery(p) })
-  // 我的订阅：每行 = `{subscription,cycles,grant}`；page_size **上限 20**（>20 ⇒ 400），
-  // 参数装配只走 `lib/subscription.ts` 的 `userSubscriptionListParams`。
-  listUserSubscriptions = (p?: { page?: number; page_size?: number }) =>
+  // 我的订阅：page_size 上限 20；可为每条订阅指定独立的周期分页窗口。
+  listUserSubscriptions = (p?: operations['GetUserSubscriptions']['parameters']['query']) =>
     this.request<components['schemas']['UserSubscriptionList']>('/subscriptions', { params: toQuery(p) })
   // 下单（建 pending 订阅行 + 订阅订单）：pay_url 已签名 ⇒ 订阅面**只做跳转**，不展示
   // pay_amount。⚠ 「跳转前必须展示 pay_amount 权威值」是**钱包充值单**的口径（页面把金额
@@ -650,7 +649,8 @@ export class ApiClient {
   getUserOrgAudit = (p?: { limit?: number; offset?: number }) =>
     this.request<components['schemas']['OrgAuditLogResponse']>('/org/audit', { params: toQuery(p) })
   // 邀请（owner）：**永不回显 token**；重复 pending 邮箱 ⇒ 409；邮件失败不阻断（email_sent）。
-  listUserOrgInvites = () => this.request<components['schemas']['OrgInviteList']>('/org/invites')
+  listUserOrgInvites = (p?: { limit?: number; offset?: number }) =>
+    this.request<components['schemas']['OrgInviteList']>('/org/invites', { params: toQuery(p) })
   createUserOrgInvite = (b: components['schemas']['OrgInviteCreate']) =>
     this.request<components['schemas']['OrgInviteCreated']>('/org/invites', { method: 'POST', body: JSON.stringify(b) })
   revokeUserOrgInvite = (id: number) =>

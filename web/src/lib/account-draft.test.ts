@@ -396,7 +396,8 @@ describe('accounts.tsx：接线形状', () => {
   })
 
   it('分组控件保留回显门禁（回显未到 ⇒ 禁用，防只勾几个就覆盖全部授予）', () => {
-    assert.match(page, /<GroupMultiSelect\b[\s\S]{0,300}?disabled=\{!!editing && !groupsLoaded\}/)
+    assert.match(page, /const groupsLoaded = !editing \|\| readyGroupEcho\(groupsEcho\)/)
+    assert.match(page, /<GroupMultiSelect\b[\s\S]{0,300}?disabled=\{!groupsLoaded \|\| save.isPending\}/)
   })
 
   // 最大并发：缺席合法（创建取服务端缺省）；有值必须是 ≥1 的整数（契约不接受 null/0）。
@@ -543,7 +544,8 @@ describe('accounts.tsx：批量面接线形状', () => {
   it('分组「清空」勾选框只认 []；勾选时多选置灰（选具体分组不得显示「清空」）', () => {
     assert.match(page, /const clearGroupsChecked = batchDraft\.group_ids !== undefined && batchDraft\.group_ids\.length === 0/)
     assert.match(page, /<Checkbox checked=\{clearGroupsChecked\}/)
-    assert.match(page, /<GroupMultiSelect\b[\s\S]{0,260}?disabled=\{clearGroupsChecked\}/)
+    assert.match(page, /<GroupMultiSelect\b[\s\S]{0,260}?disabled=\{clearGroupsChecked \|\| batchUpdate.isPending\}/)
+    assert.match(page, /v.length \? updateBatch\('group_ids', v\) : clearBatch\('group_ids'\)/)
   })
 
   it('提交走唯一投影 draftToPatch，且空补丁在 mutate 之前拦下', () => {

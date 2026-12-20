@@ -97,6 +97,40 @@ func clampListWindow(limit, offset int) (int, int) {
 	return limit, offset
 }
 
+// SubscriptionDetailReader 只暴露管理详情和个人列表装配需要的读面，不借用写事务的锁定原语。
+type SubscriptionDetailReader interface {
+	ListSubscriptions(ctx context.Context, q inputmodel.SubscriptionListQuery) ([]*domain.Subscription, int64, error)
+	ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []int64) (map[int64][]*domain.SubscriptionCycle, error)
+	GetUserTempBalancesByIDs(ctx context.Context, userID int64, ids []int64) (map[int64]*domain.TempBalance, error)
+	GetSubscription(ctx context.Context, id int64) (*domain.Subscription, error)
+	GetPlan(ctx context.Context, id int64) (*domain.SubscriptionPlan, error)
+	ListCycles(ctx context.Context, subID int64) ([]*domain.SubscriptionCycle, error)
+	ListCyclePages(ctx context.Context, subIDs []int64, limit, offset int) (map[int64]domain.SubscriptionCyclePage, error)
+	GetOpenCycle(ctx context.Context, subID int64) (*domain.SubscriptionCycle, error)
+	ListEventsPage(ctx context.Context, subID int64, limit, offset int) ([]*domain.SubscriptionEvent, int64, error)
+	GetTempBalance(ctx context.Context, id int64) (*domain.TempBalance, error)
+}
+
+// WithSubscriptionSnapshot 固定同一只读快照，避免升级在分页与授信查询间换段。
+func (r *Repository) WithSubscriptionSnapshot(ctx context.Context, read func(SubscriptionDetailReader) error) error {
+	if r.driver == nil {
+		return errSubscriptionNoDriver
+	}
+	tx, err := r.driver.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // nolint:errcheck // Commit 后忽略 ErrTxDone
+	view := &Repository{driver: &txDriver{tx: tx, drv: r.driver}}
+	if _, err := view.subExec(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`); err != nil {
+		return err
+	}
+	if err := read(view); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // --- 底层语句载体 ---
 
 // subQuery 执行读语句（ent 驱动载体；事务内 `r.driver` 即 txDriver）。
@@ -444,6 +478,8 @@ func (r *Repository) ListSubscriptions(ctx context.Context, q inputmodel.Subscri
 	return out, total, rows.Err()
 }
 
+const activeSubscriptionPredicate = `s.status IN ('pending', 'active', 'grace')`
+
 // subscriptionListWhere 订阅列表的唯一 WHERE 构造器（items 与 total 共用）。
 func subscriptionListWhere(q inputmodel.SubscriptionListQuery) (string, []any) {
 	conds := make([]string, 0, 4)
@@ -451,6 +487,13 @@ func subscriptionListWhere(q inputmodel.SubscriptionListQuery) (string, []any) {
 	if q.UserID != 0 {
 		args = append(args, q.UserID)
 		conds = append(conds, fmt.Sprintf(`s.user_id = $%d`, len(args)))
+	}
+	if q.SubscriptionID != nil {
+		args = append(args, *q.SubscriptionID)
+		conds = append(conds, fmt.Sprintf(`s.id = $%d`, len(args)))
+	}
+	if q.ActiveOnly {
+		conds = append(conds, activeSubscriptionPredicate)
 	}
 	if q.Status != nil {
 		args = append(args, string(*q.Status))
@@ -499,7 +542,7 @@ func (r *Repository) subscriptionByID(ctx context.Context, id int64, forUpdate b
 func (r *Repository) GetActiveSubscriptionByUser(ctx context.Context, userID int64) (*domain.Subscription, error) {
 	return r.scanOneNullable(ctx,
 		`SELECT `+subscriptionColumns+` FROM public.subscriptions s
-		 WHERE s.user_id = $1 AND s.status IN ('pending', 'active', 'grace')
+		 WHERE s.user_id = $1 AND `+activeSubscriptionPredicate+`
 		 ORDER BY s.id DESC LIMIT 1`, userID)
 }
 
@@ -788,18 +831,18 @@ func (r *Repository) CancelAbandonedPurchasePendings(ctx context.Context, userID
 // --- 周期行 ---
 
 // scanSubscriptionCycle 按 subscriptionCycleColumns 的列序扫描一行。
-func scanSubscriptionCycle(rows rowScanner) (*domain.SubscriptionCycle, error) {
+func scanSubscriptionCycle(rows rowScanner, extra ...any) (*domain.SubscriptionCycle, error) {
 	var (
 		c           domain.SubscriptionCycle
 		changeKind  *string
 		closeReason *string
 	)
-	err := rows.Scan(&c.ID, &c.SubscriptionID, &c.CycleIndex, &c.Segment, &c.PlanID,
+	fields := []any{&c.ID, &c.SubscriptionID, &c.CycleIndex, &c.Segment, &c.PlanID,
 		&c.PeriodKind, &c.PeriodCount, &c.Price, &c.Allowance, &c.GroupID,
 		&c.ConcurrencyFloor, &c.GraceDays, &c.PeriodStart, &c.PeriodEnd, &c.GrantedAmount,
 		&c.ProrationBP, &c.ChargedAmount, &c.CreditDiscount, &changeKind, &c.UnusedAmount,
-		&c.GrantTempBalanceID, &c.OrderID, &c.IssuedAt, &c.SettledAt, &closeReason)
-	if err != nil {
+		&c.GrantTempBalanceID, &c.OrderID, &c.IssuedAt, &c.SettledAt, &closeReason}
+	if err := rows.Scan(append(fields, extra...)...); err != nil {
 		return nil, err
 	}
 	if changeKind != nil {
@@ -872,6 +915,53 @@ func (r *Repository) ListCyclesBySubscriptionIDs(ctx context.Context, subIDs []i
 		out[c.SubscriptionID] = append(out[c.SubscriptionID], c)
 	}
 	return out, rows.Err()
+}
+
+// ListCyclePages 批读本页订阅，每个订阅独立分页。越界时只取末行携带总数和授信 ID；
+// 没有周期的订阅不返回行，map 零值即空页。授信先选最新未收口关联，不能按余额是否存在回退。
+func (r *Repository) ListCyclePages(ctx context.Context, subIDs []int64, limit, offset int) (map[int64]domain.SubscriptionCyclePage, error) {
+	out := make(map[int64]domain.SubscriptionCyclePage, len(subIDs))
+	if len(subIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.subQuery(ctx, `SELECT p.*, n.total, g.grant_temp_balance_id
+		FROM unnest($1::bigint[]) AS s(sub_id)
+		CROSS JOIN LATERAL (
+			SELECT count(*) AS total FROM public.subscription_cycles WHERE subscription_id = s.sub_id
+		) n
+		LEFT JOIN LATERAL (
+			SELECT grant_temp_balance_id FROM public.subscription_cycles
+			WHERE subscription_id = s.sub_id AND settled_at IS NULL AND grant_temp_balance_id IS NOT NULL
+			ORDER BY cycle_index DESC, segment DESC LIMIT 1
+		) g ON true
+		CROSS JOIN LATERAL (
+			SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles WHERE subscription_id = s.sub_id
+			ORDER BY cycle_index DESC, segment DESC LIMIT $2 OFFSET LEAST($3::bigint, GREATEST(n.total - 1, 0))
+		) p ORDER BY p.subscription_id, p.cycle_index DESC, p.segment DESC`, subIDs, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var page domain.SubscriptionCyclePage
+		c, err := scanSubscriptionCycle(rows, &page.Total, &page.GrantID)
+		if err != nil {
+			return nil, err
+		}
+		if int64(offset) < page.Total {
+			page.Cycles = append(out[c.SubscriptionID].Cycles, c)
+		}
+		out[c.SubscriptionID] = page
+	}
+	return out, rows.Err()
+}
+
+// GetOpenCycle 与写面按相同顺序选当前段，但读面不取行锁，零额段也可命中。
+func (r *Repository) GetOpenCycle(ctx context.Context, subID int64) (*domain.SubscriptionCycle, error) {
+	return r.scanOneCycle(ctx,
+		`SELECT `+subscriptionCycleColumns+` FROM public.subscription_cycles c
+		 WHERE c.subscription_id = $1 AND c.settled_at IS NULL
+		 ORDER BY c.cycle_index DESC, c.segment DESC LIMIT 1`, subID)
 }
 
 // cycleByKeyArgs 是「按 (subscription_id, cycle_index, segment) 定位」的三参。
@@ -1231,13 +1321,13 @@ func (r *Repository) InsertEvent(ctx context.Context, e *domain.SubscriptionEven
 }
 
 // scanSubscriptionEvent 按 subscriptionEventColumns 的列序扫描一行。
-func scanSubscriptionEvent(rows rowScanner) (*domain.SubscriptionEvent, error) {
+func scanSubscriptionEvent(rows rowScanner, total *int64) (*domain.SubscriptionEvent, error) {
 	var (
 		e      domain.SubscriptionEvent
 		detail []byte
 	)
 	err := rows.Scan(&e.ID, &e.SubscriptionID, &e.CycleIndex, &e.Action, &e.ActorKind,
-		&e.ActorID, &detail, &e.CreatedAt)
+		&e.ActorID, &detail, &e.CreatedAt, total)
 	if err != nil {
 		return nil, err
 	}
@@ -1257,22 +1347,33 @@ func (r *Repository) ListEvents(ctx context.Context, subID int64, limit int) ([]
 	if limit > 500 {
 		limit = 500
 	}
-	rows, err := r.subQuery(ctx,
-		`SELECT `+subscriptionEventColumns+` FROM public.subscription_events e
-		 WHERE e.subscription_id = $1 ORDER BY e.id DESC LIMIT $2`, subID, limit)
+	events, _, err := r.ListEventsPage(ctx, subID, limit, 0)
+	return events, err
+}
+
+// ListEventsPage 单语句读保留期内仍存在的事件及总数，越界时只用末行携带总数。
+func (r *Repository) ListEventsPage(ctx context.Context, subID int64, limit, offset int) ([]*domain.SubscriptionEvent, int64, error) {
+	rows, err := r.subQuery(ctx, `WITH scoped AS NOT MATERIALIZED (
+		SELECT `+subscriptionEventColumns+` FROM public.subscription_events WHERE subscription_id = $1
+	), totals AS (SELECT count(*) AS total FROM scoped)
+	SELECT scoped.*, total FROM scoped CROSS JOIN totals
+	ORDER BY scoped.id DESC LIMIT $2 OFFSET (SELECT LEAST($3::bigint, GREATEST(total - 1, 0)) FROM totals)`, subID, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
+	var total int64
 	out := make([]*domain.SubscriptionEvent, 0, 16)
 	for rows.Next() {
-		e, scanErr := scanSubscriptionEvent(rows)
+		e, scanErr := scanSubscriptionEvent(rows, &total)
 		if scanErr != nil {
-			return nil, scanErr
+			return nil, 0, scanErr
 		}
-		out = append(out, e)
+		if int64(offset) < total {
+			out = append(out, e)
+		}
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 const tempBalanceColumns = `id, user_id, amount, expires_at, note, created_at`

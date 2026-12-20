@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/inputmodel"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/pkg/egress"
@@ -72,8 +73,8 @@ type ProxyInput struct {
 }
 
 // ListProxies 代理条目列表（仓库侧软删过滤 + id 稳定序）。无业务逻辑：直接转发。
-func (s *Service) ListProxies(ctx context.Context) ([]domain.Proxy, error) {
-	return s.store.ListProxies(ctx)
+func (s *Service) ListProxies(ctx context.Context, q *inputmodel.ListQuery) ([]domain.Proxy, int64, error) {
+	return s.store.ListProxies(ctx, q)
 }
 
 // GetProxy 单个条目：不存在/已软删 → ErrNotFound（404）。

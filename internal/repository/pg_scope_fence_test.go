@@ -1827,7 +1827,8 @@ func fenceRows() []fenceRow {
 		{
 			label: "admin", site: "proxy_repo.ListProxies/proxy", scope: asAdmin, want: wantVisible,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				list, err := f.repos.Proxies.ListProxies(ctx)
+				list, total, err := f.repos.Proxies.ListProxies(ctx, &repository.ListQuery{Limit: 200})
+				require.Equal(t, int64(len(list)), total, "分页前计数也必须遵守归属")
 				ids := fenceProxyIDs(list)
 				require.Contains(t, ids, f.platformProxy, "管理面必须看得到平台代理")
 				return fenceOutcome{err: err, present: slices.Contains(ids, f.theirProxy), count: len(list)}
@@ -1836,7 +1837,8 @@ func fenceRows() []fenceRow {
 		{
 			label: "owner", site: "proxy_repo.ListProxies/proxy", scope: asOwner, want: wantVisible,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
-				list, err := f.repos.Proxies.ListProxies(ctx)
+				list, total, err := f.repos.Proxies.ListProxies(ctx, &repository.ListQuery{Limit: 200})
+				require.Equal(t, int64(len(list)), total, "分页前计数也必须遵守归属")
 				ids := fenceProxyIDs(list)
 				require.NotContains(t, ids, f.theirProxy, "本人列表不得出现他方私池代理")
 				require.NotContains(t, ids, f.platformProxy, "平台代理对供应商不可见")
@@ -1847,7 +1849,8 @@ func fenceRows() []fenceRow {
 			label: "foreign", site: "proxy_repo.ListProxies/proxy", scope: asForeign, want: wantExcluded,
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				beforeTheirs, beforeMine := f.proxyRow(t, f.theirProxy), f.proxyRow(t, f.mineProxy)
-				list, err := f.repos.Proxies.ListProxies(ctx)
+				list, total, err := f.repos.Proxies.ListProxies(ctx, &repository.ListQuery{Limit: 200})
+				require.Equal(t, int64(len(list)), total, "分页前计数也必须遵守归属")
 				ids := fenceProxyIDs(list)
 				require.Contains(t, ids, f.mineProxy, "本人代理必须仍在结果里")
 				return fenceOutcome{

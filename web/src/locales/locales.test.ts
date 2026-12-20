@@ -11,11 +11,11 @@ import zh from './zh.ts'
 
 type Dict = Record<string, unknown>
 
-function leafKeys(obj: Dict, prefix = '', out: string[] = []): string[] {
+function leafKeys(obj: Dict, onlyEmpty = false, prefix = '', out: string[] = []): string[] {
   for (const [k, v] of Object.entries(obj)) {
     const path = prefix ? `${prefix}.${k}` : k
-    if (v !== null && typeof v === 'object') leafKeys(v as Dict, path, out)
-    else out.push(path)
+    if (v !== null && typeof v === 'object') leafKeys(v as Dict, onlyEmpty, path, out)
+    else if (!onlyEmpty || v === '') out.push(path)
   }
   return out
 }
@@ -170,6 +170,11 @@ describe('locales 资源完整性', () => {
     const missingInEn = [...zhKeys].filter(k => !enKeys.has(k))
     assert.deepEqual(missingInZh, [], `zh 缺失: ${missingInZh.join(', ')}`)
     assert.deepEqual(missingInEn, [], `en 缺失: ${missingInEn.join(', ')}`)
+  })
+
+  it('只允许英文跳页后缀为空，不让其它空译文静默消失', () => {
+    assert.deepEqual(leafKeys(en, true), ['list.jumpPage'])
+    assert.deepEqual(leafKeys(zh, true), [])
   })
 
   it('关键动态 key 存在（防误删）', () => {

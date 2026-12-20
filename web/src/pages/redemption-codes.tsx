@@ -11,6 +11,8 @@ import { api } from '@/App'
 import { ApiUnauthorized } from '@/lib/api/client'
 import { BatchBar } from '@/components/batch-bar'
 import { PagePagination } from '@/components/page-pagination'
+import { Pagination } from '@/components/pagination'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
 import { SortableHeader, type SortOrder } from '@/components/sortable-header'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -236,13 +238,16 @@ export default function RedemptionCodes() {
   const filterTypeItems = Object.fromEntries([['all', t('redemptions.all')], ...TYPES.map(tp => [tp, t(`redemptions.type.${tp}`)])])
   const filterStatusItems = Object.fromEntries([['all', t('redemptions.all')], ...STATUSES.map(s => [s, t(`redemptions.status.${s}`)])])
 
-  // —— 使用明细（审计）：某码全部兑换记录（端点不分页，整表展示） ——
+  // —— 使用明细（审计）：按码独立分页，打开时从第一页开始 ——
   const [usesFor, setUsesFor] = useState<RedemptionCode | null>(null)
+  const [usesPage, setUsesPage] = useState(FIRST_DETAIL_PAGE)
   const usesQ = useQuery({
-    queryKey: ['redemption-uses', usesFor?.ID],
-    queryFn: () => api.getRedemptionCodeUses(usesFor!.ID),
+    queryKey: ['redemption-uses', usesFor?.ID, usesPage],
+    queryFn: () => api.getRedemptionCodeUses(usesFor!.ID, usesPage),
     enabled: !!usesFor,
+    gcTime: 0,
   })
+  const usesPager = detailPager(usesPage, setUsesPage, usesQ)
   const usesRows = usesQ.data?.rows ?? []
 
   const errMsg = (e: unknown) => (e instanceof ApiUnauthorized ? null : (e as Error)?.message)
@@ -369,7 +374,7 @@ export default function RedemptionCodes() {
                     <TableCell className="tabular-nums">{`#${c.CreatedBy}`}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
-                        <Button variant="ghost" size="icon-sm" title={t('redemptions.uses')} data-od-id="redemption-uses" onClick={() => setUsesFor(c)}>
+                        <Button variant="ghost" size="icon-sm" title={t('redemptions.uses')} data-od-id="redemption-uses" onClick={() => { setUsesPage(FIRST_DETAIL_PAGE); setUsesFor(c) }}>
                           <History />
                         </Button>
                         <Button
@@ -518,21 +523,24 @@ export default function RedemptionCodes() {
 
       {/* —— 使用明细（审计） —— */}
       <Dialog open={!!usesFor} onOpenChange={o => { if (!o) setUsesFor(null) }}>
-        <DialogContent className="sm:max-w-lg overflow-hidden">
+        <DialogContent className="sm:max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{t('redemptions.usesTitle', { code: usesFor?.Code ?? '' })}</DialogTitle>
+            <DialogTitle className="break-words pr-6">{t('redemptions.usesTitle', { code: usesFor?.Code ?? '' })}</DialogTitle>
             <DialogDescription>{t('redemptions.usesDesc')}</DialogDescription>
           </DialogHeader>
           {usesQ.isError ? (
-            <p className="text-sm text-destructive">{errMsg(usesQ.error)}</p>
-          ) : usesQ.isLoading ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: errMsg(usesQ.error) ?? '' })}</p>
+              <Button variant="outline" size="sm" onClick={() => usesQ.refetch()}>{t('common.retry')}</Button>
+            </div>
+          ) : usesQ.isPending ? (
             <div className="space-y-2">
               {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-10" />)}
             </div>
           ) : usesRows.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">{t('redemptions.usesEmpty')}</p>
           ) : (
-            <ScrollArea className="max-h-80 rounded-lg border">
+            <ScrollArea showHorizontal className="max-h-80 rounded-lg border">
               <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
                 <TableHeader>
                   <TableRow>
@@ -555,6 +563,7 @@ export default function RedemptionCodes() {
               </Table>
             </ScrollArea>
           )}
+          {usesQ.isSuccess && <Pagination {...usesPager} />}
           <DialogFooter>
             <Button variant="outline" onClick={() => setUsesFor(null)}>{t('common.done')}</Button>
           </DialogFooter>

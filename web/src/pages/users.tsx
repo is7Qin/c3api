@@ -2,7 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { Plus, Pencil, Ban, CircleCheck, UserCog, Filter, UsersRound, X, Coins, History } from 'lucide-react'
@@ -10,6 +10,10 @@ import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { ApiError, ApiUnauthorized } from '@/lib/api/client'
 import { ListToolbar } from '@/components/list-toolbar'
+import { CatalogPager } from '@/components/account-choices'
+import { useGroupWindow } from '@/lib/use-choice-window'
+import { readyGroupEcho } from '@/lib/account-choices'
+import { changeGrant, grantDraft, grantReadState, groupReplacement, MAX_USER_GROUPS, type GrantDraft } from '@/lib/user-groups'
 import { Pagination } from '@/components/pagination'
 import { SortableHeader, type SortOrder } from '@/components/sortable-header'
 import { Button } from '@/components/ui/button'
@@ -26,7 +30,8 @@ import { StatusBadge } from '@/components/status-badge'
 import { Badge } from '@/components/ui/badge'
 import { toast } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
-import { MIN_MULTIPLIER_STEP, fmtUSD, formatDateTime, formatUSD } from '@/components/fmt'
+import { MIN_MULTIPLIER_STEP, fmtUSD, formatDateTime } from '@/components/fmt'
+import { detailPager, FIRST_DETAIL_PAGE } from '@/lib/page-numbers'
 import { formatGroupMultiplier as formatMultiplier } from '@/components/group-option'
 import { assignableRoles, filterableRoles } from '@/lib/supplier-visibility'
 import { useFeatures } from '@/lib/use-features'
@@ -67,10 +72,6 @@ function RoleBadge({ role }: { role?: UserRole }) {
     </Badge>
   )
 }
-
-// 分组管理行内专属倍率态：mult = 输入框文本（'' = 未填）；cleared = 用户显式点过
-// 「清除为未设置」（提交 null）；勾选留空且未清除 = 省略键（沿用当前值）。
-interface AssignRowMult { mult: string; cleared: boolean }
 
 // 组可见性小标：public 绿点 / private 灰点（与 RoleBadge 同风格）。
 function GroupVisibilityDot({ visibility }: { visibility?: GroupVisibility }) {
@@ -203,19 +204,19 @@ export default function Users() {
     setDialogOpen(true)
   }
 
-  // —— 临时额度查看（行按钮 → 弹窗；全量视角，前端过滤有效行算合计）——
+  // —— 临时额度查看（含历史行，合计取服务端的全部有效正额）——
   const [tempUser, setTempUser] = useState<User | null>(null)
+  const [tempPage, setTempPage] = useState(FIRST_DETAIL_PAGE)
   const tempBalancesQ = useQuery({
-    queryKey: ['admin', 'temp-balances', tempUser?.ID],
-    // page_size 取后端上限 1000 拉全量（额度行通常个位数——避免截断致合计少算）
-    queryFn: () => api.getAdminTempBalances({ user_id: tempUser!.ID!, page_size: 1000 }),
-    enabled: tempUser != null,
+    queryKey: ['admin', 'temp-balances', tempUser?.ID, tempPage],
+    queryFn: () => api.getAdminTempBalances({
+      user_id: tempUser!.ID!, page: tempPage.offset / tempPage.limit + 1, page_size: tempPage.limit,
+    }),
+    enabled: (tempUser?.ID ?? 0) > 0,
+    gcTime: 0,
   })
+  const tempPager = detailPager(tempPage, setTempPage, tempBalancesQ)
   const tempRows = tempBalancesQ.data?.rows ?? []
-  // 有效合计：仅未过期（expires_at null = 永久）且正余额行——与 /user/temp-balances 同口径
-  const tempActiveTotal = tempRows
-    .filter((r) => r.amount_usd > 0 && (r.expires_at == null || new Date(r.expires_at) > new Date()))
-    .reduce((s, r) => s + r.amount_usd, 0)
 
   // —— 余额变动记录查看（行按钮 → 弹窗；limit/offset 分页）——
   const [logUser, setLogUser] = useState<User | null>(null)
@@ -246,97 +247,43 @@ export default function Users() {
 
   // —— 分组管理（替换语义：勾选 = 授予，未勾选 = 撤销）——
   const [groupsTarget, setGroupsTarget] = useState<User | null>(null)
-  const [groupsChecked, setGroupsChecked] = useState<number[]>([])
-  const [groupsMult, setGroupsMult] = useState<Record<number, AssignRowMult>>({})
+  const [groupEdits, setGroupEdits] = useState<{ initial: components['schemas']['UserGroupsResponse']; draft: GrantDraft } | null>(null)
   const [clearGroupsOpen, setClearGroupsOpen] = useState(false)
-
-  // 全部组（组倍率/可见性展示；账号弹窗同款 limit:100 取全量）。
-  const groupsAll = useQuery({
-    queryKey: ['groups', 'user-groups-dialog'],
-    queryFn: () => api.listGroups({ limit: 100 }),
-    enabled: !!groupsTarget,
-  })
-  const allGroups = groupsAll.data?.rows ?? []
-  // 公开组天然属于所有用户（无授予概念）：固定勾选、不进提交 body、无专属倍率。
-  const publicGroupIds = new Set(allGroups.filter(g => g.Visibility === 'public').map(g => g.ID!))
-  // 授予计数仅统计私有组勾选（公开组不计）。
-  const grantedCount = groupsChecked.filter(id => !publicGroupIds.has(id)).length
-  // 回显该用户的授予：后端读端点可能尚未实现（404）→ retry:false 快速降级，
-  // 空预填充 + toast，弹窗照常可用（不崩溃）。
+  const groupWindow = useGroupWindow(!!groupsTarget)
+  const userGroupsKey = ['user-groups', groupsTarget?.ID]
   const userGroupsEcho = useQuery({
-    queryKey: ['user-groups', groupsTarget?.ID],
-    queryFn: () => api.getUserGroups(groupsTarget!.ID!),
+    queryKey: userGroupsKey,
+    queryFn: async ({ signal }) => {
+      const echo = await api.getUserGroups(groupsTarget!.ID!)
+      signal.throwIfAborted()
+      return echo
+    },
     enabled: !!groupsTarget,
+    staleTime: 0,
+    gcTime: 0,
     retry: false,
   })
-  // 回显未就绪（加载中**或失败**）一律禁写：PUT /users/{id}/groups 是替换语义，
-  // 拿「看起来是空」的勾选态提交 = 撤销该用户全部授予。失败不做降级（旧行为是
-  // 失败后弹窗照常可交互，一点保存就清空）。
-  const groupsEchoReady = !groupsTarget || userGroupsEcho.data !== undefined
-  const groupsEchoBlocked = !!groupsTarget && !groupsEchoReady
-  const groupsEchoLoading = groupsEchoBlocked && userGroupsEcho.isFetching
-
-  // 回显成功 → 预填充勾选态 + 专属倍率初值（null/缺省 = 未设置）。
-  useEffect(() => {
-    if (!groupsTarget || !userGroupsEcho.data) return
-    setGroupsChecked(userGroupsEcho.data.group_ids ?? [])
-    const m: Record<number, AssignRowMult> = {}
-    for (const [k, v] of Object.entries(userGroupsEcho.data.multipliers ?? {})) {
-      const id = Number(k)
-      m[id] = v == null ? { mult: '', cleared: true } : { mult: String(v), cleared: false }
-    }
-    setGroupsMult(m)
-  }, [groupsTarget, userGroupsEcho.data])
-
-  // 回显失败不再降级为可交互：错误与重试入口在对话框头部内联展示（见 JSX）。
-
+  // PUT 替换所有页的授予。首次改动或打开清空确认时一起保留原始回显，刷新不得冲掉草稿。
+  const echo = userGroupsEcho.data
+  const currentGrantRead = () => grantReadState(qc.getQueryState(userGroupsKey), echo, groupEdits?.initial)
+  const grantRead = groupsTarget && readyGroupEcho(userGroupsEcho) ? currentGrantRead() : 'blocked'
+  const groupsEchoReady = grantRead !== 'blocked'
+  const grantConflict = grantRead === 'changed' && <p role="alert" className="text-sm text-destructive">{t('users.groups.echoChanged')}</p>
+  const edit = groupEdits ?? (groupsEchoReady && echo ? { initial: echo, draft: grantDraft(echo) } : null)
+  const grants = edit?.draft ?? {}
+  const grantedCount = Object.values(grants).filter(row => row.checked).length
+  const replacement = groupReplacement(grants)
   const openGroups = (u: User) => {
     setGroupsTarget(u)
-    setGroupsChecked([])
-    setGroupsMult({})
+    setGroupEdits(null)
+    setClearGroupsOpen(false)
+    saveUserGroups.reset()
   }
-  const toggleGroup = (id: number, on: boolean) =>
-    setGroupsChecked(s => (on ? (s.includes(id) ? s : [...s, id]) : s.filter(x => x !== id)))
-  const setGroupMult = (id: number, mult: string) => {
-    // 填值即操作该组：private 未勾选时自动授予（专属倍率必然伴随组成员身份）。
-    if (!publicGroupIds.has(id) && !groupsChecked.includes(id)) toggleGroup(id, true)
-    setGroupsMult(m => ({ ...m, [id]: { mult, cleared: false } }))
-  }
-  const clearGroupMult = (id: number) => {
-    if (!publicGroupIds.has(id) && !groupsChecked.includes(id)) toggleGroup(id, true)
-    setGroupsMult(m => ({ ...m, [id]: { mult: '', cleared: true } }))
-  }
-
-  // multipliers 三态：勾选且填值 → 数字；勾选留空（未清除）→ 省略键（沿用当前值）；
-  // 勾选且显式清除 → null（回退组倍率）。未列出组沿用当前值 ✓（契约 PUT 语义）。
   const saveUserGroups = useMutation({
-    mutationFn: () => {
-      // 有效组 = private 授予（勾选全量）∪ public 组中做了倍率操作的（专属倍率
-      // 也存于授予表，需进 group_ids；无倍率操作的 public 组不进——天然属于所有用户）。
-      const effectiveIds = groupsChecked.filter(id => !publicGroupIds.has(id))
-      const muls: Record<string, number | null> = {}
-      for (const pid of publicGroupIds) {
-        const row = groupsMult[pid]
-        if (row && (row.mult.trim() !== '' || row.cleared)) effectiveIds.push(pid)
-      }
-      for (const gid of effectiveIds) {
-        const row = groupsMult[gid]
-        const v = row?.mult.trim()
-        if (v !== undefined && v !== '') {
-          const n = Number(v)
-          if (!Number.isFinite(n) || n < 0 || n > 10) throw new Error(t('groups.multiplierInvalid'))
-          muls[String(gid)] = n
-        } else if (row?.cleared) {
-          muls[String(gid)] = null
-        }
-      }
-      const body: UserGroupsBody = { group_ids: effectiveIds }
-      if (Object.keys(muls).length > 0) body.multipliers = muls
-      return api.setUserGroups(groupsTarget!.ID!, body)
-    },
+    mutationFn: (body: UserGroupsBody) => api.setUserGroups(groupsTarget!.ID!, body),
     onSuccess: (resp) => {
       qc.invalidateQueries({ queryKey: ['groups'] })
-      qc.invalidateQueries({ queryKey: ['user-groups'] })
+      qc.invalidateQueries({ queryKey: ['user-groups'], refetchType: 'none' })
       // 空勾选提交 = 清空（契约语义）：toast 用清空文案，避免「已授予 0 组」歧义
       toast.add({
         title: t('users.groups.saved'),
@@ -344,19 +291,20 @@ export default function Users() {
         type: 'success',
       })
       setGroupsTarget(null)
-    },
-  })
-  // 清空全部（确认后 group_ids=[] 直接提交）。
-  const clearUserGroups = useMutation({
-    mutationFn: () => api.setUserGroups(groupsTarget!.ID!, { group_ids: [] }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['groups'] })
-      qc.invalidateQueries({ queryKey: ['user-groups'] })
-      toast.add({ title: t('users.groups.saved'), description: t('users.groups.clearedDesc'), type: 'success' })
-      setGroupsTarget(null)
       setClearGroupsOpen(false)
     },
   })
+  const grantsBlocked = grantRead !== 'ready' || saveUserGroups.isPending
+  const submitGroups = (action: 'save' | 'clear' | 'confirmClear') => {
+    if (!edit || grantsBlocked || currentGrantRead() !== 'ready') return
+    if (action === 'clear' || (action === 'save' && replacement?.group_ids.length === 0)) {
+      setGroupEdits(edit)
+      setClearGroupsOpen(true)
+      return
+    }
+    const body = action === 'confirmClear' ? { group_ids: [] } : replacement
+    if (body) saveUserGroups.mutate(body)
+  }
 
   const submit = () => {
     if (!form.email.trim() || (!editing && !form.password)) return
@@ -451,7 +399,7 @@ export default function Users() {
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">
                         <Button variant="ghost" size="icon-sm" title={t('users.balanceLogs.button')} data-od-id="users-balance-logs" onClick={() => openLog(u)}><History /></Button>
-                        <Button variant="ghost" size="icon-sm" title={t('users.tempBalances.button')} data-od-id="users-temp-balances" onClick={() => setTempUser(u)}><Coins /></Button>
+                        <Button variant="ghost" size="icon-sm" title={t('users.tempBalances.button')} data-od-id="users-temp-balances" onClick={() => { setTempPage(FIRST_DETAIL_PAGE); setTempUser(u) }}><Coins /></Button>
                         <Button variant="ghost" size="icon-sm" title={t('users.groups.button')} onClick={() => openGroups(u)}><UsersRound /></Button>
                         <Button
                           variant="ghost"
@@ -552,25 +500,27 @@ export default function Users() {
 
       {/* —— 临时额度查看：有效合计 + 全量列表（管理视角含过期/用尽） —— */}
       <Dialog open={!!tempUser} onOpenChange={o => { if (!o) { setTempUser(null) } }}>
-        <DialogContent className="sm:max-w-lg overflow-hidden">
+        <DialogContent className="sm:max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{t('users.tempBalances.title', { name: tempUser?.Email ?? '' })}</DialogTitle>
+            <DialogTitle className="break-words pr-6">{t('users.tempBalances.title', { name: tempUser?.Email ?? '' })}</DialogTitle>
             <DialogDescription>{t('users.tempBalances.desc')}</DialogDescription>
-            {/* 空态不渲染合计（对齐 profile 参考形态） */}
-            {tempRows.length > 0 && (
-              <p className="text-sm font-medium">{t('users.tempBalances.total', { amount: formatUSD(tempActiveTotal) })}</p>
+            {tempBalancesQ.isSuccess && (
+              <p className="text-sm font-medium">{t('users.tempBalances.total', { amount: fmtUSD(tempBalancesQ.data.total_usd) })}</p>
             )}
           </DialogHeader>
-          {tempBalancesQ.isLoading ? (
+          {tempBalancesQ.isPending ? (
             <div className="space-y-1.5">
               {Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-9" />)}
             </div>
           ) : tempBalancesQ.isError ? (
-            <p className="text-sm text-destructive">{t('common.loadFailed', { message: (tempBalancesQ.error as Error).message })}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: errMsg(tempBalancesQ.error) ?? '' })}</p>
+              <Button variant="outline" size="sm" onClick={() => tempBalancesQ.refetch()}>{t('common.retry')}</Button>
+            </div>
           ) : tempRows.length === 0 ? (
             <p className="py-6 text-center text-sm text-muted-foreground">{t('users.tempBalances.empty')}</p>
           ) : (
-            <ScrollArea className="max-h-72 rounded-md border">
+            <ScrollArea showHorizontal className="max-h-72 rounded-md border">
               <Table containerClassName="overflow-x-visible border-0 shadow-none rounded-none bg-transparent backdrop-blur-none">
                 <TableHeader>
                   <TableRow>
@@ -583,7 +533,7 @@ export default function Users() {
                 <TableBody>
                   {tempRows.map(r => (
                     <TableRow key={r.id}>
-                      <TableCell className="text-right tabular-nums">{formatUSD(r.amount_usd)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{fmtUSD(r.amount_usd)}</TableCell>
                       <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
                         {r.expires_at == null ? t('user.profile.tempPermanent') : formatDateTime(r.expires_at)}
                       </TableCell>
@@ -595,6 +545,7 @@ export default function Users() {
               </Table>
             </ScrollArea>
           )}
+          {tempBalancesQ.isSuccess && <div className="overflow-x-auto"><Pagination {...tempPager} /></div>}
         </DialogContent>
       </Dialog>
 
@@ -655,14 +606,15 @@ export default function Users() {
       </Dialog>
 
       {/* —— 分组管理：勾选 = 授予，未勾选 = 撤销（完整列表替换）+ 专属倍率三态 —— */}
-      <Dialog open={!!groupsTarget} onOpenChange={o => { if (!o && !saveUserGroups.isPending && !clearUserGroups.isPending) { setGroupsTarget(null); setClearGroupsOpen(false) } }}>
+      <Dialog open={!!groupsTarget} onOpenChange={o => { if (!o && !saveUserGroups.isPending) { setGroupsTarget(null); setClearGroupsOpen(false) } }}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{t('users.groups.title', { name: groupsTarget?.Email ?? '' })}</DialogTitle>
             <DialogDescription>{t('users.groups.desc')}</DialogDescription>
-            <p className="text-sm font-medium">{groupsEchoReady ? t('users.groups.count', { count: grantedCount }) : '\u00a0'}</p>
-            {groupsEchoLoading && <p className="text-xs text-muted-foreground">{t('users.groups.echoLoading')}</p>}
-            {groupsTarget && userGroupsEcho.isError && (
+            {!clearGroupsOpen && grantConflict}
+            {groupsEchoReady && <p className="text-sm font-medium">{t('users.groups.count', { count: grantedCount, limit: MAX_USER_GROUPS })}</p>}
+            {groupsTarget && userGroupsEcho.isFetching && <p className="text-xs text-muted-foreground">{t('users.groups.echoLoading')}</p>}
+            {groupsTarget && !groupsEchoReady && !userGroupsEcho.isFetching && (
               <div className="flex items-start gap-2">
                 <p className="text-sm text-destructive">{t('users.groups.echoBlocked')}</p>
                 <Button variant="outline" size="sm" onClick={() => void userGroupsEcho.refetch()} disabled={userGroupsEcho.isFetching}>
@@ -673,31 +625,29 @@ export default function Users() {
             <p className="text-xs text-muted-foreground">{t('users.groups.multiplierHint')}</p>
           </DialogHeader>
           <div className="space-y-3">
-            {groupsAll.isLoading ? (
-              <div className="space-y-1.5">
-                {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-9" />)}
-              </div>
-            ) : groupsAll.isError ? (
-              <p className="text-sm text-destructive">{t('common.loadFailed', { message: (groupsAll.error as Error).message })}</p>
-            ) : allGroups.length === 0 ? (
-              <p className="py-6 text-center text-sm text-muted-foreground">{t('users.groups.empty')}</p>
-            ) : (
-              <ScrollArea className={cn('max-h-72 pr-1', groupsEchoBlocked && 'pointer-events-none opacity-50')}>
+            <CatalogPager page={groupWindow} empty={t('users.groups.empty')} disabled={saveUserGroups.isPending} />
+            {groupWindow.rows.length > 0 && (
+              <ScrollArea key={groupWindow.offset} className="max-h-72 pr-1">
                 <div className="space-y-1.5">
-                {allGroups.map(g => {
+                {groupWindow.rows.map(g => {
+                  const id = g.ID!
                   const isPublic = g.Visibility === 'public'
-                  const checked = groupsChecked.includes(g.ID!)
-                  const row = groupsMult[g.ID!]
+                  const row = grants[id]
+                  const change = (value: boolean | string | null) => {
+                    if (!edit || grantsBlocked) return
+                    const implicit = isPublic && !edit.initial.group_ids.includes(id)
+                    setGroupEdits({ ...edit, draft: changeGrant(grants, id, value, implicit) })
+                  }
                   return (
-                    <div key={g.ID} className="flex items-center gap-2.5 rounded-md border px-2 py-1.5">
+                    <div key={id} className="flex flex-wrap items-center gap-2 rounded-md border px-2 py-1.5">
                       <Checkbox
-                        checked={checked || isPublic}
-                        disabled={isPublic}
-                        onCheckedChange={c => toggleGroup(g.ID!, c === true)}
+                        checked={isPublic || !!row?.checked}
+                        disabled={grantsBlocked || isPublic}
+                        onCheckedChange={c => change(c === true)}
                         aria-label={g.Name}
                         className={isPublic ? 'data-checked:border-muted-foreground/40 data-checked:bg-muted data-checked:text-muted-foreground' : undefined}
                       />
-                      <span className="min-w-0 flex-1 truncate text-sm" title={g.Name}>{g.Name}</span>
+                      <span className="min-w-16 flex-1 truncate text-sm" title={g.Name}>{g.Name ?? `#${id}`}</span>
                       <GroupVisibilityDot visibility={g.Visibility} />
                       <span className="w-14 shrink-0 text-right text-xs tabular-nums text-muted-foreground" title={t('groups.table.priceMultiplier')}>
                         {formatMultiplier(g.PriceMultiplier, t)}
@@ -709,19 +659,21 @@ export default function Users() {
                         step={MIN_MULTIPLIER_STEP}
                         value={row?.mult ?? ''}
                         placeholder={t('groups.assignMultiplierPlaceholder')}
-                        onChange={e => setGroupMult(g.ID!, e.target.value)}
+                        aria-label={`${g.Name ?? `#${id}`} · ${t('groups.assignMultiplierPlaceholder')}`}
+                        disabled={grantsBlocked}
+                        onChange={e => change(e.target.value)}
                         className="h-7 w-24 text-xs"
                       />
                       <Button
                         variant="ghost"
                         size="icon-sm"
                         title={t('groups.assignMultiplierClear')}
-                        disabled={!row?.mult && !row?.cleared}
-                        onClick={() => clearGroupMult(g.ID!)}
+                        disabled={grantsBlocked || !row?.mult}
+                        onClick={() => change(null)}
                       >
                         <X />
                       </Button>
-                      {row?.cleared && (
+                      {row?.mult === null && (
                         <span className="w-24 text-xs text-muted-foreground">{t('groups.assignMultiplierUnset')}</span>
                       )}
                     </div>
@@ -730,16 +682,19 @@ export default function Users() {
                 </div>
               </ScrollArea>
             )}
-            {saveUserGroups.isError && errMsg(saveUserGroups.error) && (
+            {!replacement && (
+              <p className="text-sm text-destructive">{grantedCount > MAX_USER_GROUPS ? t('users.groups.tooMany', { limit: MAX_USER_GROUPS }) : t('groups.multiplierInvalid')}</p>
+            )}
+            {!clearGroupsOpen && saveUserGroups.isError && errMsg(saveUserGroups.error) && (
               <p className="text-sm text-destructive">{errMsg(saveUserGroups.error)}</p>
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setClearGroupsOpen(true)} disabled={saveUserGroups.isPending || groupsEchoBlocked}>
+            <Button variant="outline" onClick={() => submitGroups('clear')} disabled={grantsBlocked}>
               {t('users.groups.clearAll')}
             </Button>
             <Button variant="outline" onClick={() => setGroupsTarget(null)} disabled={saveUserGroups.isPending}>{t('common.cancel')}</Button>
-            <Button onClick={() => saveUserGroups.mutate()} disabled={saveUserGroups.isPending || groupsEchoBlocked}>
+            <Button onClick={() => submitGroups('save')} disabled={grantsBlocked || !replacement}>
               {saveUserGroups.isPending ? t('common.saving') : t('common.save')}
             </Button>
           </DialogFooter>
@@ -747,19 +702,20 @@ export default function Users() {
       </Dialog>
 
       {/* —— 清空全部组授予（确认后直接提交 group_ids: []） —— */}
-      <Dialog open={clearGroupsOpen} onOpenChange={o => { if (!o && !clearUserGroups.isPending) setClearGroupsOpen(false) }}>
+      <Dialog open={clearGroupsOpen} onOpenChange={o => { if (!o && !saveUserGroups.isPending) setClearGroupsOpen(false) }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
             <DialogTitle>{t('users.groups.clearAll')}</DialogTitle>
             <DialogDescription>{t('users.groups.clearAllDesc', { name: groupsTarget?.Email ?? '' })}</DialogDescription>
           </DialogHeader>
-          {clearUserGroups.isError && errMsg(clearUserGroups.error) && (
-            <p className="text-sm text-destructive">{errMsg(clearUserGroups.error)}</p>
+          {grantConflict}
+          {saveUserGroups.isError && errMsg(saveUserGroups.error) && (
+            <p className="text-sm text-destructive">{errMsg(saveUserGroups.error)}</p>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setClearGroupsOpen(false)} disabled={clearUserGroups.isPending}>{t('common.cancel')}</Button>
-            <Button variant="destructive" onClick={() => clearUserGroups.mutate()} disabled={clearUserGroups.isPending}>
-              {clearUserGroups.isPending ? t('common.saving') : t('users.groups.clearAllConfirm')}
+            <Button variant="outline" onClick={() => setClearGroupsOpen(false)} disabled={saveUserGroups.isPending}>{t('common.cancel')}</Button>
+            <Button variant="destructive" onClick={() => submitGroups('confirmClear')} disabled={grantsBlocked}>
+              {saveUserGroups.isPending ? t('common.saving') : t('users.groups.clearAllConfirm')}
             </Button>
           </DialogFooter>
         </DialogContent>

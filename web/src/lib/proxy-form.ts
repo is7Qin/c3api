@@ -26,6 +26,17 @@ export type ProxyView = components['schemas']['Proxy']
 export type ProxyImportResponse = components['schemas']['ProxyImportResponse']
 export type ProxyImportRowResult = components['schemas']['ProxyImportRowResult']
 
+// 删除、改名或刷新缩短结果集时，至多补读最后一个有效窗口。
+export function proxyPageOffset(total: number, limit: number, offset: number): number {
+  return Math.min(offset, Math.floor(Math.max(0, total - 1) / limit) * limit)
+}
+
+// 批次按当前页顺序取一份独立快照；换页/刷新剔除旧 id 不得改变在途批次。
+export function selectedProxyIds(rows: readonly Pick<ProxyView, 'id'>[], selected: readonly number[]): number[] {
+  const ids = new Set(selected)
+  return rows.filter(p => ids.has(p.id)).map(p => p.id)
+}
+
 // scheme 白名单：小写四值，原样落库（后端不把 socks5h 归一成 socks5）。
 export const PROXY_SCHEMES = ['socks5', 'socks5h', 'http', 'https'] as const satisfies readonly ProxyScheme[]
 export const PROXY_NAME_MAX = 64

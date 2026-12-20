@@ -1926,12 +1926,18 @@ paths:
   # ---- 代理池管理面（spec-proxy-pool §6.1）：tag 只有 proxies（管理面全量，含 owner_uid
   # 回显）。供应商面是**另一组 path**（`/api/user/supplier/proxies`，tag supplier，见下），
   # 不是同一组 path 多挂一个 tag——两个前缀都未登记在对方 tag 下即结构性 404。
-  # 列表无分页：条目数是十到百量级的小表（不是流量表），全量回显 + id 稳定序。
   /proxies:
     get:
       operationId: GetProxies
       tags: [proxies]
-      summary: 代理条目列表（无分页，id 升序稳定序）
+      summary: 代理条目列表
+      description: >-
+        无参数时兼容全量返回（id 升序）。提供任一列表参数时按 id 降序分页，默认 20 条，
+        超过 200 按 200；limit 非正或 offset 为负返回 400。search 按名称或主机名不区分大小写子串匹配，忽略首尾空白。
+      parameters:
+        - $ref: '#/components/parameters/ListLimit'
+        - $ref: '#/components/parameters/ListOffset'
+        - { name: search, in: query, schema: { type: string } }
       responses:
         '200':
           description: 代理条目列表
@@ -2228,6 +2234,12 @@ paths:
       operationId: GetSubscription
       tags: [subscriptions]
       summary: 订阅详情（条款 + 周期历史 + 事件时间线 + 当前授信余额；缺失 ⇒ 404）
+      description: 不传窗口时返回全部周期（槽号、段号升序）及最新 100 条事件。传入任一窗口参数后，两组历史分别分页，默认各 20 条，周期与事件均为最新在前。
+      parameters:
+        - { name: cycles_limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+        - { name: cycles_offset, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: events_limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+        - { name: events_offset, in: query, schema: { type: integer, minimum: 0 } }
       responses:
         '200':
           description: 订阅详情
@@ -2843,7 +2855,11 @@ paths:
     get:
       operationId: GetUserTempBalances
       tags: [user]
-      summary: 我的临时额度（仅有效额度：未过期且正余额，用尽/过期隐藏；expires_at 升序 FEFO 同序、永久最后；强制 user_id = 当前用户，无 user_id 参数防越权）
+      summary: 我的临时额度（仅本人有效正额，按 expires_at、id 升序，永久最后）
+      description: page 和 page_size 均省略时返回全部有效额度；指定任一参数时分页，默认第 1 页、每页 20 条。
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
       responses:
         '200':
           description: 有效临时额度列表
@@ -3061,9 +3077,13 @@ paths:
       operationId: GetUserOrgInvites
       tags: [org]
       summary: 邀请列表（owner）：status/email/过期时刻；**永不回显 token**
+      description: 本组织全部状态的邀请，limit 缺省及上限 200，offset 缺省 0、负数归零。
+      parameters:
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 200 } }
+        - { name: offset, in: query, required: false, schema: { type: integer, minimum: 0, default: 0 } }
       responses:
         '200':
-          description: 邀请列表（id 降序）
+          description: 邀请当前页（id 降序）及总数
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OrgInviteList' }
@@ -3419,7 +3439,11 @@ paths:
       summary: 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400；page 大到 (page-1)*page_size 会溢出 ⇒ 400，绝不 500；page<=0 按第 1 页）
       parameters:
         - { name: page, in: query, schema: { type: integer, default: 1, minimum: 1, description: 页码（1-based） } }
-        - { name: page_size, in: query, description: "每页条数（默认 20、上限 20——每行要读周期历史与授信行，N+1 有界于 20；>20 ⇒ 400）", schema: { type: integer, default: 20, minimum: 1, maximum: 20 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 20, minimum: 1, maximum: 20 } }
+        - { name: subscription_id, in: query, description: 本人订阅 ID；其他用户或不存在的订阅返回空列表, schema: { type: integer, format: int64, minimum: 1 } }
+        - { name: active_only, in: query, description: 仅 pending、active、grace 状态的订阅, schema: { type: boolean } }
+        - { name: cycles_limit, in: query, description: 逐订阅的周期条数；任一周期参数启用倒序分页（默认 20 条），都不传则保留全量升序历史, schema: { type: integer, minimum: 1, maximum: 100 } }
+        - { name: cycles_offset, in: query, description: 逐订阅的周期偏移量（默认 0）, schema: { type: integer, minimum: 0 } }
       responses:
         '200':
           description: 我的订阅列表
@@ -3651,13 +3675,14 @@ paths:
     get:
       operationId: GetProbeRuleStates
       tags: [probe-rules]
-      summary: 账号×规则状态格（分页；可按规则/账号/降智筛选）
+      summary: 账号×规则状态格（按格或按账号分页）
       parameters:
+        - $ref: '#/components/parameters/ProbeRuleGrid'
         - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
         - { name: account_id, in: query, schema: { type: integer, format: int64 } }
         - { name: label, in: query, schema: { type: string, pattern: '^[a-z][a-z0-9]*(\.[a-z0-9]+)+=[a-z][a-z0-9_-]{0,31}$' }, description: "只看命中该 label 的格子（`key=value`）。判据 = 该行所属规则**声明的** labels 在这一行状态事实上成立（与 `Match` 同一份语义：`when` 的 1..3 条事实 AND；`min_consecutive_answer_failures` 带 `kind=answer` 前置项）。非法文法 ⇒ 400" }
-        - { name: limit, in: query, schema: { type: integer, default: 100 } }
-        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+        - $ref: '#/components/parameters/ProbeRuleStateLimit'
+        - $ref: '#/components/parameters/ListOffset'
       responses:
         '200':
           description: 状态格
@@ -4663,7 +4688,14 @@ paths:
     get:
       operationId: GetSupplierProxies
       tags: [supplier]
-      summary: 自己的代理条目列表（无分页，id 升序；仅 owner_uid = JWT 本人）
+      summary: 自己的代理条目列表（仅 owner_uid = JWT 本人）
+      description: >-
+        无参数时兼容全量返回（id 升序）。提供任一列表参数时按 id 降序分页，默认 20 条，
+        超过 200 按 200；limit 非正或 offset 为负返回 400。search 按名称或主机名不区分大小写子串匹配，忽略首尾空白。
+      parameters:
+        - $ref: '#/components/parameters/ListLimit'
+        - $ref: '#/components/parameters/ListOffset'
+        - { name: search, in: query, schema: { type: string } }
       responses:
         '200':
           description: 代理条目列表（仅本人归属；含只读 owner_uid 回显）
@@ -5050,13 +5082,14 @@ paths:
     get:
       operationId: GetSupplierProbeRuleStates
       tags: [supplier]
-      summary: 状态格（仅本人规则的格子）
+      summary: 状态格（仅本人规则；grid 还要求账号属于本人）
       parameters:
+        - $ref: '#/components/parameters/ProbeRuleGrid'
         - { name: rule_id, in: query, schema: { type: integer, format: int64 } }
         - { name: account_id, in: query, schema: { type: integer, format: int64 } }
         - { name: label, in: query, schema: { type: string, pattern: '^[a-z][a-z0-9]*(\.[a-z0-9]+)+=[a-z][a-z0-9_-]{0,31}$' }, description: "只看命中该 label 的格子（`key=value`；判据同管理面）" }
-        - { name: limit, in: query, schema: { type: integer, default: 100 } }
-        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+        - $ref: '#/components/parameters/ProbeRuleStateLimit'
+        - $ref: '#/components/parameters/ListOffset'
       responses:
         '200':
           description: 状态格
@@ -5133,6 +5166,22 @@ paths:
 components:
   parameters:
     # ---- 列表分页/筛选/排序（管理面与供应商面**共用一份**，两处 $ref）----
+    ProbeRuleGrid:
+      name: grid
+      in: query
+      schema: { $ref: '#/components/schemas/ProbeRuleGridView' }
+      description: >-
+        省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。
+        指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。
+        current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号；
+        disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。
+        按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。
+        空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。
+    ProbeRuleStateLimit:
+      name: limit
+      in: query
+      schema: { type: integer }
+      description: 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。
     ListLimit:
       name: limit
       in: query
@@ -7073,9 +7122,10 @@ components:
         note: { type: string, nullable: true, description: 固定系统备注（signup bonus / redemption code），无敏感信息 }
     TempBalancesResponse:
       type: object
-      required: [total_usd, rows]
+      required: [total, total_usd, rows]
       properties:
-        total_usd: { type: number, format: double, description: 有效额度合计 USD（单位 Σ ÷1e9；0 = 无有效额度） }
+        total: { type: integer, format: int64, description: 本人有效额度总行数（分页前） }
+        total_usd: { type: number, format: double, description: 本人全部有效额度合计 USD（分页前；0 = 无有效额度） }
         rows:
           type: array
           items: { $ref: '#/components/schemas/TempBalanceRow' }
@@ -7091,9 +7141,10 @@ components:
         created_at: { type: string, format: date-time }
     AdminTempBalancesResponse:
       type: object
-      required: [total, rows]
+      required: [total, total_usd, rows]
       properties:
-        total: { type: integer, format: int64 }
+        total: { type: integer, format: int64, description: 筛选后总行数（含过期、用尽和负额，分页前） }
+        total_usd: { type: number, format: double, description: 筛选后全部有效正额合计 USD（未过期或永久，分页前） }
         rows:
           type: array
           items: { $ref: '#/components/schemas/AdminTempBalanceRow' }
@@ -8248,8 +8299,9 @@ components:
           x-go-type-skip-optional-pointer: true
     ProxyListResponse:
       type: object
-      required: [rows]
+      required: [rows, total]
       properties:
+        total: { type: integer, format: int64, description: 当前作用域内符合筛选的总条数（分页前） }
         rows:
           type: array
           items: { $ref: '#/components/schemas/Proxy' }
@@ -8825,6 +8877,10 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/ProbeRule' }
+    ProbeRuleGridView:
+      type: string
+      enum: [current, issues, disabled, history, all]
+      x-enum-varnames: [ProbeRuleGridCurrent, ProbeRuleGridIssues, ProbeRuleGridDisabled, ProbeRuleGridHistory, ProbeRuleGridAll]
     ProbeRuleState:
       type: object
       required: [rule_id, account_id, rule_name, account_name, consecutive_failures, consecutive_answer_failures, labels, observed_at, next_due_at, availability_status, assertion_status, latency_ms, status_code, error_class, preview_truncated, probed_at]
@@ -8846,6 +8902,14 @@ components:
             账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接
             读出「哪个账号」——只给 account_id 等于把查找成本转给运维。
             账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。
+        account_status:
+          type: string
+          enum: [active, failed, disabled, deleted]
+          x-enum-varnames: [ProbeAccountActive, ProbeAccountFailed, ProbeAccountDisabled, ProbeAccountDeleted]
+          description: 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+        historical:
+          type: boolean
+          description: 仅 grid 返回；账号已删除或停用、规则停用、身份或规则版本已变。历史格的 labels 不是当前信号。
         consecutive_failures:
           type: integer
           description: "**所有** fail 的连续次数（含凭据/限流等未拿到答案的情形）"
@@ -8909,7 +8973,7 @@ components:
         items:
           type: array
           items: { $ref: '#/components/schemas/ProbeRuleState' }
-        total: { type: integer, format: int64 }
+        total: { type: integer, format: int64, description: 过滤后的状态格数；指定 grid 时为过滤后的账号数 }
     ProbeRuleRunRequest:
       type: object
       description: 规则测试的可选覆盖（缺省 = 用规则自身字段；用于「改之前先试」）
@@ -9600,11 +9664,12 @@ components:
         created_at: { type: string, format: date-time }
     OrgInviteList:
       type: object
-      required: [invites]
+      required: [invites, total]
       properties:
         invites:
           type: array
           items: { $ref: '#/components/schemas/OrgInvite' }
+        total: { type: integer, format: int64, minimum: 0, description: 本组织邀请总数（含终态） }
     OrgInviteCreate:
       type: object
       required: [email]
@@ -9987,9 +10052,15 @@ components:
         expires_at: { type: string, format: date-time, nullable: true, description: "授信到期（周期末；永久额度 = null）" }
     SubscriptionDetail:
       type: object
-      required: [subscription, plan, cycles, events, grant]
+      required: [subscription, plan, cycles, cycles_total, events, events_total, open_cycle, grant]
       properties:
         subscription: { $ref: '#/components/schemas/Subscription' }
+        cycles_total: { type: integer, format: int64, description: 全部周期段数 }
+        events_total: { type: integer, format: int64, description: 当前保留的事件总数 }
+        open_cycle:
+          allOf: [{ $ref: '#/components/schemas/SubscriptionCycle' }]
+          nullable: true
+          description: 最新未收口的周期段，与历史窗口无关
         plan:
           allOf: [{ $ref: '#/components/schemas/SubscriptionPlan' }]
           nullable: true
@@ -10003,13 +10074,14 @@ components:
         grant:
           allOf: [{ $ref: '#/components/schemas/SubscriptionGrant' }]
           nullable: true
-          description: "当前未收口周期的授信（无未收口周期 / 0 额周期 = null）"
+          description: 最近关联了授信的未收口段的余额，与历史窗口无关；关联行缺失时为 null，不回退
     UserSubscription:
       type: object
       required: [subscription, cycles, grant]
       description: "用户面「我的订阅」：不含 events/actor/detail 等运维面字段"
       properties:
         subscription: { $ref: '#/components/schemas/Subscription' }
+        cycles_total: { type: integer, format: int64, description: 请求周期分页时返回全部周期段数 }
         cycles:
           type: array
           items: { $ref: '#/components/schemas/SubscriptionCycle' }

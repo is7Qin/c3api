@@ -6,6 +6,13 @@ package domain
 
 import "time"
 
+// TempBalancePage 同一快照：Total 是筛选后的总行数，ActiveAmount 是分页前有效正额之和（内部单位）。
+type TempBalancePage struct {
+	Rows         []*TempBalance
+	Total        int64
+	ActiveAmount int64
+}
+
 // TempBalance 临时额度行（只读查询面：/api/user/temp-balances + /api/admin/temp-balances）。
 // 写面仅 CreateTempBalance（标量参数）；扣费走 FEFO 条件更新不经过本类型。
 type TempBalance struct {

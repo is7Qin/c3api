@@ -7,6 +7,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"entgo.io/ent/dialect"
@@ -112,22 +113,37 @@ func (r *ProxyRepo) CreateProxy(ctx context.Context, in ProxyCreate) (int64, err
 	return row.ID, nil
 }
 
-// ListProxies 列出作用域内全部存活条目（软删除过滤；稳定排序 ORDER BY id——列表无
-// 分页，调用方按序回显）。作用域见 proxyOwnerPred：管理面看全部，供应商面只看自己的。
-func (r *ProxyRepo) ListProxies(ctx context.Context) ([]domain.Proxy, error) {
-	rows, err := r.client.Proxy.Query().
+// ListProxies 在同一归属和搜索谓词上计数、分页。nil 保留启动检查和无参数 API 的全量升序读。
+func (r *ProxyRepo) ListProxies(ctx context.Context, q *ListQuery) ([]domain.Proxy, int64, error) {
+	pred := r.client.Proxy.Query().
 		Where(proxy.DeletedAtIsNil()).
-		Where(proxyOwnerPred(domain.AccountScopeFrom(ctx))...).
-		Order(ent.Asc(proxy.FieldID)).
-		All(ctx)
+		Where(proxyOwnerPred(domain.AccountScopeFrom(ctx))...)
+	var total int
+	if q == nil {
+		pred.Order(ent.Asc(proxy.FieldID))
+	} else {
+		if term := strings.TrimSpace(q.Name); term != "" {
+			pred.Where(proxy.Or(proxy.NameContainsFold(term), proxy.HostContainsFold(term)))
+		}
+		var err error
+		total, err = pred.Count(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		pred.Order(ent.Desc(proxy.FieldID)).Offset(q.Offset).Limit(q.Limit)
+	}
+	rows, err := pred.All(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	if q == nil {
+		total = len(rows)
 	}
 	out := make([]domain.Proxy, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, toDomainProxy(row))
 	}
-	return out, nil
+	return out, int64(total), nil
 }
 
 // GetProxy 取单个条目：**已软删视同不存在**（ErrNotFound）——与列表同谓词，

@@ -121,11 +121,28 @@ const (
 	ProbeRuleFormatOpenaiResponsesWs ProbeRuleFormat = "openai-responses-ws"
 )
 
+// Defines values for ProbeRuleGridView.
+const (
+	ProbeRuleGridAll      ProbeRuleGridView = "all"
+	ProbeRuleGridCurrent  ProbeRuleGridView = "current"
+	ProbeRuleGridDisabled ProbeRuleGridView = "disabled"
+	ProbeRuleGridHistory  ProbeRuleGridView = "history"
+	ProbeRuleGridIssues   ProbeRuleGridView = "issues"
+)
+
 // Defines values for ProbeRuleKind.
 const (
 	ProbeRuleKindAnswer       ProbeRuleKind = "answer"
 	ProbeRuleKindLatency      ProbeRuleKind = "latency"
 	ProbeRuleKindReachability ProbeRuleKind = "reachability"
+)
+
+// Defines values for ProbeRuleStateAccountStatus.
+const (
+	ProbeAccountActive   ProbeRuleStateAccountStatus = "active"
+	ProbeAccountDeleted  ProbeRuleStateAccountStatus = "deleted"
+	ProbeAccountDisabled ProbeRuleStateAccountStatus = "disabled"
+	ProbeAccountFailed   ProbeRuleStateAccountStatus = "failed"
 )
 
 // Defines values for ProxyScheme.
@@ -941,6 +958,9 @@ type ProbeRule struct {
 // ProbeRuleFormat 探测请求的文本格式（四值）。`openai-images`/`openai-search` 不进规则面
 type ProbeRuleFormat string
 
+// ProbeRuleGridView defines model for ProbeRuleGridView.
+type ProbeRuleGridView string
+
 // ProbeRuleInput 建/改规则的请求体。**不含 owner_uid / revision / 时间戳**
 type ProbeRuleInput struct {
 	// Enabled 缺省 true
@@ -1003,6 +1023,9 @@ type ProbeRuleState struct {
 	// AccountName 账号名（展示冗余，来自 LEFT JOIN accounts）。状态格的行标要能直接 读出「哪个账号」——只给 account_id 等于把查找成本转给运维。 账号被硬删时状态行随 FK 级联消失；软删账号仍显示名字。
 	AccountName string `json:"account_name"`
 
+	// AccountStatus 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+	AccountStatus *ProbeRuleStateAccountStatus `json:"account_status,omitempty"`
+
 	// AssertionStatus 该规则的断言是否成立。kind=reachability ⇒ 等于 availability；其余 kind 在 probe 未成功或 output_preview 被 64 KiB 上限截断时是 `unknown`。
 	AssertionStatus ProbeConditionStatus `json:"assertion_status"`
 
@@ -1016,7 +1039,10 @@ type ProbeRuleState struct {
 	ConsecutiveFailures int `json:"consecutive_failures"`
 
 	// ErrorClass 固定错误文案（domain.ProbeError* 白名单）；成功路径恒空串。**不新增**自由文本
-	ErrorClass       string `json:"error_class"`
+	ErrorClass string `json:"error_class"`
+
+	// Historical 仅 grid 返回；账号已删除或停用、规则停用、身份或规则版本已变。历史格的 labels 不是当前信号。
+	Historical       *bool  `json:"historical,omitempty"`
 	IdentityRevision *int64 `json:"identity_revision,omitempty"`
 
 	// Labels **服务端派生值，从不落库**：该行所属规则**声明的** labels 在这一行事实上的 求值结果（`domain.ProbeLabels.Match`）。判据随规则声明走，同一账号在两条规则下 可以有完全不同的 label 集合。不参与路由/调度，不摘账号。 本面**不判新鲜度**（状态格快照面，与现状一致）——与 `/accounts/{id}/conditions` 的 `labels`（坐在 fresh 片段上）是两套新鲜度语义。
@@ -1044,10 +1070,15 @@ type ProbeRuleState struct {
 	StatusCode int `json:"status_code"`
 }
 
+// ProbeRuleStateAccountStatus 仅 grid 返回；优先级为已删除、已停用、已失效、正常。
+type ProbeRuleStateAccountStatus string
+
 // ProbeRuleStateListResponse defines model for ProbeRuleStateListResponse.
 type ProbeRuleStateListResponse struct {
 	Items []ProbeRuleState `json:"items"`
-	Total int64            `json:"total"`
+
+	// Total 过滤后的状态格数；指定 grid 时为过滤后的账号数
+	Total int64 `json:"total"`
 }
 
 // ProbeRuleVerdict 判定旁注（**不落库**：规则测试不推进状态机）。它只含**观测事实** + 服务端派生的 `labels`——没有 outcome/reason：结论在读取时由事实与该规则声明的 label 派生。
@@ -1214,6 +1245,9 @@ type ProxyImportRowResultReason string
 // ProxyListResponse defines model for ProxyListResponse.
 type ProxyListResponse struct {
 	Rows []Proxy `json:"rows"`
+
+	// Total 当前作用域内符合筛选的总条数（分页前）
+	Total int64 `json:"total"`
 }
 
 // SIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
@@ -1490,6 +1524,12 @@ type ListOrder string
 // ListSort defines model for ListSort.
 type ListSort = string
 
+// ProbeRuleGrid defines model for ProbeRuleGrid.
+type ProbeRuleGrid = ProbeRuleGridView
+
+// ProbeRuleStateLimit defines model for ProbeRuleStateLimit.
+type ProbeRuleStateLimit = int
+
 // StatsFrom defines model for StatsFrom.
 type StatsFrom = time.Time
 
@@ -1594,13 +1634,25 @@ type GetSupplierGroupsParamsOrder string
 
 // GetSupplierProbeRuleStatesParams defines parameters for GetSupplierProbeRuleStates.
 type GetSupplierProbeRuleStatesParams struct {
-	RuleId    *int64 `form:"rule_id,omitempty" json:"rule_id,omitempty"`
-	AccountId *int64 `form:"account_id,omitempty" json:"account_id,omitempty"`
+	// Grid 省略时按状态格分页（规则 ID、账号 ID 升序），可按 rule_id、account_id、label 过滤。 指定后 limit、offset、total 均按账号计；返回入选账号在作用域内的全部格子。 current = 有非历史格的账号或已失效账号；issues = 已失效账号或非历史真观测中断言/可用性为 false 或有错误分类的账号； disabled = 已停用未删除；history = 含历史格；all = 有状态格的全部账号。各视图可重叠。 按最后真观测时间降序（current/issues 仅计非历史格；空值末尾），同刻账号 ID 降序，行内规则 ID 升序。 空值、未知值、与上述过滤参数混用、limit 非正或 offset 为负均返回 400。
+	Grid      *ProbeRuleGrid `form:"grid,omitempty" json:"grid,omitempty"`
+	RuleId    *int64         `form:"rule_id,omitempty" json:"rule_id,omitempty"`
+	AccountId *int64         `form:"account_id,omitempty" json:"account_id,omitempty"`
 
 	// Label 只看命中该 label 的格子（`key=value`；判据同管理面）
-	Label  *string `form:"label,omitempty" json:"label,omitempty"`
-	Limit  *int    `form:"limit,omitempty" json:"limit,omitempty"`
-	Offset *int    `form:"offset,omitempty" json:"offset,omitempty"`
+	Label *string `form:"label,omitempty" json:"label,omitempty"`
+
+	// Limit 省略 grid 时默认 100 格；指定 grid 时默认 20 个账号，超出 100 按 100 计。
+	Limit  *ProbeRuleStateLimit `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *ListOffset          `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
+// GetSupplierProxiesParams defines parameters for GetSupplierProxies.
+type GetSupplierProxiesParams struct {
+	// Limit 每页条数（上限 200，超限裁剪到 200）
+	Limit  *ListLimit  `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *ListOffset `form:"offset,omitempty" json:"offset,omitempty"`
+	Search *string     `form:"search,omitempty" json:"search,omitempty"`
 }
 
 // GetSupplierSettlementsParams defines parameters for GetSupplierSettlements.
@@ -1759,7 +1811,7 @@ type ServerInterface interface {
 	// 创建探测规则（归属恒为 JWT 本人）
 	// (POST /api/user/supplier/probe-rules)
 	PostSupplierProbeRules(w http.ResponseWriter, r *http.Request)
-	// 状态格（仅本人规则的格子）
+	// 状态格（仅本人规则；grid 还要求账号属于本人）
 	// (GET /api/user/supplier/probe-rules/states)
 	GetSupplierProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetSupplierProbeRuleStatesParams)
 	// 删除探测规则
@@ -1774,9 +1826,9 @@ type ServerInterface interface {
 	// 规则测试（原样回执 + 判定旁注；不落库）
 	// (POST /api/user/supplier/probe-rules/{id}/run)
 	PostSupplierProbeRulesIdRun(w http.ResponseWriter, r *http.Request, id int64)
-	// 自己的代理条目列表（无分页，id 升序；仅 owner_uid = JWT 本人）
+	// 自己的代理条目列表（仅 owner_uid = JWT 本人）
 	// (GET /api/user/supplier/proxies)
-	GetSupplierProxies(w http.ResponseWriter, r *http.Request)
+	GetSupplierProxies(w http.ResponseWriter, r *http.Request, params GetSupplierProxiesParams)
 	// 新建自己的代理条目（归属恒为 JWT 本人；同归属重名 → 409；私网/回环地址 → 400）
 	// (POST /api/user/supplier/proxies)
 	PostSupplierProxies(w http.ResponseWriter, r *http.Request)
@@ -1963,7 +2015,7 @@ func (_ Unimplemented) PostSupplierProbeRules(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 状态格（仅本人规则的格子）
+// 状态格（仅本人规则；grid 还要求账号属于本人）
 // (GET /api/user/supplier/probe-rules/states)
 func (_ Unimplemented) GetSupplierProbeRuleStates(w http.ResponseWriter, r *http.Request, params GetSupplierProbeRuleStatesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -1993,9 +2045,9 @@ func (_ Unimplemented) PostSupplierProbeRulesIdRun(w http.ResponseWriter, r *htt
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 自己的代理条目列表（无分页，id 升序；仅 owner_uid = JWT 本人）
+// 自己的代理条目列表（仅 owner_uid = JWT 本人）
 // (GET /api/user/supplier/proxies)
-func (_ Unimplemented) GetSupplierProxies(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) GetSupplierProxies(w http.ResponseWriter, r *http.Request, params GetSupplierProxiesParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2746,6 +2798,14 @@ func (siw *ServerInterfaceWrapper) GetSupplierProbeRuleStates(w http.ResponseWri
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetSupplierProbeRuleStatesParams
 
+	// ------------- Optional query parameter "grid" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "grid", r.URL.Query(), &params.Grid)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "grid", Err: err})
+		return
+	}
+
 	// ------------- Optional query parameter "rule_id" -------------
 
 	err = runtime.BindQueryParameter("form", true, false, "rule_id", r.URL.Query(), &params.RuleId)
@@ -2900,8 +2960,37 @@ func (siw *ServerInterfaceWrapper) PostSupplierProbeRulesIdRun(w http.ResponseWr
 // GetSupplierProxies operation middleware
 func (siw *ServerInterfaceWrapper) GetSupplierProxies(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetSupplierProxiesParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "limit", r.URL.Query(), &params.Limit)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "limit", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "offset", r.URL.Query(), &params.Offset)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "offset", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "search" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "search", r.URL.Query(), &params.Search)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "search", Err: err})
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.GetSupplierProxies(w, r)
+		siw.Handler.GetSupplierProxies(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {

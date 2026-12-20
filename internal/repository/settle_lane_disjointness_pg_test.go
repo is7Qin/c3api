@@ -95,10 +95,10 @@ func TestPGSettleLaneDisjointness(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, w.Balance, "org 车道扣组织钱包 100")
 	// FEFO 只吃 temp_balances：回读 temp 行。
-	tempRows, err := repos.ListUserTempBalances(ctx, u2.ID)
+	temp, err := repos.ListUserTempBalances(ctx, u2.ID, 0, 0)
 	require.NoError(t, err)
-	require.Len(t, tempRows, 1)
-	require.Equal(t, int64(400), tempRows[0].Amount, "FEFO 吃 temp 额度 100（不碰余额）")
+	require.Len(t, temp.Rows, 1)
+	require.Equal(t, int64(400), temp.Rows[0].Amount, "FEFO 吃 temp 额度 100（不碰余额）")
 
 	// 并集 = 全部可计费行：游标清空。
 	rest, err := repos.FetchUnbilledBatch(ctx, 1000)

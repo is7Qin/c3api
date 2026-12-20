@@ -299,6 +299,19 @@ func (s *Service) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQuery
 	})
 }
 
+// ListProbeRuleGrid 按账号而非状态格分页；历史遍历仍走 ListProbeRuleStates。
+func (s *Service) ListProbeRuleGrid(ctx context.Context, grid string, limit, offset int) ([]repository.ProbeRuleGridCell, int64, error) {
+	switch grid {
+	case "current", "issues", "disabled", "history", "all":
+	default:
+		return nil, 0, fmt.Errorf("%w: invalid probe grid", ErrInvalidInput)
+	}
+	if limit <= 0 || offset < 0 {
+		return nil, 0, fmt.Errorf("%w: limit must be positive and offset nonnegative", ErrInvalidInput)
+	}
+	return s.store.ListProbeRuleGrid(ctx, grid, min(limit, 100), offset)
+}
+
 // RunProbeRuleOnce 跑一次规则测试：**原样回执 + 观测旁注，不落库、不推进状态机**。
 //
 // 目标账号：in.AccountID >0 用它（必须在该规则命中集内，否则 404）；否则取该规则

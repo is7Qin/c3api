@@ -41,6 +41,7 @@ import {
   truncationShare,
   updateLabelRow,
   type ProbeLabelRow,
+  type ProbeRuleState,
 } from './probe-rule-grid.ts'
 
 // 一个「健康格」的事实基线：断言成立、没有截断。各用例只改自己关心的那一位，这样
@@ -137,19 +138,39 @@ test('truncationShare 读 preview_truncated（空集为 0，不除零）', () =>
   )
 })
 
-test('groupStatesByAccount 按账号聚行并按 ruleId 稳定排序', () => {
+test('groupStatesByAccount 保持服务端账号顺序，按规则 ID 取整行的格子，不补造空格', () => {
   const states = [
-    { account_id: 2, rule_id: 5 },
-    { account_id: 1, rule_id: 9 },
-    { account_id: 1, rule_id: 3 },
+    { account_id: 2, rule_id: 5, account_name: 'two', account_status: 'failed' },
+    { account_id: 1, rule_id: 3, probed_at: null },
+    { account_id: 1, rule_id: 9, historical: true },
   ] as never[]
-  const grouped = groupStatesByAccount(states)
-  assert.deepEqual([...grouped.keys()].sort((a, b) => a - b), [1, 2])
-  assert.deepEqual(
-    grouped.get(1)!.map((s) => s.rule_id),
-    [3, 9],
-    '列序必须稳定，否则同一账号的格子颜色会随刷新跳动',
-  )
+  const grouped = groupStatesByAccount(states, [])
+  assert.deepEqual([...grouped.keys()], [2, 1])
+  assert.equal(grouped.get(2)?.name, 'two')
+  assert.equal(grouped.get(2)?.status, 'failed')
+  const cells = grouped.get(1)!.cells
+  assert.deepEqual([...cells.keys()], [3, 9])
+  assert.equal(cells.get(9), states[2])
+  assert.equal(cells.get(3)?.probed_at, null)
+  assert.equal(cells.get(5), undefined)
+})
+
+test('规则轮询后旧页保留观测与顺序，只把改版或停用的格子标成历史，不改写缓存', () => {
+  const cached = {
+    ...PASS_CELL, account_id: 2, rule_revision: 1, historical: false,
+    labels: MATCHED_LABELS, probed_at: '2026-08-08T00:00:00Z',
+  }
+  const states = [1, 2, 3, 4].map(rule_id => ({ ...cached, rule_id, historical: rule_id === 4 })) as ProbeRuleState[]
+  const cells = groupStatesByAccount(states, [
+    { id: 3, enabled: true, revision: 1 },
+    { id: 2, enabled: false, revision: 1 },
+    { id: 1, enabled: true, revision: 2 },
+    { id: 4, enabled: true, revision: 1 },
+  ]).get(2)!.cells
+  assert.deepEqual([...cells.keys()], [1, 2, 3, 4])
+  assert.deepEqual([...cells.values()].map(cell => cell.historical), [true, true, false, true])
+  assert.deepEqual(cells.get(1), { ...cached, rule_id: 1, historical: true })
+  assert.deepEqual(states[0], { ...cached, rule_id: 1 })
 })
 
 // ============================================================================
@@ -301,6 +322,31 @@ test('哑弹提示：min_consecutive_answer_failures 只在 answer kind 生效�
 
 const page = readFileSync(new URL('../pages/probe-rules.tsx', import.meta.url), 'utf8')
 const accountsSrc = readFileSync(new URL('../pages/accounts.tsx', import.meta.url), 'utf8')
+
+test('grid pages whole accounts; only the latest page polls and failed states do not block rules', () => {
+  const query = page.slice(page.indexOf('const statesQuery'), page.indexOf('const rules = rulesQuery'))
+  assert.match(query, /queryKey: \['probe-rule-states', gridPage\]/)
+  assert.match(query, /listProbeRuleStates\(gridPage\)/)
+  assert.match(query, /refetchInterval: gridPage\.offset === 0 \? 15_000 : false/)
+  assert.doesNotMatch(query, /placeholderData/)
+  assert.ok(page.includes("grid: 'current', offset: 0, limit: 20"))
+  assert.ok(page.includes('pageSizes={[10, 20, 50, 100]}'))
+  assert.ok(page.includes('grid, offset: 0') && page.includes('limit, offset: 0'))
+  assert.ok(page.includes('gridPage.offset >=') && page.includes('statesQuery.refetch()'))
+  assert.ok(!page.includes('|| statesQuery.isLoading') && !page.includes('|| statesQuery.isError'))
+  assert.ok(page.includes('groupStatesByAccount(states, rules)') && page.includes('[states, rules]'))
+  assert.ok(page.includes('cells.get(rule.id)') && page.includes('cell.historical ? [] : labelEntries(cell.labels)'))
+  assert.ok(page.includes('cell.historical && <Badge') && page.includes('renderFacts(cell)'))
+})
+
+test('page summary counts stored cells, not accounts; missing and never probed are distinct', () => {
+  assert.match(en.probeRules.summary.truncatedHint, /cells?.*this page/i)
+  assert.match(zh.probeRules.summary.truncatedHint, /本页.*状态格/)
+  for (const { probeRules: { grid } } of [en, zh]) {
+    assert.notEqual(grid.noState, grid.neverProbed)
+    assert.ok(grid.historical && grid.accounts.includes('{{total}}'))
+  }
+})
 
 test('页面不再读已删的 outcome/reason/degraded（状态格与测试回执两面）', () => {
   for (const re of [

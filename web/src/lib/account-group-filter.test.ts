@@ -79,14 +79,14 @@ describe('accounts.tsx tripwire：筛选必须参与查询与分页', () => {
   })
 
   it('选项数据只来自既有 groups 查询（不新增第二次分组请求），i18n 键与纯函数同源', () => {
-    assert.match(page, /groupFilterOptions\(groups\)/)
+    assert.match(page, /const groupFilter = useGroupWindow\(true, groupIdFilter\)/)
+    assert.match(page, /groupFilterOptions\(groupFilter\.rows\)/)
     assert.match(page, /accounts\.groupFilter\.label/)
-    // 基线：页面里 `api.listGroups(` 只出现**一次**（`['groups']` 那份 query），
-    // 分组筛选复用它的结果。此断言会在「给筛选控件另开一次查询」时变红
-    // （旧版本的 `groupIdFilter ... api.listGroups` 反向正则恒为 false，是恒真的）。
-    const listGroupsCalls = page.match(/api\.listGroups\(/g) ?? []
-    assert.equal(listGroupsCalls.length, 1, '分组筛选不得新增独立的分组查询（复用 groupsQ）')
-    assert.match(page, /const groups = groupsQ\.data\?\.rows \?\? \[\]/, '选项派生值仍来自 groupsQ')
+    // 筛选与弹窗独立翻页，但同一作用域、同一窗口只走一份查询。
+    assert.doesNotMatch(page, /api\.listGroups\(/)
+    const choices = readFileSync(new URL('./use-choice-window.ts', import.meta.url), 'utf8')
+    assert.equal(choices.match(/api\.listGroups\b/g)?.length, 1)
+    assert.match(choices, /useChoiceWindow\('groups', kind, api\.listGroups, active, value\)/)
   })
 })
 

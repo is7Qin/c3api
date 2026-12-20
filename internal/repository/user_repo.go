@@ -7,6 +7,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"entgo.io/ent/dialect"
@@ -16,7 +17,6 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
 	"github.com/is7qin/c3api/internal/ent/account"
-	"github.com/is7qin/c3api/internal/ent/tempbalance"
 	"github.com/is7qin/c3api/internal/ent/user"
 	"github.com/is7qin/c3api/internal/inputmodel"
 )
@@ -137,74 +137,64 @@ func (r *UserRepo) CreateTempBalance(ctx context.Context, userID int64, amount i
 	return err
 }
 
-// ListUserTempBalances 用户侧有效临时额度（/api/user/temp-balances）：`amount > 0`
-// + 未过期或永久（语义与 temp_balance_sql.go 的 activeGrantPredicate 同源；ent 侧
-// 以 tempbalance.AmountGT(0) + ExpiresAtIsNil/ExpiresAtGT 表达）ORDER BY expires_at
-// ASC——PG ASC 默认 NULLS LAST（永久最后），与 billing_settle_sql.go FEFO 车道
-// temp_pool 窗口序语义逐条件一致（同源排序：扣费顺序 = 展示顺序，用户可见"哪个先过期"）。
-func (r *UserRepo) ListUserTempBalances(ctx context.Context, userID int64) ([]*domain.TempBalance, error) {
-	rows, err := r.client.TempBalance.Query().
-		Where(tempbalance.And(
-			tempbalance.UserIDEQ(userID),
-			tempbalance.AmountGT(0),
-			tempbalance.Or(tempbalance.ExpiresAtIsNil(), tempbalance.ExpiresAtGT(time.Now())),
-		)).
-		Order(tempbalance.ByExpiresAt()).
-		All(ctx)
-	if err != nil {
-		return nil, err
+// ListUserTempBalances 仅本人有效额度；limit=0 保留未传分页参数的全量 FEFO 视图。
+func (r *UserRepo) ListUserTempBalances(ctx context.Context, userID int64, limit, offset int) (domain.TempBalancePage, error) {
+	if userID <= 0 {
+		return domain.TempBalancePage{}, ErrInvalidInput
 	}
-	out := make([]*domain.TempBalance, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, toDomainTempBalance(row))
-	}
-	return out, nil
+	return r.listTempBalances(ctx, ListQuery{Limit: limit, Offset: offset, Sort: "expires_at", Order: "asc"}, userID, true)
 }
 
-// ListTempBalances 管理侧临时额度全量列表（/api/admin/temp-balances）：无有效过滤
-// （含过期/用尽/负扣减行——管理需要历史与状态全量视角，与用户侧"仅有效额度"
-// 分明）；userID > 0 时按用户筛选（0 = 全部）；sort 白名单（expires_at/
-// amount/created_at，非法 → ErrInvalidSort）+ order；分页 total 与行集同条件。
-func (r *UserRepo) ListTempBalances(ctx context.Context, q ListQuery, userID int64) ([]*domain.TempBalance, int64, error) {
-	pred := r.client.TempBalance.Query()
-	if userID > 0 {
-		pred = pred.Where(tempbalance.UserIDEQ(userID))
-	}
-	total, err := pred.Count(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	order, err := sortOrder(q, tempBalanceSortFields)
-	if err != nil {
-		return nil, 0, err
-	}
+// ListTempBalances 管理侧含历史行；userID=0 不筛用户，合计仍只算有效正额。
+func (r *UserRepo) ListTempBalances(ctx context.Context, q ListQuery, userID int64) (domain.TempBalancePage, error) {
 	if q.Limit <= 0 {
 		q.Limit = 20
 	}
-	if q.Offset < 0 {
-		q.Offset = 0
-	}
-	rows, err := pred.Order(order).Offset(q.Offset).Limit(q.Limit).All(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	out := make([]*domain.TempBalance, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, toDomainTempBalance(row))
-	}
-	return out, int64(total), nil
+	return r.listTempBalances(ctx, q, userID, false)
 }
 
-// toDomainTempBalance ent 行 → 领域对象（只读查询面）。
-func toDomainTempBalance(row *ent.TempBalance) *domain.TempBalance {
-	return &domain.TempBalance{
-		ID:        row.ID,
-		UserID:    row.UserID,
-		Amount:    row.Amount,
-		ExpiresAt: row.ExpiresAt,
-		Note:      row.Note,
-		CreatedAt: row.CreatedAt,
+func (r *UserRepo) listTempBalances(ctx context.Context, q ListQuery, userID int64, activeOnly bool) (domain.TempBalancePage, error) {
+	if _, err := sortOrder(q, tempBalanceSortFields); err != nil {
+		return domain.TempBalancePage{}, err
 	}
+	direction := " DESC"
+	if strings.EqualFold(q.Order, "asc") {
+		direction = " ASC NULLS LAST"
+	}
+	order := tempBalanceSortFields[q.Sort] + direction + ", id ASC"
+	args := []any{q.Limit, max(q.Offset, 0)}
+	where := ""
+	if userID > 0 {
+		where = " WHERE user_id = $3"
+		args = append(args, userID)
+	}
+	if activeOnly {
+		where += " AND " + activeGrantPredicate
+	}
+	// 与 ListOrgInvites 同形：越界页只取末行携带合计；单语句共享快照与数据库时钟。
+	// SUM(bigint) 为 numeric；合计超出内部单位范围时由 PG 报错，不回绕。
+	rows := &sql.Rows{}
+	if err := r.driver.Query(ctx, `WITH scoped AS NOT MATERIALIZED (
+		SELECT id, user_id, amount, expires_at, note, created_at FROM temp_balances`+where+`
+	), totals AS (
+		SELECT count(*) AS total, COALESCE(sum(amount) FILTER (WHERE `+activeGrantPredicate+`), 0)::bigint AS active_amount FROM scoped
+	)
+	SELECT scoped.*, total, active_amount FROM scoped CROSS JOIN totals
+	ORDER BY `+order+` LIMIT NULLIF($1::bigint, 0) OFFSET (SELECT LEAST($2, GREATEST(total - 1, 0)) FROM totals)`, args, rows); err != nil {
+		return domain.TempBalancePage{}, err
+	}
+	defer rows.Close()
+	var page domain.TempBalancePage
+	for rows.Next() {
+		var tb domain.TempBalance
+		if err := rows.Scan(&tb.ID, &tb.UserID, &tb.Amount, &tb.ExpiresAt, &tb.Note, &tb.CreatedAt, &page.Total, &page.ActiveAmount); err != nil {
+			return domain.TempBalancePage{}, err
+		}
+		if int64(q.Offset) < page.Total {
+			page.Rows = append(page.Rows, &tb)
+		}
+	}
+	return page, rows.Err()
 }
 
 func (r *UserRepo) CreateUser(ctx context.Context, u *domain.User) (*domain.User, error) {

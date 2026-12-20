@@ -13,14 +13,15 @@ import { useFeatures } from '@/lib/use-features'
 import { ApiError, ApiUnauthorized } from '@/lib/api/client'
 import { parseMultiplier, validCacheDomain } from '@/lib/account-config'
 import { GROUP_FILTER_ALL, groupFilterOptions, groupFilterValue } from '@/lib/account-group-filter'
+import { accountGroupEcho, isBpsCt, isCodexExtCt, matchesTemplateFace, nameChoice, readyGroupEcho } from '@/lib/account-choices'
+import { CatalogPager, CatalogSelect } from '@/components/account-choices'
+import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
 import {
-  PROXY_DIRECT_VALUE,
   PROXY_UNCHANGED_VALUE,
   buildBatchProxyFields,
   echoMayHideBinding,
   parseBatchProxyValue,
   parseProxySelectValue,
-  proxySelectItems,
   proxySelectValue,
 } from '@/lib/account-proxy'
 import { isCooling } from '@/lib/account-health'
@@ -39,6 +40,7 @@ import {
   type TplCtx,
 } from '@/lib/account-draft'
 import { BatchBar } from '@/components/batch-bar'
+import { ProxyPicker } from '@/components/proxy-picker'
 import { ListToolbar } from '@/components/list-toolbar'
 import { Pagination } from '@/components/pagination'
 import { SortableHeader, type SortOrder } from '@/components/sortable-header'
@@ -82,7 +84,6 @@ type AccountView = components['schemas']['AccountView']
 type AccountCreate = components['schemas']['AccountCreate']
 type AccountConfigPatch = components['schemas']['AccountConfigPatch']
 type AccountExt = components['schemas']['AccountExt']
-type Group = components['schemas']['Group']
 
 // 两种判据必须分开（spec codex-siwc-login §4.2）：
 // - **端点/凭据形态**（isCodexCt）：codex-oauth / codex-pat / siwc 都是「凭据不在
@@ -90,7 +91,6 @@ type Group = components['schemas']['Group']
 // - **account_ext 写面**（isCodexExtCt）：只有 oauth/pat 的 ext 行存凭据。SIWC 的凭据
 //   只由登录流程产生，通用写面会带上 credential_type=siwc + 空 token ⇒ 后端 400，
 //   因此扩展配置入口与链式 ext 写都必须按 isCodexExtCt 判，不能按 isCodexCt。
-const isCodexExtCt = (ct?: string | null) => ct === 'codex-oauth' || ct === 'codex-pat'
 const isCodexTemplate = (a: AccountView) => isCodexExtCt(a.Template?.CredentialType)
 
 // —— 列设置（logs 同款模式）：可隐藏列 + localStorage 持久化；usage 列懒加载——
@@ -278,7 +278,6 @@ function toLocalDT(iso: string): string {
 // Codex 平台面类型：凭据不在 upstream_key、BaseURL 由 SDK 拥有（oauth/pat/siwc）。
 // SIWC 在这里必须为真——否则编辑一个 siwc 账号会渲染出 Upstream Key 输入框。
 function isCodexCt(ct?: string | null) { return isCodexExtCt(ct) || isSIWCCredentialType(ct) }
-function isBpsCt(ct?: string | null) { return ct === 'bps' }
 // 只有这三类把上游 Key 存进 account.upstream_key；codex/bps 的凭据在 account_ext，
 // 账号行必须保持 upstream_key 为空（BPS 非空会被 service 直接拒绝）。
 // 判据本体在 lib/template-extensions.ts（模板页的模型字段来源也用它，单点）。
@@ -295,25 +294,30 @@ function tplCtxOf(ct: string | undefined, unresolved: boolean): TplCtx {
 // PUT 全列更新：account id 优先用表单手填值，空则回显原值防清空
 const codexAccountIdBody = (val: string, cur?: string | null) => val.trim() || cur || null
 // 分组多选（替换语义 UI；disabled 用于回显加载中/批量清空勾选时）。
-function GroupMultiSelect({ groups, value, onChange, disabled }: {
-  groups: Group[]
+function GroupMultiSelect({ value, onChange, disabled }: {
   value: number[]
   onChange: (v: number[]) => void
-  disabled?: boolean
+  disabled: boolean
 }) {
+  const { t } = useTranslation()
+  const page = useGroupWindow(true)
   const toggle = (id: number) => onChange(value.includes(id) ? value.filter(x => x !== id) : [...value, id])
   return (
-    <ScrollArea className={`max-h-48 rounded-lg border p-2 ${disabled ? 'pointer-events-none opacity-50' : ''}`}>
-      <div className="space-y-1">
-      {groups.map(g => (
-        <label key={g.ID} className="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted">
-          <Checkbox checked={value.includes(g.ID!)} onCheckedChange={() => toggle(g.ID!)} />
-          <span className="flex-1 truncate text-sm">{g.Name}</span>
-          <span className="text-xs text-muted-foreground">#{g.ID}</span>
-        </label>
-      ))}
-      </div>
-    </ScrollArea>
+    <>
+      <ScrollArea key={page.offset} className="max-h-48 rounded-lg border p-2">
+        <div className="space-y-1">
+          {page.rows.map(g => (
+            <label key={g.ID} className="flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted">
+              <Checkbox disabled={disabled} checked={value.includes(g.ID!)} onCheckedChange={() => toggle(g.ID!)} />
+              <span className="flex-1 truncate text-sm">{g.Name}</span>
+              <span className="text-xs text-muted-foreground">#{g.ID}</span>
+            </label>
+          ))}
+        </div>
+      </ScrollArea>
+      <CatalogPager page={page} disabled={disabled} />
+      {!disabled && <p className="text-xs text-muted-foreground">{t('list.selected', { count: value.length })}</p>}
+    </>
   )
 }
 
@@ -347,7 +351,7 @@ export default function Accounts() {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: [
       'accounts',
-      { limit, offset, name, sort: activeSort ?? 'id', order, template_id: templateId === 'all' ? undefined : Number(templateId), enabled: enabledFilter === 'all' ? undefined : enabledFilter === 'true', group_id: groupFilterValue(groupIdFilter) },
+      { kind, limit, offset, name, sort: activeSort ?? 'id', order, template_id: templateId === 'all' ? undefined : Number(templateId), enabled: enabledFilter === 'all' ? undefined : enabledFilter === 'true', group_id: groupFilterValue(groupIdFilter) },
     ],
     queryFn: () =>
       api.listAccounts({
@@ -363,22 +367,16 @@ export default function Accounts() {
       }),
     refetchInterval: 10_000,
   })
-  const templatesQ = useQuery({ queryKey: ['templates'], queryFn: () => api.listTemplates({ limit: 100 }) })
-  // 稳定引用：未加载时的 [] 不能每帧换身份（batchTplCtx 的 useMemo 依赖它）
-  const templates = useMemo(() => templatesQ.data?.rows ?? [], [templatesQ.data])
-  // Shared login accepts Codex OAuth / BPS device-code templates and SIWC templates
-  // (SIWC 是两段式授权，但入口是同一个「登录」按钮）。
-  const hasLoginTemplates = useMemo(
-    () => templates.some(tp => deviceLoginProvider(tp.CredentialType) !== null || isSIWCCredentialType(tp.CredentialType)),
-    [templates],
-  )
-  const groupsQ = useQuery({ queryKey: ['groups'], queryFn: () => api.listGroups({ limit: 100 }) })
-  const groups = groupsQ.data?.rows ?? []
-  // 分组筛选的选项：复用上面这一份分组查询（不新开请求）；空列表仍有「全部/未分组」。
-  const groupOptions = groupFilterOptions(groups)
-  const groupOptionLabels = Object.fromEntries(
-    groupOptions.map(o => [o.value, o.labelKey ? t(o.labelKey) : (o.name ?? o.value)]),
-  )
+  const templateFilter = useTemplateWindow(true, templateId)
+  const completeCatalog = templateFilter.complete
+  // Shared login accepts Codex OAuth / BPS device-code templates and SIWC templates.
+  const hasLoginTemplates = templateFilter.rows.some(tp => deviceLoginProvider(tp.CredentialType) !== null || isSIWCCredentialType(tp.CredentialType))
+  const creatableTemplateCount = useMemo(() => {
+    const templates = templateFilter.rows
+    return templates.filter(tp => !isBpsCt(tp.CredentialType)).filter(tp => !isSIWCCredentialType(tp.CredentialType)).length
+  }, [templateFilter.rows])
+  const groupFilter = useGroupWindow(true, groupIdFilter)
+  const groupOptions = groupFilterOptions(groupFilter.rows)
   const rows = useMemo(() => data?.rows ?? [], [data?.rows])
 
   // 行勾选（跨页保留，筛选/翻页后清空）——
@@ -644,61 +642,51 @@ export default function Accounts() {
   }
   // 批量有效模板四分：替换模板优先，否则按选中行（账号 Template 回退到模板列表）。
   // 与单条不同，批量会同时命中 codex 与非 codex：mixed/unresolved 下 BaseURL 一律不发。
-  const batchCtOf = useCallback(
-    (acc?: AccountView): string | undefined =>
-      (acc?.Template?.CredentialType as string | undefined) ?? (templates.find(p => p.ID === acc?.TemplateID)?.CredentialType as string | undefined),
-    [templates],
+  const sourceCtOf = useCallback(
+    (acc?: AccountView) => acc?.Template?.CredentialType ?? templateFilter.rows.find(p => p.ID === acc?.TemplateID)?.CredentialType,
+    [templateFilter.rows],
   )
+  const batchWindow = useTemplateWindow(batchUpdateOpen, batchDraft.template_id)
+  const batchTypes = useMemo(() => selected.map(id => sourceCtOf(rows.find(r => r.ID === id))), [selected, rows, sourceCtOf])
   const batchTplCtx: TplCtx = useMemo(() => {
     if (batchDraft.template_id !== undefined) {
-      const tpl = templates.find(p => String(p.ID) === batchDraft.template_id)
-      return tplCtxOf(tpl?.CredentialType as string | undefined, tpl == null)
+      const ct = batchWindow.picked?.CredentialType
+      return tplCtxOf(ct, ct == null)
     }
     // 选中行可能不在当前页（翻页不清选择）：类型取不到就是 unresolved，不能
     // 落成 nonCodex —— 那会让投影把 base_url/upstream_key 发给未知行。
-    const states = selected.map(id => {
-      const ct = batchCtOf(rows.find(r => r.ID === id))
-      return ct == null ? 'unresolved' : tplCtxOf(ct, false)
-    })
+    const states = batchTypes.map(ct => ct == null ? 'unresolved' : tplCtxOf(ct, false))
     if (states.length === 0) return 'nonCodex'
     if (states.some(s => s === 'unresolved')) return 'unresolved'
     if (states.every(s => s === 'codex')) return 'codex'
     if (states.every(s => s === 'bps')) return 'bps'
     if (states.every(s => s === 'nonCodex')) return 'nonCodex'
     return 'mixed'
-  }, [batchDraft.template_id, selected, rows, batchCtOf, templates])
+  }, [batchDraft.template_id, batchTypes, batchWindow.picked])
   // 固定端点类型（codex/bps）：BaseURL 由 SDK 拥有，批量面禁用输入与清空勾选。
   const isBatchFixedEndpoint = batchTplCtx === 'codex' || batchTplCtx === 'bps'
   // 批量里只要可能命中 BPS，Upstream Key 就必须禁用：BPS 行非空会被 400。
-  // 批量里只要可能命中 BPS，Upstream Key 就必须禁用：BPS 行非空会被 400。
-  const batchHasBps = useMemo(
-    () => batchTplCtx === 'bps' || selected.some(id => isBpsCt(batchCtOf(rows.find(r => r.ID === id)))),
-    [batchTplCtx, selected, rows, batchCtOf],
-  )
-  // 选中行不在当前页/类型未加载：无法判断是不是 BPS，Key 同样禁用（fail-closed）。
+  const batchHasBps = batchTplCtx === 'bps' || batchTypes.some(isBpsCt)
   const batchUnresolved = batchTplCtx === 'unresolved'
-  // 批量换模板同样不得跨 BPS 边界（repository 对 to/from BPS 直接 400）：
-  // 只有「选中行全是 BPS」时才提供 BPS 模板，其余情况只提供非 BPS 模板。
-  const batchAllBps = useMemo(
-    () => selected.length > 0 && selected.every(id => isBpsCt(batchCtOf(rows.find(r => r.ID === id)))),
-    [selected, rows, batchCtOf],
-  )
-  // SIWC 同理（spec codex-siwc-login）：siwc 账号的凭据只能由登录流程写入，
-  // 把别的账号批量换到 siwc 模板会留下「模板说 siwc、ext 里还是旧 oauth/pat」的行。
-  const batchAllSiwc = useMemo(
-    () => selected.length > 0 && selected.every(id => isSIWCCredentialType(batchCtOf(rows.find(r => r.ID === id)))),
-    [selected, rows, batchCtOf],
-  )
-  const batchTemplateChoices = useMemo(
-    () => templates.filter(tp => isBpsCt(tp.CredentialType) === batchAllBps)
-      .filter(tp => isSIWCCredentialType(tp.CredentialType) === batchAllSiwc),
-    [templates, batchAllBps, batchAllSiwc],
-  )
+  const batchCanSwitch = batchTypes.length > 0 && matchesTemplateFace(batchTypes, batchTypes[0])
+  const batchTemplateChoices = useMemo(() => {
+    if (!batchCanSwitch) return []
+    const templates = batchWindow.rows
+    const batchAllBps = batchTypes.every(isBpsCt)
+    const batchAllSiwc = batchTypes.every(isSIWCCredentialType)
+    return templates.filter(tp => isBpsCt(tp.CredentialType) === batchAllBps)
+      .filter(tp => isSIWCCredentialType(tp.CredentialType) === batchAllSiwc)
+      .filter(tp => matchesTemplateFace(batchTypes, tp.CredentialType))
+  }, [batchWindow.rows, batchTypes, batchCanSwitch])
   // 「清空分组」只由 []（明确的空集合）表达；选了具体分组时勾选框必须是未勾选
   // （否则文案说「清空」、实际是替换，用户取消勾选还会把变更丢掉）。
   const clearGroupsChecked = batchDraft.group_ids !== undefined && batchDraft.group_ids.length === 0
   const submitBatchUpdate = () => {
     if (selected.length === 0) return
+    if (batchDraft.template_id !== undefined && !matchesTemplateFace(batchTypes, batchWindow.picked?.CredentialType)) {
+      setBatchErr(t('accounts.batchTemplateBlocked'))
+      return
+    }
     // 混合/未解析 + 用户真的表态了 BaseURL（非空值或显式清空）⇒ 拒绝；
     // 纯空白投影后本来就不发，不该把用户堵在提示里。
     const baseUrlExpressed = batchDraft.base_url === null || (batchDraft.base_url?.trim() ?? '') !== ''
@@ -780,11 +768,18 @@ export default function Accounts() {
   // `useEffect(…, [groupsEcho.data])` 在二次打开时根本不会跑——线上表现就是
   // 「分组取到了但一个都没勾上」。展示派生就没有这个依赖。
   const groupsEcho = useQuery({
-    queryKey: ['account-groups', editing?.ID],
-    queryFn: () => api.getAccountGroups(editing!.ID!),
+    queryKey: ['account-groups', kind, dialogOpen ? editing?.ID : undefined],
+    queryFn: async ({ signal }) => {
+      const echo = await api.getAccountGroups(editing!.ID!)
+      signal.throwIfAborted()
+      return accountGroupEcho(echo)
+    },
     enabled: !!editing && dialogOpen,
+    staleTime: 0,
+    gcTime: 0,
   })
-  const groupsLoaded = !editing || (groupsEcho.data !== undefined && !groupsEcho.isError)
+  const groupsLoaded = !editing || readyGroupEcho(groupsEcho)
+  const groupWriteBlocked = draft.group_ids !== undefined && !groupsLoaded
 
   // 基线 ⊕ 草稿 = 控件与校验只读的派生视图。分组回显进**基线**（不进草稿）：
   // 回显未到前控件禁用，用户勾选只会写 draft.group_ids（稀疏增量）。
@@ -842,32 +837,6 @@ export default function Accounts() {
     setCodexFields({ codex_oauth_token: '', codex_oauth_refresh_token: '', codex_oauth_expires_at: '', codex_pat_key: '', codex_email: '', codex_account_id: '' })
     setDialogOpen(true)
   }
-
-  // 出口代理候选（spec proxy-pool §7）：管理面 = GET /proxies（全部，含平台与各供应商
-  // 私池），供应商面 = GET /api/user/supplier/proxies（只有自己的）。同一批相对路径方法，
-  // 切 base 即切作用域。任一打开着的账号对话框（新建/编辑/批量/导入/登录）都需要候选。
-  const proxiesQ = useQuery({
-    queryKey: ['proxies', kind],
-    queryFn: () => api.listProxies(),
-    enabled: dialogOpen || batchUpdateOpen || importOpen || loginOpen,
-  })
-  const proxyItems = useMemo(
-    () => {
-      const items = proxySelectItems(proxiesQ.data?.rows ?? [], {
-        directLabel: t('accounts.proxy.direct'),
-        unchangedLabel: t('accounts.proxy.unchanged'),
-        // 停用代理仍可选，但选项上要能看出来（否则用户会把「账号不接流量」当 bug）
-        disabledSuffix: t('accounts.proxy.disabledSuffix'),
-      })
-      // 回显兜底：候选列表还没到时，已绑定的值仍要能显示（否则闭合态是空白）。
-      const bound = editing?.proxy_id
-      if (bound != null && items[String(bound)] === undefined) {
-        items[String(bound)] = editing?.proxy_name ?? `#${bound}`
-      }
-      return items
-    },
-    [proxiesQ.data, editing, t],
-  )
 
   // 表单直填凭据：codex 类型账号本体（upstream_key 可空）+ 链式 PUT account_ext
   // （codex_oauth_* 列组 / codex_pat_key 按模板类型分流；与「扩展配置」弹窗共用写路径）。
@@ -939,7 +908,7 @@ export default function Accounts() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['accounts'] })
       // 分组回显单独缓存：本次可能改过分组，下次打开必须先取新值（否则先显示旧分组）。
-      if (editing) qc.invalidateQueries({ queryKey: ['account-groups', editing.ID] })
+      if (editing) qc.invalidateQueries({ queryKey: ['account-groups', kind, editing.ID], refetchType: 'none' })
       setDialogOpen(false)
       toast.add({ title: t('accounts.saveSuccess'), type: 'success' })
     },
@@ -1013,7 +982,7 @@ export default function Accounts() {
     // codex-oauth → codex_oauth_token；codex-pat → codex_pat_key（后端同步校验）。
     // Use effectiveSelCt (fail-closed) so delayed template query does not bypass validation
     if (!view.name.trim() || !view.template_id) return
-    if (isSelUnresolved) return // fail-closed: do not submit while unresolved
+    if (templateWriteBlocked || groupWriteBlocked) return // 未解析时仅允许无关的稀疏改动
     // 判据读草稿不读视图：缺席合法（创建取服务端缺省）；有值必须是 ≥1 的整数
     // （契约不接受 null/0，service.go:917）。空串/0/非法小数一律禁用保存。
     if (maxConcurrencyInvalid) return
@@ -1105,7 +1074,9 @@ export default function Accounts() {
 
   const errMsg = (e: unknown) => (e instanceof ApiUnauthorized ? null : (e as Error)?.message)
   const templateName = (a: AccountView) => a.Template?.Name ?? (a.TemplateID ? `#${a.TemplateID}` : '—')
-  const selTemplate = templates.find(tp => String(tp.ID) === view.template_id)
+  const singleWindow = useTemplateWindow(dialogOpen, view.template_id)
+  const selTemplate = singleWindow.picked
+  const editingCt = editing ? sourceCtOf(editing) : undefined
   // 有效凭据：编辑未改时以嵌入 Template 为准，仅 ID 变更时查替换模板，未解析时禁用
   const isEditingUnchanged = !!(editing && String(editing.TemplateID) === view.template_id)
   const effectiveSelCt: string | undefined = isEditingUnchanged
@@ -1118,18 +1089,12 @@ export default function Accounts() {
   // 模板切换不得跨 BPS / SIWC 边界：两边的账号行结构不同（凭据在 ext 或由登录
   // 流程写入、端点归 SDK），跨边界切换会留下与模板矛盾的 ext 行（批量面已同样
   // 拒绝）。新建走同一判据：BPS/SIWC 只能由登录流程创建，通用新建不提供这些模板。
-  const templateChoices = useMemo(() => {
-    // 编辑时以「账号真实模板」为准（列表行可能没有内嵌 Template，按 TemplateID 回查）。
-    const editingCt = editing
-      ? ((editing.Template?.CredentialType as string | undefined) ?? (templates.find(tp => tp.ID === editing.TemplateID)?.CredentialType as string | undefined))
-      : undefined
-    return templates.filter(tp => isBpsCt(tp.CredentialType) === isBpsCt(editingCt))
-      .filter(tp => isSIWCCredentialType(tp.CredentialType) === isSIWCCredentialType(editingCt))
-  }, [templates, editing])
-  const creatableTemplateCount = useMemo(
-    () => templates.filter(tp => !isBpsCt(tp.CredentialType)).filter(tp => !isSIWCCredentialType(tp.CredentialType)).length,
-    [templates],
-  )
+  const sourceTypes = editing ? [editingCt] : []
+  const templateWriteBlocked = draft.template_id !== undefined && !matchesTemplateFace(sourceTypes, effectiveSelCt)
+  const templates = singleWindow.rows
+  const templateChoices = templates.filter(tp => isBpsCt(tp.CredentialType) === isBpsCt(editingCt))
+    .filter(tp => isSIWCCredentialType(tp.CredentialType) === isSIWCCredentialType(editingCt))
+    .filter(tp => matchesTemplateFace(sourceTypes, tp.CredentialType))
   // 切模板**不碰** base_url 草稿（codex 约束在投影期施加：保存时落 null，
   // 切回非 codex 时输入框仍显示原值，用户没表态就不写）。
 
@@ -1141,13 +1106,13 @@ export default function Accounts() {
           <p className="text-sm text-muted-foreground">{t('accounts.subtitle')}</p>
         </div>
         <div className="flex items-center gap-2">
-        <Button variant="outline" onClick={() => setLoginOpen(true)} disabled={!hasLoginTemplates} title={!hasLoginTemplates ? t('accounts.login.noTemplate') : undefined}>
+        <Button variant="outline" onClick={() => setLoginOpen(true)} disabled={completeCatalog && !hasLoginTemplates} title={completeCatalog && !hasLoginTemplates ? t('accounts.login.noTemplate') : undefined}>
           <LogIn /> {t('accounts.login.button')}
         </Button>
-        <Button variant="outline" onClick={() => setImportOpen(true)} disabled={templates.length === 0} title={templates.length === 0 ? '无可用模板，请先创建 codex-oauth/pat 模板' : undefined}>
+        <Button variant="outline" onClick={() => setImportOpen(true)} disabled={completeCatalog && !templateFilter.rows.length} title={completeCatalog && !templateFilter.rows.length ? t('accounts.noTemplate') : undefined}>
           <Upload /> {t('accounts.import.button')}
         </Button>
-        <Button onClick={openCreate} disabled={creatableTemplateCount === 0} title={creatableTemplateCount === 0 ? t('accounts.noTemplate') : undefined}>
+        <Button onClick={openCreate} disabled={completeCatalog && creatableTemplateCount === 0} title={completeCatalog && !creatableTemplateCount ? t('accounts.noTemplate') : undefined}>
           <Plus /> {t('accounts.new')}
         </Button>
         </div>
@@ -1166,37 +1131,18 @@ export default function Accounts() {
         onNameChange={changeName}
       >
         {/* template 精确筛选 */}
-        <Select
-          items={Object.fromEntries([['all', t('accounts.allTemplates')], ...templates.map(tp => [String(tp.ID), tp.Name ?? `#${tp.ID}`])])}
-          value={templateId}
-          onValueChange={changeTemplate}
-        >
-          <SelectTrigger size="default" className="w-44 data-[size=default]:h-9" aria-label={t('accounts.filterTemplate')}>
-            <SelectValue placeholder={t('accounts.filterTemplate')} />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all" label={t('accounts.allTemplates')}>{t('accounts.allTemplates')}</SelectItem>
-            {templates.map(tp => (
-              <SelectItem key={tp.ID} value={String(tp.ID)} label={tp.Name ?? `#${tp.ID}`}>{tp.Name ?? `#${tp.ID}`}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <CatalogSelect
+          className="w-44" label={t('accounts.filterTemplate')} page={templateFilter}
+          options={[['all', t('accounts.allTemplates')], ...templateFilter.rows.map(nameChoice)]}
+          value={templateId} onValueChange={changeTemplate}
+        />
         {/* 分组单选（三态：全部分组 / 未分组 / 某分组）——选项与 wire 换算都在
             lib/account-group-filter 纯函数里（sentinel ⇄ 缺席/0/id 的唯一换算点）。 */}
-        <Select
-          items={groupOptionLabels}
-          value={groupIdFilter}
-          onValueChange={changeGroupFilter}
-        >
-          <SelectTrigger size="default" className="w-44 data-[size=default]:h-9" aria-label={t('accounts.groupFilter.label')}>
-            <SelectValue placeholder={t('accounts.groupFilter.label')} />
-          </SelectTrigger>
-          <SelectContent>
-            {groupOptions.map(o => (
-              <SelectItem key={o.value} value={o.value} label={groupOptionLabels[o.value]}>{groupOptionLabels[o.value]}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <CatalogSelect
+          className="w-44" label={t('accounts.groupFilter.label')} page={groupFilter}
+          options={groupOptions.map(o => [o.value, o.labelKey ? t(o.labelKey) : (o.name ?? o.value)])}
+          value={groupIdFilter} onValueChange={changeGroupFilter}
+        />
         {/* 启停三态筛选（管理面 enabled；与运行时失效 failed_at 无关） */}
         <Select
           items={{ all: t('accounts.state.all'), true: t('accounts.state.enabled'), false: t('accounts.state.disabled') }}
@@ -1258,7 +1204,7 @@ export default function Accounts() {
             {hasFilters ? (
               <Button className="mt-2" variant="outline" onClick={clearFilters}><Filter /> {t('list.reset')}</Button>
             ) : (
-              <Button className="mt-2" onClick={openCreate} disabled={templates.length === 0}><Plus /> {t('accounts.new')}</Button>
+              <Button className="mt-2" onClick={openCreate} disabled={completeCatalog && creatableTemplateCount === 0}><Plus /> {t('accounts.new')}</Button>
             )}
           </Card>
         </motion.div>
@@ -1450,16 +1396,13 @@ export default function Accounts() {
             <div className="space-y-1.5">
               <Label>{t('accounts.templateLabel')}</Label>
               {/* 只写模板：base_url 草稿不随模板切换而变（codex 约束在投影期施加，切回不丢值） */}
-              <Select
-                items={Object.fromEntries(templateChoices.map(tp => [String(tp.ID), tp.Name ?? `#${tp.ID}`]))}
-                value={view.template_id || null}
-                onValueChange={v => update('template_id', String(v))}
-              >
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  {templateChoices.map(tp => <SelectItem key={tp.ID} value={String(tp.ID)} label={tp.Name ?? `#${tp.ID}`}>{tp.Name ?? `#${tp.ID}`}</SelectItem>)}
-                </SelectContent>
-              </Select>
+              <CatalogSelect
+                label={t('accounts.templateLabel')} page={singleWindow}
+                options={templateChoices.map(nameChoice)} count={templateChoices.length}
+                pickedLabel={isEditingUnchanged ? editing?.Template?.Name : undefined}
+                value={view.template_id || null} onValueChange={v => update('template_id', v)}
+                disabled={save.isPending || (!!editing && !editingCt)}
+              />
               {isCodexExtCt(effectiveSelCt) && (
                 <p className="text-xs text-muted-foreground">{t('accounts.ext.credHint')}</p>
               )}
@@ -1547,7 +1490,7 @@ export default function Accounts() {
             ) : (
               <div className="space-y-1.5">
                 <Label htmlFor="acc-key">Upstream Key</Label>
-                <Input id="acc-key" type="password" value={view.upstream_key} placeholder="sk-..." onChange={e => update('upstream_key', e.target.value)} />
+                <Input id="acc-key" type="password" disabled={isSelUnresolved} value={view.upstream_key} placeholder="sk-..." onChange={e => update('upstream_key', e.target.value)} />
               </div>
             )}
             {/* codex_account_id 只属于 ext 凭据行（oauth/pat 手填）；SIWC 的账号 id 由
@@ -1592,21 +1535,13 @@ export default function Accounts() {
                 未改动（草稿里没有该键）⇒ 请求体不含 proxy_id（buildAccountPatch 是唯一投影）。 */}
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>
-              <Select
-                items={proxyItems}
-                value={proxySelectValue(view.proxy)}
-                onValueChange={v => update('proxy', parseProxySelectValue(v))}
-              >
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={PROXY_DIRECT_VALUE} label={t('accounts.proxy.direct')}>{t('accounts.proxy.direct')}</SelectItem>
-                  {Object.entries(proxyItems)
-                    .filter(([v]) => v !== PROXY_DIRECT_VALUE && v !== PROXY_UNCHANGED_VALUE)
-                    .map(([v, label]) => (
-                      <SelectItem key={v} value={v} label={label}>{label}</SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
+              {dialogOpen && (
+                <ProxyPicker
+                  value={proxySelectValue(view.proxy)}
+                  echo={editing}
+                  onValueChange={v => update('proxy', parseProxySelectValue(v))}
+                />
+              )}
               <p className="text-xs text-muted-foreground">{editing ? t('accounts.proxy.hint') : t('accounts.proxy.createHint')}</p>
               {editing && echoMayHideBinding(kind, editing.proxy_id) && (
                 <p className="text-xs text-muted-foreground">{t('accounts.proxy.invisibleHint')}</p>
@@ -1653,18 +1588,21 @@ export default function Accounts() {
             </div>
             <div className="space-y-1.5">
               <Label>{t('accounts.groupLabel')}</Label>
-              <GroupMultiSelect
-                groups={groups}
-                value={view.group_ids}
-                onChange={v => update('group_ids', v)}
-                disabled={!!editing && !groupsLoaded}
-              />
-              <p className="text-xs text-muted-foreground">{t('accounts.groupHint')}</p>
-              {editing && groupsEcho.isLoading && (
-                <p className="text-xs text-muted-foreground">{t('accounts.groupsLoading')}</p>
+              {dialogOpen && (
+                <GroupMultiSelect
+                  value={view.group_ids}
+                  onChange={v => update('group_ids', v)}
+                  disabled={!groupsLoaded || save.isPending}
+                />
               )}
-              {editing && groupsEcho.isError && (
-                <p className="text-sm text-destructive">{t('accounts.loadGroupsFailed')}</p>
+              <p className="text-xs text-muted-foreground">{t('accounts.groupHint')}</p>
+              {editing && !groupsLoaded && (
+                groupsEcho.isFetching ? <p className="text-xs text-muted-foreground">{t('accounts.groupsLoading')}</p> : (
+                  <div className="flex items-center gap-2">
+                    <p className="text-sm text-destructive">{t('accounts.loadGroupsFailed')}</p>
+                    <Button type="button" variant="outline" size="sm" onClick={() => void groupsEcho.refetch()}>{t('common.retry')}</Button>
+                  </div>
+                )
               )}
             </div>
             {save.isError && errMsg(save.error) && (
@@ -1679,7 +1617,7 @@ export default function Accounts() {
                 save.isPending ||
                 !view.name.trim() ||
                 !view.template_id ||
-                isSelUnresolved ||
+                templateWriteBlocked || groupWriteBlocked ||
                 // 判据读草稿：非法最大并发（空串/0/小数）；缺席合法
                 maxConcurrencyInvalid ||
                 parseMultiplier(view.cost_multiplier) === null ||
@@ -1764,17 +1702,14 @@ export default function Accounts() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label>{t('accounts.templateLabel')}</Label>
-                <Select
-                  items={Object.fromEntries([['all', t('list.unchanged')], ...batchTemplateChoices.map(tp => [String(tp.ID), tp.Name ?? `#${tp.ID}`])])}
+                <CatalogSelect
+                  label={t('accounts.templateLabel')} page={batchWindow}
+                  options={[['all', t('list.unchanged')], ...batchTemplateChoices.map(nameChoice)]}
+                  count={batchTemplateChoices.length} empty={!batchCanSwitch ? t('accounts.batchTemplateBlocked') : undefined}
                   value={batchDraft.template_id ?? 'all'}
+                  disabled={batchUpdate.isPending || (!batchCanSwitch && !batchDraft.template_id)}
                   onValueChange={v => v === 'all' ? clearBatch('template_id') : updateBatch('template_id', v)}
-                >
-                  <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all" label={t('list.unchanged')}>{t('list.unchanged')}</SelectItem>
-                    {templates.map(tp => <SelectItem key={tp.ID} value={String(tp.ID)} label={tp.Name ?? `#${tp.ID}`}>{tp.Name ?? `#${tp.ID}`}</SelectItem>)}
-                  </SelectContent>
-                </Select>
+                />
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="ba-max">{t('accounts.maxLabel')}</Label>
@@ -1783,15 +1718,16 @@ export default function Accounts() {
             </div>
             <div className="space-y-1.5">
               <Label>{t('accounts.batchGroupLabel')}</Label>
-              <GroupMultiSelect
-                groups={groups}
-                value={batchDraft.group_ids ?? []}
-                onChange={v => updateBatch('group_ids', v.map(Number))}
-                disabled={clearGroupsChecked}
-              />
+              {batchUpdateOpen && (
+                <GroupMultiSelect
+                  value={batchDraft.group_ids ?? []}
+                  onChange={v => v.length ? updateBatch('group_ids', v) : clearBatch('group_ids')}
+                  disabled={clearGroupsChecked || batchUpdate.isPending}
+                />
+              )}
               <p className="text-xs text-muted-foreground">{t('accounts.batchGroupHint')}</p>
               <label className="flex cursor-pointer items-center gap-2.5 py-0.5">
-                <Checkbox checked={clearGroupsChecked} onCheckedChange={c => c === true ? updateBatch('group_ids', []) : clearBatch('group_ids')} />
+                <Checkbox checked={clearGroupsChecked} disabled={batchUpdate.isPending} onCheckedChange={c => c === true ? updateBatch('group_ids', []) : clearBatch('group_ids')} />
                 <span className="text-sm">{t('accounts.batchClearGroups')}</span>
               </label>
             </div>
@@ -1821,22 +1757,13 @@ export default function Accounts() {
               <Label>{t('accounts.proxy.label')}</Label>
               {/* 批量三态：默认「不变」（不发键）；直连 ⇒ proxy_id: null；具体代理 ⇒ 该 id。
                   不把「读面回显 null」当成要解绑（那是逐账号的语义，批量面拿不到回显）。 */}
-              <Select
-                items={proxyItems}
-                value={batchDraft.proxy === undefined ? PROXY_UNCHANGED_VALUE : proxySelectValue(batchDraft.proxy)}
-                onValueChange={v => { const sel = parseBatchProxyValue(v); if (sel === null) clearBatch('proxy'); else updateBatch('proxy', sel) }}
-              >
-                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={PROXY_UNCHANGED_VALUE} label={t('accounts.proxy.unchanged')}>{t('accounts.proxy.unchanged')}</SelectItem>
-                  <SelectItem value={PROXY_DIRECT_VALUE} label={t('accounts.proxy.direct')}>{t('accounts.proxy.direct')}</SelectItem>
-                  {Object.entries(proxyItems)
-                    .filter(([v]) => v !== PROXY_DIRECT_VALUE && v !== PROXY_UNCHANGED_VALUE)
-                    .map(([v, label]) => (
-                      <SelectItem key={v} value={v} label={label}>{label}</SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
+              {batchUpdateOpen && (
+                <ProxyPicker
+                  batch
+                  value={batchDraft.proxy === undefined ? PROXY_UNCHANGED_VALUE : proxySelectValue(batchDraft.proxy)}
+                  onValueChange={v => { const sel = parseBatchProxyValue(v); if (sel === null) clearBatch('proxy'); else updateBatch('proxy', sel) }}
+                />
+              )}
               <p className="text-xs text-muted-foreground">{t('accounts.proxy.batchHint')}</p>
             </div>
             <div className="space-y-1.5">
@@ -2204,17 +2131,11 @@ export default function Accounts() {
       <CodexLoginDialog
         open={loginOpen}
         onOpenChange={setLoginOpen}
-        templates={templates}
-        groups={groups}
-        proxies={proxiesQ.data?.rows ?? []}
         onDone={() => qc.invalidateQueries({ queryKey: ['accounts'] })}
       />
       <CodexImportDialog
         open={importOpen}
         onOpenChange={setImportOpen}
-        templates={templates}
-        groups={groups}
-        proxies={proxiesQ.data?.rows ?? []}
         onDone={() => qc.invalidateQueries({ queryKey: ['accounts'] })}
       />
     </div>

@@ -48,27 +48,35 @@ import (
 const orgInviteColumns = `id, org_id, email_normalized, invited_by, status, token_hash,
 	expires_at, accepted_at, created_at, updated_at`
 
-// orgInviteListLimit 单组织邀请列表上限（V1 的邀请量很小；只防 unbounded 扫描）。
+// orgInviteListLimit 本人面待处理邀请列表上限。
 const orgInviteListLimit = 200
 
-// ListOrgInvites 组织邀请列表（owner 面；id 降序，含已落终态的行——审计可见）。
-func (r *OrgRepo) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
-	rows, err := r.query(ctx,
-		`SELECT `+orgInviteColumns+` FROM public.org_invites WHERE org_id = $1
-		 ORDER BY id DESC LIMIT $2`, []any{orgID, orgInviteListLimit})
+// ListOrgInvites 组织全部状态的邀请（owner 面）。越界时末行仅携带同一快照的总数，不入页。
+func (r *OrgRepo) ListOrgInvites(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgInvite, int64, error) {
+	rows, err := r.query(ctx, `WITH scoped AS NOT MATERIALIZED (
+		SELECT id, email_normalized, invited_by, status, expires_at, accepted_at, created_at
+		FROM public.org_invites WHERE org_id = $1
+	), totals AS (SELECT count(*) AS total FROM scoped)
+	SELECT scoped.*, total FROM scoped CROSS JOIN totals
+	ORDER BY id DESC LIMIT $2 OFFSET (SELECT LEAST($3, GREATEST(total - 1, 0)) FROM totals)`,
+		[]any{orgID, limit, offset})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
+	var total int64
 	out := make([]*domain.OrgInvite, 0, 16)
 	for rows.Next() {
-		inv, err := scanOrgInvite(rows)
-		if err != nil {
-			return nil, err
+		inv := &domain.OrgInvite{OrgID: orgID}
+		if err := rows.Scan(&inv.ID, &inv.EmailNormalized, &inv.InvitedBy, &inv.Status,
+			&inv.ExpiresAt, &inv.AcceptedAt, &inv.CreatedAt, &total); err != nil {
+			return nil, 0, err
 		}
-		out = append(out, inv)
+		if int64(offset) < total {
+			out = append(out, inv)
+		}
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 // ListMyInvitations 发给当前登录邮箱的 pending 邀请（本人面；org_name JOIN 回来）。
@@ -305,8 +313,8 @@ func scanOrgInvite(rows rowScanner) (*domain.OrgInvite, error) {
 
 // --- Repository 门面转发（service.OrgInviteStore + repository.TxStore） ---
 
-func (r *Repository) ListOrgInvites(ctx context.Context, orgID int64) ([]*domain.OrgInvite, error) {
-	return r.Orgs.ListOrgInvites(ctx, orgID)
+func (r *Repository) ListOrgInvites(ctx context.Context, orgID int64, limit, offset int) ([]*domain.OrgInvite, int64, error) {
+	return r.Orgs.ListOrgInvites(ctx, orgID, limit, offset)
 }
 
 func (r *Repository) ListMyInvitations(ctx context.Context, emailNormalized string) ([]*domain.MyInvitation, error) {

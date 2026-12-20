@@ -227,6 +227,10 @@ func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceD
 	return int64(len(rows)), nil
 }
 
+func (*fakeStore) ListProbeRuleGrid(context.Context, string, int, int) ([]repository.ProbeRuleGridCell, int64, error) {
+	panic("unexpected grid read; history uses ListProbeRuleStates")
+}
+
 // ListProbeRuleStates 见 ProbeRuleStore。
 func (f *fakeStore) ListProbeRuleStates(_ context.Context, q repository.ProbeRuleStateQuery) ([]domain.ProbeRuleState, int64, error) {
 	if f.probeRuleStatesErr != nil {

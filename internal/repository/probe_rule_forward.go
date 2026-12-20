@@ -99,6 +99,10 @@ func (r *Repository) ListProbeRuleStates(ctx context.Context, q ProbeRuleStateQu
 	return r.ProbeRuleStates.ListProbeRuleStates(ctx, q)
 }
 
+func (r *Repository) ListProbeRuleGrid(ctx context.Context, grid string, limit, offset int) ([]ProbeRuleGridCell, int64, error) {
+	return r.ProbeRuleStates.ListProbeRuleGrid(ctx, grid, limit, offset)
+}
+
 // AcquireRuleTickLock 见 ProbeRuleStateRepo.AcquireRuleTickLock。
 func (r *Repository) AcquireRuleTickLock(ctx context.Context, ruleID int64) (func(), bool, error) {
 	return r.ProbeRuleStates.AcquireRuleTickLock(ctx, ruleID)

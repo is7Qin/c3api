@@ -151,6 +151,34 @@ describe('termsOfSubscription / termsOfPlan', () => {
   })
 })
 
+describe('编辑期间刷新订阅详情', () => {
+  it('历史纠偏后订阅换引用不等于条款变化；只比较目标和七个全量替换字段', async () => {
+    const { subscriptionTermsForm, sameSubscriptionTerms } = await import('./subscription.ts')
+    const original = { id: 7, period_kind: 'months' as const, period_count: 1, price_usd: 5, allowance_usd: 60,
+      group_id: null, concurrency_floor: 1, grace_days: 0, auto_renew: false }
+    const draft = subscriptionTermsForm(original)
+    assert.deepEqual(draft, { period_kind: 'months', period_count: '1', price_usd: '5', allowance_usd: '60',
+      group_id: '', concurrency_floor: '1', grace_days: '0' })
+    draft.price_usd = '46'
+    const refreshed = { ...original, auto_renew: true }
+    assert.equal(sameSubscriptionTerms(original, refreshed), true)
+    for (const [field, value] of Object.entries({ id: 8, period_kind: 'days', period_count: 2, price_usd: 46,
+      allowance_usd: 61, group_id: 3, concurrency_floor: 0, grace_days: 1 })) {
+      assert.equal(sameSubscriptionTerms(original, { ...refreshed, [field]: value }), false, field)
+    }
+  })
+
+  it('改本期拒绝换段和同段改额，不因换窗口或无关字段变化误报', async () => {
+    const { sameSubscriptionCycle } = await import('./subscription.ts')
+    const original = { subscription_id: 7, id: 19, cycle_index: 3, segment: 1, granted_amount_usd: 60.5, charged_amount_usd: 5 }
+    const refreshed = { ...original, charged_amount_usd: 6 }
+    assert.equal(sameSubscriptionCycle(original, refreshed), true)
+    for (const [field, value] of Object.entries({ subscription_id: 8, id: 20, cycle_index: 4, granted_amount_usd: 77 })) {
+      assert.equal(sameSubscriptionCycle(original, { ...refreshed, [field]: value }), false, field)
+    }
+  })
+})
+
 describe('parseUSDInput', () => {
   it('常规金额（含 0 与小数）', () => {
     assert.equal(parseUSDInput('0'), 0)

@@ -101,8 +101,8 @@ export function cellToneLabelKey(tone: CellTone): string {
 /**
  * truncationShare 是「preview 被截断」的占比（0..1）。
  *
- * 分子 = `preview_truncated` 为真的格子数；分母 = **本次载入的全部格子**（含
- * `probed_at` 为空的历史行）。定义写进 i18n 的 `probeRules.summary.truncatedHint`：
+ * 分子 = `preview_truncated` 为真的格子数；分母 = **本页载入的全部格子**（含
+ * `probed_at` 为空的格子）。定义写进 i18n 的 `probeRules.summary.truncatedHint`：
  * 它是**规则健康度**指标，不是账号健康度——占比持续偏高说明该规则的 prompt 让模型
  * 输出过长，运维应改 prompt 而不是怀疑账号（spec §6 的明确口径）。
  */
@@ -115,25 +115,25 @@ export function truncationShare(states: readonly Pick<ProbeRuleState, 'preview_t
   return n / states.length
 }
 
-/**
- * groupStatesByAccount 把扁平的状态格按账号聚成「一行一个账号」的矩阵行。
- *
- * 行内按 ruleId 排序，保证同一账号在不同刷新之间列序稳定（否则颜色会跳）。
- */
-export function groupStatesByAccount(states: readonly ProbeRuleState[]): Map<number, ProbeRuleState[]> {
-  const out = new Map<number, ProbeRuleState[]>()
+// 保持服务端行序。列由规则列表定位，缺少的状态格不补造。
+export function groupStatesByAccount(
+  states: readonly ProbeRuleState[],
+  rules: readonly Pick<ProbeRule, 'id' | 'revision' | 'enabled'>[],
+) {
+  const byRule = new Map(rules.map(rule => [rule.id, rule]))
+  const rows = new Map<number, { name: string; status: ProbeRuleState['account_status']; cells: Map<number, ProbeRuleState> }>()
   for (const s of states) {
-    const bucket = out.get(s.account_id)
-    if (bucket) {
-      bucket.push(s)
-    } else {
-      out.set(s.account_id, [s])
+    let row = rows.get(s.account_id)
+    if (!row) {
+      row = { name: s.account_name, status: s.account_status, cells: new Map() }
+      rows.set(s.account_id, row)
     }
+    // 后续页只轮询规则。只补历史标记，不改缓存，也不撤销服务端已判定的历史。
+    const rule = byRule.get(s.rule_id)
+    const stale = rule && (!rule.enabled || (s.rule_revision != null && s.rule_revision !== rule.revision))
+    row.cells.set(s.rule_id, stale && !s.historical ? { ...s, historical: true } : s)
   }
-  for (const bucket of out.values()) {
-    bucket.sort((a, b) => a.rule_id - b.rule_id)
-  }
-  return out
+  return rows
 }
 
 // ============================================================================
@@ -190,6 +190,14 @@ export const TARGET_DIMENSION_LABEL_KEY = {
   groups: 'probeRules.targets.groups',
   templates: 'probeRules.targets.templates',
   accounts: 'probeRules.targets.accounts',
+} as const
+
+// 账号生命周期只来自 grid 回执，不从选择器或状态格事实推断。
+export const ACCOUNT_STATUS_LABEL_KEY = {
+  active: 'status.active',
+  failed: 'status.failed',
+  disabled: 'status.disabled',
+  deleted: 'probeRules.grid.deleted',
 } as const
 
 /** 三态 → i18n key（`true`/`false`/`unknown`；`false` 是确定性否证，`unknown` 是没测出来）。 */

@@ -20,9 +20,15 @@
 //      已有活跃订阅禁用；我的订阅走 `userSubscriptionListParams` + `item.subscription.status`。
 //
 // ⚠ web 的测试不得读 web/ 之外的文件（Dockerfile 的 web stage 只 COPY web/）。
-import { describe, it } from 'node:test'
+import { describe, it, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter } from 'react-router-dom'
+import { createServer } from 'vite'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 // 剥注释后再做「不得出现/恰一处」类断言：注释里解释「不暴露 /cancel」是合法的，
@@ -193,7 +199,8 @@ describe('W3 订阅页（管理面）', () => {
   it('改条款与改本期是两条命令（七字段全量 / 单字段）', () => {
     assert.equal(count(SUBS, 'patchSubscription('), 1)
     assert.equal(count(SUBS, 'patchSubscriptionCycle('), 1)
-    const terms = blockOf(SUBS, 'const submitTerms = ')
+    const terms = blockOf(SUBS, 'body: {')
+    assert.ok(SUBS.includes(`termsMut.mutate(${terms})`), '校验实际提交的 body，而不是相邻的表单初值')
     for (const field of ['period_kind', 'period_count', 'price_usd', 'allowance_usd', 'group_id', 'concurrency_floor', 'grace_days']) {
       assert.ok(terms.includes(`${field}:`), `改条款缺字段 ${field}`)
     }
@@ -216,6 +223,261 @@ describe('W3 订阅页（管理面）', () => {
     assert.ok(SUBS.includes('detail.grant ?'), 'grant 为 null 必须走「无未收口周期」分支')
     assert.ok(SUBS.includes('subscriptions.detail.eventsEmpty'))
     assert.ok(SUBS.includes('subscriptions.detail.cyclesEmpty'))
+  })
+})
+
+describe('订阅历史分页', () => {
+  it('详情缓存刷新中不允许开框；改条款开框和保存时都同步核对详情', () => {
+    assert.ok(SUBS.includes("const detail = detailQ.isSuccess && detailQ.fetchStatus === 'idle' ? detailQ.data : undefined"))
+    assert.ok(SUBS.includes('const sub = detail?.subscription'))
+    assert.ok(SUBS.includes('onClick={openTerms} disabled={!sub}'))
+    assert.ok(SUBS.includes('isCurrentSubscriptionRead(qc.getQueryState(detailQuery.queryKey), detail)'))
+    for (const [name, action] of [['openTerms', 'setTermsForm(subscriptionTermsForm(sub))'], ['openCycleEditor', 'setEditingCycle(openCycle)'],
+      ['submitTerms', 'termsMut.mutate('], ['submitCycle', 'cycleMut.mutate(']]) {
+      const start = SUBS.indexOf(`const ${name} = () => {`)
+      const end = SUBS.indexOf(action)
+      assert.ok(start >= 0 && end > start && SUBS.slice(start, end).includes('!detailIsCurrent()'), action)
+    }
+  })
+
+  it('两个编辑框内均可重试详情，保存按钮和提交守卫共用编辑基线判据', () => {
+    assert.ok(SUBS.includes('const detailFailure = detailQ.isError && <LoadFailed onRetry={() => detailQ.refetch()} />'))
+    for (const kind of ['Terms', 'Cycle']) {
+      const start = SUBS.indexOf(`t('subscriptions.patch${kind}.title')`)
+      const end = SUBS.indexOf('</Dialog>', start)
+      assert.ok(start >= 0 && end > start)
+      const dialog = SUBS.slice(start, end)
+      assert.ok(dialog.includes('{detailFailure}'), kind)
+      assert.ok(dialog.includes(`onClick={submit${kind}} disabled={!canSave${kind}}`), kind)
+      const submit = SUBS.slice(SUBS.indexOf(`const submit${kind} = () => {`), SUBS.indexOf(`${kind.toLowerCase()}Mut.mutate(`))
+      assert.ok(submit.includes(`!canSave${kind}`), kind)
+    }
+    assert.ok(SUBS.includes('setTermsFor(sub)') && SUBS.includes('sameSubscriptionTerms(termsFor, sub)'))
+    assert.doesNotMatch(SUBS, /termsFor [!=]== sub/)
+  })
+
+  it('认购要等活跃检查结束，并在点击时重新核对同一查询，不能沿用空缓存', () => {
+    assert.ok(USER_PLANS.includes("const mineLoaded = mineQ.isSuccess && mineQ.fetchStatus === 'idle'"))
+    const buy = blockOf(USER_PLANS, 'checkout.mutate(plan.id)')
+    assert.ok(buy.slice(0, buy.indexOf('checkout.mutate(')).includes('!isCurrentSubscriptionRead(qc.getQueryState(mineQuery.queryKey), mineQ.data)'))
+  })
+
+  it('点击早于重渲染时拒绝刷新中、失败、换代和失效的订阅缓存', async () => {
+    const { isCurrentSubscriptionRead } = await import('./subscription.ts')
+    const client = new QueryClient()
+    const queryKey = ['user', 'subscriptions', 8, { active_only: true }]
+    const empty = client.setQueryData(queryKey, { total: 0, items: [] })
+    const current = () => isCurrentSubscriptionRead(client.getQueryState(queryKey), empty)
+    assert.equal(current(), true)
+    const next = Promise.withResolvers<{ total: number; items: number[] }>()
+    const request = client.fetchQuery({ queryKey, queryFn: () => next.promise })
+    assert.equal(current(), false)
+    next.resolve({ total: 1, items: [7] })
+    await request
+    assert.equal(current(), false)
+    const active = client.getQueryData(queryKey)
+    await client.invalidateQueries({ queryKey })
+    assert.equal(isCurrentSubscriptionRead(client.getQueryState(queryKey), active), false)
+    await assert.rejects(client.fetchQuery({ queryKey, queryFn: async () => { throw new Error() } }))
+    assert.equal(isCurrentSubscriptionRead(client.getQueryState(queryKey), active), false)
+  })
+
+  it('详情两套窗口同请求、同缓存键，换订阅重置；改本期只认服务器当前段', () => {
+    const query = blockOf(SUBS, 'api.getSubscription(')
+    assert.ok(query.includes("queryKey: [...SUBSCRIPTION_QUERY_KEY, 'detail', detailId, detailParams]"))
+    assert.ok(query.includes('api.getSubscription(detailId as number, detailParams)'))
+    assert.ok(query.includes('enabled: detailId != null'))
+    for (const name of ['cycles', 'events']) {
+      assert.ok(SUBS.includes(`${name}_limit: ${name}Page.limit`))
+      assert.ok(SUBS.includes(`${name}_offset: ${name}Page.offset`))
+      assert.ok(SUBS.includes(`total: detail?.${name}_total`))
+      assert.ok(SUBS.includes(`<Pagination {...${name}Pager}`))
+    }
+    const reset = blockOf(SUBS, 'setDetailId(id)')
+    assert.ok(reset.includes('setCyclesPage(FIRST_DETAIL_PAGE)') && reset.includes('setEventsPage(FIRST_DETAIL_PAGE)'))
+    assert.ok(SUBS.includes('openDetail(row.id)') && SUBS.includes('openDetail(created.id)'))
+    assert.ok(SUBS.includes('const openCycle = detail?.open_cycle'))
+    assert.doesNotMatch(SUBS, /cycles\.find\(/)
+    assert.ok(SUBS.includes('index: openCycle.cycle_index'))
+    assert.ok(SUBS.includes('setEditingCycle(openCycle)'))
+    assert.ok(SUBS.includes('sameSubscriptionCycle(editingCycle, openCycle)'), '刷新换段或同段改额后，旧表单不得覆盖新值')
+    assert.ok(SUBS.includes('qc.invalidateQueries({ queryKey: SUBSCRIPTION_QUERY_KEY })'))
+    assert.ok(USER_SUB.includes('qc.invalidateQueries({ queryKey: [...MY_SUBSCRIPTIONS_KEY, userID] })'))
+  })
+
+  it('目录只查最新一份活跃订阅，个人卡片只在换窗口后单查，两个链接都不是原生按钮', () => {
+    assert.ok(USER_PLANS.includes('...userSubscriptionListParams(1, 1), active_only: true, cycles_limit: 1'))
+    assert.ok(USER_PLANS.includes("queryKey: ['user', 'subscriptions', userID, mineParams]"))
+    assert.ok(USER_SUB.includes('queryKey: [...MY_SUBSCRIPTIONS_KEY, userID, params]'))
+    assert.ok(USER_SUB.includes('queryKey: [...MY_SUBSCRIPTIONS_KEY, sub.user_id, cyclesParams]'))
+    assert.ok(USER_SUB.includes('enabled: !embedded'))
+    assert.ok(USER_SUB.includes('if (listFailed && !embedded) void qc.cancelQueries({ queryKey: cyclesQuery.queryKey, exact: true })'),
+      '主列表失败时取消还在途的单卡查询，避免重试复用旧请求')
+    assert.ok(USER_SUB.includes('subscription_id: sub.id'))
+    assert.ok(USER_SUB.includes('cycles_offset: cyclesPage.offset'))
+    assert.ok(USER_SUB.includes('cyclesQ.refetch()'))
+    assert.equal(count(USER_SUB, 'nativeButton={false} render={<Link to="/user/plans" />}'), 2)
+  })
+
+  it('个人卡片只在初次显示用批读，回第一页也要单查；续费只用当前卡片', async () => {
+    const { detailPager, FIRST_DETAIL_PAGE } = await import('./page-numbers.ts')
+    assert.ok(USER_SUB.includes('const embedded = cyclesPage === FIRST_DETAIL_PAGE && cyclesPage.offset === 0'))
+    const query = { isSuccess: true, fetchStatus: 'idle', data: { total: 21 } }
+    let page = FIRST_DETAIL_PAGE
+    const pager = () => detailPager(page, next => { page = next }, query)
+    pager().onOffsetChange(20)
+    pager().onOffsetChange(0)
+    assert.deepEqual(page, FIRST_DETAIL_PAGE)
+    assert.notEqual(page, FIRST_DETAIL_PAGE, '返回第一页不能再使用首次批读标记')
+    assert.ok(USER_SUB.includes('isCurrentSubscriptionRead(qc.getQueryState(cyclesQuery.queryKey), cyclesQ.data)'))
+    assert.ok(USER_SUB.includes('if (!item.isCurrent()) return'))
+    assert.ok(USER_SUB.includes('renewOffFor?.isCurrent()'))
+  })
+
+  async function subscriptionServer(t: TestContext) {
+    const vite = await createServer({
+      root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
+      resolve: { alias: { '@': fileURLToPath(new URL('..', import.meta.url)) } },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null }, optimizeDeps: { noDiscovery: true },
+    })
+    t.after(() => vite.close())
+    Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => null }, configurable: true })
+    return vite
+  }
+
+  it('套餐页重读期间不可按缓存价格认购；点击时还要核对当前窗口和展示的数据', async t => {
+    const vite = await subscriptionServer(t)
+    const { default: i18n } = await vite.ssrLoadModule('/src/lib/i18n.ts')
+    const { default: Plans } = await vite.ssrLoadModule('/src/pages/user/plans.tsx')
+    const client = new QueryClient({ defaultOptions: { queries: { refetchOnMount: false } } })
+    client.setQueryData(['user', 'features'], { payment: true, subscription: true })
+    client.setQueryData(['user', 'me'], { ID: 8 })
+    client.setQueryData(['user', 'payment-methods'], [{ pay_type: 'test', currency: 'USD' }])
+    client.setQueryData(['user', 'subscriptions', 8, { page: 1, page_size: 1, active_only: true, cycles_limit: 1 }], { total: 0, items: [] })
+    const queryKey = ['user', 'subscription-plans', { page: 1, page_size: 20 }]
+    const page = (price_usd: number) => ({ total: 1, items: [{ id: 7, name: 'Plan', price_usd, period_kind: 'days', period_count: 30, allowance_usd: 2 }] })
+    const canBuy = () => {
+      const html = renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(MemoryRouter, null, createElement(Plans))))
+      const buy = html.match(/<button\b.*?<\/button>/gs)?.find(b => b.includes(i18n.t('subscriptions.user.plans.subscribe')))
+      assert.ok(buy)
+      return !buy.includes(' disabled=')
+    }
+    client.setQueryData(queryKey, page(5))
+    assert.equal(canBuy(), true)
+    const gate = Promise.withResolvers<ReturnType<typeof page>>()
+    const refresh = client.fetchQuery({ queryKey, queryFn: () => gate.promise })
+    assert.equal(canBuy(), false, 'cached price during refetch')
+    gate.resolve(page(17))
+    await refresh
+    assert.equal(canBuy(), true)
+    const catalog = client.getQueryCache().find({ queryKey })!
+    catalog.setState({ fetchStatus: 'paused' })
+    assert.equal(canBuy(), false, 'paused catalog')
+    catalog.setState({ fetchStatus: 'idle' })
+    await client.invalidateQueries({ queryKey })
+    assert.equal(canBuy(), false, 'invalidated catalog')
+    const buy = blockOf(USER_PLANS, 'checkout.mutate(plan.id)')
+    assert.ok(USER_PLANS.includes('isCurrentSubscriptionRead(qc.getQueryState(plansQuery.queryKey), plansQ.data)'))
+    assert.ok(buy.slice(0, buy.indexOf('checkout.mutate(')).includes('!plansAreCurrent()'))
+  })
+
+  it('真实 client 保留无参数访问并发送两个独立窗口；个人卡片整行采用单查结果', async t => {
+    const vite = await subscriptionServer(t)
+    const { adminApi, userApi } = await vite.ssrLoadModule('/src/lib/api/client.ts')
+    const urls: string[] = []
+    t.mock.method(globalThis, 'fetch', async (url: string) => {
+      urls.push(url)
+      return Response.json({})
+    })
+    await adminApi.getSubscription(7)
+    await adminApi.getSubscription(7, { cycles_limit: 10, cycles_offset: 20, events_limit: 50, events_offset: 100 })
+    await userApi.listUserSubscriptions({ subscription_id: 7, cycles_limit: 20, cycles_offset: 40 })
+    await userApi.listUserSubscriptions({ page: 1, page_size: 1, active_only: true, cycles_limit: 1 })
+    assert.deepEqual(urls, [
+      '/api/admin/subscriptions/7',
+      '/api/admin/subscriptions/7?cycles_limit=10&cycles_offset=20&events_limit=50&events_offset=100',
+      '/api/user/subscriptions?subscription_id=7&cycles_limit=20&cycles_offset=40',
+      '/api/user/subscriptions?page=1&page_size=1&active_only=true&cycles_limit=1',
+    ])
+    const { default: i18n } = await vite.ssrLoadModule('/src/lib/i18n.ts')
+    const { default: Page } = await vite.ssrLoadModule('/src/pages/user/subscription.tsx')
+    // SSR 每次渲染都会重挂；避免自动重查覆盖预置的成功/错误态，另用真实请求覆盖刷新中分支。
+    const client = new QueryClient({ defaultOptions: { queries: { refetchOnMount: false } } })
+    client.setQueryData(['user', 'me'], { ID: 8 })
+    const prefix = ['user', 'subscriptions', 8]
+    const sub = { id: 7, user_id: 8, status: 'active', period_kind: 'days', period_count: 30, price_usd: 1,
+      period_start: '2026-08-01T00:00:00Z', period_end: '2026-08-31T00:00:00Z' }
+    const cycle = { ...sub, cycle_index: 8, granted_amount_usd: 123.45, charged_amount_usd: 0 }
+    const item = { subscription: sub, grant: { amount_usd: 9.87 }, cycles_total: 21, cycles: [cycle] }
+    const listKey = [...prefix, { page: 1, page_size: 20, cycles_limit: 20, cycles_offset: 0 }]
+    client.setQueryData(listKey, { total: 1, items: [item] })
+    const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+      createElement(MemoryRouter, null, createElement(Page))))
+    const first = render()
+    assert.ok(first.includes('$123.45') && first.includes('$9.87'))
+    assert.ok(first.includes(i18n.t('list.pageInfo', { page: 1, totalPages: 2, total: 21 })))
+    // SSR 仅改变本实例的嵌套窗口初值，模拟第二页；主列表缓存键不变。
+    const { FIRST_DETAIL_PAGE } = await vite.ssrLoadModule('/src/lib/page-numbers.ts')
+    FIRST_DETAIL_PAGE.offset = 20
+    const params = { page: 1, page_size: 1, subscription_id: 7, cycles_limit: 20, cycles_offset: 20 }
+    client.setQueryData([...prefix, params], { total: 1, items: [{ ...item, cycles: [{ ...cycle, granted_amount_usd: 67.89 }] }] })
+    const last = render()
+    assert.ok(last.includes('$67.89') && last.includes('$9.87') && !last.includes('$123.45'))
+    assert.ok(last.includes(i18n.t('list.pageInfo', { page: 2, totalPages: 2, total: 21 })))
+    const queryKey = [...prefix, params]
+    const canceled = { ...item, subscription: { ...sub, status: 'canceled', price_usd: 17, auto_renew: true }, grant: null }
+    client.setQueryData(queryKey, { total: 1, items: [canceled] })
+    const revoked = render()
+    assert.ok(revoked.includes(i18n.t('subscriptions.status.canceled')) && revoked.includes('$17'))
+    assert.ok(!revoked.includes('$9.87'))
+    const toggle = revoked.match(/<[^>]*role="switch"[^>]*>/)?.[0] ?? ''
+    assert.match(toggle, /disabled/)
+    assert.match(toggle, /aria-checked="true"/)
+    const gate = Promise.withResolvers<never>()
+    const loading = client.fetchQuery({ queryKey, staleTime: 0, queryFn: () => gate.promise })
+    assert.ok(!render().includes('role="switch"'), '刷新中不能用旧卡片操作')
+    gate.reject(new Error('unavailable'))
+    await assert.rejects(loading)
+    const unavailable = () => {
+      const markup = render()
+      assert.ok(markup.includes(i18n.t('subscriptions.errors.retry')))
+      assert.ok(!markup.includes('role="switch"') && !markup.includes('$9.87'))
+    }
+    unavailable()
+    client.setQueryData(queryKey, { total: 0, items: [] })
+    unavailable()
+    // 主列表刷新失败不能露出旧开关，也不能跳过卡片（否则重试成功会丢掉各卡片独立的窗口）。
+    client.setQueryData(queryKey, { total: 1, items: [item] })
+    await assert.rejects(client.fetchQuery({ queryKey: listKey, queryFn: async () => { throw new Error('unavailable') } }))
+    unavailable()
+    assert.ok(!render().includes(i18n.t('subscriptions.user.subscription.empty')))
+    // SSR 没有持久组件实例；移除单卡缓存后，只有仍在渲染的卡片才会重新注册自己的查询。
+    client.removeQueries({ queryKey })
+    unavailable()
+    assert.ok(client.getQueryState(queryKey), '主列表读失败时卡片仍须挂载')
+    // 用同一个 observer 消费 SSR 两次渲染的真实选项：主列表失败，但第二页成功；重试前订阅已吊销。
+    client.setQueryData(queryKey, { total: 1, items: [item] })
+    const history = client.getQueryCache().find({ queryKey })!
+    const options = () => ({ ...history.options, queryKey })
+    const observer = new QueryObserver(client, options())
+    t.after(observer.subscribe(() => {}))
+    const recovered = { total: 1, items: [canceled] }
+    const retry = Promise.withResolvers<typeof recovered>()
+    const requests: unknown[] = []
+    t.mock.method(userApi, 'listUserSubscriptions', (p: unknown) => { requests.push(p); return retry.promise })
+    client.setQueryData(listKey, recovered)
+    render()
+    assert.equal(observer.getOptimisticResult(client.defaultQueryOptions(options())).fetchStatus, 'fetching')
+    observer.setOptions(options())
+    assert.deepEqual(requests, [params], '主列表恢复后只重查一次原历史窗口')
+    const refreshing = render()
+    assert.ok(!refreshing.includes('$9.87') && !refreshing.includes('role="switch"'))
+    retry.resolve(recovered)
+    await history.promise
+    assert.ok(render().includes(i18n.t('subscriptions.status.canceled')))
+    // 一个未收口的零额度周期也可能没有授信，不能说没有未收口周期。
+    assert.match(i18n.t('subscriptions.detail.grantNone', { lng: 'en' }), /credit/i)
+    assert.match(i18n.t('subscriptions.detail.grantNone', { lng: 'zh-CN' }), /授信/)
   })
 })
 
@@ -411,7 +673,7 @@ describe('D3 评审轮修复（读失败三态 / 开框 reset / 页面级错误�
   it('渠道刷新失败时隐藏旧选项，认购仍须通过支付、我的订阅和渠道检查', () => {
     assert.match(USER_PLANS, /const methodsReady = payment && methodsQ\.isSuccess\s*$/m)
     assert.ok(USER_PLANS.includes('const methods = methodsReady ? methodsQ.data ?? [] : []'))
-    assert.match(USER_PLANS, /const canBuy = methodsReady && blockedKey == null && mineLoaded && effectivePayType !== ''\s*$/m)
+    assert.match(USER_PLANS, /const canBuy = methodsReady && blockedKey == null && mineLoaded && effectivePayType !== ''\s*&& plansQ\.fetchStatus === 'idle' && plansAreCurrent\(\)\s*$/m)
   })
 
   it('认购点击时同步核对同一渠道快照：失败或换代拦截，成功且数据未变的后台刷新不拦', () => {

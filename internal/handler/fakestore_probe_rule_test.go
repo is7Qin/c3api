@@ -155,6 +155,10 @@ func (f *fakeStore) AdvanceDueBulk(_ context.Context, rows []repository.AdvanceD
 	return int64(len(rows)), nil
 }
 
+func (*fakeStore) ListProbeRuleGrid(context.Context, string, int, int) ([]repository.ProbeRuleGridCell, int64, error) {
+	panic("unexpected grid read; use probePGBase")
+}
+
 // ListProbeRuleStates 见 service.ProbeRuleStore。
 //
 // 记录最近一次收到的 query（**追加**而不是只留最后一次：同一用例会连打「缺席 /

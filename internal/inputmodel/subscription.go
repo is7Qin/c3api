@@ -37,11 +37,13 @@ type PlanListQuery struct {
 
 // SubscriptionListQuery 订阅列表筛选（spec §1「列表/详情」）。
 //
-// 管理面 UserID=0 表示全部。用户面只走 service.ListUserSubscriptions，由 service
+// 管理面 UserID=0 表示全部。用户面由 service.ListUserSubscriptionsPage
 // 校验当前身份为正后构造本查询；不接受客户端传入的 UserID。
 type SubscriptionListQuery struct {
 	// UserID 0 = 全部（管理面）；>0 = 该用户的订阅。
-	UserID int64
+	UserID         int64
+	SubscriptionID *int64
+	ActiveOnly     bool
 	// Status 状态精确过滤（nil = 不过滤）。未知值由 repository 判 ErrInvalidInput。
 	Status *domain.SubscriptionStatus
 	// CreatedFrom / CreatedTo 按 `created_at` 的有界窗口（nil = 不限）。
@@ -49,4 +51,17 @@ type SubscriptionListQuery struct {
 	CreatedTo   *time.Time
 	Limit       int
 	Offset      int
+}
+
+// SubscriptionHistoryWindow 两个参数都未提供才保留旧读法；显式 offset=0 也启用分页。
+type SubscriptionHistoryWindow struct {
+	Limit, Offset *int
+}
+
+// UserSubscriptionQuery 只允许收窄当前用户的订阅；身份独立传入。
+type UserSubscriptionQuery struct {
+	Limit, Offset  int
+	SubscriptionID *int64
+	ActiveOnly     bool
+	Cycles         SubscriptionHistoryWindow
 }

@@ -203,9 +203,9 @@ func (s supplierSurface) GetSupplierTemplatesId(w http.ResponseWriter, r *http.R
 //   - **不**从 body 取归属（ProxyConfig 里没有 owner_uid，给了也不生效）；
 //   - **不**提供「把代理分配给别的账号」这类管理动作（那是账号写面的事，M1e 已就位）。
 
-// GetSupplierProxies GET /api/user/supplier/proxies（仅本人归属，id 升序）。
-func (s supplierSurface) GetSupplierProxies(w http.ResponseWriter, r *http.Request) {
-	s.api.GetProxies(w, r)
+// GetSupplierProxies GET /api/user/supplier/proxies（仅本人归属）。
+func (s supplierSurface) GetSupplierProxies(w http.ResponseWriter, r *http.Request, params supplier.GetSupplierProxiesParams) {
+	s.api.GetProxies(w, r, GetProxiesParams(params))
 }
 
 // PostSupplierProxies POST /api/user/supplier/proxies（归属恒为 JWT 本人；私网 ⇒ 400）。
@@ -352,6 +352,7 @@ func (s supplierSurface) DeleteSupplierProbeRulesId(w http.ResponseWriter, r *ht
 // GetSupplierProbeRuleStates GET /api/user/supplier/probe-rules/states。
 func (s supplierSurface) GetSupplierProbeRuleStates(w http.ResponseWriter, r *http.Request, params supplier.GetSupplierProbeRuleStatesParams) {
 	s.api.GetProbeRuleStates(w, r, GetProbeRuleStatesParams{
+		Grid:      (*ProbeRuleGrid)(params.Grid),
 		RuleId:    params.RuleId,
 		AccountId: params.AccountId,
 		Label:     params.Label,
