@@ -133,8 +133,8 @@ func (p *Proxy) handleGemini(w http.ResponseWriter, r *http.Request, stream bool
 	}, w, r)
 }
 
-// readGeminiFormatBody 只取 URL 元数据，不扫描亲和/会话键。原生车道始终用原体；
-// 只有选号回退到协议转换时才把 URL 模型写进转换器输入。
+// readGeminiFormatBody 校验原体并取 URL 元数据；头部亲和由调用方在校验通过后处理。
+// 此处不改写原体，只有选号回退到协议转换时才把 URL 模型写进转换器输入。
 func (p *Proxy) readGeminiFormatBody(body []byte, fp formatParams, w http.ResponseWriter) (reqModel string, stream bool, out []byte, ok bool) {
 	out, ok = readGeminiBody(body, fp.Model, w)
 	return fp.Model, fp.Stream != nil && *fp.Stream, out, ok

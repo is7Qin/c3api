@@ -319,10 +319,13 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		writeGatewayTypeError(w, format, errBody)
 		return
 	}
-	// gemini 客户端面（零值判别：只有该入口传非零 fp）：model 来自 URL、
-	// stream 来自路由后缀，**不跑 scanKeys**（无亲和/会话标识，见 gemini.go）。
+	// Gemini 生成请求（只有该入口传非零 fp）：model 和 stream 由 URL 决定。
+	// 只取显式头做路由亲和，不跑 scanKeys，也不设置对话标识。
 	if fp.Model != "" || fp.Stream != nil {
 		reqModel, stream, body, okParsed = p.readGeminiFormatBody(body, fp, w)
+		if okParsed {
+			rm.AffinityHash, rm.HasAffinity = readConvHeaders(r.Header).sessionAffinity()
+		}
 		return
 	}
 	// images 端点专用 body 分支：multipart 跳过 json.Valid 硬门

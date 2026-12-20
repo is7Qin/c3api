@@ -17,13 +17,15 @@
   `:streamGenerateContent`（T1）与 `:countTokens`（spec `gemini-native-passthrough` §5.3 S2）
   三条（**不注册**裸 `/v1beta/models/{model}`——chi v5.3.1 会把 `:countTokens` 吞进
   `{model}`），
-  `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。请求一律进
+  `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。两个生成动作进
   `gemini.go handleGemini` → `normalizeGeminiAuth`（凭据归一，**无条件**删
   `X-Goog-Api-Key`——网关卡就在这里被读成 `Authorization: Bearer`，`Del` 是让它
   只剩一种写法的**第一道**；`relayDeny` 已收编该键（spec `backlog-behavior-fixes`
   F1：二道防线，且是**非 gemini 路由**上唯一的那道）→
   `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
-  四格式恒传零值 `formatParams{}`）。`readGeminiBody` 共用 URL 模型、JSON 和顶层重复键校验；
+  四格式恒传零值 `formatParams{}`）。三个动作共用 `readGeminiBody` 校验 URL 模型、JSON 和顶层重复键。
+  生成请求校验通过后，`readAndParseFormatBody` 从显式会话头提取路由亲和（直通与转换共用）；
+  `:countTokens` 和发现面不参与亲和。
   原生车道用 URL 模型记账，`sel.Model` 生成上游路径，`bodyPatch` 后只剥离存在的顶层
   `model`/`stream`。仅回退转换时在 `convertRequest` 前注入 URL 模型。
   响应编码唯一在 `geminiFrameWriter`：普通与 Codex 转换共用 `convertedStreamMapper`，
@@ -370,6 +372,9 @@
   标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
   （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
   `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
+- **Gemini 生成例外**：`readConvHeaders(...).sessionAffinity()` 只按上述粘性顺序取三个头的首值，
+  首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
+  不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
   hash 同时喂两处——缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
