@@ -233,19 +233,21 @@ type wsContObservation struct {
 // ends in id" or contains a Unicode escape. An escaped key is not absence.
 func (o *wsContObservation) probe(f []byte) {
 	o.checked = true
-	if !bytes.Contains(f, backslashUBytes) {
-		// One search for both literal names. Don't parse every ordinary
-		// delta carrying item_id or call_id, neither of which is a selector.
-		for rest := f; ; {
-			i := bytes.Index(rest, []byte(`id"`))
-			if i < 0 {
+	// One search for both literal names; item_id and call_id are neither.
+	// Only a miss needs the escape probe. The selector scan itself always
+	// checks for duplicates, including escaped spellings of a literal match.
+	for rest := f; ; {
+		i := bytes.Index(rest, []byte(`id"`))
+		if i < 0 {
+			if !bytes.Contains(f, backslashUBytes) {
 				return
 			}
-			if i > 0 && rest[i-1] == '"' || bytes.HasSuffix(rest[:i], []byte(`"response_`)) {
-				break
-			}
-			rest = rest[i+3:]
+			break
 		}
+		if i > 0 && rest[i-1] == '"' || bytes.HasSuffix(rest[:i], []byte(`"response_`)) {
+			break
+		}
+		rest = rest[i+3:]
 	}
 	var ok bool
 	o.id, ok = wsSelectorID(f, o)

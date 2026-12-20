@@ -171,13 +171,13 @@ func (r *round) noteFirstBusinessFrame() {
 	}
 }
 
-// observeTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
+// observeWSTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
 // （带/不带 usage）；本轮已是 Completed* 的第二帧 → InvalidDuplicate（投递一次
 // Warn，不写行）；已 InvalidDuplicate → 静默吞掉（不再刷 Warn）。
 // 返回 true 表示本次观测**刚刚终结**本轮（调用方据此触发结算）。
 //
 // 入口已判定 usageTerminal 并投影完整帧；早到的终态可复用同一个视图。
-func (r *round) observeTerminal(p *Proxy, event wsLifecycle, sel *api.Selection) bool {
+func (r *round) observeWSTerminal(p *Proxy, event *wsLifecycle, sel *api.Selection) bool {
 	if !r.acceptWS(event.id, false, true) {
 		if !r.completed() {
 			return false // 失败已结算，或与活动轮身份冲突。
@@ -195,7 +195,7 @@ func (r *round) observeTerminal(p *Proxy, event wsLifecycle, sel *api.Selection)
 	// 宿主工具/图片计数取代（spec 2026-11-29 N1）：位置 = **重复帧守卫之后、
 	// usage sniff 与 return true 之前**。这样「只发终态帧（含 2 个工具）、
 	// 没有任何 done 帧」也计到（`counts.observeTerminalOutput` 整体取代 done 累加值），
-	// 且恒**早于** settleRound（调用点在 `round.observeTerminal` 返回 true 之后）——
+	// 且恒**早于** settleRound（调用点在 `round.observeWSTerminal` 返回 true 之后）——
 	// 结算读到的 counts 一定是终态帧之后的快照。
 	// 首帧也可能直接是终态；无论 Write 是否已返回，结算前先冻结 TTFT。
 	r.noteFirstBusinessFrame()

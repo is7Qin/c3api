@@ -38,6 +38,17 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 	return r.observeWS(p, ctx, sel, reqModel, groupID, f, nil)
 }
 
+// Keep the value-returning fixture for differential and allocation tests.
+func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
+	var event wsLifecycle
+	ok := event.scan(f)
+	return event, ok
+}
+
+func (r *round) observeTerminal(p *Proxy, event wsLifecycle, sel *api.Selection) bool {
+	return r.observeWSTerminal(p, &event, sel)
+}
+
 // The server flushes each small WS frame in one Write. Arm only after upgrade.
 type wsPrefixListener struct {
 	net.Listener
@@ -441,6 +452,35 @@ func TestWSRoundACKSelectors(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Strings preceding an ID may be long or contain quoted selector lookalikes.
+// The value skip must preserve the scalar key scanner's exact endpoint, even
+// when the first quote follows a run of backslashes or there is no end quote.
+func TestWSRoundACKValueBoundaries(t *testing.T) {
+	const prefix = `{"type":"response.output_text.delta","delta":`
+	for _, n := range []int{0, 1, 15, 16, 31, 32, 63, 64, 65, 64 << 10} {
+		for slashes := range 9 {
+			start := prefix + `"` + strings.Repeat("x", n) + strings.Repeat(`\`, slashes)
+			for _, suffix := range []string{"", `"`, `"x","response_id":"b"}`} {
+				frame := []byte(start + suffix)
+				want := skipJSONString(frame, len(prefix))
+				require.Equal(t, want, skipValue(frame, len(prefix)), "bytes=%d slashes=%d", n, slashes)
+			}
+		}
+	}
+	for _, raw := range []string{`"`, `"\`, `"\q",`, `"\u12`, "\"\xff\x00\n\"x", `"` + strings.Repeat(`\"`, 1<<16) + `"`} {
+		f := []byte(prefix + raw)
+		require.Equal(t, skipJSONString(f, len(prefix)), skipValue(f, len(prefix)))
+	}
+	// A large escaped decoy inside deeply nested values must not hide the
+	// real selector after them (or its duplicate).
+	inner := strings.Repeat("[", 512) + `{"response_id":"` + strings.Repeat(`\"`, 1<<15) + `"}` + strings.Repeat("]", 512)
+	var fields [1][]byte
+	frame := prefix + inner + `,"response_id":"b"`
+	require.Empty(t, scanUniqueTopLevelKeys([]byte(frame+`}`), []string{"response_id"}, fields[:]))
+	require.Equal(t, `"b"`, string(fields[0]))
+	require.Equal(t, "response_id", scanUniqueTopLevelKeys([]byte(frame+`,"response_id":null}`), []string{"response_id"}, fields[:]))
 }
 
 func TestWSRoundACKLongNameAlloc(t *testing.T) {

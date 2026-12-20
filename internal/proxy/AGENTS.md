@@ -597,7 +597,7 @@
   - **流式优先级**：`respStreamCounts` 里 done 帧累加、**终态帧取代**（仅当
     `response.output` 定位成功）。HTTP 的 `onFrame` 只从 `respFrameCompleted` 调 `observeTerminal`
     （多次取最后一次），incomplete 保留 done 累加值；末帧无空行（`ev.Raw`）不计 calls（token 照计）。
-    WS 的 `round.observeTerminal` 对本轮首个 **completed 或 incomplete** 直接将已定位的 output
+    WS 的 `round.observeWSTerminal` 对本轮首个 **completed 或 incomplete** 直接将已定位的 output
     交给共用的 `observeTerminalOutput`。`round.roll` 调 `reset()` 只清轮级计数、**保留 `imgOn`**；
     `usageSnapshot()` 只为 `AttemptUsage` 提供图片口径（不扩义），`buildRoundLog` 才把
     `tools` 合并进落库行。
@@ -608,10 +608,10 @@
   - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
     `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
     `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
-  - **一帧只分类一次**：`responses_frame.go` 的 `classifyResponsesDataType` 共用 wire 前缀快路和
+  - **一帧只分类一次**：`responses_frame.go` 的 `responsesDataType` 共用 wire 前缀快路和
     `scanKeyValue` 回退。HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）
     经 `classifyResponsesFrame` 取 `info`，复用 `info.usageTerminal()` 与 `respStreamCounts.onFrame`。
-    原生 WS 的 `classifyResponsesWSData` 复用同次定位的 type，补识别转义选择器、delta、控制和
+    原生 WS 的 `classifyResponsesWSData` 复用同次定位的 type，`.delta` 不查生命周期表，另识别转义选择器、控制和
     拒绝等事件，不套 SSE 空行门。**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作等价性 oracle）。
     空行门作用于计数与终态，**不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧
     token 照计，#35；`response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——
@@ -622,11 +622,11 @@
     **不含 failed**。`response.failed` 即使带 `response.usage` 也不采信；WS 失败轮是否另有
     usage 行只取决于真实交付，不是失败帧里的 token。**`Terminal` 永远不能当用量门**。
     HTTP 三车道用 `responsesFrameInfo.usageTerminal()`；`ws_rounds.go` 的 `observeWS`
-    用 `kind.usageTerminal()` → `round.observeTerminal`，复用 `wsLifecycleFields` 的 usage / output
-    视图，不再分类。新增消费点必须同批复核计费口径。
+    用 `kind.usageTerminal()` → `round.observeWSTerminal`，复用 `wsLifecycle.scan` 原位填入的
+    usage / output 视图，不再分类。新增消费点必须同批复核计费口径。
     **重复终态三面口径有意不同，别统一**：WS 轮只在**首个**终态结算，第二次终态
     落 `RoundInvalidDuplicate` → 不重复结算、投递**一条** Warn、之后静默（`round.go`
-    `observeTerminal`）；REST 原生透传**后到覆盖**（每帧命中就覆写 `it/ot/cr/cc`，
+    `observeWSTerminal`）；REST 原生透传**后到覆盖**（每帧命中就覆写 `it/ot/cr/cc`，
     最后一次赢，无守卫）；codex HTTP **取首个**（`usageTaken` 置位后不再读）。
     三条车道的账目点不同（轮终态 / 字节流 / 会话），统一任一口径都会造出第二份判据。
     `usage_extract.go` 的裸字节入口 `responsesTerminalUsage(data)` 只供测试对照；已有 `info` /

@@ -285,16 +285,15 @@ type wsLifecycle struct {
 	failure, usage, output, item []byte
 }
 
-func wsLifecycleFields(f []byte) (wsLifecycle, bool) {
-	// Small, compact envelopes can be checked and projected in one walk. Don't
-	// speculatively walk a large output that will need the general decoder.
-	if len(f) > 0 && len(f) <= 4096 && f[0] == '{' {
-		var event wsLifecycle
-		if event.compactObject(f, 0, 0) == len(f) {
-			return event, true
-		}
+// Project directly into a fresh frame-local view. A fallback must overwrite
+// every field, including any partial result from the compact walk.
+func (e *wsLifecycle) scan(f []byte) bool {
+	if len(f) > 0 && len(f) <= 4096 && f[0] == '{' && e.compactObject(f, 0, 0) == len(f) {
+		return true
 	}
-	return wsStrictLifecycleFields(f)
+	var ok bool
+	*e, ok = wsStrictLifecycleFields(f)
+	return ok
 }
 
 // compactObject already validated the token: strings are plain ASCII and
@@ -472,19 +471,28 @@ func wsSelectorID(f []byte, ack *wsContObservation) (wsResponseID, bool) {
 	if scanUniqueTopLevelKeys(f, []string{"response_id", "response"}, top[:]) != "" {
 		return wsResponseID{}, false
 	}
-	var sub [1][]byte
-	if top[1] == nil {
-		if ack == nil {
-			return wsID(top[0])
+	raw := top[0]
+	if top[1] != nil {
+		var sub [1][]byte
+		if scanUniqueTopLevelKeys(top[1], []string{"id"}, sub[:]) != "" {
+			return wsResponseID{}, false
 		}
-	} else if scanUniqueTopLevelKeys(top[1], []string{"id"}, sub[:]) != "" {
-		return wsResponseID{}, false
+		if raw == nil {
+			raw = sub[0]
+		} else if sub[0] != nil {
+			id, ok := wsFrameID(raw, sub[0])
+			if ack != nil {
+				ack.longID = wsLongID(id, raw, sub[0])
+			}
+			return id, ok
+		}
 	}
-	id, ok := wsFrameID(top[0], sub[0])
-	if ack != nil {
-		ack.longID = wsLongID(id, top[0], sub[0])
+	if ack != nil && len(raw) > sha256.Size+2 {
+		// Decoding never lengthens the token. bindWSID only needs the
+		// original bytes if the decoded value doesn't fit in the digest slot.
+		ack.longID = raw
 	}
-	return id, ok
+	return wsID(raw)
 }
 
 // After an independent created, last may be provisional. Until Write resolves,
@@ -594,7 +602,8 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 			return !pending && r.state == RoundOpen
 		}
 	}
-	event, ok := wsLifecycleFields(f)
+	var event wsLifecycle
+	ok := event.scan(f)
 	if ack != nil {
 		ack.id, ack.longID, ack.checked, ack.invalid = event.id, event.longID, true, !ok
 		ack.terminal = kind.usageTerminal() || kind == respFrameFailed || kind == respFrameError || kind == respFrameCancelled || kind == respFrameRejected || pe != nil
@@ -645,9 +654,9 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 	fallback := early.fallbackFor(event.id)
 	if kind.usageTerminal() {
 		if fallback != nil {
-			fallback.observeTerminal(p, event, sel)
+			fallback.observeWSTerminal(p, &event, sel)
 		}
-		if pending || !r.observeTerminal(p, event, sel) {
+		if pending || !r.observeWSTerminal(p, &event, sel) {
 			return false
 		}
 		if r.ws.raced == nil {

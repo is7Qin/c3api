@@ -125,7 +125,7 @@ const respTypeWirePrefix = `{"type":"`
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
-	kind := classifyResponsesData(ev.Data)
+	kind := respFrameKindOf(responsesDataType(ev.Data))
 	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
 	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
 	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
@@ -179,33 +179,30 @@ func eventNameFacts(event []byte) (completed, incomplete, terminal bool) {
 	return false, false, false
 }
 
-// classifyResponsesData WS 裸 data 版（无 event 名、无 Raw 空行语义——WS 帧本身
-// 是完整消息）。零分配、可内联。
+// classifyResponsesData 裸 data 版（无 event 名、无 Raw 空行语义）。零分配。
 //
-// 两处早退返 respFrameUnparsed（不可解析成分类），而不是 respFrameOther：两者在
+// 无有效 type 返回 respFrameUnparsed，而不是 respFrameOther：两者在
 // 计数/终诊口径上等价（都不计 calls、不算终态），但 Content 判据必须区分——「未知
 // 的字符串 type」算内容，「压根没解析出 type」不算（spec ws-close-truth §3 D1）。
 func classifyResponsesData(data []byte) respFrameKind {
-	kind, _ := classifyResponsesDataType(data)
-	return kind
+	return respFrameKindOf(responsesDataType(data))
 }
 
-// HTTP 只取类别；WS 还用同一次定位的 type 识别原生协议事件。
-func classifyResponsesDataType(data []byte) (respFrameKind, []byte) {
+// HTTP 与 WS 共用原始 type 视图；空字符串与没有 type 仍有区别。
+func responsesDataType(data []byte) []byte {
 	// 快路：`{"type":"` 前缀 ⇒ 直接对 type 值做字面比较（不解析、不分配）。
 	if len(data) >= len(respTypeWirePrefix) && string(data[:len(respTypeWirePrefix)]) == respTypeWirePrefix {
 		typ := data[len(respTypeWirePrefix):]
 		if i := bytes.IndexByte(typ, '"'); i >= 0 {
-			return respFrameKindOf(typ[:i]), typ[:i]
+			return typ[:i]
 		}
-		return respFrameUnparsed, nil
+		return nil
 	}
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
 	if !ok || start >= len(data) || data[start] != '"' {
-		return respFrameUnparsed, nil
+		return nil
 	}
-	typ := data[start+1 : end-1]
-	return respFrameKindOf(typ), typ
+	return data[start+1 : end-1]
 }
 
 // Only a missing literal selector needs the escaped-key fallback. Request
@@ -228,10 +225,7 @@ func wsClientType(data []byte) []byte {
 
 // 仅 WS 识别 SDK 原生协议的转义选择器、拒绝、取消与中断回执。
 func classifyResponsesWSData(data []byte) respFrameKind {
-	kind, typ := classifyResponsesDataType(data)
-	if kind != respFrameOther && kind != respFrameUnparsed {
-		return kind
-	}
+	typ := responsesDataType(data)
 	if typ == nil {
 		field := wsEscapedType(data)
 		if len(field) < 2 || field[0] != '"' {
@@ -239,10 +233,16 @@ func classifyResponsesWSData(data []byte) respFrameKind {
 		}
 		typ = field[1 : len(field)-1]
 	}
+	// No lifecycle type ends in .delta. Skip the length table entirely on
+	// ordinary WS content, including the common 26-byte type.
 	if bytes.HasSuffix(typ, []byte(".delta")) {
 		return respFrameDelta
 	}
-	if kind == respFrameUnparsed || bytes.IndexByte(typ, '\\') >= 0 {
+	kind := respFrameKindOf(typ)
+	if kind != respFrameOther {
+		return kind
+	}
+	if bytes.IndexByte(typ, '\\') >= 0 {
 		typ = decodeUnicodeEscapes(typ)
 		if bytes.HasSuffix(typ, []byte(".delta")) {
 			return respFrameDelta
@@ -315,6 +315,10 @@ func respFrameKindOf(typ []byte) respFrameKind {
 	case len(contentPartAddedTypeBytes): // 27 = "response.content_part.added"
 		if bytes.Equal(typ, contentPartAddedTypeBytes) {
 			return respFrameLifecycle
+		}
+	case 0:
+		if typ == nil {
+			return respFrameUnparsed
 		}
 	}
 	return respFrameOther
