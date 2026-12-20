@@ -105,6 +105,7 @@ type wsRacedRound struct {
 	verdict                  <-chan bool
 	failure                  streamFailure
 	independent              bool         // created after settlement can stand even if the Write fails
+	prefixWriteFailed        bool         // only the foreground can still be releasing a pre-ACK prefix
 	nextOnSend, nextOnReject bool         // which binding had ended when the successor arrived
 	advanced                 *wsHeldRound // provisional round while a successor is live
 	fallback                 *wsHeldRound // a reply to the still-open binding during takeover
@@ -178,7 +179,7 @@ func (r *round) resolveRaced(p *Proxy, ctx context.Context, sel *api.Selection, 
 		if rd.completed() {
 			p.settleRound(ctx, rd, sel, reqModel, groupID)
 		} else if failure.ET != "" {
-			rd.abortWSRound(p, ctx, sel, reqModel, groupID, failure, false)
+			rd.abortWSRound(p, ctx, sel, reqModel, groupID, failure, rd == r && early.prefixWriteFailed)
 		}
 	}
 	prior := early.advanced
@@ -279,6 +280,7 @@ func wsDecodedID(v []byte) (wsResponseID, bool) {
 // same scan for settlement; none of these slices survives the frame.
 type wsLifecycle struct {
 	id                           wsResponseID
+	longID                       []byte // wire token for binding a digest-sized ID; never retained
 	status                       int
 	failure, usage, output, item []byte
 }
@@ -309,6 +311,9 @@ func (e *wsLifecycle) compactID(raw []byte) bool {
 		return false
 	}
 	e.id = id
+	if id.size > sha256.Size {
+		e.longID = raw
+	}
 	return true
 }
 
@@ -425,7 +430,7 @@ func wsStrictLifecycleFields(f []byte) (wsLifecycle, bool) {
 		return wsLifecycle{}, false
 	}
 	n, _ := parseStrictIntToken(top[2])
-	return wsLifecycle{id: id, status: int(n), failure: nested[1], usage: nested[2], output: nested[3], item: top[3]}, true
+	return wsLifecycle{id: id, longID: wsLongID(id, top[1], nested[0]), status: int(n), failure: nested[1], usage: nested[2], output: nested[3], item: top[3]}, true
 }
 
 func wsFrameID(direct, nested []byte) (wsResponseID, bool) {
@@ -446,21 +451,40 @@ func wsFrameID(direct, nested []byte) (wsResponseID, bool) {
 	return a, true
 }
 
+func wsLongID(id wsResponseID, direct, nested []byte) []byte {
+	if id.size <= sha256.Size {
+		return nil
+	}
+	if nested != nil && string(nested) != "null" {
+		return nested
+	}
+	return direct
+}
+
 // A first delta replacing created only needs stale-ID discrimination. Skip
 // content and unrelated values; do not validate the entire delta as a terminal.
 func wsFirstDeltaID(f []byte) (wsResponseID, bool) {
+	return wsSelectorID(f, nil)
+}
+
+func wsSelectorID(f []byte, ack *wsContObservation) (wsResponseID, bool) {
 	var top [2][]byte
 	if scanUniqueTopLevelKeys(f, []string{"response_id", "response"}, top[:]) != "" {
 		return wsResponseID{}, false
 	}
+	var sub [1][]byte
 	if top[1] == nil {
-		return wsID(top[0])
-	}
-	var nested [1][]byte
-	if scanUniqueTopLevelKeys(top[1], []string{"id"}, nested[:]) != "" {
+		if ack == nil {
+			return wsID(top[0])
+		}
+	} else if scanUniqueTopLevelKeys(top[1], []string{"id"}, sub[:]) != "" {
 		return wsResponseID{}, false
 	}
-	return wsFrameID(top[0], nested[0])
+	id, ok := wsFrameID(top[0], sub[0])
+	if ack != nil {
+		ack.longID = wsLongID(id, top[0], sub[0])
+	}
+	return id, ok
 }
 
 // After an independent created, last may be provisional. Until Write resolves,
@@ -534,9 +558,9 @@ func wsErrorSelector(raw, fallback []byte) string {
 	return string(v)
 }
 
-// observeWSFrame runs before the continuation ACK gate and before client.Write.
 // The return value is eligibility for the actual downstream delivery count.
-func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte) bool {
+// Only a static continuation gate needs the extra per-frame projection.
+func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte, ack *wsContObservation) bool {
 	kind := classifyResponsesWSData(f)
 	early := r.ws.raced
 	if kind == respFrameDelta {
@@ -547,11 +571,15 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		if early != nil || c.published.Load() == c.consumed {
 			return false
 		}
+		if ack != nil {
+			ack.probe(f)
+			return !ack.invalid && r.acceptWS(ack.id, false, false)
+		}
 		id, ok := wsFirstDeltaID(f)
 		return ok && r.acceptWS(id, false, false)
 	}
 	pending := r.pendingWSTerminal()
-	if pending && kind != respFrameCreated && early.before.state != RoundOpen {
+	if ack == nil && pending && kind != respFrameCreated && early.before.state != RoundOpen {
 		return false
 	}
 	var pe *sserelay.PayloadError
@@ -567,6 +595,10 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		}
 	}
 	event, ok := wsLifecycleFields(f)
+	if ack != nil {
+		ack.id, ack.longID, ack.checked, ack.invalid = event.id, event.longID, true, !ok
+		ack.terminal = kind.usageTerminal() || kind == respFrameFailed || kind == respFrameError || kind == respFrameCancelled || kind == respFrameRejected || pe != nil
+	}
 	if !ok {
 		return false
 	}
@@ -632,6 +664,9 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			counts := countOutputElement(event.item, r.counts.imgOn)
 			if current {
 				r.counts.addItemDone(counts)
+				if ack != nil {
+					ack.item = counts
+				}
 			}
 			if fallback != nil {
 				fallback.counts.addItemDone(counts)
@@ -651,7 +686,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			}
 			pe = wsPayloadError(f)
 		}
-		failure = classifyPayloadFailure(pe, event.status, domain.TruncateErrMsg(pe.Error()))
+		failure = classifyPayloadFailure(pe, event.status, pe.Error())
 	}
 	// An anonymous error can be ambiguous for the first round but terminal
 	// for its provisional replacement. Decide per receiver, not per frame.
@@ -673,6 +708,10 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		early.failure = failure
 		return false
 	}
+	if ack != nil {
+		ack.failure = failure // after the prefix is delivered or discarded, before the next Read
+		return false
+	}
 	r.abortWSRound(p, ctx, sel, reqModel, groupID, failure, false)
 	return false
 }
@@ -687,6 +726,15 @@ func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, 
 		outcome = wsOutcomeForUpstreamError(base, r.usageSnapshot(), r.ttft)
 	}
 	_ = p.reportWSOutcome(ctx, outcome, sel, r, groupID, reqModel, sent, writeFailed, nil, &failure)
+}
+
+// Keep the complete decoded legacy declaration until reportWSOutcome, just
+// like an immediate failure. The generic stream path caps the cause earlier.
+func wsCloseFailure(cause error) streamFailure {
+	if pe, ok := cause.(*sserelay.PayloadError); ok {
+		return classifyPayloadFailure(pe, 0, pe.Error())
+	}
+	return classifyStreamFailure(cause)
 }
 
 func (r *round) classifyClose(uc *websocket.CloseError, ue, ce, pe error) (relayEnd, error) {

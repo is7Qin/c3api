@@ -105,11 +105,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		contTag = contProtocolWS
 	}
 	var (
-		contAcked    bool
-		contLastID   string
-		contPending  []wsContFrame
-		contPendingN int
-		contFail     *formatError
+		contAcked   bool
+		contPending []wsContFrame
+		contFail    *formatError
 	)
 	relayCtx, relayCancel := context.WithCancel(r.Context())
 	defer relayCancel()
@@ -272,7 +270,15 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		defer close(upLoopDone)                   // 编排等本读者退出后再分类，保证记录可见性
 		defer relayRecover("up-loop", &clientErr) // panic 按身份入槽：本 goroutine 故障归客户端侧
 		resolveRaced := func(sent bool) {
+			before := cur.ws.raced.before.index
 			cur.resolveRaced(p, relayCtx, sel, reqModel, groupID, sent)
+			if cur.index == before {
+				// Withdrawal restored the checkpoint. Keep the wire bytes, not
+				// the provisional round's claim on any later release or discard.
+				for i, pf := range contPending {
+					contPending[i] = wsContFrame{typ: pf.typ, frame: pf.frame}
+				}
+			}
 		}
 		defer func() {
 			if early := cur.ws.raced; early != nil {
@@ -280,6 +286,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				resolveRaced(<-early.verdict) // 写者已取消，只等该次写的最终结果。
 			}
 		}()
+		var contLastID wsResponseID
+		var contPendingN int
 		for {
 			// ACK 前读上限：停滞上游不得无限扣住未绑定帧（无 ACKed 绑定时
 			// 生效；ACK 后恢复无总体流超时的既有设计）。
@@ -342,6 +350,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					setErr(&upErr, err)
 					if contTag != "" && !contAcked && relayCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 						// ACK 期限到：id 帧未现，缓冲帧弃置 fail-closed
+						cur.discardWSPrefix(contPending, outputCounts{})
 						contFail = errContUnavailable
 					}
 				}
@@ -351,8 +360,12 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if frameHook != nil {
 				frameHook(f) // codex 路径：判死帧 → FatalAuth（唯一跨边界点，判死帧照常透传客户端）
 			}
-			// 先归属并结算，再过 ACK 闸门。错误、回执和陈旧尾帧原样转发，不算交付。
-			business := cur.observeWSFrame(p, relayCtx, sel, reqModel, groupID, f)
+			// 成功终态按观测结算；静态续接的失败须先确认本轮暂存帧的交付。
+			var ack *wsContObservation
+			if contTag != "" {
+				ack = &wsContObservation{}
+			}
+			business := cur.observeWS(p, relayCtx, sel, reqModel, groupID, f, ack)
 			if business {
 				cur.noteFirstBusinessFrame()
 			}
@@ -362,48 +375,54 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			}
 			// 硬续接闸门（仅 responses 非 codex 传输）：id 帧在 Redis ACK 前
 			// 不得达客户端；ACK 后新 id（多轮 response.create）同样先绑后转。
-			if contTag != "" {
-				id := contFrameID(out)
-				if !contAcked {
-					if id == "" {
-						contPendingN += len(out)
-						if contPendingN > contMaxBuffer {
-							contFail = errContUnavailable
-							exit()
-							return
-						}
-						contPending = append(contPending, wsContFrame{typ: typ, frame: out, errFrame: !business})
+			wasAcked := contAcked
+			if ack != nil {
+				if !ack.checked {
+					ack.probe(f)
+				}
+				switch {
+				case ack.invalid:
+					contFail = errContUnavailable
+				case ack.id.size != 0 && ack.id != contLastID:
+					contFail = p.bindWSID(r.Context(), contTag, ack, groupID)
+					if contFail == nil {
+						contAcked, contLastID = true, ack.id
+					}
+				case !contAcked && !ack.terminal:
+					contPendingN += len(out)
+					if contPendingN <= contMaxBuffer {
+						contPending = append(contPending, wsContFrame{typ: typ, frame: out, business: business,
+							web: uint8(ack.item.Web), file: uint8(ack.item.File), img: uint8(ack.item.Img)})
 						continue
 					}
-					if ferr := p.contBind(r.Context(), contTag, id, groupID); ferr != nil {
-						contFail = ferr
-						exit()
-						return
-					}
-					contAcked = true
-					contLastID = id
-					for _, pf := range contPending {
-						if err := client.Write(relayCtx, pf.typ, pf.frame); err != nil {
-							downstreamWriteFailed = true
-							setErr(&clientErr, err)
-							exit()
-							return
+					contFail = errContUnavailable
+				}
+				// A valid anonymous terminal releases only its ID-less prefix;
+				// the next named frame must still pass the same ACK gate.
+				if contFail != nil || len(contPending) != 0 {
+					if contFail != nil {
+						cur.discardWSPrefix(contPending, ack.item)
+					} else if err = cur.flushWSPrefix(relayCtx, client, contPending, ack.item); err != nil {
+						if early := cur.ws.raced; early != nil {
+							early.prefixWriteFailed = true
 						}
-						if !pf.errFrame {
-							cur.businessN++
-						}
+						downstreamWriteFailed = true
+						setErr(&clientErr, err)
 					}
 					contPending, contPendingN = nil, 0
-				} else if id != "" && id != contLastID {
-					if ferr := p.contBind(r.Context(), contTag, id, groupID); ferr != nil {
-						contFail = ferr
-						exit()
-						return
-					}
-					contLastID = id
+				}
+				if ack.failure.ET != "" {
+					cur.abortWSRound(p, relayCtx, sel, reqModel, groupID, ack.failure, downstreamWriteFailed)
+				}
+				if contFail != nil || downstreamWriteFailed {
+					exit()
+					return
 				}
 			}
 			if err := client.Write(relayCtx, typ, out); err != nil {
+				if ack != nil && !wasAcked {
+					cur.discardWSPrefix(nil, ack.item)
+				}
 				downstreamWriteFailed = true
 				setErr(&clientErr, err)
 				exit()
@@ -468,14 +487,11 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		// 流结束而无 id 帧（无可续接身份）：缓冲字节安全放出（与 REST 闸门
 		// EOF 放行同轨——pending 恒无 id，放出零绑定泄漏）。
 		fctx, fcancel := context.WithTimeout(r.Context(), responsesWSCloseTimeout)
-		for _, pf := range contPending {
-			if err := client.Write(fctx, pf.typ, pf.frame); err != nil {
-				downstreamWriteFailed = true
-				endMu.Lock()
-				clientErr = err
-				endMu.Unlock()
-				break
-			}
+		if err := cur.flushWSPrefix(fctx, client, contPending, outputCounts{}); err != nil {
+			downstreamWriteFailed = true
+			endMu.Lock()
+			clientErr = err
+			endMu.Unlock()
 		}
 		fcancel()
 		contPending = nil
@@ -495,7 +511,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			end, cause := cur.classifyClose(uc, ue, ce, pe)
 			failure := streamFailure{ET: domain.ErrAbort}
 			if end != relayEndClientAbort {
-				failure = classifyStreamFailure(cause)
+				failure = wsCloseFailure(cause)
 			}
 			cur.abortWSRound(p, logCtx, sel, reqModel, groupID, failure, downstreamWriteFailed)
 		}
@@ -739,7 +755,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 			rd.state = RoundAborted
 			commit := commitStateFor(rd.businessN > 0, false, false)
 			l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
-			l.ErrorMessage = f.message()
+			l.ErrorMessage = redactLogKey(f.message(), upstreamKeyOf(sel))
 			rd.settle(p, sel, l)
 		}
 		if pending == 0 {

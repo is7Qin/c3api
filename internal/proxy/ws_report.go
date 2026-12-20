@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/is7qin/c3api/internal/api"
@@ -222,6 +223,7 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 	// 归因唯一来源（I1）：入站 WS 与 chat/codex 三条路径共用同一套判定，出口不再
 	// 自拼类别（旧实现把「上游发错误帧后正常关闭」记成 200+abort）。
 	var health *AttemptHealthEvent
+	var failure streamFailure
 	switch outcome.Result {
 	case ResultSuccess:
 		status = 200
@@ -243,13 +245,17 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 				status = 200
 			}
 			health = &AttemptHealthEvent{Kind: rule.Kind4xx}
-		} else if frame != nil {
-			status, et, health = frame.Status, frame.ET, timeoutHealth(*frame, sent)
 		} else {
-			f := classifyStreamFailure(cause)
-			// timeout 仅零业务帧时冷却（§5）：sent 是 relayWS 在补写终态帧之前
-			// 快照的业务帧计数（businessN > 0），与 SSE 出口同一守卫。
-			status, et, health = f.Status, f.ET, timeoutHealth(f, sent)
+			if frame != nil {
+				failure = *frame
+			} else {
+				failure = wsCloseFailure(cause)
+			}
+			// Both health and err_logs see the same bounded, PG-safe text.
+			// Redact first: the rune limit can otherwise split a key echo.
+			msg := redactPatchKey(failure.Message, upstreamKeyOf(sel))
+			failure.Message = domain.TruncateErrMsg(strings.ReplaceAll(msg, "\x00", "�"))
+			status, et, health = failure.Status, failure.ET, timeoutHealth(failure, sent)
 		}
 		// 防御：迟到的失败不能冷却已完成轮。
 		if rd.completed() {
@@ -279,10 +285,10 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 	// 中止/失败行必须留因（cause 为分类阶段快照的真实错误：上游关闭帧、上游流内
 	// 错误载荷、读写网络错误、context.Canceled）。成功行 cause 恒 nil ⇒ NULL。
 	// abort/timeout 落可读文案（§3.2：禁止库内部文本落用户可见字段）。
-	if frame != nil && outcome.Result == ResultFailed {
-		l.ErrorMessage = frame.message()
+	if outcome.Result == ResultFailed && !outcome.IsMalformed {
+		l.ErrorMessage = failure.message()
 	} else if outcome.Result != ResultSuccess {
-		l.ErrorMessage = userFacingFailureMessage(et, cause)
+		l.ErrorMessage = redactLogKey(userFacingFailureMessage(et, cause), upstreamKeyOf(sel))
 	}
 	rd.settle(p, sel, l)
 	return nil

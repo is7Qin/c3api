@@ -36,6 +36,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json/jsontext"
 	"net/http"
 	"time"
 
@@ -218,10 +219,97 @@ func contFrameID(frame []byte) string {
 	return gjson.GetBytes(frame, "response_id").String()
 }
 
-// wsContFrame 一条被闸门扣住的上游 WS 帧（typ + 模型改写后的载荷）：首个
-// response id 的 Redis ACK 前不得转发客户端；ACK 后按序放出。
+// Per-frame output for the static WS gate only. The round observer supplies
+// selectors it already parsed and holds an immediate failure until release.
+type wsContObservation struct {
+	id                         wsResponseID
+	longID                     []byte
+	checked, invalid, terminal bool
+	failure                    streamFailure
+	item                       outputCounts
+}
+
+// Non-lifecycle frames need only the two selectors. Either spelling of an ID
+// ends in id" or contains a Unicode escape. An escaped key is not absence.
+func (o *wsContObservation) probe(f []byte) {
+	o.checked = true
+	if !bytes.Contains(f, backslashUBytes) {
+		// One search for both literal names. Don't parse every ordinary
+		// delta carrying item_id or call_id, neither of which is a selector.
+		for rest := f; ; {
+			i := bytes.Index(rest, []byte(`id"`))
+			if i < 0 {
+				return
+			}
+			if i > 0 && rest[i-1] == '"' || bytes.HasSuffix(rest[:i], []byte(`"response_`)) {
+				break
+			}
+			rest = rest[i+3:]
+		}
+	}
+	var ok bool
+	o.id, ok = wsSelectorID(f, o)
+	o.invalid = !ok
+}
+
+// Materialize only a changed ID for Redis. A long token was validated by
+// wsID; if it is missing or undecodable, don't pass an empty ID to contBind.
+func (p *Proxy) bindWSID(ctx context.Context, tag string, o *wsContObservation, groupID int64) *formatError {
+	var v []byte
+	switch {
+	case int(o.id.size) <= len(o.id.value):
+		v = o.id.value[:o.id.size]
+	case len(o.longID) > 2 && bytes.IndexByte(o.longID, '\\') < 0:
+		v = o.longID[1 : len(o.longID)-1]
+	default:
+		var scratch [386]byte
+		var err error
+		v, err = jsontext.AppendUnquote(scratch[:0], o.longID)
+		if err != nil {
+			return errContUnavailable
+		}
+	}
+	if len(v) == 0 {
+		return errContUnavailable
+	}
+	return p.contBind(ctx, tag, string(v), groupID)
+}
+
+// One buffered frame can contribute at most one tool/image. Keep that fact
+// in the frame's padding, not a second queue or another JSON traversal.
 type wsContFrame struct {
-	typ      websocket.MessageType
-	frame    []byte
-	errFrame bool // 上游错误载荷帧：转发但不计业务交付（与 ws_relay 的 businessN 同口径）
+	typ            websocket.MessageType
+	frame          []byte
+	business       bool
+	web, file, img uint8
+}
+
+// The item triggering the first ACK is also part of this release even though
+// its bytes never enter the queue. A successful terminal always absorbs all
+// observed items (or its authoritative response.output override).
+func (r *round) discardWSPrefix(pending []wsContFrame, item outputCounts) {
+	if r.completed() {
+		return
+	}
+	for _, missed := range pending {
+		item.Web += int64(missed.web)
+		item.File += int64(missed.file)
+		item.Img += int64(missed.img)
+	}
+	r.counts.doneWeb -= item.Web
+	r.counts.doneFile -= item.File
+	r.counts.doneImg -= item.Img
+}
+
+func (r *round) flushWSPrefix(ctx context.Context, client *websocket.Conn, pending []wsContFrame, trigger outputCounts) error {
+	for i, pf := range pending {
+		if err := client.Write(ctx, pf.typ, pf.frame); err != nil {
+			r.discardWSPrefix(pending[i:], trigger)
+			return err
+		}
+		if pf.business {
+			r.businessN++
+		}
+	}
+	return nil
 }

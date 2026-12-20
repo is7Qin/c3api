@@ -449,15 +449,22 @@
   `TestStreamFatalNoReportOnClose1011Only`（V5 仅 1011：零内容 ⇒ 5xx+10m，内容之后 ⇒
   network + 无健康事件）。
 - **原生 Responses WS 一轮一结算**（`ws_relay.go` / `ws_rounds.go` / `round.go` / `ws_report.go`）：
-  - `relayWS` 上游读循环单写轮状态，先 `round.observeWSFrame` 再过续接 ACK 闸门。返回值只决定
+  - `relayWS` 上游读循环单写轮状态，先 `round.observeWS` 再过续接 ACK 闸门。返回值只决定
     交付资格，不是丢帧指令；只有合格且实际写出的帧计入 `businessN`（包括 `response.created`，
     不含错误、中断回执、陈旧尾帧）。首轮已打开，包括 `first=nil` 的首帧已发送路径。
+  - **静态 key 硬续接**：复用生命周期或首 delta 的 ID 投影；其余帧只在启用 ACK 时探测选择器。
+    `response_id` 与 `response.id` 按解码值核对（含转义，null 视为缺省）；重复、冲突、非法 ID
+    均拒绝。每次变更先绑定再放行；无 ID 终态立即按序放行，不替下一轮取得 ACK。首次 ACK、
+    无 ID 终态与 EOF 共用 `flushWSPrefix`，失败按实际写出结算，未交付的暂存工具/图片不计费；
+    成功终态即使 ACK 或下行写失败仍以观测到的用量和 output 取代规则为准。
   - 后续 create 经 `wsCreates.write` 发布可撤回意图，确认后按写序消费；本地拒绝、写失败、控制帧
     不留票。独立 `response.created` 仍可开轮；缺 created 时，新票和新 ID 足以认领直接成功终态，
     无 ID 的后续直接成功不能凭空扣费。新票后的无 ID 错误可归本轮。冲突或重复的旧终态不抢新票。
     OAuth/PAT 只有客户端 `response.interrupt` 不会被 SDK 整形成 create；静态出站票据按解码后的
     `type` 判断，不改 `request_patch` 的裸字面匹配。仅记活动和最近结算 ID，**SIWC 另保留 SDK
     仍可续的成功基点**（具名失败、取消、无票独立轮都不能覆盖它）；不查历史或新增绑定。
+    缺 created 时，SDK 与网关按后续轮首 delta 或合格的内容 done 识别具名回复；冲突终态不能
+    结束在途请求，推断出的 ID 本身不授权中断、路由元数据或推进前驱。
     解码后 ≤32 字节按原值和长度保存，更长的保存完整 SHA-256，标记区分缺省、原值和摘要。
     回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退：替换未终结的活动轮必须有已确认
     的第二次写；待定时原绑定的终态仍可被认领。可暂留一个独立后继轮，再多则等写结果或取消；
@@ -468,6 +475,8 @@
     code/type，不读 message 猜状态，不改 SSE。耗尽族 429 才有 10 分钟下限。
     非 Codex 首轮无法定性的无状态码 `error` 仍由 `ws.legacy` 留待关闭判定。已归因的流内失败
     胜过后续关闭码，关闭时客户端仍收 1000；`response.cancelled` 是轮取消，不是中断回执。
+    `reportWSOutcome` 对即时和留待关闭的错误声明统一处理：先在完整解码文案中替换回显 key，
+    再替换 NUL，最后按 `domain.ErrMsgMaxLen` 截断，健康事件与错误日志同源，原始帧不改写。
   - `round.roll` 更新 `#rN` 轮号，清 usage、工具计数、TTFT、交付和结算状态。TTFT 取首个合格业务
     帧到达时刻，直接成功终态也在结算前记录。`round.settle` → `routeLog` 仍是唯一轮级记录路径：
     计价和配额均由 `logBillable` 与 usage 入队同判。零交付拒绝只记 `err_logs`；已交付失败按
@@ -612,7 +621,7 @@
     供客户端收尾与「已到终态」判定；`usageTerminal()` = **completed | incomplete**，
     **不含 failed**。`response.failed` 即使带 `response.usage` 也不采信；WS 失败轮是否另有
     usage 行只取决于真实交付，不是失败帧里的 token。**`Terminal` 永远不能当用量门**。
-    HTTP 三车道用 `responsesFrameInfo.usageTerminal()`；`ws_rounds.go` 的 `observeWSFrame`
+    HTTP 三车道用 `responsesFrameInfo.usageTerminal()`；`ws_rounds.go` 的 `observeWS`
     用 `kind.usageTerminal()` → `round.observeTerminal`，复用 `wsLifecycleFields` 的 usage / output
     视图，不再分类。新增消费点必须同批复核计费口径。
     **重复终态三面口径有意不同，别统一**：WS 轮只在**首个**终态结算，第二次终态
@@ -1160,8 +1169,8 @@ TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400P
 go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
 # 流内 fatal 上报、原生 WS 轮归属/结算、排队交接与 SIWC 客户端合同
 go test -count=1 -run 'TestStreamFatal|TestWSErrorPayloadAttribution|TestWSRound|TestAdmissionWSSIWCRounds|TestSIWC(Native|Reject)' ./internal/proxy/
-# 普通 delta / 完整轮次 / 省略 created 的首 delta（匿名与具名分开）
-go test -run '^$' -bench '^BenchmarkWSRound(s|FirstDelta)$' -benchmem ./internal/proxy/
+# 普通 delta / 完整轮次 / 省略 created 的首 delta / 静态 ACK 选择器（不含 Redis）
+go test -run '^$' -bench '^BenchmarkWSRound(s|FirstDelta|ACK)$' -benchmem ./internal/proxy/
 # 热路径性能门禁（构建标签 perf；判据 = 优化 ≤ min(参考实现, BASE 语义镜像)，日志贴三个 ns/op）
 go test ./internal/proxy/ -tags perf -p 1 -run '^TestClassifyResponsesFrameNotSlowerThanReference$' -count=1 -v
 ```
