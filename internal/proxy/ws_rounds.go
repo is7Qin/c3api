@@ -125,6 +125,18 @@ func (r *round) pendingWSTerminal() bool {
 	return r.ws.raced != nil && (r.completed() || r.ws.raced.failure.ET != "")
 }
 
+// held is the binding not represented by the foreground round. Once a
+// history has taken the successor, its previous terminal no longer counts.
+func (e *wsRacedRound) held() *wsHeldRound {
+	if !e.nextOnReject {
+		return e.fallback
+	}
+	if !e.nextOnSend {
+		return e.advanced
+	}
+	return nil
+}
+
 // A distinct created cannot displace a live binding until the second Write
 // succeeds. Project matching replies for the withdrawal path too; no frame is
 // retained or replayed. The original counters stay frozen for a real takeover.
@@ -132,16 +144,10 @@ func (e *wsRacedRound) fallbackFor(id wsResponseID) *wsHeldRound {
 	if e == nil || e.before.state != RoundOpen {
 		return nil
 	}
-	// At most one held binding is live: if only the old one ended, the
-	// provisional one may still get a reply after an independent created.
-	h := e.fallback
-	if e.advanced != nil && !e.nextOnSend {
-		h = e.advanced
-	}
-	if h == nil && (id.size == 0 || id == e.before.ws.active) {
+	if e.fallback == nil && (id.size == 0 || id == e.before.ws.active) {
 		e.fallback = &wsHeldRound{round: e.before}
-		h = e.fallback
 	}
+	h := e.held()
 	if h == nil || h.terminal() || id.size != 0 && id != h.ws.active {
 		return nil
 	}
@@ -560,7 +566,7 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 		return false
 	}
 	if kind == respFrameCreated {
-		if pending || early != nil && early.advanced == nil && early.fallback.terminal() {
+		if pending || early != nil && early.held().terminal() {
 			if event.id.size != 0 && (event.id == r.ws.active || r.ws.priorID(event.id)) {
 				return false
 			}
@@ -641,16 +647,21 @@ func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection
 			pe = wsPayloadError(f)
 		}
 		failure = classifyPayloadFailure(pe, event.status, domain.TruncateErrMsg(pe.Error()))
-		if r.index == 1 && failure.Status == 0 && kind != respFrameFailed && kind != respFrameRejected && credential.ChannelOf(sel.CredentialType) != credential.ChannelCodex {
-			// A statusless third-party signal can precede the real terminal.
-			r.ws.legacy = pe
+	}
+	// An anonymous error can be ambiguous for the first round but terminal
+	// for its provisional replacement. Decide per receiver, not per frame.
+	holdLegacy := func(rd *round) bool {
+		if rd.index != 1 || pe == nil || failure.Status != 0 || kind == respFrameFailed || kind == respFrameRejected ||
+			credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
 			return false
 		}
+		rd.ws.legacy = pe
+		return true
 	}
-	if fallback != nil {
+	if fallback != nil && !holdLegacy(&fallback.round) {
 		fallback.failure = failure
 	}
-	if !current {
+	if !current || holdLegacy(r) {
 		return false
 	}
 	if early := r.ws.raced; early != nil {
