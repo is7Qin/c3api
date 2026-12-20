@@ -196,12 +196,27 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
 	in.prevID, in.protocol = contPrevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
-	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
+	var err error
+	in.media, err = inspectMedia(body, format, false)
+	if err != nil {
+		writeInvalidRequestError(w, format, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Withhold the lossy lane before reservation, including all wake/recheck
+	// passes. A busy native account must still wait or return its normal 429.
+	_, fallback, _ := convertedRoute(rm.meta.ProtocolConverts, format)
+	if in.media.needs == 0 && len(in.media.files) == 0 {
+		in.fallback = fallback
+	}
 	if ic, ok := route.caller.(*imagesCaller); ok {
 		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
 	}
 	d := p.admitFirst(&in)
 	if d.err != nil || d.local != nil {
+		if fallback != in.fallback && reqModel != "" && errors.Is(d.err, api.ErrFormatUnavailable) {
+			writeInvalidRequestError(w, format, http.StatusBadRequest, "media input requires a native route")
+			return
+		}
 		p.rejectFirst(w, &in, &d, start)
 		return
 	}

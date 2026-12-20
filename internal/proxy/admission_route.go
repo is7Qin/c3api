@@ -24,6 +24,7 @@ type firstRoute struct {
 	ref              api.RouteRef
 	identity         api.AttemptPlanIdentity
 	size             int
+	media            mediaInput
 	fallback         domain.ProtocolConvert
 	skipDirect       bool
 	prevID, protocol string
