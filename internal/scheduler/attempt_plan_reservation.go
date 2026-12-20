@@ -193,7 +193,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
-	var visited, missingAction int
+	var visited, unsupported int
 	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
 			pin := first.Pin
@@ -224,19 +224,20 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		if av.tpl == nil {
 			return c, false
 		}
-		// 只在当前叶通过 planKey 围栏后判断动作；有能力但忙/冷却不是不支持。
-		if plan.identity.RequireGeminiAction && !domain.UpstreamPathExpandsAction(av.tpl.CredentialType, av.tpl.Upstream) {
-			missingAction++
+		// 当前叶通过 planKey 围栏后再判请求能力；BPS 只能直连 Responses，不能承接转换。
+		if (plan.identity.RequireGeminiAction && !domain.UpstreamPathExpandsAction(av.tpl.CredentialType, av.tpl.Upstream)) ||
+			(plan.identity.RequireConvertedResponses && credential.ChannelOf(av.tpl.CredentialType) == credential.ChannelBPS) {
+			unsupported++
 			return c, false
 		}
-		// 空地址等原因可使指纹缺失，影响预留但不影响模板的动作判定。
+		// 空地址等原因可使指纹缺失，影响预留但不影响模板的能力判定。
 		if c.Fingerprint == "" {
 			return c, false
 		}
 		if s.latch != nil && s.latch.IsLatched(av.acc.ID, c.Fingerprint, av.acc.IdentityRevision) {
 			return c, false
 		}
-		// 默认桶的模型映射和质量键按请求生成；排除无动作候选后再投影，
+		// 默认桶的模型映射和质量键按请求生成；排除无能力候选后再投影，
 		// 健康门与预留结果共用同一份投影。
 		c = plan.projectCandidate(c)
 		q := c.QualityFor(applyMapping)
@@ -289,10 +290,10 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		return c, true
 	})
 	if err != nil {
-		// 只有首次遍历的每个候选都明确缺动作才算不支持。空计划、过期叶和
+		// 只有首次遍历的每个候选都明确缺少所需能力才算不支持。空计划、过期叶和
 		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
-		if missingAction > 0 && missingAction == visited && !plan.reservationStarted {
-			plan.geminiActionUnsupported = true
+		if unsupported > 0 && unsupported == visited && !plan.reservationStarted {
+			plan.geminiActionUnsupported = plan.identity.RequireGeminiAction
 			return nil, Attempt{}, ErrFormatUnavailable
 		}
 		return nil, Attempt{}, err
@@ -311,8 +312,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	if curAv == nil || curAv.tpl == nil {
 		return nil, Attempt{}, ErrAttemptsExhausted
 	}
-	// 凭据通道在**装配点算一次**（一次 map 查表）：Selection 的续接政策位与
-	// claimCodexSession 的分支共用同一个值，热路径不重复查表。
+	// 装配时共用一次通道投影；Gemini → Responses 的预留资格在占槽前另判。
 	credCh := credential.ChannelOf(curAv.tpl.CredentialType)
 	// bookable 本凭据面能否参与会话簿（codex 后端面 = oauth/pat；平台面 SIWC 与
 	// 其它通道都不能）。**只对 codex 通道收窄**：非 codex 类型保持计划原值——它们

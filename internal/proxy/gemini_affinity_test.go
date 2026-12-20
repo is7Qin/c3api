@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -82,6 +83,164 @@ func TestGeminiHeaderAffinityAllocs(t *testing.T) {
 		})
 		t.Logf("session header=%t: %g allocs/run", hdr != nil, allocs)
 		require.LessOrEqual(t, allocs, float64(2))
+	}
+}
+
+func (f *admissionFixture) replaceWithBPS(t *testing.T, id int64) {
+	t.Helper()
+	_, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)})
+	a.MaxConcurrency = 1
+	f.accounts[id-1] = a
+	f.reload(t)
+}
+
+func TestGeminiResponsesAffinity(t *testing.T) {
+	const resp, session = domain.FormatOpenAIResponses, "session-1"
+	for _, how := range []string{"preferred BPS free", "preferred BPS held", "no header BPS first", "zero grace", "capable wakes", "eligible preference"} {
+		t.Run(how, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAdmissionRoute(t, resp, resp)
+				f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
+				if how != "eligible preference" {
+					f.replaceWithBPS(t, 2)
+				}
+				order := []int64{1, 2}
+				action := "generateContent"
+				var wake func()
+				switch how {
+				case "preferred BPS held":
+					a, _ := f.hold(t, resp)
+					b, _ := f.hold(t, resp)
+					require.EqualValues(t, 2, b.AccountID)
+					a.Handle.Release()
+				case "capable wakes":
+					a, _ := f.hold(t, resp)
+					require.EqualValues(t, 1, a.AccountID)
+					wake = a.Handle.Release
+				case "no header BPS first":
+					order = []int64{2, 1}
+				case "zero grace":
+					f.cfg.AffinityWaitTimeout = 0
+					action = "streamGenerateContent?alt=sse"
+				}
+				// Use the compiler's sorted domain table and ring, but fix the ordinary order.
+				decisions, err := scheduler.NewRoutingCompiler().Compile(scheduler.CompilerInputs{Static: f.sched.View().StaticView()})
+				require.NoError(t, err)
+				d, ok := decisions.Route(10, string(resp), "gpt-4o")
+				require.True(t, ok)
+				preferred, ok := d.CacheDomainRing.Lookup(scheduler.CacheAffinityHash(session))
+				require.True(t, ok)
+				require.Equal(t, "private:2", preferred)
+				f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(resp), "gpt-4o"), &scheduler.RouteDecision{
+					Primary: compiledCandidates(order), CacheDomainRing: d.CacheDomainRing, CacheDomainAccounts: d.CacheDomainAccounts,
+				})
+				before, ok := f.sched.Runtime(2)
+				require.True(t, ok)
+				r := geminiPost("/v1beta/models/gpt-4o:"+action, geminiBody)
+				if how != "no header BPS first" {
+					r.Header.Set("Session-Id", session)
+				}
+				w := httptest.NewRecorder()
+				start := time.Now()
+				if wake != nil {
+					go AIRouter(f.Proxy).ServeHTTP(w, r)
+					f.parked(t)
+					wake()
+				} else {
+					AIRouter(f.Proxy).ServeHTTP(w, r)
+					require.Zero(t, time.Since(start))
+					require.Zero(t, f.admission.account.Load())
+				}
+				if how == "eligible preference" {
+					f.dispatched(t, w, 2)
+				} else {
+					f.dispatched(t, w, 1)
+					after, _ := f.sched.Runtime(2)
+					require.Equal(t, before, after, "BPS must not reserve or mark used")
+				}
+				require.Empty(t, f.attempts.snapshot())
+				require.Zero(t, f.admission.affinityHit.Load()+f.admission.affinitySpill.Load())
+				require.Zero(t, f.Inflight())
+			})
+		})
+	}
+}
+
+func TestGeminiResponsesBPSOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
+		f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
+		f.replaceWithBPS(t, 1)
+		before := GeminiCountTokensUnsupported()
+		w := httptest.NewRecorder()
+		AIRouter(f.Proxy).ServeHTTP(w, geminiPost("/v1beta/models/gpt-4o:generateContent", geminiBody))
+		require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+		require.JSONEq(t, `{"error":{"code":404,"message":"no account supports this request format","status":"NOT_FOUND"}}`, w.Body.String())
+		require.Equal(t, before, GeminiCountTokensUnsupported())
+		require.Empty(t, f.calls)
+		require.Empty(t, f.attempts.snapshot())
+		require.Zero(t, f.rec.Pending())
+		require.Zero(t, f.admission.account.Load())
+		requireGateDepth(t, f.Proxy, 0, 0)
+		ri, ok := f.sched.Runtime(1)
+		require.True(t, ok)
+		require.Nil(t, ri.LastUsedAt)
+		require.Zero(t, ri.Concurrency)
+	})
+}
+
+func TestGeminiResponsesBPSNativeBlocked(t *testing.T) {
+	for _, how := range []string{"wake", "no wait", "unavailable"} {
+		t.Run(how, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAdmissionRoute(t, domain.FormatGemini, domain.FormatOpenAIResponses)
+				f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
+				f.replaceWithBPS(t, 2)
+				r := geminiPost("/v1beta/models/gpt-4o:generateContent", geminiBody)
+				w := httptest.NewRecorder()
+				switch how {
+				case "wake":
+					a, _ := f.hold(t, domain.FormatGemini)
+					go AIRouter(f.Proxy).ServeHTTP(w, r)
+					f.parked(t)
+					a.Handle.Release()
+					f.dispatched(t, w, 1)
+					return
+				case "no wait":
+					f.waiting = nil
+					f.hold(t, domain.FormatGemini)
+				case "unavailable":
+					f.sched.FailAccount(1)
+				}
+				AIRouter(f.Proxy).ServeHTTP(w, r)
+				require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
+				require.Equal(t, "1", w.Header().Get("Retry-After"))
+				require.Zero(t, f.admission.account.Load())
+				require.Empty(t, f.calls)
+			})
+		})
+	}
+}
+
+func TestGeminiResponsesBPSFailover(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, formats := range [][]domain.RequestFormat{{resp, resp}, {resp, resp, resp}} {
+		f := newAdmissionRoute(t, formats...)
+		f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
+		f.replaceWithBPS(t, 2)
+		f.status, f.cfg.FailoverAttempts = 500, 2
+		w := httptest.NewRecorder()
+		AIRouter(f.Proxy).ServeHTTP(w, geminiPost("/v1beta/models/gpt-4o:generateContent", geminiBody))
+		require.Equal(t, http.StatusBadGateway, w.Code, w.Body.String())
+		require.Len(t, f.calls, len(formats)-1)
+		require.Len(t, f.attempts.snapshot(), len(f.calls))
+		for i, call := range f.calls {
+			require.Equal(t, []int64{1, 3}[i], call.AccountID)
+			require.EqualValues(t, i+1, call.Ordinal)
+		}
+		require.Zero(t, f.admission.account.Load())
+		ri, _ := f.sched.Runtime(2)
+		require.Nil(t, ri.LastUsedAt)
 	}
 }
 

@@ -102,6 +102,39 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	sel.Handle.Release()
 }
 
+func TestReserveAttemptConvertedResponses(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	bps := bpsAccWith(1, 1, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(`{"profile_id":"p"}`)})
+	s := newTestScheduler(t, []*domain.Account{bps})
+	held, err := s.Select(10, resp, "m") // Native Responses can use this account.
+	require.NoError(t, err)
+	t.Cleanup(held.Handle.Release)
+	route := RouteRefFor(10, string(resp), "m")
+	for _, tc := range []struct {
+		ids  []int64
+		want error
+	}{
+		{[]int64{1}, api.ErrFormatUnavailable},
+		{[]int64{1, 2}, api.ErrAttemptsExhausted}, // Missing leaf #2 is not proof.
+		{nil, api.ErrNoAvailable},
+	} {
+		publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(tc.ids...)})
+		base, err := s.NewAttemptPlan(AttemptPlanIdentity{RequireConvertedResponses: true}, route)
+		require.NoError(t, err)
+		first := FirstReservation{Watch: admissionTicket(t)}
+		plan := base
+		_, _, err = s.ReserveFirst(&plan, &first)
+		require.ErrorIs(t, err, tc.want)
+		require.False(t, plan.GeminiActionUnsupported())
+		require.False(t, first.Busy || first.Watch.Armed())
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			plan = base
+			_, _, err = s.ReserveAttempt(&plan)
+		}))
+		require.ErrorIs(t, err, tc.want)
+	}
+}
+
 func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	fixed := tpl(1, domain.FormatGemini, []string{"m"})
 	fixed.CredentialType = credential.TypeCustom

@@ -116,15 +116,16 @@ func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 // beats a general wait; a preferred-only miss deliberately stops before spill.
 func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *admission.Ticket, grant *admission.Signal) scheduler.FirstReservation {
 	first := scheduler.FirstReservation{Watch: watch, Grant: grant, Pin: in.pin}
-	ref := in.ref
+	ref, identity := in.ref, in.identity
 	var busy bool
+	var nativeErr error
 	if in.pin == nil {
 		d.conversion = ""
 	}
 	for {
 		d.err = api.ErrFormatUnavailable
 		if !in.skipDirect || d.conversion != "" {
-			d.plan, d.err = p.newPlan(in.identity, ref)
+			d.plan, d.err = p.newPlan(identity, ref)
 			if d.err == nil {
 				if in.pin != nil && d.plan.CanonicalClass() != ref.RouteClassID {
 					d.local = errContStale
@@ -135,6 +136,10 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
 					d.sel, d.attempt, d.err = validatedReservation(p.sched.ReserveFirst(&d.plan, &first))
+				}
+				// A BPS-only fallback cannot turn a temporarily blocked native route into a 404.
+				if nativeErr != nil && errors.Is(d.err, api.ErrFormatUnavailable) {
+					d.err = nativeErr
 				}
 			}
 		}
@@ -163,6 +168,10 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 		}
 		busy = first.Busy
 		d.conversion = in.fallback
+		if d.conversion == domain.ProtocolConvertGeminiToResp {
+			identity.RequireConvertedResponses = true
+			nativeErr = d.err
+		}
 		ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
 	}
 }

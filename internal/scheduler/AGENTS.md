@@ -61,6 +61,9 @@
   `ErrFormatUnavailable` + `plan.GeminiActionUnsupported()`；过期叶、空计划、有能力但忙/冷却
   不算缺动作。不支持的候选不写 LastUsedAt、不占尝试预算和 ordinal。只有成功预留才更新
   `CurrentAttempt` 的定位；扫描被拒的尾部不覆盖上一次真实预留。
+- `AttemptPlanIdentity.RequireConvertedResponses` 仅用于 Gemini → Responses 回退。`reserveOnView`
+  在同一门禁按 `credential.ChannelOf` 排除 BPS，不占槽、不订阅、不触发亲和等待。首次非空扫描
+  逐个确认不兼容才回 `ErrFormatUnavailable`，不置 `GeminiActionUnsupported()`；原生 Responses 不受影响。
 - `AttemptPlanIdentity.Conversation=true` 时 `reserveOnView` **不认领** Codex 槽位：槽位池
   无占用、无推进，`IdentityFor` 返回零值。会话路径的身份由 SDK 会话簿合成，所以
   installation 只能从 `Selection.InstallationID` 取，不得复用 `IdentityFor`（零值语义是

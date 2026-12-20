@@ -105,6 +105,9 @@
   （`ErrFormatUnavailable`/`ErrNoAvailable`/`ErrAttemptsExhausted`）才由 `convertedRoute`
   兜底转成目标协议 ⇒ 「有 gemini 模板 ⇒ 直通胜出；只有方向、无 gemini 模板 ⇒ 转换」。
   **禁止**另写「有方向就走转换」的分支（`TestGeminiLanePrecedence` 两个场景钉住）。
+  `scanFirst` 只在 Gemini → Responses 回退计划的局部身份上置 `RequireConvertedResponses`：
+  无论有无会话头，首次预留、重扫和换号都跳过只支持直连的 BPS，不为它等待。无直通路由且
+  回退候选全为 BPS 时返回 Gemini 格式 404，不计入 `countTokens`；直通暂不可用仍可等待或返回 429。
   直通调用器只做「出网 + 原样写出 + 记录」，**禁止**复制以下唯一实现：
   `readGeminiFormatBody`（读后）、`geminiUpstreamPath`/`stripGeminiEnvelope`/
   `x-goog-api-key`（wire 面，与 T3 的三个 gemini 上游方向同源）、`geminiUsage`（用量）、
@@ -1185,6 +1188,6 @@ close 字节」在**两种客户端编码下都同形**——`?alt=sse` 收尾�
 补一次，二者与「Terminal 恰好写出同样字节」无法区分。因此
 `TestGeminiNativeStreamSSEEncoding` / `...ArrayEncoding` 的**机械判据只能证「无额外
 帧」**（帧序列逐字节等于上游帧的重新编码 + 恰好一个 `]`），证不到「代码里没有
-Terminal」。这半条由**代码评审**承担：`caller_gemini.go` 的 `sserelay.NewOutput`
-调用点必须保持 `OutputOptions` 里没有任何 `Terminal` 字段，且将来要改成合成终态
+Terminal」。这半条由**代码评审**承担：`caller_gemini.go` 的原生 `sserelay.Relay`
+调用点必须保持 `sserelay.Config` 不传 `Terminal`，且将来要改成合成终态
 时必须单独走 spec 修订 + A/B（不是"补个断言"就完事）。

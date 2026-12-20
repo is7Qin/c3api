@@ -52,6 +52,8 @@ type AttemptPlanIdentity struct {
 	// RequireGeminiAction 仅 countTokens 置位：预留前要求模板能展开 {action}。
 	// 请求局部约束，不改变路由桶、质量键或普通生成的模板资格。
 	RequireGeminiAction bool
+	// RequireConvertedResponses 仅 Gemini → Responses 回退计划置位，排除只支持直连的 BPS。
+	RequireConvertedResponses bool
 }
 
 type AttemptLane string

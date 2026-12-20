@@ -21,12 +21,13 @@ import (
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
-// 在同一虚拟时刻先等定时心跳写完，再放行上游帧。客户端只在同步调用返回后读录制器。
+// A 在 1250ms（首跳保留在 1000ms）；B 在 A 后 3s，即 4250ms。
+// 控制器验证 3s、4s 两个 eligible tick（2s < 2250ms）。客户端只在同步调用返回后读录制器。
 func geminiIdlePipe(first, last string) *io.PipeReader {
 	r, w := io.Pipe()
 	go func() {
 		defer w.Close()
-		<-time.After(time.Second)
+		<-time.After(1250 * time.Millisecond)
 		synctest.Wait()
 		if first == "" {
 			return
@@ -34,7 +35,7 @@ func geminiIdlePipe(first, last string) *io.PipeReader {
 		if _, err := io.WriteString(w, first); err != nil {
 			return
 		}
-		<-time.After(2 * time.Second)
+		<-time.After(3 * time.Second)
 		synctest.Wait()
 		_, _ = io.WriteString(w, last)
 	}()
@@ -125,7 +126,7 @@ func TestGeminiIdleWire(t *testing.T) {
 					return
 				}
 				require.NotNil(t, row.TTFTMS)
-				require.EqualValues(t, 1000, *row.TTFTMS)
+				require.EqualValues(t, 1250, *row.TTFTMS)
 				require.EqualValues(t, 10, row.InputTokens)
 				require.EqualValues(t, 4, row.OutputTokens)
 				require.EqualValues(t, 14, row.TotalTokens)
