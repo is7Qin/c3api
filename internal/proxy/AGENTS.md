@@ -31,7 +31,11 @@
   响应编码唯一在 `geminiFrameWriter`：普通与 Codex 转换共用 `convertedStreamMapper`，
   逐帧和 `FinishOnce` 产物都先回填 `modelVersion`，再按客户端编码；直通不回填。
   `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
-  保活必须关）。**流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
+  保活必须关）。直通、普通转换与 Codex 转换都在上游 200 后由 `newClientStreamOutput`
+  按**客户端**编码选择定时保活：仅 Gemini SSE 写空分隔符 `\n\n`，不造 `data:` 帧；
+  其它 SSE 客户端（含 Chat → Gemini）仍写 `: keepalive\n`。心跳不计 TTFT 或用量，
+  不覆盖等待上游响应头的时间；不保证旧版 Gemini JS SDK 能解析空分隔符。
+  **流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
   `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
   google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
   `err != nil` 时不会被调用）。数组模式有**两个**收尾点、靠 `geminiFrameWriter.closed`

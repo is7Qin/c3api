@@ -186,6 +186,13 @@ type geminiFrameWriter struct {
 	closed bool
 }
 
+// newClientStreamOutput 上游 200 后按客户端编码选择保活；只有 Gemini SSE 用空分隔符。
+func newClientStreamOutput(w http.ResponseWriter, r *http.Request, gw *geminiFrameWriter, interval time.Duration, opts sserelay.OutputOptions) *sserelay.Output {
+	interval = writeClientStreamHeaders(w, r, gw, interval)
+	opts.EmptyHeartbeat = gw != nil && !gw.array
+	return sserelay.NewOutput(w, interval, opts)
+}
+
 // writeClientStreamHeaders 只设置头，不提前提交。非 Gemini 车道传 nil，仍走 SSE。
 // 数组不允许保活注释；上游用什么传输不影响客户端编码。
 func writeClientStreamHeaders(w http.ResponseWriter, r *http.Request, gw *geminiFrameWriter, interval time.Duration) time.Duration {

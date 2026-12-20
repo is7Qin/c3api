@@ -354,8 +354,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		_ = resp.Body.Close()
 		return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 	}
-	interval := writeClientStreamHeaders(w, r, plan.gw, p.cfg.StreamKeepaliveInterval)
-	out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
 	var (
 		it, ot, cr, cc int64
