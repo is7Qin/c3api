@@ -450,9 +450,14 @@ func wsFrameID(direct, nested []byte) (wsResponseID, bool) {
 // content and unrelated values; do not validate the entire delta as a terminal.
 func wsFirstDeltaID(f []byte) (wsResponseID, bool) {
 	var top [2][]byte
+	if scanUniqueTopLevelKeys(f, []string{"response_id", "response"}, top[:]) != "" {
+		return wsResponseID{}, false
+	}
+	if top[1] == nil {
+		return wsID(top[0])
+	}
 	var nested [1][]byte
-	if scanUniqueTopLevelKeys(f, []string{"response_id", "response"}, top[:]) != "" ||
-		scanUniqueTopLevelKeys(top[1], []string{"id"}, nested[:]) != "" {
+	if scanUniqueTopLevelKeys(top[1], []string{"id"}, nested[:]) != "" {
 		return wsResponseID{}, false
 	}
 	return wsFrameID(top[0], nested[0])
