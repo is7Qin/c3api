@@ -214,8 +214,12 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	d := p.admitFirst(&in)
 	if d.err != nil || d.local != nil {
 		if fallback != in.fallback && reqModel != "" && errors.Is(d.err, api.ErrFormatUnavailable) {
-			writeInvalidRequestError(w, format, http.StatusBadRequest, "media input requires a native route")
-			return
+			// A configured direction alone does not prove that the model exists.
+			// Check the target route without ever reserving the lossy transport.
+			_, d.err = p.newPlan(in.identity, scheduler.RouteRefFor(groupID, string(fallback.Target()), reqModel))
+			if d.err == nil {
+				d.local = errMediaUnsupported
+			}
 		}
 		p.rejectFirst(w, &in, &d, start)
 		return

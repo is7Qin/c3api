@@ -7,5 +7,24 @@ type Media uint8
 const (
 	MediaAudio Media = 1 << iota
 	MediaVideo
-	MediaEnvelope // explicit media_user_message, independent of its content
+	MediaEnvelope // explicit media_user_message or audio outside an ordinary nested carrier
 )
+
+// SupportsMedia checks transport fidelity, not the model's capabilities or entitlement.
+func SupportsMedia(t Type, needs Media) bool {
+	if needs == 0 {
+		return true
+	}
+	caps, ok := typeCapsTable[t]
+	if !ok { // The zero face is also FaceStaticKey.
+		return false
+	}
+	switch caps.face {
+	case FaceStaticKey, FaceCodexBackend:
+		return true
+	case FaceSIWCPlatform:
+		return needs == MediaAudio
+	default:
+		return false
+	}
+}

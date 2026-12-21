@@ -472,6 +472,22 @@ func TestHasUsageFace(t *testing.T) {
 	}
 }
 
+func TestSupportsMedia(t *testing.T) {
+	const all = MediaAudio | MediaVideo | MediaEnvelope
+	for _, tc := range []struct {
+		typ  Type
+		pass Media
+	}{
+		{TypeAPIKey, all}, {TypeResponsesSpecial, all}, {TypeCustom, all},
+		{TypeCodexOAuth, all}, {TypeCodexPAT, all}, {TypeSIWC, MediaAudio},
+		{TypeBPS, 0}, {"", 0}, {"unknown", 0},
+	} {
+		for needs := Media(0); needs <= all; needs++ {
+			require.Equal(t, needs&^tc.pass == 0, SupportsMedia(tc.typ, needs), "type %q, needs %d", tc.typ, needs)
+		}
+	}
+}
+
 // TestSupportsConversationBook 会话簿能力位逐类型：**只有** Codex 后端面能参与
 // 会话簿（`codex:conv:*` / `codex:turn:*`）。
 //

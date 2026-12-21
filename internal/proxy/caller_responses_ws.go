@@ -209,6 +209,11 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		if d.local == errAdmissionCancelled {
 			return
 		}
+		if d.local == errMediaUnsupported {
+			_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, d.local.msg)
+			wsCloseAfterError(client, queued)
+			return
+		}
 		msg := selectErrorMessage(d.err)
 		if d.local != nil {
 			msg = d.local.msg

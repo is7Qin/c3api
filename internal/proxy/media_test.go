@@ -39,6 +39,10 @@ func TestMediaClassifier(t *testing.T) {
 		want   credential.Media
 	}{
 		{"typed message", resp, mediaUserAudio, audio},
+		{"standalone audio", resp, `{"input":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}]}`, audio | envelope},
+		{"non-message audio after ordinary audio", resp, `{"input":[{"role":"user","content":[{"type":"input_audio"}]},{"content":[{"type":"input_audio"}],"type":"other"}]}`, audio | envelope},
+		{"ordinary audio after non-message audio", resp, `{"input":[{"content":[{"type":"input_audio"}]},{"role":"user","content":[{"type":"input_audio"}]}]}`, audio | envelope},
+		{"role after audio content", resp, `{"input":[{"content":[{"type":"input_audio"}],"role":"user"}]}`, audio},
 		{"role only", resp, `{"input":[{"role":"user","content":[{"type":"input_audio","file_id":"file-demo"}]}]}`, audio},
 		{"envelope", resp, `{"input":[{"type":"media_user_message","role":"user","content":[{"type":"input_audio","audio_url":"https://example.invalid"}]}]}`, audio | envelope},
 		{"client video", resp, `{"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"client","video_id":"v"}]}]}`, video},

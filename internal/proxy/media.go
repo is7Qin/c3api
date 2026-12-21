@@ -3,12 +3,32 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
+
+var errMediaUnsupported = &formatError{status: http.StatusBadRequest, msg: "media input requires a compatible native route"}
+
+// checkWSFollowup runs before patching on the already-selected transport. An
+// omitted event type does not exempt a request; opaque controls still pass through.
+func checkWSFollowup(frame []byte, provider credential.Type) error {
+	if !json.Valid(frame) {
+		return nil
+	}
+	media, err := inspectMedia(frame, domain.FormatOpenAIResponsesWS, false)
+	if err != nil {
+		return err
+	}
+	if !credential.SupportsMedia(provider, media.needs) {
+		return errMediaUnsupported
+	}
+	return nil
+}
 
 type mediaInput struct {
 	needs credential.Media
@@ -38,7 +58,7 @@ type mediaScan struct {
 	mediaInput
 	format             domain.RequestFormat
 	managed, duplicate bool
-	refs               int // counts occurrences, not unique IDs: every position must be checked
+	refs, audio        int // count occurrences: each carrier needs checking, even after a previous match
 }
 
 type mediaScope uint8
@@ -76,7 +96,7 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 		return false // never silently truncate an unchecked subtree
 	}
 	var seen uint32
-	var carrier fileCarrier
+	var carrier mediaCarrier
 	for i := skipSpace(raw, 1); i < len(raw)-1; {
 		var key string
 		if raw[0] == '{' {
@@ -96,7 +116,7 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 		}
 		end := skipValue(raw, i)
 		value := raw[i:end]
-		child, before := scope, s.refs
+		child, refs, audio := scope, s.refs, s.audio
 		if raw[0] == '{' {
 			if s.managed && (key == "file_ids" || key == "file_id" && !s.addFile(scope, value)) {
 				return false
@@ -108,61 +128,65 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 		if !s.walk(value, child, depth+1) {
 			return false
 		}
-		if s.managed && raw[0] == '{' && (scope == mediaItem || scope == mediaPart) {
-			carrier.observe(key, value, s.refs != before)
+		if raw[0] == '{' && (scope == mediaItem && s.responses() || scope == mediaPart && s.managed) {
+			carrier.observe(key, value, s.refs != refs, s.audio != audio)
 		}
 		i = skipSpace(raw, end)
 		if raw[i] == ',' {
 			i = skipSpace(raw, i+1)
 		}
 	}
-	return carrier.valid(scope)
+	if scope == mediaItem && carrier.audio != 0 && !carrier.valid(scope, carrier.audio) {
+		s.needs |= credential.MediaEnvelope
+	}
+	return carrier.files == 0 || carrier.valid(scope, carrier.files)
 }
 
-// Check the enclosing item after its fields: type and role may follow the
-// reference. Only explicit protocol edges can carry a file, never descendants
-// of arbitrary objects that happen to be under input.
-type fileCarrier struct {
-	typ    []byte
-	role   bool
-	fields uint8
+// Type and role may follow content. Check each enclosing item once, keeping
+// file authorization separate from the ability to preserve nested audio.
+type mediaCarrier struct {
+	typ          []byte
+	role         bool
+	files, audio uint8
 }
 
 const (
-	fileDirect uint8 = 1 << iota
-	fileContent
-	fileToolOutput
-	fileReplayOutput
+	carrierDirect uint8 = 1 << iota
+	carrierContent
+	carrierToolOutput
+	carrierReplayOutput
 )
 
-func (c *fileCarrier) observe(key string, raw []byte, hasFile bool) {
+func (c *mediaCarrier) observe(key string, raw []byte, hasFile, hasAudio bool) {
+	var field uint8
 	switch key {
 	case "type":
 		c.typ = raw
 	case "role":
 		c.role = raw[0] == '"' && len(raw) > 2
 	case "file_id":
-		c.fields |= fileDirect
+		field = carrierDirect
 	case "content":
-		if hasFile {
-			c.fields |= fileContent
-		}
+		field = carrierContent
 	case "output":
-		if hasFile && raw[0] == '[' {
-			c.fields |= fileToolOutput
+		if raw[0] == '[' {
+			field = carrierToolOutput
 		}
-		if hasFile && raw[0] == '{' {
-			c.fields |= fileReplayOutput
+		if raw[0] == '{' {
+			field = carrierReplayOutput
 		}
+	}
+	if hasFile {
+		c.files |= field
+	}
+	if hasAudio {
+		c.audio |= field
 	}
 }
 
-func (c fileCarrier) valid(scope mediaScope) bool {
-	if c.fields == 0 {
-		return true
-	}
+func (c mediaCarrier) valid(scope mediaScope, fields uint8) bool {
 	if c.typ == nil {
-		return scope == mediaItem && c.role && c.fields == fileContent
+		return scope == mediaItem && c.role && fields == carrierContent
 	}
 	if len(c.typ) > 6*32+2 {
 		return false
@@ -170,15 +194,15 @@ func (c fileCarrier) valid(scope mediaScope) bool {
 	typ, _ := parseStringValue(c.typ)
 	switch string(typ) {
 	case "input_file", "input_image", "input_audio", "input_video_reference":
-		return c.fields == fileDirect
+		return fields == carrierDirect
 	case "message", "media_user_message":
-		return scope == mediaItem && c.fields == fileContent
+		return scope == mediaItem && fields == carrierContent
 	case "function_call_output", "custom_tool_call_output":
-		return scope == mediaItem && c.fields == fileToolOutput
+		return scope == mediaItem && fields == carrierToolOutput
 	case "video_metadata_call", "video_read_call":
-		return scope == mediaItem && c.fields == fileDirect
+		return scope == mediaItem && fields == carrierDirect
 	case "video_metadata_call_output", "video_read_call_output":
-		return scope == mediaItem && c.fields&^(fileDirect|fileReplayOutput) == 0
+		return scope == mediaItem && fields&^(carrierDirect|carrierReplayOutput) == 0
 	}
 	return false
 }
@@ -304,6 +328,10 @@ func (s *mediaScan) noteType(scope mediaScope, raw []byte) {
 	switch string(typ) {
 	case "input_audio", "audio", "audio_url":
 		s.needs |= credential.MediaAudio
+		s.audio++
+		if scope == mediaItem && s.responses() {
+			s.needs |= credential.MediaEnvelope // a standalone item, not a message part
+		}
 	case "input_video_reference", "video", "video_url", "input_video", "video_metadata_call", "video_metadata_call_output", "video_read_call", "video_read_call_output":
 		s.needs |= credential.MediaVideo
 	case "media_user_message":

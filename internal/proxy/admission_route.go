@@ -92,6 +92,9 @@ func (d *firstDispatch) checkWait(in *firstRoute) bool {
 }
 
 func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
+	if in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS {
+		in.identity.Media = in.media.needs // shared by every rescan, repin and real retry
+	}
 	p.acquireFirst(in, &d)
 	return
 }
@@ -143,6 +146,10 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			if d.wait != nil {
 				d.wait.preferred = first.Preferred
 			}
+			return first
+		}
+		if d.plan.MediaUnsupported() && ref.Model != "" {
+			d.err, d.local = nil, errMediaUnsupported
 			return first
 		}
 		if in.pin != nil {
@@ -346,6 +353,10 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 			p.handleSelectError(w, d.err, rm.format)
 		}
 		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
+	case errMediaUnsupported:
+		if w != nil {
+			writeInvalidRequestError(w, rm.format, e.status, e.msg)
+		}
 	case errContNotFound, errContStale, errContUnavailable:
 		var id int64
 		if d.binding != nil {

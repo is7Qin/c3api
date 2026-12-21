@@ -86,6 +86,12 @@ type selectSession struct {
 	// 读得懂的否定式（"有人可能不支持 ⇒ 要解析"）。两者只在这一处换向。
 	continuationIncompatible bool
 	geminiActionUnsupported  bool
+	mediaUnsupported         bool
+}
+
+// MediaUnsupported distinguishes a proven transport mismatch from a missing route.
+func (p *selectSession) MediaUnsupported() bool {
+	return p != nil && p.mediaUnsupported
 }
 
 // GeminiActionUnsupported 区分已绑定路由但所有模板都写死动作与根本没有该路由。

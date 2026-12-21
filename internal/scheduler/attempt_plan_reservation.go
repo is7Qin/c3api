@@ -193,7 +193,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
-	var visited, missingAction int
+	var visited, missingAction, missingMedia int
 	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
 			pin := first.Pin
@@ -222,6 +222,12 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 			return c, false
 		}
 		if av.tpl == nil {
+			return c, false
+		}
+		// Only current leaves can prove a transport mismatch. Never watch or
+		// charge a slot to an account that would discard part of the request.
+		if !credential.SupportsMedia(av.tpl.CredentialType, plan.identity.Media) {
+			missingMedia++
 			return c, false
 		}
 		// 只在当前叶通过 planKey 围栏后判断动作；有能力但忙/冷却不是不支持。
@@ -289,11 +295,14 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		return c, true
 	})
 	if err != nil {
-		// 只有首次遍历的每个候选都明确缺动作才算不支持。空计划、过期叶和
+		// 只有首次遍历的每个候选都明确缺能力才算不支持。空计划、过期叶和
 		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
-		if missingAction > 0 && missingAction == visited && !plan.reservationStarted {
-			plan.geminiActionUnsupported = true
-			return nil, Attempt{}, ErrFormatUnavailable
+		if visited > 0 && !plan.reservationStarted {
+			plan.mediaUnsupported = missingMedia == visited
+			plan.geminiActionUnsupported = missingAction == visited
+			if plan.mediaUnsupported || plan.geminiActionUnsupported {
+				return nil, Attempt{}, ErrFormatUnavailable
+			}
 		}
 		return nil, Attempt{}, err
 	}

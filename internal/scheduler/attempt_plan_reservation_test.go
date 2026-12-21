@@ -102,6 +102,54 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	sel.Handle.Release()
 }
 
+func TestMediaReservation(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	s := newTestScheduler(t, []*domain.Account{siwcAcc(1, 1), oauthAcc(2, 1), siwcAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2), Degraded: ccDegraded(3)})
+	id := AttemptPlanIdentity{RequestID: "media", Media: credential.MediaVideo}
+	base, err := s.NewAttemptPlan(id, route)
+	require.NoError(t, err)
+	plan := base
+	sel, got, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	sel.Handle.Release()
+	require.EqualValues(t, 2, got.AccountID)
+	require.EqualValues(t, 1, got.Ordinal)
+	require.Nil(t, got.PreviousAttemptID)
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	last, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, got, last)
+	for _, skipped := range []int64{1, 3} {
+		ri, _ := s.Runtime(skipped)
+		require.Nil(t, ri.LastUsedAt)
+		require.Zero(t, ri.Concurrency)
+	}
+
+	// A replaced leaf does not prove the old plan was incompatible.
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{siwcAcc(1, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&base)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	require.False(t, base.MediaUnsupported())
+	fresh, err := s.NewAttemptPlan(id, route)
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	concSetCur(s, 1, 1)
+	_, _, err = s.ReserveFirst(&fresh, &first)
+	require.ErrorIs(t, err, ErrFormatUnavailable)
+	require.True(t, fresh.MediaUnsupported())
+	require.False(t, first.Busy || first.Watch.Armed())
+	_, ok = fresh.CurrentAttempt()
+	require.False(t, ok)
+}
+
 func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	fixed := tpl(1, domain.FormatGemini, []string{"m"})
 	fixed.CredentialType = credential.TypeCustom
