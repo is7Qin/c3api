@@ -333,6 +333,88 @@ func runAnthropicTTLLane(t *testing.T, upURL string) *domain.UsageLog {
 	return store.logs[0]
 }
 
+// message_delta 的输入是累计快照。715 恰好进入长档，冲突的快照不能拼出长档。
+func TestProxyAnthropicLateInput(t *testing.T) {
+	const (
+		net  = `"input_tokens":10,`
+		read = `"cache_read_input_tokens":5,`
+		both = net + read
+		zero = `"input_tokens":0,"cache_read_input_tokens":0,`
+	)
+	prices := promptPrices()
+	for _, v := range prices.variants["gpt-4o"] {
+		if v.CtxMin != nil {
+			*v.CtxMin = 715
+		}
+	}
+	// 普通写 400、1h 写 300；第四列为混合均价，1h 仍按 60e9 单独计费。
+	short := [4]int64{8e9, 40e9, 4e8, 31_428_571_429}
+	long := [4]int64{16e9, 60e9, 8e8, 37_142_857_143}
+	full := usageTuple{it: 10, cr: 5, ot: 20, cc: 700, cc1h: 300}
+	netOnly := usageTuple{it: 10, ot: 20, cc: 700, cc1h: 300}
+	readOnly := usageTuple{cr: 5, ot: 20, cc: 700, cc1h: 300}
+	for _, lane := range []struct {
+		format domain.RequestFormat
+		post   func(*testing.T, *Proxy) *httptest.ResponseRecorder
+	}{
+		{domain.FormatAnthropic, postAnthropicStream},
+		{domain.FormatOpenAIChat, postChatStream},
+	} {
+		t.Run(string(lane.format), func(t *testing.T) {
+			run := func(start string, deltas ...string) *domain.UsageLog {
+				t.Helper()
+				events := [][2]string{
+					{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"usage":{` + start + `"output_tokens":0,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}}}`},
+					{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`},
+				}
+				for _, delta := range deltas {
+					events = append(events, [2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{` + delta + `"output_tokens":20,"cache_creation_input_tokens":0}}`})
+				}
+				events = append(events, [2]string{"message_stop", `{"type":"message_stop"}`})
+				up := anthropicSSEServer(t, events)
+				defer up.Close()
+				store := &captureLogStore{}
+				p := newConvertedTestProxyLogs(t, up.URL, []domain.RequestFormat{domain.FormatAnthropic}, []domain.ProtocolConvert{domain.ProtocolConvertChatToMess}, store, 30*time.Second)
+				p.bill = &BillingHooks{Resolver: prices, Balances: billing.NewBalances(fakeBalanceLoader{}, nil)}
+				require.Equal(t, http.StatusOK, lane.post(t, p).Code)
+				rows := drainLogs(t, p, store)
+				require.Len(t, rows, 1)
+				require.Equal(t, lane.format, rows[0].Format)
+				return rows[0]
+			}
+
+			requirePromptBill(t, run(zero, both), full, long, 27_364_000)
+			requirePromptBill(t, run("", both, both), full, long, 27_364_000)
+			requirePromptBill(t, run(zero, net), netOnly, short, 22_880_000)
+			requirePromptBill(t, run(zero, read), readOnly, short, 22_802_000)
+			requirePromptBill(t, run(both, zero, "", `"input_tokens":11,"cache_read_input_tokens":6,`), full, long, 27_364_000)
+			conflict := run(net, `"input_tokens":5,"cache_read_input_tokens":5,`)
+			require.Equal(t, int64(710), pricingPromptTokens(conflict))
+			requirePromptBill(t, conflict, netOnly, short, 22_880_000)
+			compatible := run(net, both)
+			require.Equal(t, int64(715), pricingPromptTokens(compatible))
+			requirePromptBill(t, compatible, full, long, 27_364_000)
+			requirePromptBill(t, run(net, `"input_tokens":0,"cache_read_input_tokens":10,`), netOnly, short, 22_880_000)
+			requirePromptBill(t, run(net, read), netOnly, short, 22_880_000)
+			requirePromptBill(t, run(read, net), readOnly, short, 22_802_000)
+			requirePromptBill(t, run(read, net+`"cache_read_input_tokens":6,`), readOnly, short, 22_802_000)
+			requirePromptBill(t, run(read, both), full, long, 27_364_000)
+			requirePromptBill(t, run(zero, `"input_tokens":-1,`+read), usageTuple{ot: 20, cc: 700, cc1h: 300}, short, 22_800_000)
+		})
+	}
+}
+
+func TestAnthropicLateInputZeroAlloc(t *testing.T) {
+	delta := []byte(`{"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":5}}`)
+	var it, cr int64
+	require.Zero(t, testing.AllocsPerRun(1000, func() {
+		f, _ := scanAnthropicUsageFrame(delta, false)
+		it, cr = f.completeInput(10, 0)
+	}))
+	require.Equal(t, int64(10), it)
+	require.Equal(t, int64(5), cr)
+}
+
 // lane ot：message_start 的 output_tokens **不得泄漏**到出口——
 // start 车道只取 it/cr（ot 只来自 message_delta）。变异「start 补 ot=f.ot」会红。
 func TestProxyAnthropicStartOutputNotLeaked(t *testing.T) {

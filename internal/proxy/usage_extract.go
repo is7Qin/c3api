@@ -342,6 +342,14 @@ func (f *anthropicUsageFrame) scanToolUseDetail(v []byte) {
 	}
 }
 
+// completeInput 只接受与已知输入一致的累计快照，不能跨帧拼接可能重叠的净输入与缓存读。
+func (f *anthropicUsageFrame) completeInput(it, cr int64) (int64, int64) {
+	if f.it >= 0 && f.cr >= 0 && (it == 0 || it == f.it) && (cr == 0 || cr == f.cr) {
+		return f.it, f.cr
+	}
+	return it, cr
+}
+
 // mergeCacheState 把一帧扫描结果合并进跨帧缓存状态（spec R2；零分配）：
 //  1. 扁平 total 只增不减（cc = max(所见最大值, 帧值)）——message_delta 的扁平
 //     计数是累计值，递减/归零只能是畸形上游；last-wins 会让 delta 的 0 把

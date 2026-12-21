@@ -236,6 +236,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						ot = 0
 						// 单遍扫描：宿主工具 + 扁平 cache total；只合并、禁止帧内 finalize（R1.2）。
 						if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
+							it, cr = f.completeInput(it, cr)
 							ot = f.ot
 							f.mergeCacheState(&cache)
 							f.mergeToolUse(&aTools)

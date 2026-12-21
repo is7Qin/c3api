@@ -21,7 +21,7 @@ import (
 
 type anthropicCaller struct{ p *Proxy }
 
-// anthropicCaller 负责 Messages 的原始 SSE 中继，缓存用量在 message_start、输出用量在 message_delta 分别提取。
+// anthropicCaller 负责 Messages 的原始 SSE 中继，message_delta 可补齐 message_start 未报的输入。
 
 func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
@@ -69,7 +69,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}
-				// 协议用量：input/cache 在 message_start，output 在 message_delta；缺 event 名按 data.type 推断
+				// 缺 event 名按 data.type 推断；输出只取 message_delta。
 				switch string(ev.EventName()) {
 				case "message_start":
 					// 单遍扫描：明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值。
@@ -84,6 +84,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// 单遍扫描：宿主工具 + 扁平 cache total（真实 delta 只有扁平 total）；
 					// 只合并进状态、**禁止**在帧内 finalize/兜底（R1.2）。
 					if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
+						it, cr = f.completeInput(it, cr)
 						ot = f.ot
 						f.mergeCacheState(&cache)
 						f.mergeToolUse(&tools)
