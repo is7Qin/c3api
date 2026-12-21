@@ -212,6 +212,10 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				exit()
 				return
 			}
+			if e := p.checkWSFollowup(relayCtx, f, sel.CredentialType, r.Header); e != nil {
+				_ = writeWSLocalError(relayCtx, client, e.status, e.msg)
+				continue // local refusal: no upstream write, round or health event
+			}
 			// 客户端帧 hook（request_patch，静态 key 面）：Write 之前调用，nil 返回
 			// = 原样转发（控制帧字节不变）；只在命中 response.create 且配置存在时
 			// 改写。codex/BPS 车道传 nil（快路径零开销）。

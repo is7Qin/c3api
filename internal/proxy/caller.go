@@ -196,12 +196,31 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
 	in.prevID, in.protocol = contPrevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
-	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
+	var err error
+	in.media, err = inspectMedia(body, format, p.filesEnabled())
+	if err != nil {
+		writeInvalidRequestError(w, format, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Withhold the lossy lane before reservation, including all wake/recheck
+	// passes. A busy native account must still wait or return its normal 429.
+	_, fallback, _ := convertedRoute(rm.meta.ProtocolConverts, format)
+	if in.media.needs == 0 && len(in.media.files) == 0 {
+		in.fallback = fallback
+	}
 	if ic, ok := route.caller.(*imagesCaller); ok {
 		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
 	}
 	d := p.admitFirst(&in)
 	if d.err != nil || d.local != nil {
+		if fallback != in.fallback && reqModel != "" && errors.Is(d.err, api.ErrFormatUnavailable) {
+			// A configured direction alone does not prove that the model exists.
+			// Check the target route without ever reserving the lossy transport.
+			_, d.err = p.newPlan(in.identity, scheduler.RouteRefFor(groupID, string(fallback.Target()), reqModel))
+			if d.err == nil {
+				d.local = errMediaUnsupported
+			}
+		}
 		p.rejectFirst(w, &in, &d, start)
 		return
 	}
@@ -295,7 +314,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// route.format 绑定路由，协议转换命中即目标路由）；记录仍按客户端
 	// format（buildLog 参数不变）。差异状态按值传入 attemptState（零分配
 	// ——attempt/sink 为 New 构造单例）。
-	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: d.binding != nil}
+	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: d.binding != nil || len(in.files) != 0}
 	// 交付事实只在 Responses 流式请求上分配（spec sse-predelivery-failover §4）：
 	// 只有两条 Responses 流式车道（codex HTTP 直连 / 原生透传）会开前置交接，
 	// 其余格式/WS 保持 nil（既有零分配形态不变）。

@@ -71,6 +71,14 @@ func AIRouter(p *Proxy) http.Handler {
 	// GET /v1/models（OpenAI 兼容模型列表）：user API key 鉴权；端点冷面——
 	// 快照读零 DB（models.go）。
 	r.Get("/v1/models", p.HandleModels)
+	// Files is an optional resource, not another inference format.
+	if p.filesEnabled() {
+		r.Post("/v1/files", p.handleFiles)
+		r.Get("/v1/files", p.handleFiles)
+		r.Get("/v1/files/{file_id}", p.handleFiles)
+		r.Delete("/v1/files/{file_id}", p.handleFiles)
+		r.Get("/v1/files/{file_id}/content", p.handleFiles)
+	}
 	// Gemini 发现面（spec gemini-native-passthrough §5.4 S2，google `models.list` /
 	// `models.get`）：与 `/v1/models` 同一个快照数据源，只是 wire 形状是 google 的
 	// `models[]`。**不注册** `models/*` 双段形态（`/v1beta/models/models/x` 落到本

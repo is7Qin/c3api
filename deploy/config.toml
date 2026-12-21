@@ -44,6 +44,11 @@ db = 0
 # 请求体上限（字节，64 MiB）：读 body 时 http.MaxBytesReader 强制，超出即中断
 # 并按 413 类错误拒绝（含 vision base64 图片的大请求需相应调大）。
 max_body_size = 67108864
+# Managed Files is OFF when both are omitted. Only enable together after
+# isolating a dedicated api_key Responses project and draining old replicas
+# (README: Managed Files). max_body_size includes the multipart envelope.
+# files_model = "gpt-4o"
+# files_template_id = 42
 # 全局在途请求上限（并发闸门，中间件层）：超限的新请求立即 429，不排队。
 # 0 = server 侧兜底为 50000（配置下限不校验，见 config.go validate 注释）。
 max_inflight = 50000

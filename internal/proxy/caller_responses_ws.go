@@ -66,6 +66,12 @@ const (
 	responsesWSCloseTimeout = 5 * time.Second
 )
 
+// One client-side limit covers the initial request, queued reader and relay.
+// Keep the upstream response cap independent of base64 input expansion.
+func responsesWSClientReadLimit(maxBodySize int64) int64 {
+	return min(max(maxBodySize, responsesWSReadLimit), 64<<20)
+}
+
 // HandleResponsesWS 处理 resp-ws 升级请求（/v1/responses 带 upgrade 头——
 // 真实客户端无 /ws 后缀，WS 与 POST /v1/responses 同路径，按协议分流）。
 // 与 handleFormat 同构：guardPipeline（鉴权 → 额度/余额预检 → 两级并发门禁
@@ -109,7 +115,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 兜底关闭：正常路径已显式 Close（关闭握手）；CloseNow 免握手等待
 	// （对侧已死/异常时 defer 不拖 5s 关闭握手超时）。
 	defer rm.closeWS(client)
-	client.SetReadLimit(responsesWSReadLimit)
+	client.SetReadLimit(responsesWSClientReadLimit(p.cfg.MaxBodySize))
 
 	// 首个请求帧：升级后客户端发 response.create（模型/输入都在这帧）。
 	// 读帧超时防挂死；超时/断开 → 记 499 abort（无上游接触、无账号槽占用）。
@@ -186,6 +192,12 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
 	in.prevID, in.protocol, in.client = contPrevID, contProtocolWS, client
+	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
+	if err != nil {
+		_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, err.Error())
+		wsCloseAfterError(client, false)
+		return
+	}
 	d := p.admitFirst(&in)
 	defer d.release()
 	if d.err == nil && d.local == nil {
@@ -195,6 +207,11 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(nil, &in, &d, start)
 		if d.local == errAdmissionCancelled {
+			return
+		}
+		if d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
+			_ = writeWSLocalError(r.Context(), client, d.local.status, d.local.msg)
+			wsCloseAfterError(client, queued)
 			return
 		}
 		msg := selectErrorMessage(d.err)
@@ -217,7 +234,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// wsAttempt 内（不统一 codex 4xx 收尾差异：分类代码位置 + 错误文本来源）。
 	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
 		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
-			wsQueued: queued, hardContinuation: d.binding != nil},
+			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
 		p.wsAttempt, p.wsSink, true)
 }
 

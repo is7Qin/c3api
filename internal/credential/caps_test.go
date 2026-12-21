@@ -437,6 +437,14 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 // 把锁。补偿它的是 TestPredicatesOnUnknownType：那条锁的是表外语义（golden 不覆盖
 // 的维度），恰是通道派生最容易翻车的地方。
 
+func TestSupportsManagedFiles(t *testing.T) {
+	for typ := range typeBehaviorGolden {
+		require.Equal(t, typ == TypeAPIKey, SupportsManagedFiles(typ), "%q", typ)
+	}
+	require.False(t, SupportsManagedFiles(""))
+	require.False(t, SupportsManagedFiles("unknown"))
+}
+
 // TestHasUsageFace 上游额度面（`HasUsageFace` = `face` 列的投影）逐类型：**只有**
 // Codex 后端面有额度端点（`wham/usage`），平台面/静态面/BPS 面都没有。
 //
@@ -469,6 +477,22 @@ func TestHasUsageFace(t *testing.T) {
 	for typ := range typeCapsTable {
 		require.Equal(t, typ.UpstreamFace() == FaceCodexBackend, typ.HasUsageFace(),
 			"%q：HasUsageFace 必须恒等于 face == FaceCodexBackend", typ)
+	}
+}
+
+func TestSupportsMedia(t *testing.T) {
+	const all = MediaAudio | MediaVideo | MediaEnvelope
+	for _, tc := range []struct {
+		typ  Type
+		pass Media
+	}{
+		{TypeAPIKey, all}, {TypeResponsesSpecial, all}, {TypeCustom, all},
+		{TypeCodexOAuth, all}, {TypeCodexPAT, all}, {TypeSIWC, MediaAudio},
+		{TypeBPS, 0}, {"", 0}, {"unknown", 0},
+	} {
+		for needs := Media(0); needs <= all; needs++ {
+			require.Equal(t, needs&^tc.pass == 0, SupportsMedia(tc.typ, needs), "type %q, needs %d", tc.typ, needs)
+		}
 	}
 }
 

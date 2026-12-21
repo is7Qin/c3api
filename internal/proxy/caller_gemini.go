@@ -432,6 +432,12 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if p.filesEnabled() {
+		if _, err := inspectMedia(body, domain.FormatGemini, true); err != nil {
+			writeInvalidRequestError(w, domain.FormatGemini, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	// 生成可用写死动作的模板，计数则必须展开 {action}，否则会把计数发成生成。
 	in := p.firstRoute(r, rm, reqID, model, cap(body))
 	in.identity.RequireGeminiAction = true

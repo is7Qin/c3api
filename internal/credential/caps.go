@@ -120,6 +120,10 @@ type typeCaps struct {
 	// ChannelStaticKey，但只有 api_key 没有模板 ext 子表。
 	validTplExt bool
 
+	// managedFiles is narrower than the static-key channel: custom and
+	// special Responses providers do not share the Files contract.
+	managedFiles bool
+
 	// supportsContinuation 该类型能否用 previous_response_id 做**服务端**续接。
 	//
 	// 它是**逐 Type 能力位，不是通道投影**：通道回答「这个类型由谁鉴权」，能力回答
@@ -169,7 +173,7 @@ type typeCaps struct {
 // 新增类型必须补一行并同步 caps_test.go 的 golden（golden 写死了全矩阵，漏改即红）；
 // 新增 Channel 必须补一行 channelCapsTable（覆盖率由结构测试钉住）。
 var typeCapsTable = map[Type]typeCaps{
-	TypeAPIKey:           {ch: ChannelStaticKey, face: FaceStaticKey},
+	TypeAPIKey:           {ch: ChannelStaticKey, face: FaceStaticKey, managedFiles: true},
 	TypeResponsesSpecial: {ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true},
 	TypeCustom:           {ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true},
 	TypeCodexOAuth:       {ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: true, oauthColumns: true},

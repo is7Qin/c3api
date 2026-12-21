@@ -246,6 +246,13 @@
 - 常驻 worker：`ContBindWorker`（`cont-bind`）、`ConversationWorker`
   （`codex_conversation_worker.go`，`codex-conversation`）。
 
+## Managed Files and media
+
+- `media.go` recognizes structured references and audio/video requirements. Keep ordinary text allocation-neutral. Eligibility lives in credential/scheduler; don't reproduce provider or upstream error tables here.
+- `files_admission.go` enforces issuing user/group/key, candidate fingerprint, template, account and identity revision. Direct references are independent of response continuation; recheck after a wait and on later WS frames. No managed lookups on ordinary requests.
+- `files.go` and `files_upload.go` implement a separate resource, not a new inference format. Every operation uses the Responses guard. `admitFileResource` already returns a promoted lease; release once, with no retry, billing or quality event. List and metadata are local. Check the pin and revoke before DELETE. Never restore an uncertain deletion or compensate any failed publication: even a confirmed owner-cap refusal leaves no ID fence. Rely on upstream expiry. Bound JSON writes at `WriteHeader`, after admission and upstream work. Leave deadlines in place through net/http's final buffered flush; the server resets them before connection reuse.
+- Keep the four-spool limit and cap the entire envelope, including chunked epilogues. Never forward the original multipart body, client headers, a caller path or provider error. The three fixed `Files*` calls have their own inventory in `egress_call_sites_gate_test.go`.
+
 ## 首次派发前的有界等待
 
 - `guardPipeline` 在读体或 WS 升级**前**取得用户/Key 两级门禁；`admitFirst` 在请求体或首帧校验
@@ -276,7 +283,7 @@
   新请求可以放行，老请求仍可能超时。
 - WS 升级后拒绝写错误事件帧，不再写 HTTP。只有真正排队才由 `admission_ws.go` 启动**一个**受监督的
   `client.Reader(r.Context())`：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
-  client-loop 按原类型和 16 MiB 读限消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
+  client-loop 按原类型和 `responsesWSClientReadLimit`（`MaxBodySize` 限于 16–64 MiB）消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
   交接时不取消读、不并发 `Read`、不使用 `CloseRead`。已启动 Reader 时，准入拒绝或 relay 前失败
   （含拨号、缺价、SDK 本地拒绝）发错误帧后 `CloseNow` 再等待读者退出，不做会读完载荷的关闭握手；
   未启动 Reader 和既有 relay 的关闭策略不变。

@@ -105,7 +105,9 @@ const (
 	// admission_ws.go 接管等待时的客户端 Reader。WS 复用 firstDispatch，删去
 	// 旧 contPin 的两个 Selection 位点及两处释放、入口续接失败的一处释放。
 	// selectWithPlan 移到测试夹具，非测试源少一个 *api.Selection 返回位点（99 → 98）。
-	datapathScanFiles     = 67
+	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
+	// files_admission.go 复用 firstDispatch 和现有租约释放点。
+	datapathScanFiles     = 71 // + files.go and files_upload.go; reuse firstDispatch.release
 	datapathContractSites = 98
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47
