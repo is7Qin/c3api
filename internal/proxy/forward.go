@@ -345,6 +345,15 @@ func (p *Proxy) recordAttemptLog(sel *api.Selection, l *domain.UsageLog) {
 	}
 }
 
+// pricingPromptTokens 仅用于文本选档：净输入加缓存读写，1h 写已包含在总写入中。
+func pricingPromptTokens(l *domain.UsageLog) int64 {
+	in, read, write := max(l.InputTokens, 0), max(l.CacheReadTokens, 0), max(l.CacheCreationTokens, 0)
+	if in > math.MaxInt64-read || in+read > math.MaxInt64-write {
+		return math.MaxInt64
+	}
+	return in + read + write
+}
+
 // applyBilling 计费计算（统一 PriceEntry/variants 解析，零 DB）。
 func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	if p.bill == nil || p.bill.Resolver == nil {
@@ -365,7 +374,7 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	if model == "" {
 		return
 	}
-	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, l.InputTokens, l.BillingTier, time.Now())
+	rp, ok := p.bill.Resolver.ResolvePricesForGroup(l.GroupID, model, pricingPromptTokens(l), l.BillingTier, time.Now())
 	if rp.Overflow {
 		p.billingOverflow(l)
 		return
