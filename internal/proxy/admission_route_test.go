@@ -400,6 +400,33 @@ func TestAdmissionRouteBusyMissingFallback(t *testing.T) {
 	}
 }
 
+func TestAdmissionRouteBlanketMissingFallbackNoWait(t *testing.T) {
+	const format = domain.FormatOpenAIChat
+	f := newAdmissionRoute(t, format)
+	f.accounts[0].Template.Models = nil
+	f.reload(t)
+	f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(format), "gpt-4o"), nil)
+	f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+	f.hold(t, format)
+	f.waiting = nil
+	for _, tc := range []struct {
+		model  string
+		status int
+		retry  string
+	}{
+		{"gpt-4o", 429, "1"},
+		{"", 404, ""},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+tc.model+`","messages":[]}`))
+		r.Header.Set("Authorization", "Bearer ck-1")
+		w := httptest.NewRecorder()
+		f.HandleChat(w, r)
+		require.Equal(t, tc.status, w.Code, "model=%q: %s", tc.model, w.Body.String())
+		require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+		require.Empty(t, f.calls)
+	}
+}
+
 func TestAdmissionRouteConvertedFallback(t *testing.T) {
 	for _, tc := range []struct {
 		name              string

@@ -170,9 +170,9 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			return first
 		}
 		if first.PreferredBusy || in.fallback == "" || d.conversion != "" {
-			// Absent, empty or incompatible fallback cannot erase a nonempty
-			// direct miss. With waiting disabled there is no Busy hint.
-			if staticMiss && errors.Is(directErr, api.ErrAttemptsExhausted) {
+			// A static fallback miss cannot erase direct exhaustion for a named
+			// model. An empty model would fail Attempt.Validate even with capacity.
+			if staticMiss && in.ref.Model != "" && errors.Is(directErr, api.ErrAttemptsExhausted) {
 				d.err = directErr
 			}
 			first.Busy = first.Busy || directBusy
