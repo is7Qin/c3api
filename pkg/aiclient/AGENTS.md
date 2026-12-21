@@ -14,6 +14,8 @@
 | `relay.go` | `RelayHeaders` + **唯一一份** `relayDeny`（33 键 / 7 类：连接级 13 + 实体级 4 + 寻址 1 + 凭据/多租户 4 + 传输协商 1 + 入站足迹 9 + 网关自身写入 1） |
 | `responses_ws.go` | `AcceptResponsesWS`（WS 升级判定）+ `ResponsesWSDial`（上游拨号，含 request_patch 的握手装饰缝） |
 
+`files.go` is a separate resource, not a decorated inference call. `FilesCreate`, `FilesContent` and `FilesDelete` use the leased HTTP client and trusted origin with fixed paths, identity encoding and no redirect, client headers, cookie jar, URL cache or patch. The proxy validates IDs, filename, expiry and ownership. The client rebuilds the multipart envelope and streams the spool; callers bound the context and close responses.
+
 ## 不变量
 
 - **透传 = default-allow + 全仓唯一 `relayDeny`**：网关**不做**配置驱动的"客户端头 → 上游头"映射。

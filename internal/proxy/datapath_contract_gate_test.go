@@ -107,7 +107,7 @@ const (
 	// selectWithPlan 移到测试夹具，非测试源少一个 *api.Selection 返回位点（99 → 98）。
 	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
 	// files_admission.go 复用 firstDispatch 和现有租约释放点。
-	datapathScanFiles     = 69
+	datapathScanFiles     = 71 // + files.go and files_upload.go; reuse firstDispatch.release
 	datapathContractSites = 98
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47

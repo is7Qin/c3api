@@ -17,6 +17,8 @@
 - **改 TOML 键名 = 故意的破坏性变更**，必须同步 `config.example.toml` 与文档。
 - `EffectiveMaxInflight` 是派生值（预算分摊），不要在别处复写第二份算法。
 
+`proxy.files_model` and `proxy.files_template_id` are an opt-in pair. Only omission disables the resource. Reject weak conversions, duplicate case aliases, invalid model names and nonpositive template IDs before projecting both values in `cmd/server/wiring_codex.go`. Activation and rollback require a dedicated project and drained sessions; see README.
+
 ## 验证
 
 ```bash

@@ -110,6 +110,7 @@ type Proxy struct {
 	// contBind 区分。
 	contBinder *ContBindWorker
 	inflight   atomic.Int64
+	fileSpools atomic.Int32 // per-instance limit across keys, from upload read through dispatch
 	waiting    *admission.Queue
 	admission  admissionCounters
 	// observationRejected 被观测面拒绝的终态尝试累计（Validate 拒收的非法

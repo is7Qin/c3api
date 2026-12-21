@@ -44,6 +44,16 @@
 | Codex web search | `POST /v1/alpha/search` | Codex SDK Search (Codex client only) |
 | OpenAI model list | `GET /v1/models` | In-memory scheduler snapshot (zero DB) |
 
+### Native input media
+
+Use native Responses (`POST /v1/responses`, including SSE, or Responses WebSocket) for audio and video understanding. For example, include `{"type":"input_audio","audio_url":"data:audio/wav;base64,…"}` in a user message's `content`, or use `{"type":"input_audio","file_id":"file-…"}` with a file returned by [Managed Files](#managed-files). Replace placeholders with real data and select an eligible model. Chat Completions uses its own nested `input_audio` shape; the gateway does not translate these shapes or transcode media.
+
+For video, use `input_video_reference` and the native `video_read` tool. With `execution:"client"`, `video_id` identifies the client's video, not a file. The client must answer `video_metadata_call` / `video_read_call` with the corresponding `_output` items in order, preserving `call_id`, any item IDs, frame timestamps, image URLs and audio. Server execution requires upstream support and a provider-accessible file. The gateway neither extracts frames nor runs the client loop. Codex CLI has its own input, tool and upload protocols; support for a wire format here does not add CLI features, Realtime, transcription, synthesis or video generation.
+
+- The route must preserve the input. Ordinary static Responses routes and Codex OAuth/PAT can transport native audio and client video; SIWC is limited to audio nested in ordinary messages, not typed media envelopes or video. BPS is not a media route. An incompatible provider or lossy conversion alone gets a local 400 or WS error, not a text-only fallback. A missing model or a busy compatible route still has its own error. These are transport checks, **not** verification of a live model, subscription or account entitlement.
+- `proxy.max_body_size` limits the whole HTTP request (default 64 MiB). Each inbound Responses WS message, including later turns, uses that limit clamped to 16–64 MiB (oversize: close 1009); upstream WS reads remain capped at 16 MiB. Base64 expands data by about one third; active sockets can each buffer a message. Size concurrency and proxy limits accordingly. The provider's own limits still apply, including the documented 50 MiB encoded audio data URL limit, 64 MiB aggregate decoded audio limit, duration and codec checks.
+- Inference uses reported token totals and existing cache deductions; audio subcounts are not added a second time. Video control frames are not image generations or paid searches. No separate audio or video rate is inferred. The pinned Codex SDK still awaits a release mapping `audio_too_large`, `audio_too_short`, `invalid_audio`, `invalid_audio_data`, `invalid_audio_format` and `missing_audio_sample_rate` to 400. These in-stream errors can still surface as gateway failures or retries.
+
 ## Quick Start
 
 ### Option A: Docker Compose (recommended)
@@ -151,9 +161,32 @@ See `config.example.toml` for the full schema (server, log, auth, db, redis, pro
 
 - **The app no longer migrates the schema** (since this release): startup only reads the schema watermark — it never creates or alters tables. Schema changes belong to the versioned migrations behind `-migrate up`. See [Upgrades and migrations](#upgrades-and-migrations).
 - **Env-only deployments** (e.g. K8s): pass `-config ""` to skip the config file entirely — the flag defaults to `config.toml`, and a missing file is a startup error.
-- **Config is read once at startup** — changes require a rolling restart (no hot reload).
+- **Config is read once at startup** — restart to apply changes (no hot reload). Do not roll through mixed [Managed Files](#managed-files) configurations.
 - **Invalid config fails fast at startup** with the offending key: non-positive durations/intervals, unknown keys (typos, removed keys), missing required secrets, and placeholder values (`change-me`, `dev-jwt-secret-for-local`, …) are all rejected.
 - **`proxy.behind_cdn` defaults to `true`**: the `client_ip` column (usage and error logs) trusts `CF-Connecting-IP` → `True-Client-IP` → `X-Real-IP` (first non-empty) and falls back to `RemoteAddr`. This assumes the origin receives traffic only through a CDN or reverse proxy; if the gateway is exposed directly to the internet, set it to `false`, because those headers are then client-forgeable (the column is a best-effort troubleshooting identifier, not a security boundary).
+
+### Managed Files
+
+**Off by default (404).** Files is a separate, model-less REST resource for `user_data`, not an inference format. Enable only if you can dedicate a trusted Files-compatible provider project to this deployment. The provider must honor `expires_after`, return matching metadata and issue unique file IDs. No other template, endpoint, independent credential or deployment may reach that project. The gateway cannot infer project isolation from a hostname or key.
+
+1. Create a dedicated `api_key` template with `openai-responses` and optionally `openai-responses-ws`, **no other formats**. Use a bare HTTPS origin (empty path or `/`; literal loopback HTTP only for tests). No account URL override, prefix, userinfo, query, fragment, custom upstream or request patch. The template is reserved for native Responses and Files, even for requests without a file. This excludes conversions, Images and other protocols. Special providers, OAuth/PAT backend uploads, SIWC, BPS, vector stores, assistants and resumable Uploads are not supported here.
+2. Give the intended groups an eligible route to the logical model on that template. Drain old instances and sessions **before** activating. Set both keys under `[proxy]` on every replica, for example `files_model = "gpt-4o"` and `files_template_id = 42` (replace both values). The model is a literal route name, 1–256 printable UTF-8 bytes without spaces or `*`; the template ID must be positive. Partial, blank or zero settings fail startup. Share the Redis instance and signing secret; do not mix settings or versions.
+3. Before disabling, rolling back or reassigning the template, quiesce sessions and isolate or retire access to the project through the last upstream expiry. With both keys omitted, the gateway does **not** enforce managed ownership on existing provider-native references.
+
+Use the same gateway API key, user and group for all operations. Normal entitlement, quota, balance, concurrency and rate gates apply; the resource itself emits no inference usage or quality samples. The provider may charge separately.
+
+| Operation | Contract |
+|---|---|
+| `POST /v1/files` | Multipart, one nonempty `file` and `purpose=user_data` in either order. No `model`. Omit both expiry fields for 24 hours, or supply `expires_after[anchor]=created_at` and `expires_after[seconds]` (3600–86400). Use a trimmed, printable UTF-8 filename of 1–255 bytes, not a path, `.` or `..`; no slashes, colon, double quote, percent escapes or `%`. |
+| `GET /v1/files` | Your Redis index only, ordered by `(created_at, id)` descending by default. Optional `order=asc` or `desc`, `limit=1..100` (default 100), `after=<owned ID>` and `purpose=user_data`. Follow `last_id` while `has_more` is true. |
+| `GET /v1/files/{file_id}` | Owner metadata only. No provider-wide listing or lookup. |
+| `GET /v1/files/{file_id}/content` | Bounded binary attachment. Check for a complete download: a length mismatch can interrupt the stream. |
+| `DELETE /v1/files/{file_id}` | Confirm the pinned route, revoke local access, then delete upstream. A provider 404 counts as gone. A failed or uncertain provider delete does not restore access; a repeat returns 404. |
+
+- Each instance accepts at most four simultaneous upload spools. Provide a private writable temporary directory with room for four times `max_body_size`. The limit covers the entire multipart envelope and also bounds downloads. Temporary bytes are removed on return; Redis holds only signed ownership, routing and metadata for up to 100 live files per owner. No read extends expiry. Loss of Redis state loses access, **not** the remote bytes.
+- Uploads are single-dispatch, not idempotent. No client headers, redirects, arbitrary upstream paths or account failover. The gateway validates up to 64 KiB of provider metadata and must confirm expiry and publish the binding before returning an ID. On a definite capacity refusal it tries a bounded cleanup. On an ID collision, ambiguous metadata or lost acknowledgement it does not risk deleting another file. Remote copies may remain until provider expiry. Malformed input returns 400, oversize 413, missing/foreign/expired 404, conflicting bindings 409, capacity 429, provider failure 502 and unavailable storage or upload route 503.
+- In managed mode every direct reference needs authorization, including WS follow-ups. Use up to 16 distinct literal IDs from this resource in supported native Responses inputs (`input_file`, `input_image`, `input_audio`, video references and supported replay or tool outputs). All files and any independent `previous_response_id` pin must agree on one account and identity. Do not send project or organization overrides. Ambiguous carriers, `file_ids`, container lists, structured prompt-variable files and detected non-Responses file references are rejected. This is not a parser for unrelated multipart traffic or arbitrary text.
+- Revocation cannot retract an already admitted read, sent content, a response or information in provider context. `previous_response_id` still uses its independent user/group rules: another authorized key of the same user may see a prior answer. Neither a conversation nor an item grants permission to reference a file directly.
 
 ## Deployment
 
