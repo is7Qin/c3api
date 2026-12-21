@@ -55,6 +55,11 @@ type AttemptPlanIdentity struct {
 	RequireGeminiAction bool
 	// Media constrains only native Responses transports, not route or quality identity.
 	Media credential.Media
+	// The named template is reserved for native Responses and Files. These
+	// request-local restrictions survive every rescan and failover.
+	AllowFilesTemplate   bool
+	RequireFilesTemplate bool
+	FilesTemplateID      int64
 }
 
 type AttemptLane string

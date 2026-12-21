@@ -10,6 +10,9 @@ const (
 	MediaEnvelope // explicit media_user_message or audio outside an ordinary nested carrier
 )
 
+// SupportsManagedFiles reports eligibility for the dedicated Files namespace.
+func SupportsManagedFiles(t Type) bool { return typeCapsTable[t].managedFiles }
+
 // SupportsMedia checks transport fidelity, not the model's capabilities or entitlement.
 func SupportsMedia(t Type, needs Media) bool {
 	if needs == 0 {

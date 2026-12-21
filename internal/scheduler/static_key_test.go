@@ -255,6 +255,7 @@ func TestPlanKeyFlagsOpsAreSemanticNotPositional(t *testing.T) {
 		planKeyEnabled|planKeyRoutable|planKeyStripImageTools,
 		"三枚必须恰好占低三位、合起来 == 0b111")
 
+	require.Equal(t, planKeyFlags(0b1000), planKeyManagedFiles, "Files 资格独占第四位")
 	// 位运算本身：has 只认自己那一位，三位互不串。
 	var f planKeyFlags
 	require.False(t, f.has(planKeyEnabled))

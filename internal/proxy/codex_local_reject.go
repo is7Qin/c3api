@@ -81,10 +81,18 @@ func writeCodexInvalidBodyFrame(ctx context.Context, client *websocket.Conn) err
 // writeCodexInvalidBodyFrameMessage 是带具体文案的本地拒绝帧（BPS 用它点名
 // 不支持的字段）。编码失败时回落到固定帧——拒绝路径本身不能再报错。
 func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Conn, msg string) error {
+	return writeWSLocalError(ctx, client, http.StatusBadRequest, msg)
+}
+
+func writeWSLocalError(ctx context.Context, client *websocket.Conn, status int, msg string) error {
+	kind := "invalid_request_error"
+	if status >= 500 || status == http.StatusTooManyRequests {
+		kind = "gateway_error"
+	}
 	frame, err := json.Marshal(map[string]any{
 		"type":   "error",
-		"status": http.StatusBadRequest,
-		"error":  map[string]any{"type": "invalid_request_error", "message": msg},
+		"status": status,
+		"error":  map[string]any{"type": kind, "message": msg},
 	})
 	if err != nil {
 		frame = codexInvalidBodyFrame

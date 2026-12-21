@@ -223,11 +223,15 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 
 func TestMediaWSFollowupNoNewAllocs(t *testing.T) {
 	frame := []byte(admissionWSFirst)
-	require.Zero(t, testing.AllocsPerRun(500, func() {
-		if err := checkWSFollowup(frame, credential.TypeSIWC); err != nil {
-			panic(err)
-		}
-	}))
+	for _, cfg := range []Config{{}, {FilesTemplateID: 1, FilesModel: "gpt-4o"}} {
+		p := &Proxy{cfg: cfg}
+		ctx := t.Context()
+		require.Zero(t, testing.AllocsPerRun(500, func() {
+			if err := p.checkWSFollowup(ctx, frame, credential.TypeSIWC, nil); err != nil {
+				panic(err)
+			}
+		}))
+	}
 }
 
 func TestMediaWSPendingAndControls(t *testing.T) {

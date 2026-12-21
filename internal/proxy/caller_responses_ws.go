@@ -192,7 +192,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
 	in.prevID, in.protocol, in.client = contPrevID, contProtocolWS, client
-	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, false)
+	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
 		_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, err.Error())
 		wsCloseAfterError(client, false)
@@ -209,8 +209,8 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		if d.local == errAdmissionCancelled {
 			return
 		}
-		if d.local == errMediaUnsupported {
-			_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, d.local.msg)
+		if d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
+			_ = writeWSLocalError(r.Context(), client, d.local.status, d.local.msg)
 			wsCloseAfterError(client, queued)
 			return
 		}
@@ -234,7 +234,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// wsAttempt 内（不统一 codex 4xx 收尾差异：分类代码位置 + 错误文本来源）。
 	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
 		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
-			wsQueued: queued, hardContinuation: d.binding != nil},
+			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
 		p.wsAttempt, p.wsSink, true)
 }
 

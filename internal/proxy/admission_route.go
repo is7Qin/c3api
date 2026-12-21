@@ -25,6 +25,8 @@ type firstRoute struct {
 	identity         api.AttemptPlanIdentity
 	size             int
 	media            mediaInput
+	files            []continuation.FileRecord // exact owner snapshot; revalidated after waiting
+	fileResource     bool                      // no inference tier or conversion policy on Files operations
 	fallback         domain.ProtocolConvert
 	skipDirect       bool
 	prevID, protocol string
@@ -92,16 +94,40 @@ func (d *firstDispatch) checkWait(in *firstRoute) bool {
 }
 
 func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
-	if in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS {
+	native := in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS
+	if native {
 		in.identity.Media = in.media.needs // shared by every rescan, repin and real retry
 	}
+	if p.filesEnabled() {
+		in.identity.FilesTemplateID = p.cfg.FilesTemplateID
+		in.identity.AllowFilesTemplate = native && !fileHeaderOverride(in.r.Header)
+		if len(in.media.files) > 0 || in.fileResource {
+			in.identity.RequireFilesTemplate = true
+			if d.local = p.admissionInterrupted(in.r.Context(), nil); d.local != nil {
+				return
+			}
+			if d.local = p.prepareFiles(in, &d); d.local != nil {
+				return
+			}
+		}
+	}
 	p.acquireFirst(in, &d)
+	if in.identity.RequireFilesTemplate && d.local == errContStale {
+		d.local = errFileStale
+	}
+	if native && in.identity.FilesTemplateID != 0 && !in.identity.AllowFilesTemplate && in.ref.Model != "" &&
+		d.err == api.ErrFormatUnavailable && d.plan.CanonicalClass() != "" {
+		d.err, d.local = nil, errFileHeaders
+	}
 	return
 }
 
 func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 	prefer := p.waiting != nil && p.cfg.AffinityWaitTimeout > 0 && in.identity.HasAffinity && in.pin == nil
 	first := p.scanFirst(in, d, prefer, nil, nil)
+	if first.Busy && p.waiting == nil && in.identity.RequireFilesTemplate {
+		d.err, d.local = nil, errTooMany
+	}
 	if first.Busy && p.waiting != nil {
 		// Even a matched default bucket cannot pass Attempt.Validate without
 		// a requested model. Return its normal 404 before charging any wait.
@@ -134,7 +160,7 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 					d.local = errContStale
 					return first
 				}
-				if p.waiting == nil && in.pin == nil {
+				if p.waiting == nil && in.pin == nil && !in.identity.RequireFilesTemplate {
 					d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
@@ -247,7 +273,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			if !a.delayed && !grace.IsZero() {
 				a.delayed, a.delayedLane = true, d.conversion
 			}
-			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.identity.RequireGeminiAction); e != nil {
+			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.identity.RequireGeminiAction || in.fileResource); e != nil {
 				d.local = e
 				return
 			}
@@ -273,11 +299,14 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 }
 
 func (in *firstRoute) pinTo(class string, d *firstDispatch) {
-	b := d.binding
-	in.pin = &scheduler.AdmissionPin{AccountID: b.AccountID, Fingerprint: hex.EncodeToString(b.Fingerprint[:]), IdentityRevision: b.IdentityRevision}
 	if d.conversion != "" {
 		in.ref = scheduler.RouteRefFor(in.ref.GroupID, string(d.conversion.Target()), in.ref.Model)
 	}
+	in.pinBinding(class, d.binding)
+}
+
+func (in *firstRoute) pinBinding(class string, b *continuation.Binding) {
+	in.pin = &scheduler.AdmissionPin{AccountID: b.AccountID, Fingerprint: hex.EncodeToString(b.Fingerprint[:]), IdentityRevision: b.IdentityRevision}
 	in.ref.RouteClassID = class
 }
 
@@ -285,7 +314,7 @@ func (in *firstRoute) pinTo(class string, d *firstDispatch) {
 // Resolve at most once; on mismatch discard the provisional lease and constrain
 // a fresh plan BEFORE its first CAS. An early pin is already fully validated.
 func (p *Proxy) admitContinuation(in *firstRoute, d *firstDispatch) {
-	if in.prevID == "" || d.binding != nil || bpsSkipsContinuation(d.sel) {
+	if in.prevID == "" || d.binding != nil || len(in.files) != 0 || bpsSkipsContinuation(d.sel) {
 		return
 	}
 	if !d.checkWait(in) {
@@ -317,6 +346,13 @@ func (p *Proxy) promoteFirst(in *firstRoute, d *firstDispatch) bool {
 	if !d.checkWait(in) || d.err != nil || d.local != nil {
 		d.release()
 		return false
+	}
+	if d.wait != nil && len(in.files) != 0 {
+		d.local = p.resolveFiles(in)
+		if !d.checkWait(in) || d.local != nil {
+			d.release()
+			return false
+		}
 	}
 	if a := d.wait; a != nil && a.parked {
 		p.admission.admitted.Add(1)
@@ -353,7 +389,11 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 			p.handleSelectError(w, d.err, rm.format)
 		}
 		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
-	case errMediaUnsupported:
+	case errFileNotFound, errFileStale, errFileUnavailable:
+		if w != nil {
+			writeErr(w, e)
+		}
+	case errMediaUnsupported, errFileHeaders:
 		if w != nil {
 			writeInvalidRequestError(w, rm.format, e.status, e.msg)
 		}

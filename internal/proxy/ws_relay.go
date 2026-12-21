@@ -212,8 +212,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				exit()
 				return
 			}
-			if err := checkWSFollowup(f, sel.CredentialType); err != nil {
-				_ = writeCodexInvalidBodyFrameMessage(relayCtx, client, err.Error())
+			if e := p.checkWSFollowup(relayCtx, f, sel.CredentialType, r.Header); e != nil {
+				_ = writeWSLocalError(relayCtx, client, e.status, e.msg)
 				continue // local refusal: no upstream write, round or health event
 			}
 			// 客户端帧 hook（request_patch，静态 key 面）：Write 之前调用，nil 返回

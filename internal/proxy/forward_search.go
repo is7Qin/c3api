@@ -125,6 +125,12 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: invalid JSON"}})
 		return
 	}
+	if p.filesEnabled() {
+		if _, err := inspectMedia(body, domain.FormatOpenAISearch, true); err != nil {
+			writeInvalidRequestError(w, domain.FormatOpenAISearch, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	// 客户端请求模型（日志口径 + 选号）：gjson 顶层提取（1 次分配，与 resp
 	// 流式路径同款）。model 缺失/非法 → 空串回落默认桶
 	reqModel := gjson.GetBytes(body, "model").String()

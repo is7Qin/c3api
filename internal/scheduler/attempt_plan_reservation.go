@@ -194,6 +194,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
 	var visited, missingAction, missingMedia int
+	var filesExcluded bool
 	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
 			pin := first.Pin
@@ -223,6 +224,20 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		}
 		if av.tpl == nil {
 			return c, false
+		}
+		// The inbound format, not the conversion target, grants access to the
+		// dedicated namespace. Apply this even to retries and plain text.
+		if id := plan.identity.FilesTemplateID; id > 0 {
+			eligible := !plan.identity.RequireFilesTemplate
+			if av.tpl.ID == id {
+				eligible = plan.identity.AllowFilesTemplate && c.PlanKey.flags.has(planKeyManagedFiles) &&
+					(plan.route.Format == string(domain.FormatOpenAIResponses) || plan.route.Format == string(domain.FormatOpenAIResponsesWS))
+			}
+			if !eligible {
+				visited-- // not a route for this request; no effect on capability or capacity
+				filesExcluded = true
+				return c, false
+			}
 		}
 		// Only current leaves can prove a transport mismatch. Never watch or
 		// charge a slot to an account that would discard part of the request.
@@ -297,6 +312,9 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	if err != nil {
 		// 只有首次遍历的每个候选都明确缺能力才算不支持。空计划、过期叶和
 		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
+		if filesExcluded && visited == 0 && !plan.reservationStarted {
+			return nil, Attempt{}, ErrFormatUnavailable
+		}
 		if visited > 0 && !plan.reservationStarted {
 			plan.mediaUnsupported = missingMedia == visited
 			plan.geminiActionUnsupported = missingAction == visited

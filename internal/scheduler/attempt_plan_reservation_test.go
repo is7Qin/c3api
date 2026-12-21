@@ -150,6 +150,111 @@ func TestMediaReservation(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestFilesTemplateReservation(t *testing.T) {
+	const resp, ws = domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS
+	for _, tc := range []struct {
+		name, origin string
+		valid        bool
+	}{
+		{"normal", "https://provider.example", true}, {"root", "https://provider.example:8443/", true},
+		{"loopback", "http://127.0.0.1:8080", true}, {"v6", "http://[::1]:8080/", true},
+		{"prefix", "https://provider.example/zen", false}, {"encoded root", "https://provider.example/%2F", false},
+		{"plaintext", "http://provider.example", false}, {"localhost", "http://localhost", false},
+		{"userinfo", "https://user@provider.example", false}, {"query", "https://provider.example?", false}, {"fragment", "https://provider.example#", false},
+		{"override", "https://provider.example", false}, {"wrong provider", "https://provider.example", false},
+		{"custom", "https://provider.example", false}, {"special", "https://provider.example", false}, {"unknown", "https://provider.example", false},
+		{"patch", "https://provider.example", false}, {"extra format", "https://provider.example", false}, {"WS only", "https://provider.example", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := tpl(1, resp, []string{"m"})
+			template.BaseURL = tc.origin
+			a := acc(1, template, 1)
+			format := resp
+			switch tc.name {
+			case "override":
+				a.BaseURL = new(tc.origin)
+			case "wrong provider":
+				template.CredentialType = credential.TypeSIWC
+			case "special":
+				template.CredentialType = credential.TypeResponsesSpecial
+			case "custom":
+				template.CredentialType = credential.TypeCustom
+			case "unknown":
+				template.CredentialType = ""
+			case "patch":
+				template.Upstream = domain.NewTemplateUpstream(nil, &domain.RequestPatch{})
+			case "extra format":
+				template.SupportedFormats = []domain.RequestFormat{resp, domain.FormatOpenAIImages}
+			case "WS only":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws}
+			case "root":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws, resp}
+			}
+			s := newTestScheduler(t, []*domain.Account{a, acc(2, tpl(2, format, []string{"m"}), 1)})
+			route := RouteRefFor(10, string(format), "m")
+			publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+			id := AttemptPlanIdentity{RequestID: "managed", FilesTemplateID: 1, AllowFilesTemplate: true, RequireFilesTemplate: true}
+			plan, err := s.NewAttemptPlan(id, route)
+			require.NoError(t, err)
+			first := FirstReservation{Watch: admissionTicket(t)}
+			sel, a1, err := s.ReserveFirst(&plan, &first)
+			if tc.valid {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, a1.AccountID)
+				sel.Handle.Release()
+			} else {
+				require.Error(t, err)
+				require.False(t, first.Busy || first.Watch.Armed())
+				_, ok := plan.CurrentAttempt()
+				require.False(t, ok)
+			}
+			// Ineligible dedicated templates must not be used even for plain requests or retries.
+			id.RequireFilesTemplate = false
+			id.AllowFilesTemplate = !tc.valid
+			plan, err = s.NewAttemptPlan(id, route)
+			require.NoError(t, err)
+			sel, a1, err = s.ReserveAttempt(&plan)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, a1.AccountID)
+			require.EqualValues(t, 1, a1.Ordinal)
+			sel.Handle.Release()
+			_, _, err = s.ReserveAttempt(&plan)
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			if !tc.valid {
+				ri, _ := s.Runtime(1)
+				require.Nil(t, ri.LastUsedAt)
+			}
+		})
+	}
+}
+
+func TestFilesSameOriginOverrideInvalidatesPlan(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	template := tpl(1, resp, []string{"m"})
+	template.BaseURL = "https://provider.example"
+	s := newTestScheduler(t, []*domain.Account{acc(1, template, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	id := AttemptPlanIdentity{RequestID: "file", FilesTemplateID: 1, AllowFilesTemplate: true}
+	old, err := s.NewAttemptPlan(id, route)
+	require.NoError(t, err)
+	replaced := acc(1, template, 1)
+	replaced.BaseURL = new(template.BaseURL)
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{replaced}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	current, err := s.NewAttemptPlan(id, route)
+	require.NoError(t, err)
+	for _, plan := range []*AttemptPlan{&old, &current} {
+		_, _, err = s.ReserveAttempt(plan)
+		require.Error(t, err)
+	}
+	ri, _ := s.Runtime(1)
+	require.Nil(t, ri.LastUsedAt)
+}
+
 func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	fixed := tpl(1, domain.FormatGemini, []string{"m"})
 	fixed.CredentialType = credential.TypeCustom

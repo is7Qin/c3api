@@ -3,8 +3,8 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"slices"
 
@@ -12,17 +12,32 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-var errMediaUnsupported = &formatError{status: http.StatusBadRequest, msg: "media input requires a compatible native route"}
+var (
+	errMediaUnsupported = &formatError{status: http.StatusBadRequest, msg: "media input requires a compatible native route"}
+	errInvalidMedia     = &formatError{status: http.StatusBadRequest, msg: "invalid or ambiguous media input"}
+)
 
 // checkWSFollowup runs before patching on the already-selected transport. An
 // omitted event type does not exempt a request; opaque controls still pass through.
-func checkWSFollowup(frame []byte, provider credential.Type) error {
+func (p *Proxy) checkWSFollowup(ctx context.Context, frame []byte, provider credential.Type, headers http.Header) *formatError {
+	managed := p.filesEnabled()
 	if !json.Valid(frame) {
+		if managed && (bytes.Contains(frame, []byte("file_id")) || bytes.Contains(frame, backslashUBytes)) {
+			return errInvalidMedia
+		}
 		return nil
 	}
-	media, err := inspectMedia(frame, domain.FormatOpenAIResponsesWS, false)
+	media, err := inspectMedia(frame, domain.FormatOpenAIResponsesWS, managed)
 	if err != nil {
-		return err
+		return errInvalidMedia
+	}
+	if len(media.files) != 0 {
+		if fileHeaderOverride(headers) {
+			return errFileHeaders
+		}
+		if e := p.checkWSFiles(ctx, media); e != nil {
+			return e
+		}
 	}
 	if !credential.SupportsMedia(provider, media.needs) {
 		return errMediaUnsupported
@@ -31,8 +46,9 @@ func checkWSFollowup(frame []byte, provider credential.Type) error {
 }
 
 type mediaInput struct {
-	needs credential.Media
-	files []string
+	needs    credential.Media
+	files    []string
+	previous string // checked only alongside managed references, including escaped keys
 }
 
 // inspectMedia runs after JSON validation. The byte prefilter can only rule out
@@ -49,13 +65,22 @@ func inspectMedia(body []byte, format domain.RequestFormat, managed bool) (media
 	}
 	s := mediaScan{format: format, managed: managed}
 	if !s.walk(bytes.TrimSpace(body), mediaRoot, 0) || s.duplicate && (s.needs != 0 || len(s.files) != 0) {
-		return mediaInput{}, errors.New("invalid or ambiguous media input")
+		return mediaInput{}, errInvalidMedia
+	}
+	if len(s.files) > 0 && s.previousRaw != nil {
+		var id string
+		if s.duplicatePrevious || json.Unmarshal(s.previousRaw, &id) != nil {
+			return mediaInput{}, errInvalidMedia
+		}
+		s.previous = id
 	}
 	return s.mediaInput, nil
 }
 
 type mediaScan struct {
 	mediaInput
+	previousRaw        []byte
+	duplicatePrevious  bool
 	format             domain.RequestFormat
 	managed, duplicate bool
 	refs, audio        int // count occurrences: each carrier needs checking, even after a previous match
@@ -215,6 +240,11 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 	switch scope {
 	case mediaRoot:
 		switch key {
+		case "previous_response_id":
+			if s.managed && s.responses() {
+				s.duplicatePrevious = s.previousRaw != nil
+				s.previousRaw = value
+			}
 		case "input":
 			if s.responses() && (!s.managed || value[0] == '[') {
 				return mediaItem

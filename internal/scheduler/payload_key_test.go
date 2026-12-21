@@ -301,12 +301,12 @@ func TestPlanKeyStaysWithinItsLeafBudget(t *testing.T) {
 // 只要这个类型是一字节，三枚布尔在 planKey 里就只占一个字——无论谁把它们摆在哪里。
 func TestPlanKeyFlagsCostsOneByte(t *testing.T) {
 	require.Equal(t, uintptr(1), unsafe.Sizeof(planKeyFlags(0)),
-		"planKeyFlags 必须是一字节的位集合：它承载三位布尔，宽度一涨就等于凭空多占一个字，而 planKey 的 768 分配类余量只有 8B")
-	// 三位互不相同且都在一字节内：否则打包只是换了种写法，不变量本身是空的。
-	for _, bit := range []planKeyFlags{planKeyEnabled, planKeyRoutable, planKeyStripImageTools} {
+		"planKeyFlags 必须是一字节的位集合：它承载四位布尔，宽度一涨就等于凭空多占一个字，而 planKey 的 768 分配类余量只有 8B")
+	// 四位互不相同且都在一字节内。
+	for _, bit := range []planKeyFlags{planKeyEnabled, planKeyRoutable, planKeyStripImageTools, planKeyManagedFiles} {
 		require.NotZero(t, bit)
 		require.Zero(t, bit&(bit-1), "每一位必须是单个 1-bit（实际 %b）", bit)
 	}
-	require.Equal(t, uint8(0b111), uint8(planKeyEnabled|planKeyRoutable|planKeyStripImageTools),
-		"三枚布尔必须恰好占低三位（16 位宽的类型就不会在这个等式里撞车）")
+	require.Equal(t, uint8(0b1111), uint8(planKeyEnabled|planKeyRoutable|planKeyStripImageTools|planKeyManagedFiles),
+		"四枚布尔必须恰好占低四位")
 }
