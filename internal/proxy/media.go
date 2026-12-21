@@ -38,6 +38,7 @@ type mediaScan struct {
 	mediaInput
 	format             domain.RequestFormat
 	managed, duplicate bool
+	refs               int // counts occurrences, not unique IDs: every position must be checked
 }
 
 type mediaScope uint8
@@ -48,17 +49,21 @@ const (
 	mediaItem // input, messages or contents
 	mediaPart // message content or tool result array
 	mediaTool
-	mediaData       // Gemini inlineData / fileData
-	mediaFile       // nested Responses input; file references only
-	mediaRejectFile // a reference here is not a supported carrier
-	mediaPrompt     // prompt variable names are arbitrary, even "metadata"
+	mediaFunctionResponse // only parts, never the function's arbitrary response object
+	mediaData             // Gemini inlineData / fileData
+	mediaReplay           // video call output object
+	mediaReplayPart       // output.audio or output.frames[]
+	mediaSchemaOwner      // function declaration or structured output format
+	mediaRejectFile       // a reference here is not a supported carrier
+	mediaPrompt           // prompt variable names are arbitrary, even "metadata"
 )
 
 var mediaKeys = [...]string{
 	"input", "messages", "contents", "content", "parts", "output", "role", "type",
 	"tools", "additional_tools", "tool_choice", "inlineData", "fileData", "mimeType",
 	"inline_data", "file_data", "mime_type", "input_audio", "audio_url", "video_url", "file_id",
-	"systemInstruction", "system_instruction", "video_id", "execution",
+	"systemInstruction", "system_instruction", "video_id", "execution", "functionResponse", "function_response",
+	"frames", "audio",
 }
 
 // Walk only the structural scopes selected below. Arrays inherit their scope.
@@ -71,6 +76,7 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 		return false // never silently truncate an unchecked subtree
 	}
 	var seen uint32
+	var carrier fileCarrier
 	for i := skipSpace(raw, 1); i < len(raw)-1; {
 		var key string
 		if raw[0] == '{' {
@@ -90,22 +96,91 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 		}
 		end := skipValue(raw, i)
 		value := raw[i:end]
-		child := scope
+		child, before := scope, s.refs
 		if raw[0] == '{' {
 			if s.managed && (key == "file_ids" || key == "file_id" && !s.addFile(scope, value)) {
 				return false
 			}
 			child = s.field(scope, key, value)
+		} else if s.managed && scope != mediaPrompt && (scope == mediaRoot || value[0] == '[') {
+			child = mediaRejectFile // nested arrays cannot stand in for an item
 		}
 		if !s.walk(value, child, depth+1) {
 			return false
+		}
+		if s.managed && raw[0] == '{' && (scope == mediaItem || scope == mediaPart) {
+			carrier.observe(key, value, s.refs != before)
 		}
 		i = skipSpace(raw, end)
 		if raw[i] == ',' {
 			i = skipSpace(raw, i+1)
 		}
 	}
-	return true
+	return carrier.valid(scope)
+}
+
+// Check the enclosing item after its fields: type and role may follow the
+// reference. Only explicit protocol edges can carry a file, never descendants
+// of arbitrary objects that happen to be under input.
+type fileCarrier struct {
+	typ    []byte
+	role   bool
+	fields uint8
+}
+
+const (
+	fileDirect uint8 = 1 << iota
+	fileContent
+	fileToolOutput
+	fileReplayOutput
+)
+
+func (c *fileCarrier) observe(key string, raw []byte, hasFile bool) {
+	switch key {
+	case "type":
+		c.typ = raw
+	case "role":
+		c.role = raw[0] == '"' && len(raw) > 2
+	case "file_id":
+		c.fields |= fileDirect
+	case "content":
+		if hasFile {
+			c.fields |= fileContent
+		}
+	case "output":
+		if hasFile && raw[0] == '[' {
+			c.fields |= fileToolOutput
+		}
+		if hasFile && raw[0] == '{' {
+			c.fields |= fileReplayOutput
+		}
+	}
+}
+
+func (c fileCarrier) valid(scope mediaScope) bool {
+	if c.fields == 0 {
+		return true
+	}
+	if c.typ == nil {
+		return scope == mediaItem && c.role && c.fields == fileContent
+	}
+	if len(c.typ) > 6*32+2 {
+		return false
+	}
+	typ, _ := parseStringValue(c.typ)
+	switch string(typ) {
+	case "input_file", "input_image", "input_audio", "input_video_reference":
+		return c.fields == fileDirect
+	case "message", "media_user_message":
+		return scope == mediaItem && c.fields == fileContent
+	case "function_call_output", "custom_tool_call_output":
+		return scope == mediaItem && c.fields == fileToolOutput
+	case "video_metadata_call", "video_read_call":
+		return scope == mediaItem && c.fields == fileDirect
+	case "video_metadata_call_output", "video_read_call_output":
+		return scope == mediaItem && c.fields&^(fileDirect|fileReplayOutput) == 0
+	}
+	return false
 }
 
 func (s *mediaScan) responses() bool {
@@ -117,7 +192,7 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 	case mediaRoot:
 		switch key {
 		case "input":
-			if s.responses() {
+			if s.responses() && (!s.managed || value[0] == '[') {
 				return mediaItem
 			}
 		case "messages":
@@ -140,12 +215,15 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 				s.noteType(scope, value)
 			}
 		case "content":
-			if s.format != domain.FormatGemini {
+			if s.format != domain.FormatGemini && (!s.managed || value[0] == '[') {
 				return mediaPart
 			}
 		case "output":
 			if s.responses() && value[0] == '[' {
 				return mediaPart
+			}
+			if s.managed && s.responses() && value[0] == '{' {
+				return mediaReplay
 			}
 		case "tools", "additional_tools": // additional_tools input item
 			if s.responses() {
@@ -155,10 +233,18 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 			if s.format == domain.FormatGemini {
 				return mediaPart
 			}
+		case "functionResponse", "function_response":
+			if s.format == domain.FormatGemini && scope == mediaPart {
+				return mediaFunctionResponse
+			}
 		case "inlineData", "inline_data", "fileData", "file_data":
 			if s.format == domain.FormatGemini {
 				return mediaData
 			}
+		}
+	case mediaFunctionResponse:
+		if key == "parts" {
+			return mediaPart
 		}
 	case mediaTool:
 		if key == "tools" {
@@ -171,6 +257,10 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 		if key == "mimeType" || key == "mime_type" {
 			s.needs |= mediaMIME(value)
 		}
+	case mediaReplay:
+		if key == "frames" && value[0] == '[' || key == "audio" && value[0] == '{' {
+			return mediaReplayPart
+		}
 	case mediaPrompt:
 		return mediaPrompt
 	}
@@ -182,17 +272,20 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 	switch key {
 	case "metadata", "client_metadata", "turn_metadata":
 		return mediaSkip
-	case "parameters", "input_schema", "json_schema", "schema", "properties":
-		if scope == mediaTool || scope == mediaRejectFile {
+	case "tools", "text", "response_format", "generationConfig", "generation_config":
+		if scope == mediaRoot {
+			return mediaSchemaOwner
+		}
+	case "function", "functionDeclarations", "function_declarations", "format":
+		if scope == mediaTool || scope == mediaSchemaOwner {
+			return mediaSchemaOwner
+		}
+	case "parameters", "input_schema", "json_schema", "schema", "responseSchema", "responseJsonSchema":
+		if scope == mediaTool || scope == mediaSchemaOwner {
 			return mediaSkip
 		}
 	case "prompt":
 		return mediaPrompt
-	case "container", "tools", "additional_tools", "tool_choice":
-		return mediaRejectFile
-	}
-	if scope == mediaItem || scope == mediaPart || scope == mediaFile {
-		return mediaFile
 	}
 	return mediaRejectFile
 }
@@ -236,7 +329,13 @@ func mediaMIME(raw []byte) credential.Media {
 }
 
 func (s *mediaScan) addFile(scope mediaScope, raw []byte) bool {
-	if !s.responses() || scope != mediaItem && scope != mediaPart && scope != mediaFile || len(raw) > 6*64+2 {
+	if !s.responses() || len(raw) > 6*64+2 {
+		return false
+	}
+	switch scope {
+	case mediaItem, mediaPart, mediaReplay, mediaReplayPart:
+		s.refs++
+	default:
 		return false
 	}
 	v, _ := parseStringValue(raw)

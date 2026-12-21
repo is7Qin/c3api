@@ -50,6 +50,8 @@ func TestMediaClassifier(t *testing.T) {
 		{"choice", resp, `{"tool_choice":{"type":"video_read"}}`, video},
 		{"escaped keys and type values", resp, `{"\u0069nput":[{"role":"user","\u0063ontent":[{"\u0074ype":"input_\u0061udio"},{"type":"input_\u0076ideo_reference"}]}]}`, audio | video},
 		{"quoted and schema", resp, mediaQuoted, 0},
+		{"output schema", resp, `{"text":{"format":{"type":"json_schema","schema":{"properties":{"file_id":{"type":"string"}}}}}}`, 0},
+		{"chat tool schema", domain.FormatOpenAIChat, `{"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"file_id":{"type":"string"}}}}}]}`, 0},
 		{"other fields", resp, `{"instructions":"input_audio","audio":{"voice":"audio"},"prompt":{"variables":{"type":"input_video_reference"}},"tool_choice":{"type":"function","name":"video_read"}}`, 0},
 		{"chat audio", domain.FormatOpenAIChat, mediaChat, audio},
 		{"chat video", domain.FormatOpenAIChat, `{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.invalid"}}]}]}`, video},
@@ -100,6 +102,49 @@ func TestMediaManagedReferences(t *testing.T) {
 	got, err = inspectMedia([]byte(mediaQuoted), resp, true)
 	require.NoError(t, err)
 	require.Nil(t, got.files)
+}
+
+func TestMediaManagedCarriers(t *testing.T) {
+	const part = `{"file_id":"file-X","type":"input_audio"}`
+	for _, item := range []string{
+		`{"content":[` + part + `],"type":"message","role":"user"}`,
+		`{"\u0063ontent":[{"\u0066ile_id":"file-X","\u0074ype":"\u0069nput_image"}],"\u0074ype":"\u006dedia_user_message"}`,
+		`{"content":[{"type":"input_file","file_id":"file-X"}],"role":"user"}`,
+		`{"type":"media_user_message","content":[{"type":"input_video_reference","execution":"server","file_id":"file-X"}]}`,
+		`{"output":[{"type":"input_image","file_id":"file-X"}],"type":"function_call_output"}`,
+		`{"output":[` + part + `],"type":"custom_tool_call_output"}`,
+		`{"file_id":"file-X","type":"video_metadata_call"}`,
+		`{"output":{"frames":[{"file_id":"file-X"}],"audio":{"file_id":"file-X"}},"type":"video_read_call_output"}`,
+	} {
+		body := []byte(`{"input":[` + item + `]}`)
+		got, err := inspectMedia(body, domain.FormatOpenAIResponsesWS, true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"file-X"}, got.files)
+	}
+	for _, item := range []string{
+		`{"junk":{"file_id":"file-X"}}`,
+		`{"junk":{"properties":{"file_id":"file-X"}}}`,
+		`{"type":"input_file","file_id":"file-X","content":[` + part + `]}`,
+		`{"type":"input_text","file_id":"file-X"}`,
+		`{"role":"user","file_id":"file-X"}`,
+		`{"type":"function_call","content":[` + part + `]}`,
+		`{"role":"user","output":[` + part + `]}`,
+		`{"role":"user","content":[{"type":"input_audio","extra":{"file_id":"file-X"}}]}`,
+		`{"role":"user","content":[` + part + `,{"type":"input_text","file_id":"file-X"}]}`,
+		`{"role":"user","content":[[` + part + `]]}`,
+		`{"role":"user","content":` + part + `}`,
+		`{"type":"video_read_call_output","output":{"junk":[{"file_id":"file-X"}]}}`,
+		`{"type":"video_read_call_output","output":{"frames":[{"sub":{"file_id":"file-X"}}]}}`,
+		`{"type":"custom_tool_call_output","output":{"audio":{"file_id":"file-X"}}}`,
+		`{"type":"function_call_output","output":[{"type":"video_read_call","file_id":"file-X"}]}`,
+	} {
+		body := []byte(`{"input":[` + item + `]}`)
+		_, err := inspectMedia(body, domain.FormatOpenAIResponses, true)
+		require.Error(t, err, "unsupported file position: %s", item)
+		got, err := inspectMedia(body, domain.FormatOpenAIResponses, false)
+		require.NoError(t, err)
+		require.Nil(t, got.files)
+	}
 }
 
 func TestMediaManagedID(t *testing.T) {
@@ -175,6 +220,34 @@ func BenchmarkMedia(b *testing.B) {
 
 func postMedia(p *Proxy, path, body string) *httptest.ResponseRecorder {
 	return postViaRouter(p, path, map[string]string{"Authorization": "Bearer ck-1"}, []byte(body))
+}
+
+func TestMediaGeminiFunctionResponse(t *testing.T) {
+	const path = "/v1beta/models/gpt-4o:generateContent"
+	const body = `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"fetch","args":{}}}]},{"role":"user","parts":[{"functionResponse":{"name":"fetch","response":{"ok":true},"parts":[{"inlineData":{"mimeType":"audio/wav","data":"AAA="}},{"fileData":{"mimeType":"video/mp4","fileUri":"gs://example/a"}}]}}]}]}`
+	t.Run("converted only", func(t *testing.T) {
+		f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
+		f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
+		w := postMedia(f.Proxy, path, body)
+		require.Zero(t, len(f.calls))
+		require.Equal(t, 400, w.Code)
+		require.Equal(t, "INVALID_ARGUMENT", gjson.GetBytes(w.Body.Bytes(), "error.status").String())
+	})
+	t.Run("native", func(t *testing.T) {
+		up, capture := newPatchUpstream(t, 200, `{"candidates":[]}`)
+		p := newTestProxyFormat(t, up.URL, domain.FormatGemini)
+		require.Equal(t, 200, postMedia(p, path, body).Code)
+		require.True(t, bytes.Equal(capture.only(t).Body, []byte(body)))
+	})
+	got, err := inspectMedia([]byte(body), domain.FormatGemini, false)
+	require.NoError(t, err)
+	require.Equal(t, credential.MediaAudio|credential.MediaVideo, got.needs)
+	_, err = inspectMedia([]byte(strings.Replace(body, `"functionResponse":`, `"functionResponse":{},"functionResponse":`, 1)), domain.FormatGemini, false)
+	require.Error(t, err)
+	// Provider-defined payloads named like parts are not Gemini protocol parts.
+	got, err = inspectMedia([]byte(`{"contents":[{"parts":[{"functionResponse":{"name":"fetch","response":{"parts":[{"inlineData":{"mimeType":"audio/wav"}}]}}}]}]}`), domain.FormatGemini, false)
+	require.NoError(t, err)
+	require.Zero(t, got.needs)
 }
 
 func TestMediaNoLossyConversion(t *testing.T) {
