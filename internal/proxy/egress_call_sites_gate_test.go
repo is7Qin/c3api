@@ -166,7 +166,7 @@ func TestEgressCallSitesDecorated(t *testing.T) {
 	scan(probeFiles, true)
 	require.ElementsMatch(t, []string{
 		"files.go|serveFiles|FilesCreate", "files.go|serveFiles|FilesContent",
-		"files.go|serveFiles|FilesDelete", "files.go|serveFiles|FilesDelete", // revoke + refused publication
+		"files.go|serveFiles|FilesDelete", // only after an owner-pinned revoke
 	}, fileCalls)
 
 	require.Equal(t, wantProxyOutboundCalls, proxyOutboundCalls,

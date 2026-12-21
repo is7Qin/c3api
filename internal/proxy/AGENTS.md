@@ -250,8 +250,8 @@
 
 - `media.go` recognizes structured references and audio/video requirements. Keep ordinary text allocation-neutral. Eligibility lives in credential/scheduler; don't reproduce provider or upstream error tables here.
 - `files_admission.go` enforces issuing user/group/key, candidate fingerprint, template, account and identity revision. Direct references are independent of response continuation; recheck after a wait and on later WS frames. No managed lookups on ordinary requests.
-- `files.go` and `files_upload.go` implement a separate resource, not a new inference format. Every operation uses the Responses guard. `admitFileResource` already returns a promoted lease; release once, with no retry, billing or quality event. List and metadata are local. Check the pin and revoke before DELETE. Never restore an uncertain deletion or compensate a collision/ambiguous publication. Only an acknowledged owner-cap refusal after a validated upload permits bounded cleanup.
-- Keep the four-spool limit and cap the entire envelope, including chunked epilogues. Never forward the original multipart body, client headers, a caller path or provider error. The four fixed `Files*` calls have their own inventory in `egress_call_sites_gate_test.go`.
+- `files.go` and `files_upload.go` implement a separate resource, not a new inference format. Every operation uses the Responses guard. `admitFileResource` already returns a promoted lease; release once, with no retry, billing or quality event. List and metadata are local. Check the pin and revoke before DELETE. Never restore an uncertain deletion or compensate any failed publication: even a confirmed owner-cap refusal leaves no ID fence. Rely on upstream expiry. Bound JSON writes at `WriteHeader`, after admission and upstream work, and clear the deadline on return.
+- Keep the four-spool limit and cap the entire envelope, including chunked epilogues. Never forward the original multipart body, client headers, a caller path or provider error. The three fixed `Files*` calls have their own inventory in `egress_call_sites_gate_test.go`.
 
 ## 首次派发前的有界等待
 

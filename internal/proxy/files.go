@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -27,9 +26,25 @@ var (
 	errFileUpstream = &formatError{status: http.StatusBadGateway, msg: "upstream rejected file operation"}
 )
 
+// Files JSON (including guard errors) always calls WriteHeader. Start its
+// budget here, not before the upload, admission wait or upstream request.
+// Content streams instead set the remaining upstream deadline before copying.
+type filesWriter struct {
+	http.ResponseWriter
+	*http.ResponseController
+	timeout time.Duration
+}
+
+func (w filesWriter) WriteHeader(status int) {
+	_ = w.SetWriteDeadline(time.Now().Add(w.timeout))
+	w.ResponseWriter.WriteHeader(status)
+}
+
 // Resource operations share Responses admission, but are not model calls:
 // no inference price check, retry loop, attempt outcome or usage record.
-func (p *Proxy) handleFiles(w http.ResponseWriter, r *http.Request) {
+func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
+	w := filesWriter{out, http.NewResponseController(out), p.cfg.UpstreamTimeout}
+	defer w.SetWriteDeadline(time.Time{})
 	w.Header().Set("Cache-Control", "private, no-store")
 	reqID := newReqID()
 	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponses, reqID, time.Now(), true)
@@ -129,15 +144,8 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		created.Binding = continuation.Binding{AccountID: d.attempt.AccountID, IdentityRevision: d.attempt.IdentityRevision,
 			Fingerprint: domain.CandidateFingerprintVal(pipelineID(d.attempt.CandidateFingerprint))}
 		if err := p.cont.PublishFile(ctx, fileOwner(rm), created); err != nil {
-			// Only limit is a definitive refusal *after* the global collision
-			// check. Never delete on conflict, bad metadata or lost Redis ACK.
-			if errors.Is(err, continuation.ErrFileLimit) {
-				cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), min(2*time.Second, p.cfg.UpstreamTimeout))
-				defer stop()
-				if res, err := p.clients.FilesDelete(cleanup, base, key, created.ID, hc); err == nil {
-					res.Body.Close()
-				}
-			}
+			// Even a definitive cap refusal leaves no ID fence. Another owner
+			// can already hold the ID; rely on provider expiry, never DELETE.
 			return fileStoreError(err)
 		}
 		writeJSON(w, http.StatusOK, fileMetadata(created))

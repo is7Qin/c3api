@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -263,6 +264,54 @@ func TestFilesScopeAndPagination(t *testing.T) {
 	}
 }
 
+type filesBlockedWriter struct {
+	*httptest.ResponseRecorder
+	conn     net.Conn
+	deadline time.Time
+	err      error
+}
+
+func (w *filesBlockedWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return w.conn.SetWriteDeadline(deadline)
+}
+
+func (w *filesBlockedWriter) Write(b []byte) (int, error) {
+	n, err := w.conn.Write(b)
+	w.err = err
+	return n, err
+}
+
+func TestFilesJSONBackpressure(t *testing.T) {
+	p, _, a := filesFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") })
+	require.NoError(t, p.cont.PublishFile(t.Context(), issuingOwner, fileRecordFor(t, a, "file-A")))
+	p.cfg.UpstreamTimeout = 20 * time.Millisecond
+	for _, tc := range []struct {
+		path, key string
+		status    int
+	}{
+		{"/v1/files", "ck-1", 200}, {filesPath, "ck-1", 200},
+		{"/v1/files?limit=0", "ck-1", 400}, {"/v1/files", "bad-key", 401},
+	} {
+		server, client := net.Pipe()
+		// No reader: only the gateway write deadline should unblock Write.
+		watchdog := time.AfterFunc(3*time.Second, func() { _ = client.Close() })
+		w := &filesBlockedWriter{ResponseRecorder: httptest.NewRecorder(), conn: server}
+		r := httptest.NewRequest("GET", tc.path, nil)
+		r.Header.Set("Authorization", "Bearer "+tc.key)
+		AIRouter(p).ServeHTTP(w, r)
+		watchdog.Stop()
+		_ = server.Close()
+		_ = client.Close()
+		require.Equal(t, tc.status, w.Code)
+		require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
+		require.Zero(t, w.deadline, "do not leave a stale deadline on a reusable connection")
+		require.Zero(t, p.Inflight())
+		require.Zero(t, p.auth.InFlightUsers()[1])
+	}
+	filesStatus(t, p, httptest.NewRequest("GET", "/v1/files", nil), 200)
+}
+
 func TestFilesGuardAndPinnedDelete(t *testing.T) {
 	p, _, a := filesFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected provider call") })
 	require.NoError(t, p.cont.PublishFile(t.Context(), issuingOwner, fileRecordFor(t, a, "file-A")))
@@ -283,17 +332,31 @@ func TestFilesGuardAndPinnedDelete(t *testing.T) {
 	require.Zero(t, p.rec.Pending())
 }
 
-// Commit the actual Lua publication, then lose only its acknowledgement.
-type filesLostACK struct{ contHook }
+// Interleave with the actual Lua publication, after the command but before
+// its result reaches the HTTP handler.
+type filesAfterEval struct {
+	contHook
+	after func() error
+}
 
-func (*filesLostACK) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (h *filesAfterEval) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		if err == nil && cmd.Name() == "eval" {
-			return io.ErrUnexpectedEOF
+			return h.after()
 		}
 		return err
 	}
+}
+
+func filesInterceptPublish(t *testing.T, mr *miniredis.Miniredis, after func() error) *continuation.Store {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	client.AddHook(&filesAfterEval{after: after})
+	store, err := continuation.New(client, "cont-test-secret-0123456789")
+	require.NoError(t, err)
+	return store
 }
 
 func TestFilesLostACKDoesNotDelete(t *testing.T) {
@@ -304,14 +367,9 @@ func TestFilesLostACKDoesNotDelete(t *testing.T) {
 		io.WriteString(w, filesMetadata("file-A", 86400))
 	})
 	reader := p.cont
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	defer client.Close()
-	client.AddHook(&filesLostACK{})
-	var err error
-	p.cont, err = continuation.New(client, "cont-test-secret-0123456789")
-	require.NoError(t, err)
+	p.cont = filesInterceptPublish(t, mr, func() error { return io.ErrUnexpectedEOF })
 	filesStatus(t, p, filesUpload(t, "file=audio.wav", "purpose=user_data"), 503)
-	_, err = reader.LookupFiles(t.Context(), issuingOwner, []string{"file-A"})
+	_, err := reader.LookupFiles(t.Context(), issuingOwner, []string{"file-A"})
 	require.NoError(t, err, "the binding really was committed")
 }
 
@@ -350,6 +408,7 @@ func TestFilesPublicationFailure(t *testing.T) {
 				}
 				io.WriteString(w, tc.response)
 			})
+			store := p.cont
 			other := issuingOwner
 			other.KeyID++
 			switch tc.name {
@@ -359,23 +418,24 @@ func TestFilesPublicationFailure(t *testing.T) {
 				for i := range 100 {
 					require.NoError(t, p.cont.PublishFile(t.Context(), issuingOwner, fileRecordFor(t, a, fmt.Sprintf("file-%d", i))))
 				}
+				// No fence on a limit refusal. Another owner can claim the ID
+				// before this handler even receives that refusal.
+				p.cont = filesInterceptPublish(t, mr, func() error {
+					return store.PublishFile(t.Context(), other, fileRecordFor(t, a, "file-A"))
+				})
 			case "storage down":
 				mr.SetError("ERR private")
 			}
 			filesStatus(t, p, filesUpload(t, "file=audio.wav", "purpose=user_data"), tc.status)
 			require.EqualValues(t, 1, creates.Load())
-			if tc.name == "owner cap" {
-				require.EqualValues(t, 1, deletes.Load())
-			} else {
-				require.Zero(t, deletes.Load())
-			}
 			mr.SetError("")
-			_, err := p.cont.LookupFiles(t.Context(), issuingOwner, []string{"file-A"})
+			_, err := store.LookupFiles(t.Context(), issuingOwner, []string{"file-A"})
 			require.ErrorIs(t, err, continuation.ErrFileNotFound)
-			if tc.name == "collision" {
-				_, err = p.cont.LookupFiles(t.Context(), other, []string{"file-A"})
+			if tc.name == "collision" || tc.name == "owner cap" {
+				_, err = store.LookupFiles(t.Context(), other, []string{"file-A"})
 				require.NoError(t, err)
 			}
+			require.Zero(t, deletes.Load(), "a refused publication never authorizes remote deletion")
 			require.Zero(t, p.rec.Pending())
 		})
 	}
@@ -479,6 +539,42 @@ func filesTemp(t *testing.T) string {
 		t.Setenv(key, dir)
 	}
 	return dir
+}
+
+func TestFilesMultipartParameterAliases(t *testing.T) {
+	t.Run("extended boundary", func(t *testing.T) {
+		p, _, _ := filesFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") })
+		r := filesUpload(t, "file=audio.wav", "purpose=user_data")
+		r.Header.Set("Content-Type", strings.Replace(r.Header.Get("Content-Type"), "boundary=", "boundary*=utf-8''", 1))
+		filesStatus(t, p, r, 400)
+	})
+	for _, tc := range []struct {
+		name, disposition string
+		status            int
+	}{
+		{"extended shadows filename", `name="file"; filename="audio.wav"; filename*=UTF-8''%2A%3B`, 400},
+		{"extended first", `FILENAME*=utf-8''%2A%3B; name="file"; filename="audio.wav"`, 400},
+		{"extended name", `name*=utf-8''file; filename="audio.wav"`, 400},
+		{"quoted punctuation", `name="file"; filename="*;"`, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			p, _, _ := filesFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				io.WriteString(w, strings.Replace(filesMetadata("file-A", 86400), "audio.wav", "*;", 1))
+			})
+			r := filesUpload(t, "file=audio.wav", "purpose=user_data")
+			b, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			r.Body, r.ContentLength = io.NopCloser(strings.NewReader(strings.Replace(string(b), `name="file"; filename="audio.wav"`, tc.disposition, 1))), -1
+			filesStatus(t, p, r, tc.status)
+			if tc.status == 400 {
+				require.Zero(t, calls.Load())
+			} else {
+				require.EqualValues(t, 1, calls.Load())
+			}
+		})
+	}
 }
 
 func TestFilesMultipartBoundaries(t *testing.T) {

@@ -22,15 +22,35 @@ type fileUpload struct {
 	size, seconds int64
 }
 
+// ParseMediaType merges RFC 2231 aliases and identical duplicates. Reject
+// extended names before that merge and count only real parameter separators,
+// not punctuation in a quoted filename. This subset permits no escapes.
+func fileMIME(raw, want string) (map[string]string, bool) {
+	quoted, name, count := false, false, 0
+	for _, c := range raw {
+		switch {
+		case c == '\\' || name && c == '*':
+			return nil, false
+		case c == '"':
+			quoted = !quoted
+		case !quoted && c == ';':
+			name = true
+			count++
+		case !quoted && c == '=':
+			name = false
+		}
+	}
+	kind, params, err := mime.ParseMediaType(raw)
+	return params, err == nil && kind == want && len(params) == count
+}
+
 func (u *fileUpload) read(w http.ResponseWriter, r *http.Request, limit int64) *formatError {
 	if r.ContentLength > limit {
 		return errBody
 	}
-	ct := r.Header.Get("Content-Type")
-	kind, params, err := mime.ParseMediaType(ct)
+	params, ok := fileMIME(r.Header.Get("Content-Type"), "multipart/form-data")
 	boundary := params["boundary"]
-	if err != nil || kind != "multipart/form-data" || len(r.Header.Values("Content-Type")) != 1 || len(params) != 1 ||
-		strings.Count(ct, ";") != 1 || multipart.NewWriter(io.Discard).SetBoundary(boundary) != nil {
+	if !ok || len(r.Header.Values("Content-Type")) != 1 || len(params) != 1 || multipart.NewWriter(io.Discard).SetBoundary(boundary) != nil {
 		return errFileRequest
 	}
 	stop := context.AfterFunc(r.Context(), func() { _ = r.Body.Close() })
@@ -48,13 +68,10 @@ func (u *fileUpload) read(w http.ResponseWriter, r *http.Request, limit int64) *
 		}
 		// Part.FileName strips paths. Validate the original disposition instead,
 		// including duplicate parameters and extended/escaped filename aliases.
-		raw := part.Header.Get("Content-Disposition")
-		kind, params, err := mime.ParseMediaType(raw)
+		params, ok := fileMIME(part.Header.Get("Content-Disposition"), "form-data")
 		name, filename := params["name"], params["filename"]
-		if err != nil || kind != "form-data" || len(part.Header.Values("Content-Disposition")) != 1 ||
-			len(part.Header.Values("Content-Type")) > 1 || len(part.Header) != 1+len(part.Header.Values("Content-Type")) ||
-			strings.Contains(raw, `\`) || strings.Count(raw, "*") != strings.Count(filename, "*") ||
-			strings.Count(raw, ";") != len(params)+strings.Count(filename, ";") {
+		if !ok || len(part.Header.Values("Content-Disposition")) != 1 ||
+			len(part.Header.Values("Content-Type")) > 1 || len(part.Header) != 1+len(part.Header.Values("Content-Type")) {
 			return errFileRequest
 		}
 		switch name {
