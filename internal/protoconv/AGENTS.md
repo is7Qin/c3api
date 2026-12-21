@@ -46,32 +46,35 @@
     （`dropsink_test.go` 的 `|req|` / `usageclamp_test.go` 的 `|resp|` 断言）。
   - 计数键用**可比较的事件值**而不是拼接字符串（逐块热路径，拼串每次都要分配）。
 - **终态与幂等：门只有 `FinishOnce` 一处**（spec `backlog-behavior-fixes` S1）。
-  `Finish()` 是**纯构造**：按方向产一次收尾字节（12 方向中 11 条非 nil，
-  `chat_to_mess` 恒 nil），**不承担幂等**——`ChatToResp` 无条件返回 `data: [DONE]`、
+  `Finish()` 按方向构造收尾字节（空 mapper 有 11 条非 nil；`chat_to_mess` 仅在收到
+  `message_delta` 后补终态），**不承担通用幂等**——`ChatToResp` 无条件返回 `data: [DONE]`、
   `MessToResp` 自身不置 `m.done`，连调两次就产两帧。`FinishOnce()` =
   `if m.done { return nil }` + `Finish()` + 置位，是**唯一**幂等门：代理的
   `sserelay.Config.Terminal` 装配点与 codex 转换适配层一律接它，
   **禁止**各写一版 `if Done() { return nil }`。`Done()` 只是谓词（"已交付过终态"，
   `terminalCloseOut` / `writeClientStreamError` 的 bool 形参用途），不是门。
-  置位**必须在 `Finish()` 之后**：resp/chat/gemini 收尾族的 9 个分支自己以
-  `if m.done { return nil }` 去重（`respTerminal` / `chatTerminal` / `geminiChatFinish` /
-  `geminiChatClientTerminal` / `geminiRespClientTerminal` / `geminiMessClientTerminal`），
-  提前置位会让它们在干净 EOF 处一律返回 nil（9 个方向掉终态）。
+  置位**必须在 `Finish()` 之后**：`messChatTerminal` / `respTerminal` / `chatTerminal` /
+  `geminiChatFinish` / `geminiChatClientTerminal` / `geminiRespClientTerminal` /
+  `geminiMessClientTerminal` 自己检查 `m.done`，提前置位会让它们在干净 EOF 处一律返回 nil。
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
   **附带效应（spec §4 S1 要求登记）**：`FinishOnce` 首调即置 `m.done`，此后 `Done()` 恒真。
-  **只有 `chat_to_resp` / `mess_to_resp` 两个方向靠这次置位才得到 `done`**——它们的
-  `Finish()` 分支不置位（`protoconv.go:619-631`：`MessToResp` 直接拼 `message_delta` +
-  `message_stop`、`ChatToResp` 无条件返回 `data: [DONE]`）；`chat_to_gemini` 虽然同样在干净
-  EOF 处才补终态（`protoconv.go:668-671`），但走的是 `geminiChatClientTerminal()`，它自己就
-  `if m.done { return nil }` + 置位（`gemini_chat_client_stream.go:144-148`）⇒ 它属那 **9 个
-  自置位方向**（`protoconv.go:696-701`），不靠 `FinishOnce` 置位。效应是：**终态已写出后
-  同一尝试再报错（`err != nil`）时，这两个方向不再按「终态未交付」处理**——不翻失败、不补
+  **发出终态时只有 `chat_to_resp` / `mess_to_resp` 靠这次置位才得到 `done`**——它们的
+  `Finish()` 分支不置位（`MessToResp` 直接拼 `message_delta` + `message_stop`、`ChatToResp`
+  无条件返回 `data: [DONE]`）；`chat_to_gemini` 则由 `geminiChatClientTerminal()` 自己置位。
+  效应是：**终态已写出后同一尝试再报错（`err != nil`）时，这两个方向不再按「终态未交付」处理**——不翻失败、不补
   第二条终态，与其余方向一致。**别把 `DrainFlush` 失败当成这个场景**：`WriteFrame` /
   `DrainFlush` 的错误都经 `failLocked` 置 `writeFailed`（`pkg/sserelay/output.go:428`），而
   `terminalCloseOut` 的 `!writeFailed`（`internal/proxy/stream_exit.go:86`）先返回 false ⇒
   那条路径与 `Done()` 无关、恒走失败出口。
+- **Messages 上游的三种客户端共用 `MapMessages`**：只在识别到 `message_stop` 或有效 `error`
+  后、构造终态字节前同步冻结用量（`response.failed` 也带用量）。没有源终态时由代理在干净 EOF
+  的 `FinishOnce` 前或失败出口冻结。`ApplyMessagesUsage` 接收计费同源的净输入、输出、读、写总量；
+  1h 是写总量的子集，不再加一次。独立使用 `Map` 时仍从事件对象累计，库内不复制代理的 TTL 规则。
+  `chat_to_mess` 的一个或多个 `message_delta` 仅更新用量和最后一个非空停因；`message_stop`
+  或干净 EOF 经 `messChatTerminal` 依次发 finish、`choices:[]` 用量、`[DONE]`。没有 delta
+  不补成功；流内错误只发原错误信封。源消息结束后不再采纳迟到的修正。
 - **RESP 源终态判据在「chat/mess 客户端侧」唯一一处**（spec `backlog-behavior-fixes` S2；
   口径边界见末条）：上游是 Responses、
   客户端是 chat/mess 的两个方向（`chat_to_resp` / `mess_to_resp`）都要判"这一帧是不是
@@ -224,13 +227,10 @@
     `stop_reason` 走 `messStopToGemini` 表（**不经 chat 词表**：`max_tokens` 喂 chat 会掉成
     OTHER），`tool_use→functionCall` 但**丢弃 id**（gemini 无该位，计 `tool_call_id`），8 类服务端
     工具块 + 未知块**全部**归固定族键 `server_tool_use`（每型一条，不是每型一键）。
-  - 流式 `gemini_mess_stream.go` 的 `mapMessToGemini` 是 `switch m.dir` 的一个 case（**不是**
-    T1/T2a 那种 switch 前置分派）：mess 上游是**具名事件**，但仓库 fakeupstream 只发 `data:` 行，
-    所以 `Map` 里对 `m.dir == gemini_to_mess && name == ""` 先做 `sserelay.InferEventName` 归一，
-    推断不出（`[DONE]`/非 JSON）**丢弃**——gemini 客户端的帧是单个 JSON 对象，透传会把
-    `data: [DONE]` 塞进 JSON 数组。**终态闸门在归一之前**：已 `m.done` 的缺名帧同样计
-    `frame_after_terminal`（否则 data-only 帧被静默丢、与具名帧口径不一致，
-    spec §4.4 的"任何事件一律计数"落空）。终止帧两出口同口径：`message_stop` 与 `Finish()` 都在
+  - `MapMessages` 按已归一的事件名分派到 `mapMessToGemini`；缺名帧的 `data.type` 由
+    `Map` 或代理复用 `sserelay.InferEventName` 推断一次。推断不出（`[DONE]`/非 JSON）
+    **丢弃**，不能把 SSE 片段塞进 JSON 数组。**先判终态再丢缺名帧**：已 `m.done` 的缺名帧
+    同样计 `frame_after_terminal`。`message_stop` 与干净 EOF 共用 `Finish()` 构造终态，
     `gemFinish == ""` 时落 `OTHER`（否则"正常结束"反而缺 `finishReason`）。
   - usage 两套口径：客户端 `usageMetadata.promptTokenCount` 必须是 **gross**
     （`respInputGross`：net + cache_read + cache_creation）；`m.it` 也保持 gross，落账侧

@@ -9,8 +9,7 @@ import "encoding/json"
 // mapMessToGemini Anthropic Messages 的 SSE 事件 → Gemini GenerateContentResponse
 // 的**裸 JSON 对象**字节（spec gemini-to-mess §4.4）。
 //
-// Mess 是**事件流**（每帧带 `event:` 名）⇒ `StreamMapper.Map` 不会走 `name == ""`
-// 的推断分支，落点是 `switch m.dir`（mapping 见 protoconv.go）。帧边界（SSE
+// `MapMessages` 接收归一后的事件名，处理终态并将其余事件分派到这里。帧边界（SSE
 // `data:` 行 / JSON 数组分隔符）由 proxy 的 `geminiFrameWriter` 决定，与本映射
 // 无关——"同一份帧字节两种编码"不能耦合。
 //
@@ -26,17 +25,7 @@ import "encoding/json"
 //	message_stop              → 终止帧（geminiChatFinish，恰好一次）
 //	ping                      → 忽略
 //	error                     → 计数 + m.done（不发明信封）
-func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) {
-	if m.done {
-		// 终止帧已产出：之后的事件一律丢弃并计数（防止迟到的 message_delta 把
-		// 已交付的终态用过的新值写脏——三个既有 gemini mapper 同一把门）。
-		noteRespDrop(m.dir, "frame_after_terminal")
-		return nil, true
-	}
-	ev, err := decodeObj(data)
-	if err != nil {
-		return nil, true
-	}
+func (m *StreamMapper) mapMessToGemini(name string, ev map[string]any) ([]byte, bool) {
 	switch name {
 	case "message_start":
 		msg, ok := ev["message"].(map[string]any)
@@ -174,24 +163,6 @@ func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) 
 			m.absorbMessUsageGross(u)
 		}
 		return nil, true
-	case "message_stop":
-		// 正常终止：`message_delta` 一般已给 stop_reason；没给（非规范上游）时落
-		// OTHER——与 Finish() 的截断出口**同一口径**，否则"正常结束"的终止帧会
-		// 缺 finishReason 而"截断"的反倒有，客户端能靠这个差异误判结局。
-		if m.gemFinish == "" {
-			m.gemFinish = messStopToGeminiDefault
-		}
-		return m.geminiChatFinish(), false
-	case "ping":
-		// 保活事件：不映射、不计数（它不是内容也不是错误）。
-		return nil, true
-	case "error":
-		// 流内错误：**不**发明错误信封（唯一写出点是 proxy 的
-		// geminiWriteStreamError），也不伪造成功终态——置 m.done 后 Finish 不再
-		// 补帧（T1/T2a 同口径）。
-		noteRespDrop(m.dir, "stream_error_chunk")
-		m.done = true
-		return nil, true
 	}
 	return nil, true
 }
@@ -202,8 +173,7 @@ func (m *StreamMapper) mapMessToGemini(name string, data []byte) ([]byte, bool) 
 // 关键点（A8 的变异靶）：`message_start` 已经把 m.it 合成过一次 gross，而
 // `mergeMessUsage` 只在帧里**带** `input_tokens` 时才覆盖它 ⇒ 累计帧不带该键时
 // 必须先反推回净额，否则下面的 gross 合成会把 cache 分量加第二次。
-// `m.ot` 必须显式补：mergeMessUsage **不碰** output_tokens（先例
-// `chat_mess.go:238`、`resp_mess.go:381`），漏了它终止帧的 usage 恒为 0 输出。
+// `m.ot` 必须显式补：mergeMessUsage **不碰** output_tokens，独立使用时漏了它就没有输出计数。
 func (m *StreamMapper) absorbMessUsageGross(u map[string]any) {
 	if _, ok := u["input_tokens"]; !ok {
 		m.it = respInputNet(m.it, m.cached, m.cacheCreate)

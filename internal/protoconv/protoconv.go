@@ -359,6 +359,7 @@ type StreamMapper struct {
 
 	started     bool // 已发出首事件（防御重复的 created/start）
 	done        bool // 已发出终止帧（防御重复的 completed/stop）
+	messStopped bool // 源消息已结束；Chat 没有收到 delta 时并未交付终态（done 仍为假）
 	id          string
 	model       string
 	created     int64
@@ -488,7 +489,8 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// 帧是每帧一个完整 GenerateContentResponse（无 event: 行、无 type 字段、无
 	// `[DONE]`），任何缺名帧推断都会失败。判据用既有 `Target()`（不新增谓词），
 	// 必须在下面的推断之前分派——顺序反了就会把整帧原样透传给 chat 客户端。
-	if m.dir.Target() == domain.FormatGemini {
+	target := m.dir.Target()
+	if target == domain.FormatGemini {
 		return m.mapGeminiSourceFrame(data)
 	}
 	// chat 上游的帧既没有 event: 行也没有顶层 type，靠下面的推断必然失败并原样
@@ -508,46 +510,91 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	if m.dir == domain.ProtocolConvertGeminiToResp {
 		return m.mapRespToGemini(name, data)
 	}
-	// Mess 源 + gemini 目标（T2b）：分派点在下面的 `switch m.dir`（spec §4.1 的
-	// 落点裁决——加在该 switch，不是裸对象分支里）。但**事件名归一化必须先做**：
-	// 非规范上游（含仓库 tools/fakeupstream）的 SSE 只有 `data:` 行，事件名靠顶层
-	// `type` 推断；推断不出时（`[DONE]` / 非 JSON）必须**丢弃**，不能落到下面的
-	// 裸字节透传——gemini 客户端的帧是单个 JSON 对象，透传会把 `data: [DONE]`
-	// 这类片段塞进 JSON 数组（T1/T2a 走的是前置分派，故没有这个问题）。
-	if m.dir == domain.ProtocolConvertGeminiToMess && name == "" {
-		// 缺名帧仍受"终态后一律丢弃并计数"约束（spec §4.4 的 A8）：闸门必须在
-		// 归一之前判，否则终态后的 data-only 帧会在这里被**静默**丢掉，线上看不
-		// 到 frame_after_terminal（与具名帧的口径不一致）。
-		if m.done {
-			noteRespDrop(m.dir, "frame_after_terminal")
-			return nil, true
-		}
-		if name = string(sserelay.InferEventName(data)); name == "" {
-			return nil, true
-		}
-	}
 	if name == "" {
 		name = string(sserelay.InferEventName(data))
-		if name == "" {
-			if len(data) == 0 {
-				return nil, true
-			}
-			return encodeDataFrame(data), false
+	}
+	if target == domain.FormatAnthropic {
+		return m.MapMessages(name, data, nil)
+	}
+	if name == "" {
+		if len(data) == 0 {
+			return nil, true
 		}
+		return encodeDataFrame(data), false
 	}
 	switch m.dir {
 	case domain.ProtocolConvertChatToResp:
 		return m.mapRespToChat(name, data)
 	case domain.ProtocolConvertMessToResp:
 		return m.mapRespToMess(name, data)
-	case domain.ProtocolConvertRespToMess:
-		return m.mapMessToResp(name, data)
-	case domain.ProtocolConvertChatToMess:
-		return m.mapMessToChat(name, data)
-	case domain.ProtocolConvertGeminiToMess:
-		return m.mapMessToGemini(name, data)
 	}
 	return nil, true
+}
+
+// MapMessages 接收已归一事件名。仅对可识别的源终态，在构造回执前同步调用 seal；
+// 不保留回调或帧。独立使用 Map 时 seal 为 nil，沿用逐帧累积的用量。
+func (m *StreamMapper) MapMessages(name string, data []byte, seal func()) ([]byte, bool) {
+	if m.done || m.messStopped {
+		if m.dir == domain.ProtocolConvertGeminiToMess {
+			noteRespDrop(m.dir, "frame_after_terminal")
+		}
+		return nil, true
+	}
+	if name == "" {
+		// Gemini 不能把 SSE 片段塞进 JSON 数组；Chat 的 [DONE] 只由收尾构造。
+		if len(data) == 0 || m.dir == domain.ProtocolConvertGeminiToMess ||
+			(m.dir == domain.ProtocolConvertChatToMess && bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]"))) {
+			return nil, true
+		}
+		return encodeDataFrame(data), false
+	}
+	ev, err := decodeObj(data)
+	if err != nil {
+		return nil, true
+	}
+	if name == "message_stop" || name == "error" {
+		e, ok := ev["error"].(map[string]any)
+		// Chat / Responses 只认带错误对象的事件；Gemini 认事件名，不发明信封。
+		if name == "error" && !ok && m.dir != domain.ProtocolConvertGeminiToMess {
+			return nil, true
+		}
+		if seal != nil {
+			seal()
+		}
+		if name == "message_stop" {
+			m.messStopped = true
+			frame := m.Finish()
+			return frame, len(frame) == 0
+		}
+		m.done = true
+		switch m.dir {
+		case domain.ProtocolConvertRespToMess:
+			return m.messRespError(e), false
+		case domain.ProtocolConvertChatToMess:
+			msg, _ := str(e, "message")
+			return EncodeFrame("", map[string]any{"error": map[string]any{"message": msg}}), false
+		case domain.ProtocolConvertGeminiToMess:
+			noteRespDrop(m.dir, "stream_error_chunk")
+		}
+		return nil, true
+	}
+	switch m.dir {
+	case domain.ProtocolConvertRespToMess:
+		return m.mapMessToResp(name, ev)
+	case domain.ProtocolConvertChatToMess:
+		return m.mapMessToChat(name, ev)
+	case domain.ProtocolConvertGeminiToMess:
+		return m.mapMessToGemini(name, ev)
+	}
+	return nil, true
+}
+
+// ApplyMessagesUsage 用同一份结算分量生成回执。仅 Gemini 在 mapper 内就存 gross。
+func (m *StreamMapper) ApplyMessagesUsage(net, output, read, write int64) {
+	m.it, m.ot, m.cached, m.cacheCreate = net, output, read, write
+	if m.dir == domain.ProtocolConvertGeminiToMess {
+		m.it = m.messInputTotal()
+	}
 }
 
 // itemID 合成 resp output item id（message item 专用；确定性，无需随机源）。
@@ -592,10 +639,7 @@ func (m *StreamMapper) closeOpenBlocks() []byte {
 // 可绑定 id 的权威（连续绑定键必须与真实响应对象 id 同源）。
 func (m *StreamMapper) BindableID() string { return m.id }
 
-// Done 报告 mapper 是否已产出目标协议终止帧（completed / failed 事件置位——
-// 见各方向 map 的 m.done 去重）。codex converted 适配层在流末据此判定是否需
-// 补发终止帧（恰补一次：源协议仅 [DONE] 或无 [DONE] 正常 EOF 时 mapper 未产
-// 终止帧 → 补发）。
+// Done 报告终态，供代理判断后续读错是否发生在交付之后。EOF 收尾只用 FinishOnce。
 func (m *StreamMapper) Done() bool { return m.done }
 
 // Finish 按方向返回**与目标 mapper 自产终止相同**的终止帧（流末补发用）：
@@ -603,10 +647,8 @@ func (m *StreamMapper) Done() bool { return m.done }
 //     收尾：message_delta{stop_reason:"", stop_sequence:nil, usage:respUsageToMess(nil)}
 //     ++ message_stop；
 //   - ChatToResp（client=Chat）→ mirror mapRespToChat 终止：`data: [DONE]\n\n`；
-//   - RespToMess（client=Responses）→ mirror mapMessToResp 的 message_stop 收尾
-//     （respTerminal：response.completed + 累计 output/usage，m.done 去重）。
-//
-// 其余方向 → nil。
+//   - Messages 源的 message_stop 与干净 EOF 共用下方构造器；Chat 仅在见过
+//     message_delta 时才发 finish + usage + [DONE]。
 //
 // **Finish 不承担幂等**：部分分支自身不置 m.done（ChatToResp 无条件返回
 // `data: [DONE]`、MessToResp 不查 done），连调两次就会重复产出收尾帧。补发终态
@@ -626,11 +668,10 @@ func (m *StreamMapper) Finish() []byte {
 		return append(f, EncodeFrame("message_stop", map[string]any{"type": "message_stop"})...)
 	case domain.ProtocolConvertChatToResp:
 		return []byte("data: [DONE]\n\n")
+	case domain.ProtocolConvertChatToMess:
+		return m.messChatTerminal()
 	case domain.ProtocolConvertRespToMess:
-		// 正常 EOF（上游 Anthropic 没发 message_stop 就关流）时 client=Responses
-		// 侧的唯一终态出口：与 mapMessToResp 的 message_stop 收尾同一条出口
-		// （respTerminal，靠 m.done 保证恰好一次）。缺了它客户端只看到半截流
-		// （spec-responses-terminal-truth F3）。
+		// message_stop 和干净 EOF 共用 response.completed（累计 output/usage）。
 		return m.respTerminal()
 	case domain.ProtocolConvertMessToChat, domain.ProtocolConvertRespToChat:
 		// 正常 EOF（上游没发 [DONE] 就关流）时 client 侧的收尾：与 chatTerminal
@@ -690,12 +731,8 @@ func (m *StreamMapper) Finish() []byte {
 // 用途），不是幂等门；把它当门用会连"没产过终态"的方向一起跳过（例如 gemini
 // 客户端的 JSON 数组模式要靠终止帧路径闭合 `]`）。
 //
-// 置位**必须在 Finish() 之后**：resp/chat/gemini 收尾族的 9 个分支自己以
-// `if m.done { return nil }` 去重（`respTerminal` / `chatTerminal` /
-// `geminiChatFinish` / `geminiChatClientTerminal` / `geminiRespClientTerminal` /
-// `geminiMessClientTerminal`），提前置位会让它们当场返回 nil ⇒ 9 个方向在干净
-// EOF 处一个终态字节都产不出来。`Finish` 各分支语义因此一字不改，只有
-// MessToResp / ChatToResp 这两个不自置位的分支靠这里的置位获得幂等。
+// 置位**必须在 Finish() 之后**：多数方向的收尾构造器自己检查 m.done，
+// 提前置位会让它们当场返回 nil。没有输出的空流同样在这里关闭。
 func (m *StreamMapper) FinishOnce() []byte {
 	if m.done {
 		return nil

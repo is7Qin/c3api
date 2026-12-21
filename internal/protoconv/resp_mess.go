@@ -186,12 +186,8 @@ func respInputDetails(cached, write int64) map[string]any {
 //	message_stop            → response.completed（输出项累积 + 用量）
 //	error                   → resp 错误帧形态
 //	其余 → 丢弃
-func (m *StreamMapper) mapMessToResp(name string, data []byte) ([]byte, bool) {
+func (m *StreamMapper) mapMessToResp(name string, ev map[string]any) ([]byte, bool) {
 	m.ensureBlocks() // 块级累积 map 懒初始化
-	ev, err := decodeObj(data)
-	if err != nil {
-		return nil, true
-	}
 	switch name {
 	case "message_start":
 		if m.started {
@@ -385,39 +381,22 @@ func (m *StreamMapper) mapMessToResp(name string, data []byte) ([]byte, bool) {
 			m.reason, _ = str(d, "stop_reason")
 		}
 		return nil, true
-	case "message_stop":
-		// 终态已产出（error 帧已置 done）⇒ 丢弃；否则与流末 EOF 共用同一条出口。
-		if m.done {
-			return nil, true
-		}
-		return m.respTerminal(), false
-	case "error":
-		// 上游 error 事件 → Responses 终态 `response.failed`（F4）。
-		//
-		// 旧实现发 `event: error` + 无 type 的裸载荷 `{code,message}`：客户端判据
-		// （pi-ai processResponsesStream）既不认为失败也不认为终态 ⇒ 用户只看得到
-		// 「流提前结束」。现在与 chat 源 resp 目标（chatError）同构：一条
-		// response.failed 收尾，m.done 置位 ⇒ 之后不会再有 response.completed。
-		if m.done {
-			return nil, true
-		}
-		e, ok := ev["error"].(map[string]any)
-		if !ok {
-			return nil, true
-		}
-		msg, _ := str(e, "message")
-		code, _ := str(e, "type")
-		if code == "" {
-			code = "upstream_error"
-		}
-		m.done = true
-		resp := m.respEnvelope("failed")
-		resp["error"] = map[string]any{"code": code, "message": msg}
-		return EncodeFrame("response.failed", map[string]any{
-			"type": "response.failed", "response": resp,
-		}), false
 	}
 	return nil, true
+}
+
+// messRespError 与 chat 源同构：Responses 客户端只认 response.failed 终态，不发裸 error。
+func (m *StreamMapper) messRespError(e map[string]any) []byte {
+	msg, _ := str(e, "message")
+	code, _ := str(e, "type")
+	if code == "" {
+		code = "upstream_error"
+	}
+	resp := m.respEnvelope("failed")
+	resp["error"] = map[string]any{"code": code, "message": msg}
+	return EncodeFrame("response.failed", map[string]any{
+		"type": "response.failed", "response": resp,
+	})
 }
 
 // respEnvelope Responses 终态 response 对象（completed / failed 同构：id/model/

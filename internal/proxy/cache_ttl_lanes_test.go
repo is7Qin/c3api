@@ -409,7 +409,8 @@ func TestProxyAnthropicLateInput(t *testing.T) {
 				p.bill = &BillingHooks{Resolver: prices, Balances: billing.NewBalances(fakeBalanceLoader{}, nil)}
 				var flow flowCapture
 				p.pipelineFlowAppend = flow.append
-				require.Equal(t, http.StatusOK, lane.post(t, p).Code)
+				rec := lane.post(t, p)
+				require.Equal(t, http.StatusOK, rec.Code)
 				rows := drainLogs(t, p, store)
 				require.Len(t, rows, 1)
 				require.Equal(t, lane.format, rows[0].Format)
@@ -420,6 +421,148 @@ func TestProxyAnthropicLateInput(t *testing.T) {
 				outcomes := flow.snapshot()
 				require.Len(t, outcomes, 1)
 				require.Equal(t, AttemptUsage{InputTokens: tc.it, CacheReadTokens: tc.cr, OutputTokens: 20, CacheCreationTokens: 700, CacheCreation1hTokens: 300}, outcomes[0].Usage)
+				if lane.format == domain.FormatOpenAIChat {
+					requireChatReceipt(t, rec.Body.String(), tc.prompt, 20, tc.cr, 700)
+				}
+			})
+		}
+	}
+}
+
+func requireChatReceipt(t *testing.T, body string, prompt, output, read, write int64) {
+	t.Helper()
+	frames := sseFrames(t, body)
+	require.Len(t, frames, 4, "角色、正文、结束原因、用量各一帧")
+	require.Equal(t, "assistant", frames[0].Get("choices.0.delta.role").String())
+	require.Equal(t, "hi", frames[1].Get("choices.0.delta.content").String())
+	require.Equal(t, "stop", frames[2].Get("choices.0.finish_reason").String())
+	require.False(t, frames[2].Get("usage").Exists())
+	require.Equal(t, "[]", frames[3].Get("choices").Raw)
+	u := frames[3].Get("usage")
+	require.Equal(t, prompt, u.Get("prompt_tokens").Int())
+	require.Equal(t, output, u.Get("completion_tokens").Int())
+	require.Equal(t, prompt+output, u.Get("total_tokens").Int())
+	details := u.Get("prompt_tokens_details")
+	require.Equal(t, write+read > 0, details.Exists())
+	require.Equal(t, write+read > 0, details.Get("cached_tokens").Exists())
+	require.Equal(t, read, details.Get("cached_tokens").Int())
+	require.Equal(t, write > 0, details.Get("cache_write_tokens").Exists())
+	require.Equal(t, write, details.Get("cache_write_tokens").Int())
+	require.Equal(t, 1, strings.Count(body, "data: [DONE]"))
+	require.True(t, strings.HasSuffix(body, "data: [DONE]\n\n"))
+}
+
+// 同一条 Messages 源流：三种客户端票据、用量观察、落账和实际选档必须同源。
+func TestConvertedMessReceipt(t *testing.T) {
+	const (
+		short = `"input_tokens":271999`
+		long  = `"input_tokens":272000`
+		ttl   = `"input_tokens":271300,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}`
+		first = `data: {"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":1000}}` + "\n\n"
+		up    = `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":272000,"output_tokens":1000}}` + "\n\n"
+		down  = `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":271999,"output_tokens":1000}}` + "\n\n"
+		flat  = `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"cache_creation_input_tokens":0,"output_tokens":1000}}` + "\n\n"
+		null  = `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":1000}}` + "\n\n"
+		stop  = `data: {"type":"message_stop"}` + "\n\n"
+		fail  = `data: {"type":"error","error":{"type":"api_error","message":"synthetic"}}` + "\n\n"
+	)
+	shortUsage := AttemptUsage{InputTokens: 271999, OutputTokens: 1000}
+	longUsage := AttemptUsage{InputTokens: 272000, OutputTokens: 1000}
+	ttlUsage := AttemptUsage{InputTokens: 271300, OutputTokens: 1000, CacheCreationTokens: 700, CacheCreation1hTokens: 300}
+	for _, dir := range []domain.ProtocolConvert{domain.ProtocolConvertChatToMess, domain.ProtocolConvertRespToMess, domain.ProtocolConvertGeminiToMess} {
+		malformed := "event: message_stop\ndata: {\n\nevent: error\ndata: {\n\n"
+		if dir != domain.ProtocolConvertGeminiToMess { // Gemini 对可解码的 error 事件一律收尾。
+			malformed += `data: {"type":"error","error":null}` + "\n\n"
+		}
+		for _, tc := range []struct {
+			name, start, tail string
+			usage             AttemptUsage
+			prompt, cost      int64
+		}{
+			{"up", short, first + up + stop, longUsage, 272000, 4_412_000_000},
+			{"down EOF", long, first + down, shortUsage, 271999, 2_215_992_000},
+			{"late garbage", short, up + stop + down + stop, longUsage, 272000, 4_412_000_000},
+			{"malformed", short, first + malformed + up + stop, longUsage, 272000, 4_412_000_000},
+			{"TTL", ttl, flat + stop, ttlUsage, 272000, 4_426_800_000},
+			{"TTL EOF", ttl, flat, ttlUsage, 272000, 4_426_800_000},
+			{"error", ttl, flat + fail, ttlUsage, 272000, 4_426_800_000},
+			{"null", short + `,"cache_read_input_tokens":1`, null + stop, AttemptUsage{InputTokens: 271999, CacheReadTokens: 1, OutputTokens: 1000}, 272000, 4_411_984_800},
+			{"clear output", long, first + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n" + stop, AttemptUsage{InputTokens: 272000}, 272000, 4_352_000_000},
+		} {
+			t.Run(string(dir)+"/"+tc.name, func(t *testing.T) {
+				srv := rawSSEUpstream(t,
+					`data: {"type":"message_start","message":{"id":"m","model":"gpt-4o","usage":{`+tc.start+`}}}`+"\n\n",
+					`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`+"\n\n", tc.tail)
+				store := &captureLogStore{}
+				p := newConvertedTestProxyLogs(t, srv.URL, []domain.RequestFormat{domain.FormatAnthropic}, []domain.ProtocolConvert{dir}, store, 30*time.Second)
+				prices := promptPrices()
+				p.bill = &BillingHooks{Resolver: prices, Balances: billing.NewBalances(fakeBalanceLoader{}, nil)}
+				var flow flowCapture
+				p.pipelineFlowAppend = flow.append
+				var rec *httptest.ResponseRecorder
+				switch dir.Client() {
+				case domain.FormatOpenAIChat:
+					rec = postChatStream(t, p)
+				case domain.FormatOpenAIResponses:
+					rec = postResponsesStream(t, p)
+				case domain.FormatGemini:
+					rec = httptest.NewRecorder()
+					AIRouter(p).ServeHTTP(rec, geminiPost("/v1beta/models/gpt-4o:streamGenerateContent?alt=sse", geminiBody))
+				}
+				body := rec.Body.String()
+				require.Equal(t, http.StatusOK, rec.Code, body)
+				rows := drainLogs(t, p, store)
+				require.Len(t, rows, 1)
+				l := rows[0]
+				require.Equal(t, domain.ErrNone, l.ErrorType)
+				require.Equal(t, tc.usage, AttemptUsage{InputTokens: l.InputTokens, OutputTokens: l.OutputTokens, CacheReadTokens: l.CacheReadTokens, CacheCreationTokens: l.CacheCreationTokens, CacheCreation1hTokens: l.CacheCreation1hTokens})
+				require.Equal(t, tc.prompt+tc.usage.OutputTokens, l.TotalTokens)
+				require.Equal(t, tc.cost, l.Cost)
+				require.Equal(t, tc.cost, l.RawCost)
+				require.Equal(t, 2, prices.call, "一次预检、一次结算")
+				outcomes := flow.snapshot()
+				require.Len(t, outcomes, 1)
+				require.Equal(t, tc.usage, outcomes[0].Usage)
+
+				failed := tc.name == "error"
+				switch dir.Client() {
+				case domain.FormatOpenAIChat:
+					if failed {
+						require.Equal(t, 1, strings.Count(body, `data: {"error":{"message":"synthetic"}}`))
+						require.NotContains(t, body, `"choices":[]`)
+						require.NotContains(t, body, "[DONE]")
+						return
+					}
+					requireChatReceipt(t, body, tc.prompt, tc.usage.OutputTokens, tc.usage.CacheReadTokens, tc.usage.CacheCreationTokens)
+				case domain.FormatOpenAIResponses:
+					terminal := "response.completed"
+					if failed {
+						terminal = "response.failed"
+					}
+					require.Equal(t, 1, strings.Count(body, "event: response.completed")+strings.Count(body, "event: response.failed"))
+					u := frameOfType(t, sseFrames(t, body), terminal).Get("response.usage")
+					require.Equal(t, tc.prompt, u.Get("input_tokens").Int())
+					require.Equal(t, tc.usage.OutputTokens, u.Get("output_tokens").Int())
+					require.Equal(t, l.TotalTokens, u.Get("total_tokens").Int())
+					require.Equal(t, tc.usage.CacheCreationTokens, u.Get("input_tokens_details.cache_write_tokens").Int())
+					require.Equal(t, tc.usage.CacheReadTokens, u.Get("input_tokens_details.cached_tokens").Int())
+				case domain.FormatGemini:
+					if failed {
+						require.Contains(t, body, `"text":"hi"`)
+						require.NotContains(t, body, `"finishReason"`)
+						require.NotContains(t, body, `"usageMetadata"`)
+						return
+					}
+					frames := sseFrames(t, body)
+					require.Len(t, frames, 2)
+					require.Equal(t, "STOP", frames[1].Get("candidates.0.finishReason").String())
+					u := frames[1].Get("usageMetadata")
+					require.Equal(t, tc.prompt, u.Get("promptTokenCount").Int())
+					require.Equal(t, tc.usage.OutputTokens, u.Get("candidatesTokenCount").Int())
+					require.Equal(t, l.TotalTokens, u.Get("totalTokenCount").Int())
+					require.Equal(t, tc.usage.CacheReadTokens > 0, u.Get("cachedContentTokenCount").Exists())
+					require.Equal(t, tc.usage.CacheReadTokens, u.Get("cachedContentTokenCount").Int())
+				}
 			})
 		}
 	}
