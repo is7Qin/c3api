@@ -12,11 +12,11 @@ import (
 // selectSession is the stack selection session replacing the heap
 // AttemptPlan box outright (single clean mechanism — no dual-track, no flags,
 // no fallback path). Each request walks the shared published route through a
-// stack value (~160B scalars, zero heap) and projects attempt identity on
+// stack value and projects attempt identity on
 // demand at settle/arm time instead of storing full-Attempt copies.
 //
 // Ownership + lifecycle: REQUEST-OWNED stack value — born at select entry
-// (newSelectSession/selectSessionForView), dies at return; passed by value (or
+// (Scheduler.NewAttemptPlan), dies at return; passed by value (or
 // by stack pointer that never escapes) and never shared across goroutines.
 // The interned RouteRef hex is ROUTE-OWNED (borrowed via route.RouteClassID);
 // derived settle strings are CALLER-OWNED (born at settle/arm, die at return).
@@ -30,8 +30,8 @@ import (
 type selectSession struct {
 	identity    AttemptPlanIdentity
 	route       *RouteDecision
-	generation  uint64
-	maxAttempts uint8
+	execution   Execution
+	eligibility Eligibility
 	sampleIdx   int
 	sampleValid bool
 	// exploreFirst is the per-request lane decision (charter):
@@ -43,18 +43,15 @@ type selectSession struct {
 	primaryServed bool
 	walkSeg       uint8
 	walkPos       int
-	affinitySet   bool
-	// hashed affinity key only — the affinityDom heap string is deleted.
-	// The domain string is borrowed per next() call from the route-owned ring.
-	affinityHash uint64
-	affinPhase   uint8
-	total        int
-	tried        [MaxAttemptPlanAccounts]int64
-	triedCnt     uint8
-	attempted    [MaxAttemptPlanAccounts]int64
-	attemptIDs   [MaxAttemptPlanAccounts]string
-	attemptedCnt uint8
-	ordinal      uint8
+	affinitySet   bool // usable ring preference only; execution.HasAffinity controls slot choice
+	affinPhase    uint8
+	total         int
+	tried         [MaxAttemptPlanAccounts]int64
+	triedCnt      uint8
+	attempted     [MaxAttemptPlanAccounts]int64
+	attemptIDs    [MaxAttemptPlanAccounts]string
+	attemptedCnt  uint8
+	ordinal       uint8
 	// lastSeg/lastPos locate the last settled candidate inside the immutable
 	// route arrays, so CurrentAttempt derives (never carries) the attempt
 	// instead of storing a full-Attempt copy. lastValid is cleared by
@@ -85,12 +82,6 @@ type selectSession struct {
 	// 方向（详见 RouteDecision.ContinuationNativeOnly 的注释）；计划位保持调用方
 	// 读得懂的否定式（"有人可能不支持 ⇒ 要解析"）。两者只在这一处换向。
 	continuationIncompatible bool
-	geminiActionUnsupported  bool
-}
-
-// GeminiActionUnsupported 区分已绑定路由但所有模板都写死动作与根本没有该路由。
-func (p *selectSession) GeminiActionUnsupported() bool {
-	return p != nil && p.geminiActionUnsupported
 }
 
 // ContinuationIncompatible 报告续接解析是否必须执行。nil / 未绑定路由的计划按
@@ -99,11 +90,7 @@ func (p *selectSession) ContinuationIncompatible() bool {
 	return p == nil || p.route == nil || p.continuationIncompatible
 }
 
-// AttemptPlan is the pinned harness spelling of selectSession: the
-// attempt_plan_* falsification vectors assert behavior through this name, so
-// the alias keeps them compiling unmodified over the single session
-// mechanism. Production code carries selectSession values; the alias declares
-// no new structure and no second track.
+// AttemptPlan is the request-owned selection session, passed by value.
 type AttemptPlan = selectSession
 
 func normalizeMaxAttempts(n uint8) uint8 {
@@ -120,7 +107,7 @@ func normalizeMaxAttempts(n uint8) uint8 {
 // which case the sample leads and Primary follows. Stack value, zero heap;
 // no per-request slices/maps; the overflow tail is walked lazily and never
 // truncated.
-func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision) (selectSession, error) {
+func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, execution Execution, eligibility Eligibility) (selectSession, error) {
 	if decision == nil {
 		return selectSession{}, &InvalidRouteDecisionError{Field: "decision", Index: -1}
 	}
@@ -129,11 +116,14 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision) (se
 			return selectSession{}, err
 		}
 	}
+	execution.MaxAttempts = normalizeMaxAttempts(execution.MaxAttempts)
 	p := selectSession{
-		identity: identity, route: decision, generation: identity.RoutingGeneration,
-		maxAttempts: normalizeMaxAttempts(identity.MaxAttempts),
+		identity: identity, route: decision, execution: execution, eligibility: eligibility,
 		// 政策位在构造期一次定型（拷贝编译期结论并换向，不新增查表）：见字段注释。
 		continuationIncompatible: !decision.ContinuationNativeOnly,
+	}
+	if execution.HasAffinity {
+		_, p.affinitySet = decision.CacheDomainRing.Lookup(execution.AffinityHash)
 	}
 	if len(decision.Explore.Ordered) > 0 && decision.Explore.Total > 0 && len(decision.Explore.Cumulative) == len(decision.Explore.Ordered) {
 		ticket := exploreHashForPlan(identity, 0) % decision.Explore.Total
@@ -165,33 +155,6 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision) (se
 		p.total++
 	}
 	return p, nil
-}
-
-// NewAttemptPlan is the retained test-harness spelling of the session
-// constructor: it returns the stack newSelectSession VALUE (never boxed —
-// the pre-v4 `return &sess` heap box is deleted; review finding 2).
-// Production binds sessions via Scheduler.NewAttemptPlan (same value path).
-func NewAttemptPlan(identity AttemptPlanIdentity, decision *RouteDecision) (AttemptPlan, error) {
-	return newSelectSession(identity, decision)
-}
-
-// ApplyCacheAffinity arms the soft preference without materializing order:
-// the walker serves preferred-domain candidates first, then spill, preserving
-// lane order within each phase and consulting every candidate at most once.
-// Only the hashed key is kept; the domain string is borrowed from the
-// route-owned ring per next() call (: no affinityDom heap field).
-func (p *selectSession) ApplyCacheAffinity(hash uint64) bool {
-	if p == nil || p.route == nil {
-		return false
-	}
-	if _, ok := p.route.CacheDomainRing.Lookup(hash); !ok {
-		return false
-	}
-	p.affinitySet = true
-	p.affinityHash = hash
-	p.affinPhase = 0
-	p.resetWalk()
-	return true
 }
 
 func (p *selectSession) domainOf(id int64) string {
@@ -260,7 +223,7 @@ func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, uint8, in
 	// ring (string header only, zero heap) instead of a stored heap string.
 	preferredDom := ""
 	if p.affinitySet {
-		dom, ok := p.route.CacheDomainRing.Lookup(p.affinityHash)
+		dom, ok := p.route.CacheDomainRing.Lookup(p.execution.AffinityHash)
 		if !ok {
 			return CompiledCandidate{}, 0, 0, false
 		}
@@ -487,16 +450,6 @@ func (p *selectSession) AbandonLastAttempt() {
 	p.lastValid = false
 }
 
-func (p *selectSession) Reserve(reserve AttemptReservation) (Attempt, error) {
-	attempt, _, err := p.reserve(nil, func(c CompiledCandidate) (CompiledCandidate, bool) {
-		if !reserve(c.AccountID) {
-			return c, false
-		}
-		return p.projectCandidate(c), true
-	})
-	return attempt, err
-}
-
 // deriveAttemptID projects attempt identity formulaically at settle/arm time
 // (relocated with zero elimination credit): reqID:ordinal, or
 // attempt-N when the request carries no ID. No fmt — plain concat reproduces
@@ -527,19 +480,16 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 		prevAccount = &ac
 	}
 	mapped := c.MappedModel
-	if !p.identity.ApplyModelMapping {
+	if !p.execution.ApplyModelMapping {
 		mapped = c.RequestedModel
 	}
-	quality := c.Quality
-	if !p.identity.ApplyModelMapping {
-		quality = c.QualityRaw
-	}
+	quality := c.QualityFor(p.execution.ApplyModelMapping)
 	return Attempt{
 		AttemptID: attemptID, RouteClassID: p.route.RouteClassID,
 		QualityClassID: quality, CandidateFingerprint: c.Fingerprint,
 		TemplateID: c.TemplateID, AccountID: c.AccountID,
 		RequestedModel: c.RequestedModel, MappedModel: mapped, Lane: c.Lane,
-		Ordinal: ordinal, RoutingGeneration: p.generation,
+		Ordinal: ordinal, RoutingGeneration: p.identity.RoutingGeneration,
 		IdentityRevision:  c.IdentityRevision,
 		PreviousAttemptID: prev, PreviousAccountID: prevAccount,
 		CallerCategory: p.route.CallerCategory, OperationTag: p.route.OperationTag,
@@ -553,7 +503,7 @@ func (p *selectSession) reserve(first *FirstReservation, reserve func(CompiledCa
 	if p.total == 0 {
 		return Attempt{}, CompiledCandidate{}, ErrNoAvailable
 	}
-	if p.ordinal >= p.maxAttempts {
+	if p.ordinal >= p.execution.MaxAttempts {
 		return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 	}
 	for {

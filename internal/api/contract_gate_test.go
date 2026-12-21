@@ -122,6 +122,19 @@ func TestSelectionHandleIsExactlyFourMethods(t *testing.T) {
 		"F1：方法集逐名相等（reflect 按字典序返回）")
 }
 
+func TestAttemptPlanIdentityOnlyNamesThePlan(t *testing.T) {
+	want := reflect.TypeOf(struct {
+		RequestID         string
+		UserID            int64
+		RouteClassID      string
+		RequestedModel    string
+		RoutingGeneration uint64
+	}{})
+	got := reflect.TypeOf(AttemptPlanIdentity{})
+	require.Equal(t, want.NumField(), got.NumField(), "execution and eligibility do not belong in identity")
+	require.True(t, got.ConvertibleTo(want), "identity fields must match %s exactly", want)
+}
+
 // TestAttemptPlanIsExactlyTwoMethods 是 AttemptPlan 窄接口的姊妹断言：
 // ReserveAttempt 属控制面编排，不许塞进计划接口（那会把冻结面从 2 个签名扩成整个预留机制）。
 func TestAttemptPlanIsExactlyTwoMethods(t *testing.T) {

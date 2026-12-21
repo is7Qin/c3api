@@ -10,9 +10,10 @@ import (
 )
 
 func TestAttemptPlan_maxAttemptsBoundExhaustsDistinctly(t *testing.T) {
-	p := mustNewAttemptPlan(t, AttemptPlanIdentity{MaxAttempts: 2}, &RouteDecision{
+	p, err := newSelectSession(AttemptPlanIdentity{}, &RouteDecision{
 		Primary: ccPrimary(1, 2, 3, 4, 5),
-	})
+	}, Execution{MaxAttempts: 2}, Eligibility{})
+	require.NoError(t, err)
 	a1, err := p.Reserve(func(int64) bool { return true })
 	require.NoError(t, err)
 	require.Equal(t, uint8(1), a1.Ordinal)
@@ -40,9 +41,10 @@ func TestAttemptPlan_maxAttemptsNormalization(t *testing.T) {
 	}
 	require.Equal(t, MaxAttemptPlanAccounts, n)
 
-	clamped := mustNewAttemptPlan(t, AttemptPlanIdentity{MaxAttempts: 200}, &RouteDecision{
+	clamped, err := newSelectSession(AttemptPlanIdentity{}, &RouteDecision{
 		Primary: ccPrimary(1, 2, 3, 4, 5, 6, 7, 8, 9),
-	})
+	}, Execution{MaxAttempts: 200}, Eligibility{})
+	require.NoError(t, err)
 	c := 0
 	for {
 		_, err := clamped.Reserve(func(int64) bool { return true })
@@ -55,9 +57,10 @@ func TestAttemptPlan_maxAttemptsNormalization(t *testing.T) {
 }
 
 func TestAttemptPlan_abandonedReservationRefundsBudget(t *testing.T) {
-	p := mustNewAttemptPlan(t, AttemptPlanIdentity{RequestID: "req", MaxAttempts: 1}, &RouteDecision{
+	p, err := newSelectSession(AttemptPlanIdentity{RequestID: "req"}, &RouteDecision{
 		Primary: ccPrimary(1, 2),
-	})
+	}, Execution{MaxAttempts: 1}, Eligibility{})
+	require.NoError(t, err)
 	p.AbandonLastAttempt()
 	a1, err := p.Reserve(func(int64) bool { return true })
 	require.NoError(t, err)
@@ -95,7 +98,8 @@ func TestAttemptPlan_previousLinkageSurvivesReserveAndAbandon(t *testing.T) {
 
 func TestAttemptPlan_rejectsDoNotConsumeAttemptBudget(t *testing.T) {
 	primary := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-	p := mustNewAttemptPlan(t, AttemptPlanIdentity{MaxAttempts: 2}, &RouteDecision{Primary: ccPrimary(primary...)})
+	p, err := newSelectSession(AttemptPlanIdentity{}, &RouteDecision{Primary: ccPrimary(primary...)}, Execution{MaxAttempts: 2}, Eligibility{})
+	require.NoError(t, err)
 	a, err := p.Reserve(func(id int64) bool { return id == 11 })
 	require.NoError(t, err)
 	require.Equal(t, int64(11), a.AccountID)

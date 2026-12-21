@@ -84,7 +84,7 @@ func TestContinuationBindingAsGenerationFailsClosed(t *testing.T) {
 
 	// 续跑时刻的尝试：其路由代际即当前视图代际。
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-gen-reverse", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-gen-reverse", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	require.Equal(t, genLater, attempt.RoutingGeneration, "续跑尝试携带发布后的代际")
 
@@ -111,7 +111,7 @@ func TestContinuationBindingAsLifecycleTokenFailsClosed(t *testing.T) {
 
 	// 两侧同换成 C：绑存改名前的 C（=1），尝试携带改名后的 C（=2）。
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-tok-reverse", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-tok-reverse", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	b := &continuation.Binding{AccountID: attempt.AccountID, Fingerprint: parityFP(t, attempt.CandidateFingerprint), IdentityRevision: 1}
 	attempt.IdentityRevision = 2
@@ -122,7 +122,7 @@ func TestContinuationBindingAsLifecycleTokenFailsClosed(t *testing.T) {
 	// 对照：只换绑存一侧（绑存 C=1，尝试仍携带 K=1）会碰巧匹配而 pin 成功——
 	// C 与 K 初值都是 1。这正是反向必须两侧同换的理由。
 	sel2, plan2, attempt2, err := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-tok-coincide", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-tok-coincide", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), attempt2.IdentityRevision)
 	b2 := &continuation.Binding{AccountID: attempt2.AccountID, Fingerprint: parityFP(t, attempt2.CandidateFingerprint), IdentityRevision: 1}

@@ -191,8 +191,9 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.groupIDs": {staticPathField, "groupIDsDigest"},
 
 	// --- 派生缓存位点（写目标 + 读回；非源字段） ---
-	"$S.key":     {staticPathDerived, "canonical digest 复用位点：newSnapshotStatic 单次 av.key=k 写入、planKeyOf 读回；源字段读经 $S.acc.*/$S.tpl.*/$S.groupIDs 完整登记"},
-	"$S.payload": {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
+	"$S.transport": {staticPathDerived, "newSnapshotStatic 由 $S.tpl.CredentialType 和 $S.tpl.Upstream（credentialType / upstreamPathsKey）定型；reserveOnView 仅读能力集"},
+	"$S.key":       {staticPathDerived, "canonical digest 复用位点：newSnapshotStatic 单次 av.key=k 写入、planKeyOf 读回；源字段读经 $S.acc.*/$S.tpl.*/$S.groupIDs 完整登记"},
+	"$S.payload":   {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
 	// 单字段读回（spec credential-rotation-propagation §N2）：reserveOnView 在装配
 	// selection 时把摘要**随租借冻结**（`payloadDigest: curAv.payload.payloadDigest`）。
 	// 它是派生位（不是凭据原文），所以归 derived：④ 的"原文只许构造函数读"仍成立，

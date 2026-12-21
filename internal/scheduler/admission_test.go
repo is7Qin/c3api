@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/admission"
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -87,7 +88,7 @@ func TestAdmissionCapacityOnly(t *testing.T) {
 		first := FirstReservation{Watch: admissionTicket(t)}
 		_, _, err := s.ReserveFirst(&plan, &first)
 		require.ErrorIs(t, err, ErrFormatUnavailable)
-		require.True(t, plan.GeminiActionUnsupported())
+		require.ErrorIs(t, err, api.ErrTransportUnsupported)
 		require.False(t, first.Busy || first.Watch.Armed())
 	})
 	t.Run("free then busy tail past eight", func(t *testing.T) {
@@ -102,7 +103,7 @@ func TestAdmissionCapacityOnly(t *testing.T) {
 		for i := int64(1); i <= 9; i++ {
 			concSetCur(s, i, 1)
 		}
-		base, err := s.NewAttemptPlan(AttemptPlanIdentity{MaxAttempts: 1}, route)
+		base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, Execution{MaxAttempts: 1}, Eligibility{})
 		require.NoError(t, err)
 		plan := base
 		first := FirstReservation{Prefer: true}
@@ -123,7 +124,7 @@ func TestAdmissionCapacityOnly(t *testing.T) {
 	})
 }
 
-func admissionAffinity(t *testing.T) (*Scheduler, RouteRef, AttemptPlanIdentity) {
+func admissionAffinity(t *testing.T) (*Scheduler, RouteRef, Execution) {
 	t.Helper()
 	tmpl := tpl(1, domain.FormatOpenAIChat, []string{"m"})
 	s := newTestScheduler(t, []*domain.Account{acc(1, tmpl, 1), acc(2, tmpl, 1), acc(3, tmpl, 1)})
@@ -133,12 +134,12 @@ func admissionAffinity(t *testing.T) (*Scheduler, RouteRef, AttemptPlanIdentity)
 		Primary: ccPrimary(3, 1, 2), CacheDomainRing: ring,
 		CacheDomainAccounts: []CacheDomainAccount{{AccountID: 1, Domain: "a"}, {AccountID: 2, Domain: "a"}, {AccountID: 3, Domain: "b"}},
 	})
-	return s, route, AttemptPlanIdentity{HasAffinity: true, AffinityHash: CacheAffinityHashForDomain(t, ring, "a")}
+	return s, route, Execution{HasAffinity: true, AffinityHash: CacheAffinityHashForDomain(t, ring, "a")}
 }
 
 func TestAdmissionPreferred(t *testing.T) {
-	s, route, id := admissionAffinity(t)
-	base, err := s.NewAttemptPlan(id, route)
+	s, route, exec := admissionAffinity(t)
+	base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 	require.NoError(t, err)
 	concSetCur(s, 1, 1)
 	plan := base
@@ -191,8 +192,8 @@ func TestAdmissionPreferred(t *testing.T) {
 }
 
 func TestAdmissionGrantConsumption(t *testing.T) {
-	s, route, id := admissionAffinity(t)
-	base, err := s.NewAttemptPlan(id, route)
+	s, route, exec := admissionAffinity(t)
+	base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 	require.NoError(t, err)
 	first := FirstReservation{Grant: &reuseByID(s, 1).runtime.availability}
 	plan := base
@@ -223,7 +224,7 @@ func TestAdmissionPin(t *testing.T) {
 	t.Run("canonical default bucket", func(t *testing.T) {
 		s := newTestScheduler(t, []*domain.Account{acc(1, tpl(1, domain.FormatOpenAIResponses, nil), 1)})
 		route := RouteRefFor(10, string(domain.FormatOpenAIResponses), "request-model")
-		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route)
+		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, Execution{}, Eligibility{})
 		require.NoError(t, err)
 		def, ok := s.View().DecisionView().Route(10, route.Format, "")
 		require.True(t, ok)
@@ -261,13 +262,13 @@ func TestAdmissionPin(t *testing.T) {
 		require.False(t, first.Busy || first.PreferredBusy || first.Watch.Armed())
 	})
 	t.Run("exact before CAS", func(t *testing.T) {
-		s, route, id := admissionAffinity(t)
-		id.MaxAttempts = 1
+		s, route, exec := admissionAffinity(t)
+		exec.MaxAttempts = 1
 		fp, err := candidateFingerprint(&reuseByID(s, 3).static.Load().acc)
 		require.NoError(t, err)
 		pin := AdmissionPin{AccountID: 3, Fingerprint: fp, IdentityRevision: 1}
 		first := FirstReservation{Pin: &pin, Prefer: true}
-		base, err := s.NewAttemptPlan(id, route)
+		base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 		require.NoError(t, err)
 		plan := base
 		holder, _, err := s.ReserveFirst(&plan, &first)
@@ -290,7 +291,7 @@ func TestAdmissionPin(t *testing.T) {
 		wake := first.Watch.Close()
 		require.Equal(t, int64(3), wake.ID)
 		first.Watch, first.Grant = nil, wake.Signal
-		fresh, err := s.NewAttemptPlan(id, route)
+		fresh, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 		require.NoError(t, err)
 		sel, got, err := s.ReserveFirst(&fresh, &first)
 		require.NoError(t, err)
@@ -320,7 +321,7 @@ func TestAdmissionRelease(t *testing.T) {
 	s.compileOnce()
 	require.NotSame(t, old, reuseByID(s, 1), "reload must replace the static leaf")
 	watch := func() *admission.Ticket {
-		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route)
+		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, Execution{}, Eligibility{})
 		require.NoError(t, err)
 		first := FirstReservation{Watch: admissionTicket(t)}
 		_, _, err = s.ReserveFirst(&plan, &first)
@@ -357,7 +358,7 @@ func TestAdmissionRelease(t *testing.T) {
 
 func TestAdmissionConcurrentCapacity(t *testing.T) {
 	s := newTestScheduler(t, []*domain.Account{concChatAcc(1, 1)})
-	base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"))
+	base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), Execution{}, Eligibility{})
 	require.NoError(t, err)
 	type result struct {
 		sel  *Selection
@@ -397,12 +398,12 @@ func TestAdmissionConcurrentCapacity(t *testing.T) {
 }
 
 func TestAdmissionAllocs(t *testing.T) {
-	s, route, id := admissionAffinity(t)
+	s, route, exec := admissionAffinity(t)
 	for _, prefer := range []bool{false, true} {
-		id.HasAffinity = prefer
+		exec.HasAffinity = prefer
 		measure := func(enabled bool) float64 {
 			return testing.AllocsPerRun(1000, func() {
-				plan, err := s.NewAttemptPlan(id, route)
+				plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 				if err != nil {
 					t.Fatal(err)
 				}

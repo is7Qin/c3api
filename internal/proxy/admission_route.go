@@ -23,6 +23,9 @@ type firstRoute struct {
 	rm               *reqMeta
 	ref              api.RouteRef
 	identity         api.AttemptPlanIdentity
+	execution        scheduler.Execution
+	required         domain.Transport
+	nonInference     bool // no parsed conversion/tier decision to recheck after a wait
 	size             int
 	fallback         domain.ProtocolConvert
 	skipDirect       bool
@@ -33,8 +36,9 @@ type firstRoute struct {
 
 func (p *Proxy) firstRoute(r *http.Request, rm *reqMeta, reqID, model string, size int) firstRoute {
 	return firstRoute{r: r, rm: rm, size: size,
-		ref: scheduler.RouteRefFor(rm.meta.GroupID, string(rm.format), model),
-		identity: api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: rm.format != domain.FormatOpenAISearch,
+		ref:      scheduler.RouteRefFor(rm.meta.GroupID, string(rm.format), model),
+		identity: api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID},
+		execution: scheduler.Execution{ApplyModelMapping: rm.format != domain.FormatOpenAISearch,
 			AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil},
 	}
 }
@@ -96,7 +100,7 @@ func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
 }
 
 func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
-	prefer := p.waiting != nil && p.cfg.AffinityWaitTimeout > 0 && in.identity.HasAffinity && in.pin == nil
+	prefer := p.waiting != nil && p.cfg.AffinityWaitTimeout > 0 && in.execution.HasAffinity && in.pin == nil
 	first := p.scanFirst(in, d, prefer, nil, nil)
 	if first.Busy && p.waiting != nil {
 		// Even a matched default bucket cannot pass Attempt.Validate without
@@ -116,16 +120,22 @@ func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 // beats a general wait; a preferred-only miss deliberately stops before spill.
 func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *admission.Ticket, grant *admission.Signal) scheduler.FirstReservation {
 	first := scheduler.FirstReservation{Watch: watch, Grant: grant, Pin: in.pin}
-	ref, identity := in.ref, in.identity
-	var busy bool
-	var nativeErr error
+	ref := in.ref
+	var directErr error
+	var directBusy bool
 	if in.pin == nil {
 		d.conversion = ""
 	}
 	for {
 		d.err = api.ErrFormatUnavailable
 		if !in.skipDirect || d.conversion != "" {
-			d.plan, d.err = p.newPlan(identity, ref)
+			// Rebuild lane demand on every scan: repins keep the conversion,
+			// but a direct retry after a wake must not inherit the fallback.
+			eligibility := scheduler.Eligibility{Required: in.required}
+			if d.conversion != "" && ref.Format == string(domain.FormatOpenAIResponses) {
+				eligibility.Required |= domain.TransportConvertedResponses
+			}
+			d.plan, d.err = p.newPlan(in.identity, ref, in.execution, eligibility)
 			if d.err == nil {
 				if in.pin != nil && d.plan.CanonicalClass() != ref.RouteClassID {
 					d.local = errContStale
@@ -136,10 +146,6 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
 					d.sel, d.attempt, d.err = validatedReservation(p.sched.ReserveFirst(&d.plan, &first))
-				}
-				// A BPS-only fallback cannot turn a temporarily blocked native route into a 404.
-				if nativeErr != nil && errors.Is(d.err, api.ErrFormatUnavailable) {
-					d.err = nativeErr
 				}
 			}
 		}
@@ -158,20 +164,22 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			}
 			return first
 		}
-		if !errors.Is(d.err, api.ErrFormatUnavailable) && !errors.Is(d.err, api.ErrNoAvailable) && !errors.Is(d.err, api.ErrAttemptsExhausted) {
+		staticMiss := errors.Is(d.err, api.ErrFormatUnavailable) || errors.Is(d.err, api.ErrNoAvailable)
+		if !staticMiss && !errors.Is(d.err, api.ErrAttemptsExhausted) {
 			first.Busy = false
 			return first
 		}
 		if first.PreferredBusy || in.fallback == "" || d.conversion != "" {
-			first.Busy = first.Busy || busy
+			// A static fallback miss cannot erase direct exhaustion for a named
+			// model. An empty model would fail Attempt.Validate even with capacity.
+			if staticMiss && in.ref.Model != "" && errors.Is(directErr, api.ErrAttemptsExhausted) {
+				d.err = directErr
+			}
+			first.Busy = first.Busy || directBusy
 			return first
 		}
-		busy = first.Busy
+		directErr, directBusy = d.err, first.Busy
 		d.conversion = in.fallback
-		if d.conversion == domain.ProtocolConvertGeminiToResp {
-			identity.RequireConvertedResponses = true
-			nativeErr = d.err
-		}
 		ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
 	}
 }
@@ -248,7 +256,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			if !a.delayed && !grace.IsZero() {
 				a.delayed, a.delayedLane = true, d.conversion
 			}
-			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.identity.RequireGeminiAction); e != nil {
+			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.nonInference); e != nil {
 				d.local = e
 				return
 			}

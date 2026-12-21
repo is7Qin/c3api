@@ -40,7 +40,7 @@ func TestSelectSessionParity_threadedFailoverSequence(t *testing.T) {
 	p.cfg.FailoverAttempts = 3
 
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-px1", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-px1", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	require.Equal(t, "req-px1", plan.Identity().RequestID)
 	dec, ok := p.sched.View().DecisionView().Route(10, string(domain.FormatOpenAIChat), "gpt-4o")
@@ -105,7 +105,7 @@ func TestSelectSessionParity_hardContinuationPin(t *testing.T) {
 
 	// Probe the bound identity for account 2 from a throwaway session.
 	probeSel, probePlan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-probe", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-probe", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	probeSel.Handle.Release()
 	probeSel2, bound, err := p.selectNextWithPlan(&probePlan)
@@ -115,7 +115,7 @@ func TestSelectSessionParity_hardContinuationPin(t *testing.T) {
 	b := &continuation.Binding{AccountID: 2, Fingerprint: parityFP(t, bound.CandidateFingerprint), IdentityRevision: bound.IdentityRevision}
 
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-pin", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-pin", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), attempt.AccountID)
 
@@ -132,7 +132,7 @@ func TestSelectSessionParity_hardContinuationPin(t *testing.T) {
 
 	// Stale binding (revision drift on the bound account) fails closed.
 	sel2, plan2, attempt2, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-pin-stale", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-pin-stale", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	stale := &continuation.Binding{AccountID: attempt2.AccountID, Fingerprint: parityFP(t, attempt2.CandidateFingerprint), IdentityRevision: attempt2.IdentityRevision + 1}
 	d = admitTestBinding(t, p, plan2, sel2, attempt2, stale)
@@ -146,7 +146,7 @@ func TestSelectSessionParity_retryMatrixOnThreadedAttempts(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
 
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-rm", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-rm", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	defer sel.HandleOrDetached().Release()
 	_ = plan
@@ -173,7 +173,7 @@ func TestSelectSessionParity_unwiredContinuationFailsClosed(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 1, []int64{1})
 	p.cont = nil
 	sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-unwired", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-unwired", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	defer sel.HandleOrDetached().Release()
 	_, ferr := p.contResolve(context.Background(), 1, 10, contProtocolREST, "resp-123", attempt)

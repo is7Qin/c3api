@@ -14,7 +14,7 @@ func TestNewAttemptPlanDefersCandidateResolution(t *testing.T) {
 
 	plan, err := s.NewAttemptPlan(
 		AttemptPlanIdentity{RequestID: "lazy-plan"},
-		RouteRefFor(10, string(domain.FormatOpenAIChat), mappingRequestModel),
+		RouteRefFor(10, string(domain.FormatOpenAIChat), mappingRequestModel), Execution{}, Eligibility{},
 	)
 
 	require.NoError(t, err)

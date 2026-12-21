@@ -11,7 +11,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -51,9 +50,9 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 				}
 				require.False(t, rm.hasConv)
 				in := p.firstRoute(r, rm, "rid", model, cap(raw))
-				require.Equal(t, rm.HasAffinity, in.identity.HasAffinity)
-				require.Equal(t, rm.AffinityHash, in.identity.AffinityHash)
-				require.False(t, in.identity.Conversation)
+				require.Equal(t, rm.HasAffinity, in.execution.HasAffinity)
+				require.Equal(t, rm.AffinityHash, in.execution.AffinityHash)
+				require.False(t, in.execution.Conversation)
 			})
 		}
 		t.Run(geminiAction(stream)+"/malformed", func(t *testing.T) {
@@ -84,14 +83,6 @@ func TestGeminiHeaderAffinityAllocs(t *testing.T) {
 		t.Logf("session header=%t: %g allocs/run", hdr != nil, allocs)
 		require.LessOrEqual(t, allocs, float64(2))
 	}
-}
-
-func (f *admissionFixture) replaceWithBPS(t *testing.T, id int64) {
-	t.Helper()
-	_, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)})
-	a.MaxConcurrency = 1
-	f.accounts[id-1] = a
-	f.reload(t)
 }
 
 func TestGeminiResponsesAffinity(t *testing.T) {
@@ -190,13 +181,19 @@ func TestGeminiResponsesBPSOnly(t *testing.T) {
 }
 
 func TestGeminiResponsesBPSNativeBlocked(t *testing.T) {
-	for _, how := range []string{"wake", "no wait", "unavailable"} {
+	for _, how := range []string{"wake", "no wait", "no wait missing target", "unavailable"} {
 		t.Run(how, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newAdmissionRoute(t, domain.FormatGemini, domain.FormatOpenAIResponses)
-				f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
-				f.replaceWithBPS(t, 2)
 				r := geminiPost("/v1beta/models/gpt-4o:generateContent", geminiBody)
+				var f *admissionFixture
+				if how == "no wait missing target" {
+					f = newAdmissionRoute(t, domain.FormatGemini)
+					r.Header.Set("Session-Id", "s")
+				} else {
+					f = newAdmissionRoute(t, domain.FormatGemini, domain.FormatOpenAIResponses)
+					f.replaceWithBPS(t, 2)
+				}
+				f.key("ck-1", 1, domain.ProtocolConvertGeminiToResp)
 				w := httptest.NewRecorder()
 				switch how {
 				case "wake":
@@ -206,7 +203,7 @@ func TestGeminiResponsesBPSNativeBlocked(t *testing.T) {
 					a.Handle.Release()
 					f.dispatched(t, w, 1)
 					return
-				case "no wait":
+				case "no wait", "no wait missing target":
 					f.waiting = nil
 					f.hold(t, domain.FormatGemini)
 				case "unavailable":
@@ -216,7 +213,9 @@ func TestGeminiResponsesBPSNativeBlocked(t *testing.T) {
 				require.Equal(t, http.StatusTooManyRequests, w.Code, w.Body.String())
 				require.Equal(t, "1", w.Header().Get("Retry-After"))
 				require.Zero(t, f.admission.account.Load())
+				require.Zero(t, f.admission.affinitySpill.Load())
 				require.Empty(t, f.calls)
+				require.Empty(t, f.attempts.snapshot())
 			})
 		})
 	}

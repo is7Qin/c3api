@@ -427,6 +427,7 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	k.factsDigest = FactsDigest(facts, av.acc.UpstreamKey, credentialPAT)
 	if tpl := av.tpl; tpl != nil {
 		k.credentialType = tpl.CredentialType
+		av.transport = domain.TransportFor(tpl.CredentialType, tpl.Upstream)
 		if tpl.StripImageTools {
 			k.flags = k.flags.with(planKeyStripImageTools)
 		}

@@ -47,7 +47,7 @@ func TestReserveAttemptCapturesSupplierFinancePerCandidate(t *testing.T) {
 
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fin", MaxAttempts: 2}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fin"}, route, Execution{MaxAttempts: 2}, Eligibility{})
 	require.NoError(t, err)
 
 	sel1, attempt1, err := s.ReserveAttempt(&plan)
@@ -82,7 +82,7 @@ func TestReserveAttemptRejectsNotReadyCandidate(t *testing.T) {
 
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-adm", MaxAttempts: 2}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-adm"}, route, Execution{MaxAttempts: 2}, Eligibility{})
 	require.NoError(t, err)
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -91,7 +91,7 @@ func TestReserveAttemptRejectsNotReadyCandidate(t *testing.T) {
 	sel.Handle.Release()
 
 	// 全部候选被拒 ⇒ 无可用。
-	plan2, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-adm2", MaxAttempts: 2}, route)
+	plan2, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-adm2"}, route, Execution{MaxAttempts: 2}, Eligibility{})
 	require.NoError(t, err)
 	adm.reject[2] = true
 	_, _, err = s.ReserveAttempt(&plan2)

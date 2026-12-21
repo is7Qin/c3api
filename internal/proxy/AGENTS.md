@@ -105,9 +105,10 @@
   （`ErrFormatUnavailable`/`ErrNoAvailable`/`ErrAttemptsExhausted`）才由 `convertedRoute`
   兜底转成目标协议 ⇒ 「有 gemini 模板 ⇒ 直通胜出；只有方向、无 gemini 模板 ⇒ 转换」。
   **禁止**另写「有方向就走转换」的分支（`TestGeminiLanePrecedence` 两个场景钉住）。
-  `scanFirst` 只在 Gemini → Responses 回退计划的局部身份上置 `RequireConvertedResponses`：
+  Gemini → Responses 与其它转换到 Responses 的车道共用 `TransportConvertedResponses`：
   无论有无会话头，首次预留、重扫和换号都跳过只支持直连的 BPS，不为它等待。无直通路由且
-  回退候选全为 BPS 时返回 Gemini 格式 404，不计入 `countTokens`；直通暂不可用仍可等待或返回 429。
+  回退候选全为 BPS 时返回 Gemini 格式 404，不计入 `countTokens`；直通满载且回退目标缺失或
+  不兼容时仍可等直通，关闭等待则返回 429。
   直通调用器只做「出网 + 原样写出 + 记录」，**禁止**复制以下唯一实现：
   `readGeminiFormatBody`（读后）、`geminiUpstreamPath`/`stripGeminiEnvelope`/
   `x-goog-api-key`（wire 面，与 T3 的三个 gemini 上游方向同源）、`geminiUsage`（用量）、
@@ -144,7 +145,7 @@
   `normalizeGeminiAuth` → `guardPipeline`（**准入面与转发请求完全一致**：鉴权/组资格/配额/余额/
   两级并发/限流——它打真上游，不许成为免费滥用面）→ 读体 → **只做** JSON 合法性与重复
   顶层键硬门（`readGeminiBody`，**不注入 model**：`CountTokensRequest` 无该字段）
-  → `admitFirst(FormatGemini, RequireGeminiAction=true)` → `failoverLoopWithPlan(..., attemptState{format:
+  → `admitFirst`（`FormatGemini` + `TransportDynamicAction`） → `failoverLoopWithPlan(..., attemptState{format:
   domain.FormatGemini}, &geminiCountTokensAttempt{p}, &geminiCountTokensSink{}, false)`。
   **`attemptState.format` 必须带**（gemini 信封完全靠它分派，零值 = chat 形状；search 的
   `attemptState{}` 先例不可照搬）；**`precheck=false`**（零用量 ⇒ 不做价格预检）。
@@ -172,10 +173,11 @@
   + **零上游调用**，
   且**不落 err_logs / attempt_logs**——没有上游参与，端点能力边界不是上游故障）：
   ① 组里配了 `gemini_to_*` 方向但完全选不出 gemini 模板（`api.ErrFormatUnavailable`）；
-  ② **首次选号时所有候选都不能展开 `{action}`**（`api.ErrFormatUnavailable` +
-  `plan.GeminiActionUnsupported()`）。`AttemptPlanIdentity.RequireGeminiAction` 只在本入口置位，
-  `scheduler.reserveOnView` 在当前静态叶通过 `planKey` 校验后、动态门与占槽前按
-  `domain.UpstreamPathExpandsAction` 过滤。custom 模板写死动作时，计数不能误发成生成；
+  ② **首次选号时所有候选都不能展开 `{action}`**（`api.ErrTransportUnsupported`，包装
+  `api.ErrFormatUnavailable`）。本入口要求 `domain.TransportDynamicAction`；供给根据
+  `domain.UpstreamPathExpandsAction` 在建快照时定型，预留前由调度层统一过滤。等待后不重验转换/
+  档位决议由非推理操作本身决定（`firstRoute.nonInference`），不能从传输能力反推。
+  custom 模板写死动作时，计数不能误发成生成；
   普通生成仍可选这些模板。不另建路由桶，不改质量键、search 独立桶或失败分类。
   不支持的候选**不是尝试**：不占槽、预算、ordinal，不进入 dispatch、健康、flow 或失败日志，
   不记逐跳日志。混装组 `attempts=1` 仍能派发给有能力的账号，首个真实尝试序号为 1；
@@ -262,6 +264,10 @@
   共用此路径。只为确实满载的资源等待，不为资格、能力、健康、价格或上游错误排队。已有可用直连或
   允许的转换优先于普通排队；显式会话的首选缓存域可在跨域前等一次短宽限，不独占身份槽。发现面、
   管理面、重试和已建立 WS 的后续轮次不排队。服务端 `max_inflight` 仍直接拒绝；等待者占在途名额。
+- `scanFirst` 每次按实际车道构造 `scheduler.Eligibility`。只有转换到 Responses 的车道（Chat、
+  Messages、Gemini）要求 `TransportConvertedResponses`，直连不要求；重钉沿用转换，唤醒重扫
+  直连不继承转换要求。首次非空直连耗尽（`ErrAttemptsExhausted`）不能被缺失/静态不合格的
+  转换覆盖，关闭等待也保留 429；编译空计划（`ErrNoAvailable`）遇缺失转换目标仍为 404。
 - 带 `previous_response_id` 且当前计划 `ContinuationIncompatible()` 时，保守地跳过**仅为亲和**的
   宽限（含纯 SIWC/BPS 绕过组），不重扫候选判断是否必须查绑定。普通容量等待仍可用；实际续接解析
   看选中账号的能力，精确钉选优先于亲和。
@@ -383,10 +389,10 @@
   首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
   不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
-  hash 同时喂两处——缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
+  hash 同时喂两处——缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
   升级期同一对话可能落在两个缓存域/两个槽位 session，首次部署冷启动一次）。
-- **会话路径 vs 槽位路径**：`AttemptPlanIdentity.Conversation = rm.hasConv && p.conversations != nil`
+- **会话路径 vs 槽位路径**：`scheduler.Execution.Conversation = rm.hasConv && p.conversations != nil`
   （会话簿为 nil 时回到槽位，避免匿名身份）；控制面再按凭据面收窄成
   `Selection.Conversation`（`∧ credential.SupportsConversationBook`，只有 codex 后端面能
   参与会话簿）。数据面只读 `sel.Conversation` 这一位：会话路径每次尝试按当次 `sel` 重新

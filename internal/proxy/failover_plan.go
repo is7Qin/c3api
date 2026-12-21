@@ -20,12 +20,12 @@ func (p *Proxy) normalizedAttempts() int {
 	return min(n, domain.MaxFailoverAttempts)
 }
 
-func (p *Proxy) newPlan(identity api.AttemptPlanIdentity, route api.RouteRef) (scheduler.AttemptPlan, error) {
+func (p *Proxy) newPlan(identity api.AttemptPlanIdentity, route api.RouteRef, execution scheduler.Execution, eligibility scheduler.Eligibility) (scheduler.AttemptPlan, error) {
 	if p.sched == nil {
 		return scheduler.AttemptPlan{}, api.ErrGroupNotFound
 	}
-	identity.MaxAttempts = uint8(p.normalizedAttempts())
-	return p.sched.NewAttemptPlan(identity, route)
+	execution.MaxAttempts = uint8(p.normalizedAttempts())
+	return p.sched.NewAttemptPlan(identity, route, execution, eligibility)
 }
 
 // validatedReservation enforces the canonical

@@ -40,7 +40,7 @@ func TestPipelineObserver_observedPreResponseLeavesCleanupToFailover(t *testing.
 	defer up.Close()
 	p := newTestProxy(t, up.URL, 1)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-1", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-1", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the threaded settle value and the session derivation coincide.
 	current, ok := plan.CurrentAttempt()
@@ -80,7 +80,7 @@ func TestFailoverPipeline_observed4xxPreservesFinishAndMarkResult(t *testing.T) 
 			Then: domain.RuleThen{Throttle: &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeOpen, DurationMs: new(int64(60 * 1000))}, ResponseCode: new(502), CustomMessage: new("upstream rejected request")}},
 	)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-4xx", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the threaded settle value and the session derivation coincide.
 	current, ok := plan.CurrentAttempt()

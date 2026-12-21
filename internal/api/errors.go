@@ -4,9 +4,12 @@
 
 package api
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
-// 运行期选号失败的五条哨兵（P3c I-B）：**canonical 定义在本包**，控制面
+// 运行期选号失败的五条基础哨兵及其细分错误（P3c I-B）：**canonical 定义在本包**，控制面
 // （internal/scheduler）只留 `var ErrX = api.ErrX` 别名，数据面（internal/proxy）
 // 的生产返回点与判定点一律指本包。
 //
@@ -27,6 +30,9 @@ var (
 	// ErrFormatUnavailable 组可路由，但**没有任何账号支持该请求格式/模型**——
 	// 这是"不可路由"（静态桶里根本没有），不是"暂时没空位"：不重试，映射 404。
 	ErrFormatUnavailable = errors.New("scheduler: no account for request format")
+
+	// ErrTransportUnsupported 首次扫描有候选，但全部经当前静态叶证实缺少所需传输能力。
+	ErrTransportUnsupported = fmt.Errorf("%w: unsupported transport", ErrFormatUnavailable)
 
 	// ErrPlanNotReady is the compile-lag sentinel: the group exists in the
 	// static view but no compiled decision has published yet (static staged

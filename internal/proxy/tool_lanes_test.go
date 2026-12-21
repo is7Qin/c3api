@@ -618,7 +618,7 @@ type toolWSDispatch struct {
 func newToolWSDispatch(t *testing.T, p *Proxy) *toolWSDispatch {
 	t.Helper()
 	_, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIResponsesWS, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-tool-ws", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-tool-ws", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	ch := make(chan AttemptOutcome, 8)
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { ch <- o }, nil)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,8 @@ import (
 
 // selectWithPlan reserves one non-waiting fixture lease. Production first
 // dispatch goes through admitFirst, including when waiting is disabled.
-func (p *Proxy) selectWithPlan(groupID int64, format domain.RequestFormat, model string, identity api.AttemptPlanIdentity) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
-	plan, err := p.newPlan(identity, scheduler.RouteRefFor(groupID, string(format), model))
+func (p *Proxy) selectWithPlan(groupID int64, format domain.RequestFormat, model string, identity api.AttemptPlanIdentity, execution scheduler.Execution) (*api.Selection, scheduler.AttemptPlan, api.Attempt, error) {
+	plan, err := p.newPlan(identity, scheduler.RouteRefFor(groupID, string(format), model), execution, scheduler.Eligibility{})
 	if err != nil {
 		return nil, plan, api.Attempt{}, err
 	}
@@ -31,6 +32,16 @@ func (p *Proxy) selectWithPlan(groupID int64, format domain.RequestFormat, model
 		return nil, plan, api.Attempt{}, err
 	}
 	return sel, plan, attempt, nil
+}
+
+func TestAttemptPlanIdentityNoFeatureGetters(t *testing.T) {
+	plan := reflect.TypeOf((*scheduler.AttemptPlan)(nil))
+	var methods []string
+	for i := range plan.NumMethod() {
+		methods = append(methods, plan.Method(i).Name)
+	}
+	require.Equal(t, []string{"AbandonLastAttempt", "BindingOnly", "CanonicalClass", "ContinuationIncompatible", "CurrentAttempt", "Identity"}, methods,
+		"the proxy consumes scan errors, not protocol-specific plan state or a second reservation API")
 }
 
 func TestNormalizedFailoverAttempts(t *testing.T) {
@@ -62,7 +73,7 @@ func TestSelectWithPlan_FirstSelectionUsesPlanWhenIdentityAvailable(t *testing.T
 	// 命中路由的 canonical RouteClassID。
 	p.sched.PublishDecisionForTest(schedRoute, &scheduler.RouteDecision{Primary: []scheduler.CompiledCandidate{{AccountID: 1}, {AccountID: 2}}})
 	identity := scheduler.AttemptPlanIdentity{RequestID: "req-123", UserID: 1}
-	sel, plan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", identity)
+	sel, plan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", identity, scheduler.Execution{})
 	require.NoError(t, err)
 	require.NotNil(t, sel)
 	// Plan-only contract: a successful selection is plan-backed, never a
@@ -74,8 +85,13 @@ func TestSelectWithPlan_FirstSelectionUsesPlanWhenIdentityAvailable(t *testing.T
 	require.True(t, ok)
 	require.NotEmpty(t, dec.RouteClassID)
 	require.Equal(t, dec.RouteClassID, plan.Identity().RouteClassID)
-	require.LessOrEqual(t, int(planIdentityCandidateCount(plan)), 8)
 	sel.HandleOrDetached().Release()
+	next, _, err := p.selectNextWithPlan(&plan)
+	require.NoError(t, err)
+	next.Handle.Release()
+	require.EqualValues(t, 2, next.AccountID)
+	_, _, err = p.selectNextWithPlan(&plan)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
 }
 
 func TestSelectWithPlan_ConvertedRouteUsesTargetIdentity(t *testing.T) {
@@ -92,7 +108,7 @@ func TestSelectWithPlan_ConvertedRouteUsesTargetIdentity(t *testing.T) {
 	// 精确模型桶显式编译——转换路由的计划身份携带目标 canonical RouteClassID。
 	p.sched.PublishDecisionForTest(respRoute, &scheduler.RouteDecision{Primary: []scheduler.CompiledCandidate{{AccountID: 2}}})
 	identity := scheduler.AttemptPlanIdentity{RequestID: "req-conv", UserID: 1}
-	sel2, plan2, _, err2 := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o", identity)
+	sel2, plan2, _, err2 := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o", identity, scheduler.Execution{})
 	require.NoError(t, err2)
 	require.NotNil(t, sel2)
 	// the session is a stack value — bound identity echoes the request.
@@ -147,38 +163,43 @@ func TestFailoverPlan_AttemptsExhaustedVsNoAvailable(t *testing.T) {
 	// plan with zero candidates => ErrNoAvailable, plan with candidates but all gates reject => ErrAttemptsExhausted
 	s := newTestSchedulerForPlan(t)
 	emptyRoute := scheduler.RouteRefFor(10, string(domain.FormatOpenAIChat), "missing")
-	_, err := s.NewAttemptPlan(scheduler.AttemptPlanIdentity{RequestID: "r1", UserID: 1}, emptyRoute)
+	_, err := s.NewAttemptPlan(scheduler.AttemptPlanIdentity{RequestID: "r1", UserID: 1}, emptyRoute, scheduler.Execution{}, scheduler.Eligibility{})
 	// Sentinel update (plan-not-ready): this scheduler is static-only (no
 	// compiled decision ever published), so the miss is compile lag, not an
 	// unroutable model — ErrPlanNotReady (503), not ErrFormatUnavailable.
 	// The genuinely-unroutable 404 is locked by scheduler_test.go:456,471,490,534
 	// on compiled schedulers.
 	require.ErrorIs(t, err, api.ErrPlanNotReady)
-	// create empty decision plan directly
-	emptyPlan, err := scheduler.NewAttemptPlan(scheduler.AttemptPlanIdentity{}, &scheduler.RouteDecision{})
+	s.PublishDecisionForTest(emptyRoute, &scheduler.RouteDecision{})
+	emptyPlan, err := s.NewAttemptPlan(api.AttemptPlanIdentity{}, emptyRoute, scheduler.Execution{}, scheduler.Eligibility{})
 	require.NoError(t, err)
-	_, err = emptyPlan.Reserve(func(int64) bool { return true })
+	_, _, err = s.ReserveAttempt(&emptyPlan)
 	require.ErrorIs(t, err, api.ErrNoAvailable)
 	require.NotErrorIs(t, err, api.ErrAttemptsExhausted)
-	fullPlan, err := scheduler.NewAttemptPlan(scheduler.AttemptPlanIdentity{}, &scheduler.RouteDecision{Primary: []scheduler.CompiledCandidate{{AccountID: 1}}})
+	route := scheduler.RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o")
+	s.PublishDecisionForTest(route, &scheduler.RouteDecision{Primary: compiledCandidates([]int64{1})})
+	fullPlan, err := s.NewAttemptPlan(api.AttemptPlanIdentity{}, route, scheduler.Execution{}, scheduler.Eligibility{})
 	require.NoError(t, err)
-	_, err = fullPlan.Reserve(func(int64) bool { return false })
+	s.FailAccount(1)
+	_, _, err = s.ReserveAttempt(&fullPlan)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
 	require.NotErrorIs(t, err, api.ErrNoAvailable)
 }
 
 func TestFailoverPlan_ReservationRejectionDoesNotConsumeDispatch(t *testing.T) {
-	plan, err := scheduler.NewAttemptPlan(scheduler.AttemptPlanIdentity{}, &scheduler.RouteDecision{Primary: []scheduler.CompiledCandidate{{AccountID: 1}, {AccountID: 2}, {AccountID: 3}}})
+	p := chatProxyWithPlan(t, "https://u.invalid", 3, []int64{1, 2, 3})
+	p.sched.FailAccount(1)
+	sel, plan, a1, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", api.AttemptPlanIdentity{}, scheduler.Execution{})
 	require.NoError(t, err)
-	// first reserve rejects 1, accepts 2 -> ordinal 1
-	a1, err := plan.Reserve(func(id int64) bool { return id == 2 })
-	require.NoError(t, err)
+	sel.Handle.Release()
 	require.Equal(t, int64(2), a1.AccountID)
 	require.Equal(t, uint8(1), a1.Ordinal)
-	// next reserve accepts 3 -> ordinal 2, not 3
-	a2, err := plan.Reserve(func(id int64) bool { return id == 3 })
+	sel, a2, err := p.selectNextWithPlan(&plan)
 	require.NoError(t, err)
+	sel.Handle.Release()
+	require.Equal(t, int64(3), a2.AccountID)
 	require.Equal(t, uint8(2), a2.Ordinal)
+	require.Equal(t, a1.AttemptID, *a2.PreviousAttemptID)
 }
 
 func TestFailoverPlan_DuplicateIDsRejectedAtPlanBoundary(t *testing.T) {
@@ -188,7 +209,10 @@ func TestFailoverPlan_DuplicateIDsRejectedAtPlanBoundary(t *testing.T) {
 	}
 
 	// When
-	_, err := scheduler.NewAttemptPlan(scheduler.AttemptPlanIdentity{}, decision)
+	s := newTestSchedulerForPlan(t)
+	route := scheduler.RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o")
+	s.PublishDecisionForTest(route, decision)
+	_, err := s.NewAttemptPlan(api.AttemptPlanIdentity{}, route, scheduler.Execution{}, scheduler.Eligibility{})
 
 	// Then
 	var invalid *scheduler.InvalidRouteDecisionError
@@ -259,15 +283,24 @@ func chatProxyWithPlan(t *testing.T, upstream string, n int, primary []int64) *P
 func TestSelectWithPlan_StampsNormalizedMaxAttempts(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()
-	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
-	p.cfg.FailoverAttempts = 5
-
-	sel, plan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "req-stamp", UserID: 1})
-	require.NoError(t, err)
-	// the session is a stack value — bound identity echoes the request.
-	require.Equal(t, "req-stamp", plan.Identity().RequestID, "compiled route must yield a plan")
-	require.Equal(t, uint8(5), plan.Identity().MaxAttempts)
-	sel.HandleOrDetached().Release()
+	p := chatProxyWithPlan(t, up.URL, 6, []int64{1, 2, 3, 4, 5, 6})
+	for _, limit := range []int{5, 6} { // the sixth candidate is eligible if the budget permits it
+		p.cfg.FailoverAttempts = limit
+		rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
+		in := p.firstRoute(chatReq("ck-1"), rm, "req-stamp", "gpt-4o", 0)
+		d := p.admitFirst(&in)
+		require.NoError(t, d.err)
+		require.Equal(t, "req-stamp", d.plan.Identity().RequestID)
+		for i := 1; i <= limit; i++ {
+			require.NoError(t, d.err)
+			require.EqualValues(t, i, d.sel.AccountID)
+			require.EqualValues(t, i, d.attempt.Ordinal)
+			d.dropLease()
+			d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)
+		}
+		require.ErrorIs(t, d.err, api.ErrAttemptsExhausted)
+		require.Nil(t, d.sel)
+	}
 }
 
 func TestSelectWithPlan_LateEligibleOverflowAccount(t *testing.T) {
@@ -283,7 +316,7 @@ func TestSelectWithPlan_LateEligibleOverflowAccount(t *testing.T) {
 		require.True(t, p.sched.TryLatch(a.ID, fp, a.IdentityRevision))
 	}
 
-	sel, plan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "req-overflow", UserID: 1})
+	sel, plan, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "req-overflow", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req-overflow", plan.Identity().RequestID)
@@ -346,33 +379,3 @@ func TestFailoverLoop_Plan5xxReplaysZeroByteAttempts(t *testing.T) {
 func tplForPlan(id int64) *domain.Template {
 	return &domain.Template{ID: id, Name: "t", BaseURL: "http://127.0.0.1:9", CredentialType: credential.TypeAPIKey, SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat}, Models: []string{"gpt-4o"}}
 }
-
-// the session is a stack value — probe a copy, never the live session.
-func planIdentityCandidateCount(p scheduler.AttemptPlan) int {
-	// helper to probe plan capacity via Reserve (no exported candidate count)
-	cnt := 0
-	clone := p
-	for {
-		_, err := clone.Reserve(func(int64) bool { return false })
-		if err != nil {
-			break
-		}
-		cnt++
-		if cnt > 10 {
-			break
-		}
-	}
-	// Instead return estimated via loop with true reserve on fresh plan
-	fresh := p
-	n := 0
-	for {
-		_, err := fresh.Reserve(func(int64) bool { return true })
-		if err != nil {
-			break
-		}
-		n++
-	}
-	return n
-}
-
-func init() { _ = strings.Contains }

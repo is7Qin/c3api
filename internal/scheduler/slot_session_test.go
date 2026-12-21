@@ -228,8 +228,9 @@ func TestAffinityClaimsSameSlot(t *testing.T) {
 
 	reserve := func(hash uint64, has bool) *Selection {
 		t.Helper()
-		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r", AffinityHash: hash, HasAffinity: has}, route)
+		plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r"}, route, Execution{AffinityHash: hash, HasAffinity: has}, Eligibility{})
 		require.NoError(t, err)
+		require.False(t, plan.affinitySet, "this decision has no ring; slot intent still applies")
 		sel, _, err := s.ReserveAttempt(&plan)
 		require.NoError(t, err)
 		return sel
@@ -260,6 +261,11 @@ func TestAffinityClaimsSameSlot(t *testing.T) {
 	s3 := reserve(0, false)
 	require.GreaterOrEqual(t, slotIndexOf(pool, handleOf(t, s3).session), 0)
 	s3.Handle.Release()
+	for range 2 {
+		zero := reserve(0, true)
+		require.Same(t, pool.Slot(0), handleOf(t, zero).session, "zero hash is not absent affinity")
+		zero.Handle.Release()
+	}
 }
 
 // TestAffinityBusyFallsBackToOtherSlot V3b：同 affinity 两请求并发 ⇒ 第二个顺延到其它
@@ -292,7 +298,7 @@ func TestAffinityBusyFallsBackToOtherSlot(t *testing.T) {
 // reserveOnceAffinity 带亲和键预留一次。
 func reserveOnceAffinity(t *testing.T, s *Scheduler, route RouteRef, hash uint64) *Selection {
 	t.Helper()
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r", AffinityHash: hash, HasAffinity: true}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r"}, route, Execution{AffinityHash: hash, HasAffinity: true}, Eligibility{})
 	require.NoError(t, err)
 	sel, _, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
