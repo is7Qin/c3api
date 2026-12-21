@@ -24,7 +24,7 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
-// codexInvalidBodyMsg 本地拒绝的固定文案（落盘与客户端同一句，不带 SDK 原文）。
+// codexInvalidBodyMsg 本地拒绝的落盘文案与通用客户端兜底（不带 SDK 原文）。
 const codexInvalidBodyMsg = "invalid request body"
 
 // codexInvalidBodyJSON HTTP 本地拒绝体（OpenAI 错误形态；直连与转换车道同一份——
@@ -63,8 +63,21 @@ func (p *Proxy) finishCodexInvalidBody(ctx context.Context, reqID string, groupI
 	p.finish(sel, l)
 }
 
+// 只有桥层识别的专属错误才带 code；nil 复用既有预编码信封。
+func codexRejectDetail(err error) map[string]string {
+	code, msg := sdkbridge.CodexLocalReject(err)
+	if code == "" {
+		return nil
+	}
+	return map[string]string{"type": "invalid_request_error", "code": code, "message": msg}
+}
+
 // writeCodexInvalidBody 写 HTTP 本地拒绝体（头未提交时调用）。
-func writeCodexInvalidBody(w http.ResponseWriter) {
+func writeCodexInvalidBody(w http.ResponseWriter, err error) {
+	if detail := codexRejectDetail(err); detail != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": detail})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusBadRequest)
 	_, _ = w.Write(codexInvalidBodyJSON)
@@ -72,32 +85,26 @@ func writeCodexInvalidBody(w http.ResponseWriter) {
 
 // writeCodexInvalidBodyFrame 向客户端写本地拒绝错误帧（不关闭连接：后续帧落点
 // 会话继续；拨号与首帧落点由调用方随后关闭）。
-func writeCodexInvalidBodyFrame(ctx context.Context, client *websocket.Conn) error {
-	wctx, cancel := context.WithTimeout(ctx, responsesWSCloseTimeout)
-	defer cancel()
-	return client.Write(wctx, websocket.MessageText, codexInvalidBodyFrame)
-}
-
-// writeCodexInvalidBodyFrameMessage 是带具体文案的本地拒绝帧（BPS 用它点名
-// 不支持的字段）。编码失败时回落到固定帧——拒绝路径本身不能再报错。
-func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Conn, msg string) error {
-	frame, err := json.Marshal(map[string]any{
-		"type":   "error",
-		"status": http.StatusBadRequest,
-		"error":  map[string]any{"type": "invalid_request_error", "message": msg},
-	})
-	if err != nil {
-		frame = codexInvalidBodyFrame
+func writeCodexInvalidBodyFrame(ctx context.Context, client *websocket.Conn, detail map[string]string) error {
+	frame := codexInvalidBodyFrame
+	if detail != nil {
+		if b, err := json.Marshal(map[string]any{"type": "error", "status": http.StatusBadRequest, "error": detail}); err == nil {
+			frame = b
+		}
 	}
 	wctx, cancel := context.WithTimeout(ctx, responsesWSCloseTimeout)
 	defer cancel()
 	return client.Write(wctx, websocket.MessageText, frame)
 }
 
+func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Conn, msg string) error {
+	return writeCodexInvalidBodyFrame(ctx, client, map[string]string{"type": "invalid_request_error", "message": msg})
+}
+
 // rejectCodexWSInvalidBody 拨号/首帧落点的本地拒绝：写错误帧并按 relay 前错误策略关闭客户端，
 // 记录 400。
-func (p *Proxy) rejectCodexWSInvalidBody(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn) {
+func (p *Proxy) rejectCodexWSInvalidBody(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, err error) {
 	p.finishCodexInvalidBody(r.Context(), reqID, groupID, start, sel, reqModel, sel.Format)
-	_ = writeCodexInvalidBodyFrame(context.Background(), client)
+	_ = writeCodexInvalidBodyFrame(context.Background(), client, codexRejectDetail(err))
 	wsCloseAfterError(client, pendingWSRead(r.Context()) != nil)
 }

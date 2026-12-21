@@ -43,7 +43,9 @@ type fakeTransport struct {
 	writeTyp  []websocket.MessageType
 	readQueue []fakeRead
 	readBlock chan struct{}
-	pingErr   error
+	// 可选：每个脚本回复都要等对应请求真正写出，避免第 2 轮 created 抢跑为独立轮。
+	replyAfterWrite chan struct{}
+	pingErr         error
 	// panicWritesFrom 第 N 次 Write 起 panic（注入：relayWS 首帧转发 = 第 1
 	// 次写——必须在 goroutine 内才被 relayRecover 接住，故从第 2 次起注入）。
 	// pingPanic = Ping 恒 panic（心跳 goroutine 注入）。
@@ -72,6 +74,9 @@ func (f *fakeTransport) Write(_ context.Context, typ websocket.MessageType, fram
 	}
 	f.writes = append(f.writes, append([]byte(nil), frame...))
 	f.writeTyp = append(f.writeTyp, typ)
+	if f.replyAfterWrite != nil && f.writeErr == nil {
+		f.replyAfterWrite <- struct{}{}
+	}
 	return f.writeErr
 }
 
@@ -81,6 +86,13 @@ func (f *fakeTransport) Read(ctx context.Context) (websocket.MessageType, []byte
 		r := f.readQueue[0]
 		f.readQueue = f.readQueue[1:]
 		f.mu.Unlock()
+		if f.replyAfterWrite != nil {
+			select {
+			case <-f.replyAfterWrite:
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			}
+		}
 		return r.typ, r.frame, r.err
 	}
 	block := f.readBlock
@@ -257,6 +269,7 @@ func TestRelayWSClientAbort(t *testing.T) {
 	// created 触发（§6.1：一轮必以 response.created 起头）。此轮随后被客户端断开、
 	// 未读到终态帧 ⇒ 归 abort；completed 之后的杂帧（delta/回声）不开轮。
 	ft := &fakeTransport{
+		replyAfterWrite: make(chan struct{}, 2),
 		readQueue: []fakeRead{
 			{typ: websocket.MessageText, frame: []byte(responsesWSCompletedFrame)},
 			{typ: websocket.MessageText, frame: roundWireCreated("rsp_2")},
@@ -360,6 +373,7 @@ func TestRelayWSRecordFirst(t *testing.T) {
 	// 完成路径的 up.Close 在 report 之前（既有顺序），观测「记录先行」必须在
 	// abort 分支：故脚本停在下一轮首帧（response.created，未读到终态帧 ⇒ abort）。
 	ft := &fakeTransport{
+		replyAfterWrite: make(chan struct{}, 2),
 		readQueue: []fakeRead{
 			{typ: websocket.MessageText, frame: []byte(responsesWSCompletedFrame)},
 			{typ: websocket.MessageText, frame: roundWireCreated("rsp_2")},

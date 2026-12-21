@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -285,6 +286,13 @@ func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
 				return
 			}
 			n++
+			// 后续的 SDK 整形帧也是真正的 create。成功桩不能只回 echo 就截断这几轮。
+			if n > 1 && gjson.GetBytes(msg, "type").Str == "response.create" {
+				done := strings.Replace(responsesWSCompletedFrame, "rsp_ws_1", "rsp_ws_"+strconv.Itoa(n), 1)
+				if err := c.Write(r.Context(), typ, []byte(done)); err != nil {
+					return
+				}
+			}
 			if u.frameLimit > 0 && n >= u.frameLimit {
 				_ = c.Close(closeCode, "")
 				return
@@ -526,8 +534,11 @@ func codexWSSessionWithLocalReject(t *testing.T, c *websocket.Conn, first string
 	for _, f := range rest {
 		require.NoError(t, c.Write(context.Background(), websocket.MessageText, []byte(f)))
 	}
-	for range nRest {
+	for i := range nRest {
 		got = append(got, string(readResponsesWSFrame(t, c)))
+		done := readResponsesWSFrame(t, c)
+		require.Equal(t, "response.completed", gjson.GetBytes(done, "type").Str)
+		require.Equal(t, "rsp_ws_"+strconv.Itoa(i+2), gjson.GetBytes(done, "response.id").Str)
 	}
 	return got
 }
@@ -725,10 +736,14 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1)
-	lg := store.logs[0]
-	require.Equal(t, domain.ErrNone, lg.ErrorType)
-	require.Equal(t, http.StatusOK, lg.StatusCode)
+	require.Len(t, store.logs, 3)
+	for i := 1; i <= 3; i++ {
+		row := roundRowOf(t, store.logs, i)
+		require.Equal(t, domain.ErrNone, row.ErrorType)
+		require.Equal(t, http.StatusOK, row.StatusCode)
+		require.Equal(t, int64(11), row.TotalTokens)
+	}
+	lg := roundRowOf(t, store.logs, 1)
 	require.Equal(t, int64(2), lg.InputTokens, "可计费输入 = 线上 input 6 − cached 1 − cache_write 3（P0-2 归一）")
 	require.Equal(t, int64(5), lg.OutputTokens)
 	require.Equal(t, int64(11), lg.TotalTokens)
@@ -953,10 +968,12 @@ func TestCodexWSDial429Failover(t *testing.T) {
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	require.Len(t, store.logs, 1)
-	lg := store.logs[0]
-	require.Equal(t, domain.ErrNone, lg.ErrorType, "failover 后成功")
-	require.Equal(t, int64(20), lg.AccountID, "落账 = 成功尝试账号")
+	require.Len(t, store.logs, 3)
+	for i := 1; i <= 3; i++ {
+		lg := roundRowOf(t, store.logs, i)
+		require.Equal(t, domain.ErrNone, lg.ErrorType, "failover 后成功")
+		require.Equal(t, int64(20), lg.AccountID, "落账 = 成功尝试账号")
+	}
 }
 
 // TestCodexWSDeathFrameFatal WS 业务判死事件帧（§3 唯一跨边界点）在**零交付**

@@ -468,6 +468,17 @@ func skipValue(body []byte, i int) int {
 	}
 	switch body[i] {
 	case '"':
+		// Short tails don't amortize a search call. Larger strings can span
+		// an entire delta; scan for a quote only with a full vector of input.
+		if len(body)-i > 32 {
+			n := bytes.IndexByte(body[i+1:], '"')
+			if n < 0 {
+				return -1
+			}
+			if body[i+n] != '\\' { // otherwise let the scalar scan resolve escape parity
+				return i + n + 2
+			}
+		}
 		return skipJSONString(body, i)
 	case '{', '[':
 		depth := 1

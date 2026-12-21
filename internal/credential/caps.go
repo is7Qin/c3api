@@ -124,7 +124,8 @@ type typeCaps struct {
 	//
 	// 它是**逐 Type 能力位，不是通道投影**：通道回答「这个类型由谁鉴权」，能力回答
 	// 「这个类型能不能续接」。今天 codex 通道里已经有一个反例——`TypeSIWC` 走 OpenAI
-	// 平台面（`store=false`，上游读不回 response id）⇒ false；其余 codex 类型为 true、
+	// 平台面（`store=false`，无持久续接；SDK 原生 WS 的同连接临时前驱不属于此能力）
+	// ⇒ false；其余 codex 类型为 true、
 	// 其他通道为 false。这些是**当前取值**，不是不变量：未来的 codex 通道类型（换一种
 	// 上游鉴权、却读不回 response id）同样必须能把这一列单独设成 false。调度层的计划
 	// 判定读的正是这一列（见 scheduler.PlanContinuationIncompatible），任何把它写成
@@ -174,7 +175,7 @@ var typeCapsTable = map[Type]typeCaps{
 	TypeCustom:           {ch: ChannelStaticKey, face: FaceStaticKey, validTplExt: true},
 	TypeCodexOAuth:       {ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: true, oauthColumns: true},
 	TypeCodexPAT:         {ch: ChannelCodex, face: FaceCodexBackend, validTplExt: true, supportsContinuation: true},
-	// SIWC 是 codex 通道的**能力反例**：登录专属 + 不支持续接（平台面 store=false）。
+	// SIWC 是 codex 通道的**能力反例**：登录专属 + 不支持持久续接（平台面 store=false）。
 	// 它同时是**面**的反例：与上面两行同通道，但 face 是平台面 ⇒ 通道与面必须分开声明。
 	TypeSIWC: {ch: ChannelCodex, face: FaceSIWCPlatform, validTplExt: true, loginOnly: true, oauthColumns: true},
 	TypeBPS:  {ch: ChannelBPS, face: FaceBPS, validTplExt: true, loginOnly: true, oauthColumns: true},
@@ -228,7 +229,7 @@ func (t Type) HasUsageFace() bool { return t.UpstreamFace() == FaceCodexBackend 
 //
 // 它是 `face` 列的**只读投影**（与 HasUsageFace 同源、同一个表达式），不是新的一位：
 // 会话簿只服务 **Codex 后端面**——那里上游真的读写 `previous_response_id` 与
-// turn-state。平台面（SIWC）是 `store=false`，没有平台侧会话概念，SDK 对「平台面 +
+// turn-state。平台面（SIWC）是 `store=false`，不跨连接续接，SDK 对「平台面 +
 // WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`）；静态面/BPS 面根本
 // 不走 SDK 会话簿。
 //

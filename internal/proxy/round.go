@@ -20,7 +20,7 @@ package proxy
 // `respFrameKind.usageTerminal()`）：`response.incomplete`（max_output_tokens /
 // content_filter 截断）是客户端侧合法的一轮，它带的 usage 是这一轮**唯一**的用量；
 // 只认 completed 会把整轮记成 RoundAborted 失败行（token 全丢）。`response.failed`
-// **不是**轮终态：失败轮保持 RoundOpen ⇒ 连接收尾落 RoundAborted（语义未变）。
+// 不是用量终态；它和 error 当场结算为 RoundAborted，不采帧内 usage。
 //
 // Completed* 是**吸收态**（§6.1「终态是观测，优先级最高」）：一旦本轮观测到终态
 // 帧，之后的 transport/upstream/下行写失败不得把它降级为失败，也不得二次结算——
@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -55,7 +56,7 @@ const (
 	RoundCompletedWithoutUsage
 	// RoundInvalidDuplicate 同一轮第二次终态帧 → 不重复结算，只 Warn。
 	RoundInvalidDuplicate
-	// RoundAborted 连接收尾时本轮仍 RoundOpen（§6.3 失败行）。允许携带已采
+	// RoundAborted 失败终态或收尾时仍 RoundOpen（§6.3 失败行）。允许携带已采
 	// usage——「采到了部分用量但没看到完成帧」与「看到了完成帧但没有用量」
 	// （CompletedWithoutUsage）是两件事，落库可区分（前者 error_type != none）。
 	RoundAborted
@@ -106,11 +107,13 @@ type round struct {
 	ttft *int64
 	// businessN 本轮真实下行业务帧计数（commit_state 的事实源）。
 	businessN int
+	// 连接级关联事实。只有 ws.creates 与客户端写者共享。
+	ws wsRounds
 }
 
 // newRound 连接的第 1 轮：轮起点 = 连接开始时刻（单轮 WS 车道因此与旧行为同值）。
 func newRound(base string, start time.Time) *round {
-	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen}
+	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen, ws: wsRounds{creates: &wsCreates{}}}
 }
 
 // requestID 本轮派生的 request_id（§6.2）：index==1 → base；index>=2 → base#rK。
@@ -143,14 +146,13 @@ func (r *round) completed() bool {
 
 // roll 翻到下一轮：index+1、轮起点 = now、本轮累计清零。
 //
-// 轮边界事实（§6.1）：一轮以终态帧收尾（completed / incomplete），下一轮以
-// **response.created** 起头——只有「当前轮已终态且收到 response.created」才翻轮
-// （编排见 ws_relay.go）。终态之后的收尾杂帧（response.done / output_item.done /
-// 心跳型事件…）仍属本轮，不构成起点：按任意帧翻轮会开出一个从未真正开始的空轮，
-// 收尾时给它写一条 none/200 的假成功行（虚增 request_count）。翻轮只重置记账状态，
-// 不改帧流——帧照旧 1:1 透传；开出的那一轮若始终没有终态帧，收尾时按 RoundAborted
-// 落失败行（§6.3）。
+// 翻轮须有独立 created 或已发出的下一次 create，不能仅凭上一轮的尾帧。
 func (r *round) roll(now time.Time) {
+	if r.ws.active.size != 0 {
+		r.ws.last = r.ws.active
+	}
+	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
+	r.ws.lifecycleID, r.ws.unsolicited = false, false
 	r.index++
 	r.StartedAt = now
 	r.state = RoundOpen
@@ -162,15 +164,24 @@ func (r *round) roll(now time.Time) {
 	r.businessN = 0
 }
 
-// observeTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
+func (r *round) noteFirstBusinessFrame() {
+	if r.ttft == nil {
+		ms := time.Since(r.StartedAt).Milliseconds()
+		r.ttft = &ms
+	}
+}
+
+// observeWSTerminal 终态帧观测（§6.1 FSM 单向迁移）：本轮 Open → Completed*
 // （带/不带 usage）；本轮已是 Completed* 的第二帧 → InvalidDuplicate（投递一次
 // Warn，不写行）；已 InvalidDuplicate → 静默吞掉（不再刷 Warn）。
 // 返回 true 表示本次观测**刚刚终结**本轮（调用方据此触发结算）。
 //
-// 入参 f 是**终态帧字节**（completed 或 incomplete，判据由调用方给出）：
-// usage 取向走 `responsesTerminalUsage`（它自己复用帧分类器，不另比字节）。
-func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
-	if r.completed() {
+// 入口已判定 usageTerminal 并投影完整帧；早到的终态可复用同一个视图。
+func (r *round) observeWSTerminal(p *Proxy, event *wsLifecycle, sel *api.Selection) bool {
+	if !r.acceptWS(event.id, false, true) {
+		if !r.completed() {
+			return false // 失败已结算，或与活动轮身份冲突。
+		}
 		if r.state != RoundInvalidDuplicate {
 			p.log.Warn("responses round duplicate terminal frame",
 				logx.String("request_id", r.requestID()),
@@ -183,16 +194,15 @@ func (r *round) observeTerminal(p *Proxy, f []byte, sel *api.Selection) bool {
 	}
 	// 宿主工具/图片计数取代（spec 2026-11-29 N1）：位置 = **重复帧守卫之后、
 	// usage sniff 与 return true 之前**。这样「只发终态帧（含 2 个工具）、
-	// 没有任何 done 帧」也计到（`counts.observeTerminal` 内部整体取代 done 累加值），
-	// 且恒**早于** settleRound（调用点在 `round.observeTerminal` 返回 true 之后）——
+	// 没有任何 done 帧」也计到（`counts.observeTerminalOutput` 整体取代 done 累加值），
+	// 且恒**早于** settleRound（调用点在 `round.observeWSTerminal` 返回 true 之后）——
 	// 结算读到的 counts 一定是终态帧之后的快照。
-	r.counts.observeTerminal(f)
-	if u, ok := responsesTerminalUsage(f); ok {
-		r.usage = u
+	// 首帧也可能直接是终态；无论 Write 是否已返回，结算前先冻结 TTFT。
+	r.noteFirstBusinessFrame()
+	r.counts.observeTerminalOutput(event.output)
+	if raw, ok := usageValue(event.usage); ok {
+		r.usage = usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes)
 		r.state = RoundCompletedWithUsage
-		// codex 会话轮次推进（成功取到 usage 时 Step 一次；非 codex
-		// Selection 无会话 → no-op）。多轮语义：每轮各 Step 一次。
-		sel.HandleOrDetached().StepIdentity()
 		return true
 	}
 	r.state = RoundCompletedWithoutUsage
@@ -215,17 +225,19 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 		return
 	}
 	r.billingSettled = true
-	p.applyBilling(l)
+	// ACK 或首次下行写失败时，已观测到工具计数也不代表本轮已交付。
+	billable := logBillable(l)
+	if billable {
+		p.applyBilling(l)
+	}
 	if p.cfg.UsageCapture {
-		// 日志面脱敏（spec custom-request-patch §8）：与 recordAttemptLog 同一
-		// 唯一实现——上游回显的当次 attempt key 落库前替换为 [redacted]。
-		l.ErrorMessage = redactLogKey(l.ErrorMessage, upstreamKeyOf(sel))
+		// WS 错误在生成 ErrorMessage 时脱敏（截断前），这里不再处理已截断的文本。
 		// 供应商收益出生定态：归属/分成/credited 三列按选中账号时捕获的财务
 		// 上下文盖章（与 finish 同一落章点，必须在 routeLog 之前）。
 		p.stampSupplier(sel, l)
 		p.routeLog(l) // usage_logs（可计费）/ err_logs（全错误）唯一路由点
 	}
-	if p.cfg.BillingCapture {
+	if billable && p.cfg.BillingCapture {
 		delta := p.auth.DeductQuota(l.KeyID, l.Cost)
 		if delta > 0 && p.rec != nil {
 			p.rec.AddQuota(l.KeyID, delta)
@@ -273,6 +285,18 @@ func (p *Proxy) buildRoundLog(r *round, groupID, accountID int64, reqModel, mapp
 // 轮边界成本（§9 非功能约束）：一次 buildRoundLog（栈上组装 + 一次 ctx 查表）+
 // 一次 routeLog 入队 + 一次内存扣减。无逐帧开销——本函数只在终态帧上跑。
 func (p *Proxy) settleRound(ctx context.Context, r *round, sel *api.Selection, reqModel string, groupID int64) {
+	// 只发布 SDK 仍可续的那一个成功基点；无票的独立 created 可以结算，但
+	// 不会推进 SDK 基点。失败、取消、写撤回均不经过此处。
+	if !r.ws.unsolicited && sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform {
+		r.ws.siwcBase = wsResponseID{}
+		if r.ws.lifecycleID {
+			r.ws.siwcBase = r.ws.active
+		}
+	}
+	// 身份推进也只在确认写出后执行；本地拒绝不能消耗会话轮次。
+	if r.state == RoundCompletedWithUsage && !r.billingSettled {
+		sel.HandleOrDetached().StepIdentity()
+	}
 	l := withCommit(
 		logWithCtx(ctx, p.buildRoundLog(r, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, r.usage)),
 		CommitResponseStarted,

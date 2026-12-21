@@ -150,6 +150,10 @@ github.com/is7Qin/codex-sdk v0.0.0-20261216095725-1faa09734f59 h1:vw7ut8AqRsQUxE
 github.com/is7Qin/codex-sdk v0.0.0-20261216095725-1faa09734f59/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
 github.com/is7Qin/codex-sdk v0.0.0-20261216134601-fcb18446a405 h1:beei3+qmqKkxQolE7qQb4h6SSHGb4RMxYtBLVmpaGvs=
 github.com/is7Qin/codex-sdk v0.0.0-20261216134601-fcb18446a405/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
+github.com/is7Qin/codex-sdk v0.0.0-20261218195258-219a51ca8d17 h1:rD6I868L0FBtUVtEyvRocA9XlhMwCLAlw4kB3XExWpI=
+github.com/is7Qin/codex-sdk v0.0.0-20261218195258-219a51ca8d17/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
+github.com/is7Qin/codex-sdk v0.0.0-20261220130906-d88d5d1dd22a h1:/5KL/7n0Fx2/DMBhKc+OYCRQj0tbQDxn3jo8Swxb9Mo=
+github.com/is7Qin/codex-sdk v0.0.0-20261220130906-d88d5d1dd22a/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

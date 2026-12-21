@@ -15,7 +15,7 @@
     （会话路径由 SDK 会话簿 `Prepare` 合成，槽位路径为 `Selection.IdentityFor`）；WS 拨号
     `DialPrepared` 透传 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`。
   - **会话簿的取舍在选号侧，不在本层**（spec `platform-session-sticky-slots` §2.4）：
-    SIWC 打平台面（`store=false`，没有平台侧的会话概念），SDK 对「平台面 +
+    SIWC 打平台面（`store=false`，原生 WS 仅同连接临时续接），SDK 对「平台面 +
     WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），且那个错误不是
     `*DialError` ⇒ 会被读成连接级失败 ⇒ 客户端 5xx。拦截点是
     `credential.SupportsConversationBook`（face == Codex 后端面）⇒ 调度层的
@@ -296,6 +296,14 @@
     `warnCredentialFailureDropped`，未新增 Warn 实现）。
   - 门禁：`TestRotateWritebackPublishesGroups` / `TestRotateWritebackStaleAdopts` /
     `TestFatalVerdict*` / `TestATOnlyRotation*` / `TestTwoCodexInstancesConvergeAfterRotation`。
+- 2026-12（原生 SIWC WS，SDK `219a51ca8d17`）：仅原生 WS 保留本连接最新可用响应的
+  `previous_response_id` 与已提交的配置覆盖；HTTP 与 HTTP→WS 仍过滤，SIWC 不入会话簿。
+  同连接后续 create 只沿用首帧的客户端模型与映射，`response.interrupt` 由 SDK 校验。
+  `CodexLocalReject` 只将两种 SDK 本地拒绝转成固定码与文案（`previous_response_not_found`
+  / `unsupported_request`），均仍满足 `IsInvalidBody`，其它错误不按文本推断。
+  SDK 将合法明文任务与可配对旧历史转作 user 数据，处理 namespace 子工具的 `defer_loading`；
+  不可表示的历史、无法保真的显式工具约束一律本地拒绝，不再默删。未重发工具定义时不删
+  支持的选择。优先于下述历史版本的工具选择与 namespace 说明。
 - 2026-12（`siwc-platform-normalization` 的 c3api 重钉片，SDK pin → `fcb18446`）：
   - **平台体归一化全家桶落在 SDK**：`platformBody` 按冻结顺序做 N1 字符串 `input`
     包装（用原 token 拼接，不解码重编码；空串同样包装）、N2 剥 item 顶层 `id`

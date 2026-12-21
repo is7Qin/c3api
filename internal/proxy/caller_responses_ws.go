@@ -573,7 +573,7 @@ func wsCloseAfterError(client *websocket.Conn, queued bool) {
 //     归循环统一（observeDispatchFailure：code 0 → not_sent failed）。
 func (p *Proxy) codexFirstFrameFailed(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, fwErr error) (int, []byte, http.Header, bool, error) {
 	if isCodexInvalidBody(fwErr) {
-		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client)
+		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client, fwErr)
 		return 0, nil, nil, true, nil
 	}
 	fwMsg := firstFrameFailMsg(fwErr)

@@ -199,8 +199,7 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 		defer c.CloseNow()
 		rulesBefore := p.sched.RuleEventsSubmitted()
 
-		// 首帧 → 事件流 3 帧 + 回声；不带 model 的帧本地拒绝；下一帧照常回声，
-		// 上游第 2 帧后 1000 关闭 → 会话按成功收尾（不写错误槽、不改结束分类）。
+		// 两次真实 create 都必须有终态；若第二次只回 echo 就关连接，会被正确归为截断。
 		got := codexWSSessionWithLocalReject(t, c, `{"type":"response.create","model":"gpt-4o","input":"hi"}`, 4,
 			[]string{`{"type":"response.create","model":"gpt-4o","input":"again"}`}, 1)
 		require.Contains(t, got[4], `"type":"echo"`, "拒绝后会话继续")
@@ -210,14 +209,13 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 		require.Equal(t, 1, hooks.upgrades, "不重拨")
 		hooks.mu.Unlock()
 		require.NoError(t, p.rec.Close(context.Background()))
-		waitStoreLogs(t, store, 1)
-		store.mu.Lock()
-		defer store.mu.Unlock()
-		// 一行 = 一条轮：completed 轮当场结算；其后的回声帧不是新轮起点（轮边界 =
-		// completed + response.created，§6.1），不落任何行。
-		require.Len(t, store.logs, 1, "每轮一行：completed 轮当场结算，收尾杂帧不另开轮")
-		require.Equal(t, domain.ErrNone, store.logs[0].ErrorType, "结束分类不变（成功）")
-		require.Equal(t, http.StatusOK, store.logs[0].StatusCode)
+		rows := storeRows(store)
+		require.Len(t, rows, 2, "每轮一行；本地拒绝不另开轮")
+		require.Equal(t, roundRowOf(t, rows, 1).RequestID+"#r2", roundRowOf(t, rows, 2).RequestID)
+		for _, row := range rows {
+			require.Equal(t, domain.ErrNone, row.ErrorType, "结束分类不变（成功）")
+			require.Equal(t, http.StatusOK, row.StatusCode)
+		}
 		require.Equal(t, rulesBefore, p.sched.RuleEventsSubmitted(), "中间帧本地拒绝 MarkResult 0 次（成功收尾的 ok 事件在无 ok 规则时短路）")
 		require.Empty(t, testHealthSink.throttles())
 	})

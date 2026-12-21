@@ -775,7 +775,7 @@ func (p *Proxy) recordLog(l *domain.UsageLog) {
 //     （尚未双轨的失败）从 err_logs 重建（count 语义）；拒绝行随 err_logs 采样丢样
 //     （口径注释见 recordRejected）。
 func (p *Proxy) routeLog(l *domain.UsageLog) {
-	if l.ErrorType == domain.ErrNone || commitStateBillable(l.CommitState) { // 可计费
+	if logBillable(l) {
 		// 出生标记盖章（spec §一）：Billed = !(计费捕获开 && 有用户归属)。
 		// true = 出生即结算吸收态（计费关闭/匿名行本就不扣，游标零消费顺带
 		// 省一次循环）；false = 待对账，billing worker 游标消费。
@@ -785,6 +785,11 @@ func (p *Proxy) routeLog(l *domain.UsageLog) {
 	if l.ErrorType != domain.ErrNone {
 		p.enqueueErrLog(l) // 全部错误明细 → err_logs（豁免通道）
 	}
+}
+
+// WS 计价、配额扣减与 usage_logs 成员资格必须同判。
+func logBillable(l *domain.UsageLog) bool {
+	return l.ErrorType == domain.ErrNone || commitStateBillable(l.CommitState)
 }
 
 // commitStateBillable 报告一行是否已交付（可计费半支；error_type = none 的
@@ -1334,20 +1339,6 @@ func validateNonStreamBody(body []byte) error {
 	return nil
 }
 
-// keyEquals 判定 JSON 键名（parseJSONString 返回的裸字节，转义原样保留）是否
-// 等于目标字面量。必须先解码 \uXXXX 再比较：`"\\u006dodel"` 与 `"model"` 在
-// 上游眼里是同一个键，直接比裸字节会放过这类重复（实测绕过）。
-// 无转义时走零分配比较，只有含 \u 的键才解码。
-func keyEquals(raw []byte, want string) bool {
-	if string(raw) == want {
-		return true
-	}
-	if !bytes.ContainsRune(raw, '\\') {
-		return false
-	}
-	return string(decodeUnicodeEscapes(raw)) == want
-}
-
 // sensitiveBodyKeys 参与「重复即拒」的顶层键：两者都决定路由或出栈形态，重复
 // 出现会让「网关看到的」与「上游执行的」分叉。包级切片而非变参：调用点每请求
 // 都跑，变参会把参数切片堆分配（实测 2 allocs/请求）。
@@ -1356,9 +1347,13 @@ var sensitiveBodyKeys = []string{"model", "stream"}
 // duplicateTopLevelKey 返回 body 顶层**重复出现**的敏感键名（无重复 → 空串）。
 // 前置：json.Valid + 根为 object（handleFormat 已保证）；这里只做单遍字节扫描，
 // 复用 strip_scan.go 的字符串/值跳过原语（零分配）。
-// keys 上限 64（uint64 位图）：超过即错判重复，属实现约束而非运行时分支——当前
-// 唯一调用点传 sensitiveBodyKeys（2 个键），扩容前必须同步改实现。
 func duplicateTopLevelKey(body []byte, keys []string) string {
+	return scanUniqueTopLevelKeys(body, keys, nil)
+}
+
+// scanUniqueTopLevelKeys 同时按需收集原始值切片（不跨帧持有），避免 WS 校验模型再扫一遍。
+// keys 至多 64 个（uint64 位图）。只定位顶层字段，不代替入口或 SDK 的 JSON 校验。
+func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return ""
@@ -1378,7 +1373,7 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 		case ',':
 			i++
 		case '"':
-			key, next := parseJSONString(body, i)
+			next := skipJSONString(body, i)
 			if next < 0 {
 				return ""
 			}
@@ -1394,8 +1389,15 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 			if valEnd < 0 {
 				return ""
 			}
+			name := body[i+1 : next-1]
+			escaped := bytes.IndexByte(name, '\\') >= 0
 			for ki, k := range keys {
-				if !keyEquals(key, k) {
+				// 普通键按原字节匹配；转义拼写仍按解码后的键比较。
+				if escaped {
+					if !modelStringEquals(body[i:next], k) {
+						continue
+					}
+				} else if string(name) != k {
 					continue
 				}
 				bit := uint64(1) << uint(ki)
@@ -1403,6 +1405,9 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 					return k
 				}
 				seenMask |= bit
+				if ki < len(values) {
+					values[ki] = body[j:valEnd]
+				}
 			}
 			i = valEnd
 		default:

@@ -105,8 +105,10 @@ const (
 	// admission_ws.go 接管等待时的客户端 Reader。WS 复用 firstDispatch，删去
 	// 旧 contPin 的两个 Selection 位点及两处释放、入口续接失败的一处释放。
 	// selectWithPlan 移到测试夹具，非测试源少一个 *api.Selection 返回位点（99 → 98）。
-	datapathScanFiles     = 67
-	datapathContractSites = 98
+	// ws_rounds.go（文件 67 → 68）：observeWSFrame、resolveRaced 和 abortWSRound
+	// 各接收一处 *api.Selection（98 → 101），不新增句柄调用或租约释放。
+	datapathScanFiles     = 68
+	datapathContractSites = 101
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47
 	datapathContractFloor = 84 // V0 下限

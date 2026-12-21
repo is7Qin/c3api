@@ -105,19 +105,15 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		contTag = contProtocolWS
 	}
 	var (
-		contAcked    bool
-		contLastID   string
-		contPending  []wsContFrame
-		contPendingN int
-		contFail     *formatError
+		contAcked   bool
+		contPending []wsContFrame
+		contFail    *formatError
 	)
 	relayCtx, relayCancel := context.WithCancel(r.Context())
 	defer relayCancel()
 	endCh := make(chan struct{}, 3)
 	var (
-		ttft                      *int64 // 连接级 TTFT（= 第 1 轮首帧；轮级 TTFT 在 round.ttft）
 		wg                        sync.WaitGroup
-		endMu                     sync.Mutex
 		upClose                   *websocket.CloseError // 上游关闭帧（分类最高权威，仅 up-loop 写入）
 		upErr, clientErr, pingErr error
 	)
@@ -128,6 +124,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// `<-upLoopDone` 之后读快照（close 建 happens-before）——与旧 businessN/
 	// roundCompleted 同款，故 billingSettled 用普通 bool（无跨 goroutine 结算者）。
 	cur := newRound(reqID, start)
+	creates := cur.ws.creates // 只有这份连接级证据与写者共享；轮快照回退不改它。
+	endMu := &creates.mu
 	// 图片检测门是**连接级**不变量（R5.2）：赋值一次，roll 只 reset 计数不清它。
 	cur.counts.imgOn = respImageDetectOn(sel)
 	// setErr 记录单侧退出错误（首写生效；取消副作用不记录）。dst 指针即
@@ -195,6 +193,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
+		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
 		// 只有真正排过队的连接已有一个 Reader；先接管它，后续仍走通常的 Read。
 		pending := pendingWSRead(r.Context())
 		for {
@@ -220,12 +219,35 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					f = patched
 				}
 			}
-			if err := up.Write(relayCtx, typ, f); err != nil {
+			var create bool
+			if siwc {
+				var msg string
+				create, msg = siwcClientCreate(f, reqModel)
+				if msg != "" {
+					convLocalRejects.Add(1)
+					_ = writeCodexInvalidBodyFrameMessage(relayCtx, client, msg)
+					continue
+				}
+				if create {
+					f = wsFirstFrameForSel(f, sel, reqModel)
+				}
+			} else if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+				// OAuth/PAT 的 Send 除 interrupt 外，一切成功写出均被整形成 create。
+				create = !modelStringEquals(wsClientType(f), "response.interrupt")
+			} else {
+				create = modelStringEquals(wsClientType(f), "response.create")
+			}
+			if create {
+				err = creates.write(relayCtx, up, typ, f)
+			} else {
+				err = up.Write(relayCtx, typ, f)
+			}
+			if err != nil {
 				// SDK 本地拒绝（§5.4，仅 Codex 传输会返回）：该帧未出网，连接完好——
 				// 回客户端一帧错误、丢弃该帧、会话继续；不写错误槽、不改结束分类。
 				if isCodexInvalidBody(err) {
 					convLocalRejects.Add(1)
-					_ = writeCodexInvalidBodyFrame(relayCtx, client)
+					_ = writeCodexInvalidBodyFrame(relayCtx, client, codexRejectDetail(err))
 					continue
 				}
 				if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS && isBPSLocalReject(err) {
@@ -240,11 +262,6 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	})
 
 	upLoopDone := make(chan struct{})
-	// 入站 WS 的流内错误载荷记账（spec-inband-error-truth §3-3 第 5 行）：帧必须
-	// 照旧 1:1 转发（错误即退役的连接策略不改），所以判据只置位、不阻断。
-	// 无需加锁：只在 up-loop 内写，编排读它之前先 `<-upLoopDone`（close 提供
-	// happens-before）。
-	var upPayloadErr *sserelay.PayloadError
 	// downstreamWriteFailed 是真实下行写失败事实（client.Write 返回错误）：
 	// commitStateFor 的 writeFailed 入参。只在 up-loop 与主 goroutine 的收尾 flushing
 	// 写，读取前分别由 upLoopDone/wg 建立 happens-before。
@@ -252,6 +269,25 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 上游 → 客户端（热路径：预筛嗅探 response.completed 取 usage）
 		defer close(upLoopDone)                   // 编排等本读者退出后再分类，保证记录可见性
 		defer relayRecover("up-loop", &clientErr) // panic 按身份入槽：本 goroutine 故障归客户端侧
+		resolveRaced := func(sent bool) {
+			before := cur.ws.raced.before.index
+			cur.resolveRaced(p, relayCtx, sel, reqModel, groupID, sent)
+			if cur.index == before {
+				// Withdrawal restored the checkpoint. Keep the wire bytes, not
+				// the provisional round's claim on any later release or discard.
+				for i, pf := range contPending {
+					contPending[i] = wsContFrame{typ: pf.typ, frame: pf.frame}
+				}
+			}
+		}
+		defer func() {
+			if early := cur.ws.raced; early != nil {
+				relayCancel()
+				resolveRaced(<-early.verdict) // 写者已取消，只等该次写的最终结果。
+			}
+		}()
+		var contLastID wsResponseID
+		var contPendingN int
 		for {
 			// ACK 前读上限：停滞上游不得无限扣住未绑定帧（无 ACKed 绑定时
 			// 生效；ACK 后恢复无总体流超时的既有设计）。
@@ -260,7 +296,49 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if contTag != "" && !contAcked {
 				readCtx, readCancel = context.WithTimeout(relayCtx, contWSAckTimeout)
 			}
-			typ, f, err := up.Read(readCtx)
+			var typ websocket.MessageType
+			var f []byte
+			var err error
+			early := cur.ws.raced
+			if early != nil && (early.before.state == RoundOpen || early.advanced != nil || cur.pendingWSTerminal()) {
+				// 终态或替换活动轮的 created 抢在写结果前：等写会挡关闭帧，等读会
+				// 推迟结算。单个临时读者按需读一帧，不预取；写结果一到即退。
+				if early.read == nil {
+					early.read = make(chan context.Context)
+					early.reply = make(chan wsReadResult, 1)
+					wg.Go(func() {
+						defer close(early.reply)
+						defer relayRecover("up-loop", &clientErr)
+						for ctx := range early.read {
+							kind, data, readErr := up.Read(ctx)
+							early.reply <- wsReadResult{kind, data, readErr}
+						}
+					})
+				}
+				early.read <- readCtx
+				var read wsReadResult
+				var ok bool
+				select {
+				case sent := <-early.verdict:
+					resolveRaced(sent)
+					read, ok = <-early.reply
+				case read, ok = <-early.reply:
+				}
+				typ, f, err = read.typ, read.f, read.err
+				if !ok {
+					err = context.Canceled // Read panic，已由 relayRecover 记槽。
+				}
+			} else {
+				typ, f, err = up.Read(readCtx)
+			}
+			if cur.ws.raced != nil {
+				// 下一次真实写出/回复前，前一写者已发布结果，须先解开归属。
+				select {
+				case sent := <-early.verdict:
+					resolveRaced(sent)
+				default:
+				}
+			}
 			if readCancel != nil {
 				readCancel()
 			}
@@ -272,6 +350,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					setErr(&upErr, err)
 					if contTag != "" && !contAcked && relayCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 						// ACK 期限到：id 帧未现，缓冲帧弃置 fail-closed
+						cur.discardWSPrefix(contPending, outputCounts{})
 						contFail = errContUnavailable
 					}
 				}
@@ -281,86 +360,14 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if frameHook != nil {
 				frameHook(f) // codex 路径：判死帧 → FatalAuth（唯一跨边界点，判死帧照常透传客户端）
 			}
-			// 流内错误载荷记账（spec-inband-error-truth §3-3）：每读到上行帧就调
-			// **同一个**判据；命中 ⇒ 置位（帧照旧 1:1 转发，不阻断——入站 WS 已升级，
-			// 没有换号机会，只改记账与账号健康）。**跨轮清零只在翻轮处**（下方
-			// `cur.roll` 分支，唯一机制，spec upstream-error-attribution §2 A3）：
-			// 终态帧（completed **或** incomplete）之后、翻轮之前的错误帧由 A2 的
-			// `!cur.completed()` 门覆盖——不采用它归因，但也不在这里清零，避免
-			// 两套清零机制并存。
-			// 位置必须在续接闸门之前：闸门命中会把帧塞进 contPending 后 continue，
-			// 放在闸门之后会漏掉被缓冲的错误帧。
-			// frameErr 同时作为业务计数排除条件：上游错误帧是失败信号，不是业务交付。
-			frameErr := sserelay.AsPayloadError(sserelay.Event{Data: f})
-			if frameErr != nil {
-				upPayloadErr = frameErr
+			// 成功终态按观测结算；静态续接的失败须先确认本轮暂存帧的交付。
+			var ack *wsContObservation
+			if contTag != "" {
+				ack = &wsContObservation{}
 			}
-			// 帧分类唯一一次（spec §4.10）：轮状态机 / 宿主工具计数两个消费者共享
-			// 同一事实（旧实现每帧 3 次 scanKeyValue：isResponsesCompleted +
-			// isResponsesCreated + isResponsesItemDone）。
-			kind := classifyResponsesData(f)
-			// 终态帧事实（§6.1 轮状态机）：只认分类器给出的精确类别。
-			//
-			// 曾经在这里加过一层 `bytes.Contains(f, completedTypeBytes)` 子串预筛，那是
-			// gjson 时代的产物（当年精确判定要一次完整 gjson 解析）。现在精确判定是
-			// 一次分类快路：`type` 通常为首键 ⇒ 与帧长无关的常数成本，而 memmem 预筛是
-			// **全帧**成本（4 KiB 52.9 ns / 64 KiB 703 ns / 1 MiB 11.6 µs）。所以预筛纯是
-			// 净亏。删掉它不改变判定：分类器要求顶层 type 的**裸字节**等于
-			// response.completed，成立即意味着这 18 字节在帧内出现 ⇒ 预筛恒真。
-			//
-			// 轮边界 = **当前轮已到终态且收到 response.created**——每轮真正的
-			// 开始必然伴随上游的 created 帧（带新 response id），不是任意帧：
-			//   - 本轮 Open → CompletedWith/WithoutUsage，**当场结算本轮**（轮边界只
-			//     做「取常量 + 一次 INSERT 入队 + 一次内存扣减」）；
-			//   - 本轮已是 Completed* ⇒ 同一轮的第二个终态帧 = 协议违规，
-			//     InvalidDuplicate：只 Warn、不结算、不写行（§6.2.2）；
-			//   - 终态之后的**非 created 杂帧**（response.done /
-			//     output_item.done / 心跳型事件 / 回声…）= 本轮的收尾帧，**不翻轮**：
-			//     否则会开出一个从未真正开始的空轮，收尾时给它写一条
-			//     error_type=none / 200 的假成功行（进 usage_logs、虚增
-			//     request_count，BillingCapture 开启时还白扣一条零价行）；
-			//   - 终态之后的 response.created = 下一轮起点 ⇒ 翻轮（起点前移、
-			//     用量/帧数清零）。正常轮开始时 created 也会到达，但那时
-			//     cur.completed() 为 false，不会误 roll。
-			// 杂帧照旧 1:1 透传，只是记账仍归本轮。
-			// 只在 up-loop 内写，编排在 `<-upLoopDone` 之后读（close 建
-			// happens-before），与 upPayloadErr 同款纪律。
-			// 轮终态 = usage 口径的终态：completed **或** incomplete（S2）。
-			// `response.incomplete` 是合法的一轮（max_output_tokens / content_filter
-			// 截断），它带的 usage 是这一轮**唯一**的用量——只认 completed 就是
-			// 把整轮记成 RoundAborted 失败行（token 全丢、客户端已正常收流）。
-			// `failed` 仍**不算**轮终态：失败轮保持 RoundOpen ⇒ 连接收尾时落
-			// RoundAborted（RoundAborted 语义未变，S2 只把 incomplete 从失败侧
-			// 挪到成功侧）。
-			roundTerminal := kind.usageTerminal()
-			if roundTerminal {
-				if cur.observeTerminal(p, f, sel) {
-					p.settleRound(relayCtx, cur, sel, reqModel, groupID)
-				}
-			} else if cur.completed() && kind == respFrameCreated {
-				// 翻轮 = 旧轮一切记账的终结，**A2 的载荷同理**：roll 只会在本轮
-				// 终态（completed/incomplete）之后发生，所以此刻仍在位上的
-				// upPayloadErr 必是**上一轮**的陈旧载荷——新轮的归因只能由新轮
-				// 自己的载荷/关闭码决定，陈旧载荷不得跨轮（否则「incomplete →
-				// 错误帧 → created」之后的干净 1011 会被改判成 429）。
-				// 这是 `upPayloadErr` **唯一**的跨轮清零点（spec §2 A3）：终态帧处
-				// 不再清零，避免两套机制并存；终态帧之后到达的错误帧只由收尾时
-				// A2 的 `!cur.completed()` 门压制（不采用，但不清零）。
-				upPayloadErr = nil
-				cur.roll(time.Now())
-			}
-			// 宿主工具/图片计数（spec 2026-11-29 §4.3）：done 帧**逐帧累加**
-			// （终态帧的取代在 `round.observeTerminal` 内完成）。类别来自分类器，
-			// 本循环不再自行扫 type。
-			if kind == respFrameItemDone {
-				cur.counts.observeItemDone(f)
-			}
-			if cur.ttft == nil {
-				ms := time.Since(cur.StartedAt).Milliseconds()
-				cur.ttft = &ms
-				if ttft == nil {
-					ttft = cur.ttft // 连接级 TTFT = 第 1 轮首帧（轮 1 起点 = start，与旧值同）
-				}
+			business := cur.observeWS(p, relayCtx, sel, reqModel, groupID, f, ack)
+			if business {
+				cur.noteFirstBusinessFrame()
 			}
 			out := f
 			if typ == websocket.MessageText && respModel != "" {
@@ -368,48 +375,54 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			}
 			// 硬续接闸门（仅 responses 非 codex 传输）：id 帧在 Redis ACK 前
 			// 不得达客户端；ACK 后新 id（多轮 response.create）同样先绑后转。
-			if contTag != "" {
-				id := contFrameID(out)
-				if !contAcked {
-					if id == "" {
-						contPendingN += len(out)
-						if contPendingN > contMaxBuffer {
-							contFail = errContUnavailable
-							exit()
-							return
-						}
-						contPending = append(contPending, wsContFrame{typ: typ, frame: out, errFrame: frameErr != nil})
+			wasAcked := contAcked
+			if ack != nil {
+				if !ack.checked {
+					ack.probe(f)
+				}
+				switch {
+				case ack.invalid:
+					contFail = errContUnavailable
+				case ack.id.size != 0 && ack.id != contLastID:
+					contFail = p.bindWSID(r.Context(), contTag, ack, groupID)
+					if contFail == nil {
+						contAcked, contLastID = true, ack.id
+					}
+				case !contAcked && !ack.terminal:
+					contPendingN += len(out)
+					if contPendingN <= contMaxBuffer {
+						contPending = append(contPending, wsContFrame{typ: typ, frame: out, business: business,
+							web: uint8(ack.item.Web), file: uint8(ack.item.File), img: uint8(ack.item.Img)})
 						continue
 					}
-					if ferr := p.contBind(r.Context(), contTag, id, groupID); ferr != nil {
-						contFail = ferr
-						exit()
-						return
-					}
-					contAcked = true
-					contLastID = id
-					for _, pf := range contPending {
-						if err := client.Write(relayCtx, pf.typ, pf.frame); err != nil {
-							downstreamWriteFailed = true
-							setErr(&clientErr, err)
-							exit()
-							return
+					contFail = errContUnavailable
+				}
+				// A valid anonymous terminal releases only its ID-less prefix;
+				// the next named frame must still pass the same ACK gate.
+				if contFail != nil || len(contPending) != 0 {
+					if contFail != nil {
+						cur.discardWSPrefix(contPending, ack.item)
+					} else if err = cur.flushWSPrefix(relayCtx, client, contPending, ack.item); err != nil {
+						if early := cur.ws.raced; early != nil {
+							early.prefixWriteFailed = true
 						}
-						if !pf.errFrame {
-							cur.businessN++
-						}
+						downstreamWriteFailed = true
+						setErr(&clientErr, err)
 					}
 					contPending, contPendingN = nil, 0
-				} else if id != "" && id != contLastID {
-					if ferr := p.contBind(r.Context(), contTag, id, groupID); ferr != nil {
-						contFail = ferr
-						exit()
-						return
-					}
-					contLastID = id
+				}
+				if ack.failure.ET != "" {
+					cur.abortWSRound(p, relayCtx, sel, reqModel, groupID, ack.failure, downstreamWriteFailed)
+				}
+				if contFail != nil || downstreamWriteFailed {
+					exit()
+					return
 				}
 			}
 			if err := client.Write(relayCtx, typ, out); err != nil {
+				if ack != nil && !wasAcked {
+					cur.discardWSPrefix(nil, ack.item)
+				}
 				downstreamWriteFailed = true
 				setErr(&clientErr, err)
 				exit()
@@ -417,7 +430,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			}
 			// 业务交付计数：网关生成的错误帧 / 关闭帧 / ping 不计（上方），
 			// 上游错误载荷帧是失败信号而非模型产出，同样不计。
-			if frameErr == nil {
+			if business {
 				cur.businessN++
 			}
 		}
@@ -468,26 +481,17 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// 下方关闭传播解除），同锁互斥即无数据竞争。
 	// 轮级用量/帧数不再在这里聚合（§6.2：每轮已在终态帧处结算）；收尾只拿
 	// 当前轮快照（连接级观测 + 未完成轮的失败行）。
+	// logWithCtx 不再用连接首帧时间覆盖本轮 TTFT。
 	logCtx := relayCtx
-	if ttft != nil {
-		logCtx = context.WithValue(relayCtx, ctxKeyTTFT{}, ttft)
-	}
-	if contFail != nil {
-		p.relayWSContFail(client, up, &wg, logCtx, contFail, contAcked, cur, sel, groupID, reqModel, start)
-		return true, nil
-	}
-	if contTag != "" && !contAcked && len(contPending) > 0 {
+	if contFail == nil && contTag != "" && !contAcked && len(contPending) > 0 {
 		// 流结束而无 id 帧（无可续接身份）：缓冲字节安全放出（与 REST 闸门
 		// EOF 放行同轨——pending 恒无 id，放出零绑定泄漏）。
 		fctx, fcancel := context.WithTimeout(r.Context(), responsesWSCloseTimeout)
-		for _, pf := range contPending {
-			if err := client.Write(fctx, pf.typ, pf.frame); err != nil {
-				downstreamWriteFailed = true
-				endMu.Lock()
-				clientErr = err
-				endMu.Unlock()
-				break
-			}
+		if err := cur.flushWSPrefix(fctx, client, contPending, outputCounts{}); err != nil {
+			downstreamWriteFailed = true
+			endMu.Lock()
+			clientErr = err
+			endMu.Unlock()
 		}
 		fcancel()
 		contPending = nil
@@ -495,21 +499,26 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	endMu.Lock()
 	uc, ue, ce, pe := upClose, upErr, clientErr, pingErr
 	endMu.Unlock()
-	end, endErr := relayClassify(uc, ue, ce, pe, cur.completed())
-	// 收尾改判（spec-inband-error-truth §3-3 + upstream-error-attribution §2 A2）：
-	// 上游"正常关闭"但本连接上见过未清零的错误帧 ⇒ 失败；上游**错误**关闭（1011
-	// 等）同办——流内载荷是上游对失败原因的明确表态，比关闭码更有信息量（429/4xx/
-	// 5xx 按既有码表归因）。**两个都换**——正常关闭时 relayClassify 的 endErr 是
-	// nil，只换 end 会让 wsCloseStatus(nil) 返 1011、客户端拿到虚构的内部错误码，
-	// 且 errors.AsType[*PayloadError](nil) 永不成立、"关闭码保持 1000"写不出来。
-	//
-	// `!cur.completed()` 是**已完成轮门**（A3，用户裁决）：本轮已到终态
-	// （completed/incomplete）之后到达的错误帧是轮外陈旧载荷，不得覆盖本轮归因
-	// （也就不会把已交付的一轮改成失败）。
-	if upPayloadErr != nil && !cur.completed() &&
-		(end == relayEndUpstreamClosed || end == relayEndUpstreamError) {
-		end, endErr = relayEndUpstreamError, upPayloadErr
+	// relayCancel + endMu 的快照封住新写入；只等已取消的 create 写者撤回或提交，
+	// 不等仍在 client.Read 的循环。本轮已结算但下一个 create 没收到响应也要独立收尾。
+	creates.writing.Wait()
+	if contFail != nil {
+		p.relayWSContFail(client, up, &wg, logCtx, contFail, contAcked, cur, sel, groupID, reqModel, start)
+		return true, nil
 	}
+	for range creates.remaining() {
+		if cur.state == RoundOpen {
+			end, cause := cur.classifyClose(uc, ue, ce, pe)
+			failure := streamFailure{ET: domain.ErrAbort}
+			if end != relayEndClientAbort {
+				failure = wsCloseFailure(cause)
+			}
+			cur.abortWSRound(p, logCtx, sel, reqModel, groupID, failure, downstreamWriteFailed)
+		}
+		cur.roll(time.Now())
+		downstreamWriteFailed = false
+	}
+	end, endErr := cur.classifyClose(uc, ue, ce, pe)
 	p.relayWSPropagate(client, up, logCtx, sel, cur, groupID, reqModel, start, downstreamWriteFailed, end, endErr)
 	wg.Wait() // client-loop 的阻塞 Read 已被上方关闭传播/直拆解除
 	return true, nil
@@ -538,10 +547,8 @@ func isResponsesCompleted(data []byte) bool {
 
 // isResponsesCreated 判定一帧是否是 response.created（轮边界判据，6 行、零分配）。
 //
-// 一轮真正的开始**必然**伴随上游的 response.created（带新 response id），故它才是
-// 「下一轮起点」的唯一凭据：completed 之后到达的收尾杂帧（response.done /
-// output_item.done / 心跳型事件 / 回声）不得翻轮——否则会开出一个从未真正开始的
-// 空轮，收尾时落一条 none/200 的假成功行（虚增 request_count + 白扣一条零价账）。
+// created 仍可独立开轮；省略 created 的回复则必须有新 create 票据和足够的归属证据。
+// 无新请求的尾帧（response.done / output_item.done / 心跳 / 回声）不翻轮。
 // 实现照抄 isResponsesCompleted：scanKeyValue 精确取 type 后 bytes.Equal（不反序列化、
 // 不分配）；同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
 //
@@ -629,6 +636,30 @@ func isResponsesTerminalType(name []byte) bool {
 		bytes.Equal(name, incompleteTypeBytes)
 }
 
+// siwcClientCreate 同连接只允许原客户端模型；仅显式/省略 type 的 create 复用首帧映射。
+// SDK 负责完整 JSON 与控制帧校验。这里仅遍历顶层选择器，嵌套值整体跳过。
+func siwcClientCreate(frame []byte, reqModel string) (create bool, reject string) {
+	var fields [2][]byte
+	if scanUniqueTopLevelKeys(frame, []string{"type", "model"}, fields[:]) != "" {
+		return false, codexInvalidBodyMsg
+	}
+	typ, model := fields[0], fields[1]
+	if modelStringEquals(typ, "response.interrupt") {
+		return false, ""
+	}
+	if len(model) < 3 || model[0] != '"' {
+		return false, codexInvalidBodyMsg
+	}
+	if !modelStringEquals(model, reqModel) {
+		return false, "Reconnect to change the model."
+	}
+	// SDK 会将其它 type 改成 create；既不能把控制帧改写到目标，也不能让别名直接出网。
+	if typ != nil && !modelStringEquals(typ, "response.create") {
+		return false, codexInvalidBodyMsg
+	}
+	return true, ""
+}
+
 // wsFirstFrameForSel 按本次尝试的 sel 改写首帧模型：sel.Model 非空且与 reqModel
 // 不同 → sjson 改写 model（改写失败/帧非合法 JSON → 原样返回，上游或 SDK 自行
 // 校验）。由 wsAttempt 在拨号前调用（每次尝试一次，故障转移换号按当次 sel 重算），
@@ -668,9 +699,7 @@ func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, a
 // 读帧之后、选号与拨号之前用 duplicateTopLevelKey 校验并回错误帧（与 HTTP 入口
 // caller.go 同一条规则）。
 //
-// ⚠ 范围限定：该守卫只覆盖**首帧**（response.create）。后续客户端帧按字节原样
-// 转发（本文件上方 client-loop），它们的 model 不参与路由、也不做重复键校验；
-// 因此不要把首帧守卫描述成「整个 WS 会话的模型身份已强制」。
+// 该守卫只覆盖首帧。后续帧不重新路由；仅 SIWC 的 client-loop 另校验并复用首帧映射。
 func relayWSFirstFrame(up wsRelayTransport, r *http.Request, firstTyp websocket.MessageType, first []byte) error {
 	// 首帧未送达视为上游未消费，不可记业务帧已见，保留可重试语义。错误原样返回
 	// （保留错误链：Codex 分支要按 errors.Is 识别 SDK 本地拒绝）。
@@ -683,18 +712,9 @@ func relayWSFirstFrame(up wsRelayTransport, r *http.Request, firstTyp websocket.
 
 // relayWSContFail 硬续接 fail-closed 收尾（relayWS 提取）：绑定权威不可用/冲突
 // ——缓冲帧弃置（未绑定 id 永不达客户端），错误帧可达后收尾；已消耗用量保留计费；
-// 网关侧失败不冷却账号（health=nil）。ACK 后新 id 绑定失败 = 帧已可见，走
-// sent_ambiguous 终态（与流中止同轨）。错误帧写出后 CloseNow 直拆（免库内 5s
-// 握手超时），wg.Wait 全 join。记录/字段/时机逐字一致。
-//
-// 轮归属（§6.2「两表同 ID」）：本收尾写的是**当前轮**（rd）——ID/created_at/
-// LatencyMS 全部由 rd 提供（buildRoundLog），不得另取 reqID/time.Now()。若本轮
-// 已是 Completed*（完成帧 = 吸收态，且已当场结算），这里不再写行。
+// 网关侧失败不冷却账号（health=nil）。此前轮次的 ACK 成功不等于本轮已交付；
+// 当前轮及所有已确认的待答 create 各按自己的交付事实结算，不重写终态轮。
 func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg *sync.WaitGroup, logCtx context.Context, contFail *formatError, contAcked bool, rd *round, sel *api.Selection, groupID int64, reqModel string, start time.Time) {
-	// 硬续接 fail-closed（WS create 面）：绑定权威不可用/冲突——缓冲帧
-	// 弃置（未绑定 id 永不达客户端），错误帧可达后收尾；已消耗用量保留
-	// 计费；网关侧失败不冷却账号（health=nil）。ACK 后新 id 绑定失败 =
-	// 帧已可见，走 sent_ambiguous 终态（与流中止同轨）。
 	// 错误帧写出后 CloseNow 直拆：空闲客户端不回关闭握手，优雅 Close 会把
 	// 收尾挂在库内握手超时上（5s）——relay 退出不得等客户端响应，主动
 	// 拆连接解除 client-loop 的阻塞 Read 后 wg.Wait 全 join。
@@ -712,7 +732,6 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 	//   - ACK 后（帧已可见）：与流中止同轨的派生归因——**不得再默认 abort**。
 	var f streamFailure
 	if contAcked {
-		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
 		f = classifyStreamFailure(contFail)
 	} else {
 		out.Result = ResultFailed
@@ -723,8 +742,6 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 		// 换号既取不到 previous_response_id，也会让客户端看到两段语义。这里
 		// 无法用「零字节」判定换号权——正确判据是续接绑定本身。
 		out.Terminal = true
-		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
-		out.Timing.TTFTMS = rd.ttft
 		f = streamFailure{
 			Status:  contFail.status,
 			ET:      domain.Err5xx,
@@ -732,22 +749,28 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 			Message: failureMessage(contFail),
 		}
 	}
-	// 网关侧失败不冷却账号（health=nil）：续接权威不可用是网关自身的问题。
-	p.observeDispatchOutcome(logCtx, out, nil)
-	// 交付事实（唯一折算入口）：framesSent = 本轮真实业务帧计数，在写终态错误帧
-	// **之前**就已冻结（businessN 只由 up-loop 写，这里读的是终值）。contFail 是
-	// 网关 fail-closed 收尾（绑定/缓冲/ACK 失败），不是客户端侧结束，也没有业务
-	// 帧写失败——writeFailed/clientCancel 恒 false；后续写 wsErrorFrame 的成败不
-	// 改变交付事实（错误帧不是业务帧）。
-	commit := commitStateFor(rd.businessN > 0, false, false)
-	if !rd.completed() {
-		rd.state = RoundAborted
-		l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
-		// 与其余中止/失败出口同口径：contFail 的文案就是网关给出的失败原因
-		// （续接权威不可用/绑定冲突），落盘后 err_logs 才有可读文本。
-		l.ErrorMessage = f.message()
-		rd.settle(p, sel, l)
+	// 写者已经退出。仅当前轮可能交付过业务帧；错误帧不改变交付事实。
+	for pending := rd.ws.creates.remaining(); ; pending-- {
+		if rd.state == RoundOpen {
+			rd.state = RoundAborted
+			commit := commitStateFor(rd.businessN > 0, false, false)
+			l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
+			l.ErrorMessage = redactLogKey(f.message(), upstreamKeyOf(sel))
+			rd.settle(p, sel, l)
+		}
+		if pending == 0 {
+			break
+		}
+		rd.roll(time.Now())
 	}
+	// 网关侧失败不冷却账号（health=nil），只提交最后一轮的连接观测。
+	if contAcked {
+		out = wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft)
+	} else {
+		out.Usage = wsUsageFromTuple(rd.usageSnapshot())
+		out.Timing.TTFTMS = rd.ttft
+	}
+	p.observeDispatchOutcome(logCtx, out, nil)
 	sel.HandleOrDetached().Release() // CAS 幂等：收尾已释放过则为 no-op
 	up.CloseNow()
 	wg.Wait()
@@ -766,7 +789,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 	case relayEndUpstreamClosed:
 		_ = up.Close(websocket.StatusNormalClosure, "") // 上游已发关闭帧，完成握手
 		// 先记录后关：业务帧已见，成功落盘后再向客户端发关闭帧
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usageSnapshot()), sel, rd, groupID, reqModel, true, false, nil)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForSuccess(base, rd.ttft, rd.usageSnapshot()), sel, rd, groupID, reqModel, true, false, nil, nil)
 		_ = client.Close(websocket.StatusNormalClosure, "")
 	case relayEndClientAbort:
 		_ = client.CloseNow() // 客户端已断开，免握手等待
@@ -775,7 +798,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 			code = wsCloseStatus(endErr)
 		}
 		// 客户端 abort：业务帧已见但不计冷却，向上游传播关闭
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForClientAbort(base, rd.businessN > 0, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr, nil)
 		_ = up.Close(code, "")
 	case relayEndUpstreamError:
 		// 上游错误/心跳超时：业务帧已见但连接异常，需冷却。sent/writeFailed 都是
@@ -783,11 +806,11 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 		// 失败）；reportWSOutcome 先落盘，随后才写关闭帧，故取值不随补写漂移。
 		// 真实计数只进持久化（reportWSOutcome 的 sent 形参），不进 outcome 的
 		// 类型层编码（见 typeLayerTerminalFailure）。
-		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr)
+		_ = p.reportWSOutcome(logCtx, wsOutcomeForUpstreamError(base, rd.usageSnapshot(), rd.ttft), sel, rd, groupID, reqModel, rd.businessN > 0, writeFailed, endErr, nil)
 		code := wsCloseStatus(endErr)
 		// 流内错误载荷（spec-inband-error-truth §3-3）：上游**确实**是正常关闭
 		// （发完错误帧后 1000），客户端观感不得变——关闭码保持 1000，不虚构 1011。
-		if _, ok := errors.AsType[*sserelay.PayloadError](endErr); ok {
+		if _, ok := errors.AsType[*sserelay.PayloadError](endErr); ok || rd.ws.result == ResultFailed {
 			code = websocket.StatusNormalClosure
 		}
 		_ = client.Close(code, "")
