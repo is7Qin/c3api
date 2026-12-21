@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -342,6 +343,86 @@ func TestFileNamespaceIsolation(t *testing.T) {
 			require.Nil(t, ri.LastUsedAt)
 		})
 	}
+}
+
+func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
+	const resp, chat = domain.FormatOpenAIResponses, domain.FormatOpenAIChat
+	for _, tc := range []struct {
+		name                     string
+		formats                  []domain.RequestFormat
+		override, busy, disabled bool
+		status                   int
+		winner                   int64
+	}{
+		{"project and missing conversion", []domain.RequestFormat{resp}, true, false, false, 400, 0},
+		{"project and usable conversion", []domain.RequestFormat{resp, chat}, true, false, false, 200, 2},
+		{"project and busy conversion", []domain.RequestFormat{resp, chat}, true, true, false, 429, 0},
+		{"project and missing model", []domain.RequestFormat{resp, chat}, true, false, false, 404, 0},
+		{"busy direct and dedicated fallback", []domain.RequestFormat{resp, chat}, false, true, false, 429, 0},
+		{"ready direct and dedicated fallback", []domain.RequestFormat{resp, chat}, false, false, false, 200, 2},
+		{"missing direct and dedicated fallback", []domain.RequestFormat{resp}, false, false, false, 404, 0},
+		{"busy direct and usable fallback", []domain.RequestFormat{resp, chat, resp}, false, true, false, 200, 3},
+		{"disabled allows fallback", []domain.RequestFormat{resp, chat}, false, true, true, 200, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fileRoute(t, tc.formats...)
+			f.waiting = nil
+			if tc.disabled {
+				f.cfg.FilesModel, f.cfg.FilesTemplateID = "", 0
+			}
+			if tc.busy {
+				f.hold(t, chat)
+			}
+			var w *httptest.ResponseRecorder
+			if tc.override {
+				f.key("ck-1", 1, domain.ProtocolConvertRespToChat)
+				body := `{"model":"gpt-4o","input":"hello"}`
+				if tc.name == "project and missing model" {
+					body = `{"model":"unknown","input":"hello"}`
+				}
+				r := contResponsesReq(body)
+				r.Header.Set("OpenAI-Project", "private-project")
+				w = httptest.NewRecorder()
+				f.HandleResponses(w, r)
+			} else {
+				f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+				w = chatOnce(f.Proxy, "ck-1")
+			}
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == 400 {
+				require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+			}
+			if tc.status == 429 {
+				require.Equal(t, "1", w.Header().Get("Retry-After"))
+			}
+			if tc.winner == 0 {
+				require.Empty(t, f.calls)
+			} else {
+				require.Len(t, f.calls, 1)
+				require.Equal(t, tc.winner, f.calls[0].AccountID)
+				require.EqualValues(t, 1, f.calls[0].Ordinal)
+			}
+			if !tc.disabled {
+				ri, _ := f.sched.Runtime(1)
+				require.Nil(t, ri.LastUsedAt)
+			}
+		})
+	}
+}
+
+func TestFileExcludedFallbackPreservesDirectWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := fileRoute(t, domain.FormatOpenAIResponses, domain.FormatOpenAIChat)
+		f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+		holder, _ := f.hold(t, domain.FormatOpenAIChat)
+		w := httptest.NewRecorder()
+		go f.HandleChat(w, chatRequest("ck-1", false))
+		f.parked(t)
+		holder.Handle.Release()
+		f.dispatched(t, w, 2)
+		ri, _ := f.sched.Runtime(1)
+		require.Nil(t, ri.LastUsedAt)
+	})
 }
 
 func TestFileResourceAdmission(t *testing.T) {

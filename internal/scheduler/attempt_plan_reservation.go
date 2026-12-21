@@ -313,6 +313,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		// 只有首次遍历的每个候选都明确缺能力才算不支持。空计划、过期叶和
 		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
 		if filesExcluded && visited == 0 && !plan.reservationStarted {
+			plan.filesExcluded = true
 			return nil, Attempt{}, ErrFormatUnavailable
 		}
 		if visited > 0 && !plan.reservationStarted {

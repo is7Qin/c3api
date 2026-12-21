@@ -115,10 +115,6 @@ func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
 	if in.identity.RequireFilesTemplate && d.local == errContStale {
 		d.local = errFileStale
 	}
-	if native && in.identity.FilesTemplateID != 0 && !in.identity.AllowFilesTemplate && in.ref.Model != "" &&
-		d.err == api.ErrFormatUnavailable && d.plan.CanonicalClass() != "" {
-		d.err, d.local = nil, errFileHeaders
-	}
 	return
 }
 
@@ -147,7 +143,8 @@ func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *admission.Ticket, grant *admission.Signal) scheduler.FirstReservation {
 	first := scheduler.FirstReservation{Watch: watch, Grant: grant, Pin: in.pin}
 	ref := in.ref
-	var busy bool
+	var busy, headerBlocked bool
+	var directErr error
 	if in.pin == nil {
 		d.conversion = ""
 	}
@@ -191,7 +188,20 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			first.Busy = false
 			return first
 		}
+		// A Files-excluded fallback is not an alternative. Keep the direct
+		// outcome even when the no-wait fast path had no Busy hint. A real
+		// fallback (including a busy one) still outranks a header refusal.
+		if d.conversion == "" {
+			directErr = d.err
+			headerBlocked = d.plan.FilesExcluded() && !in.identity.AllowFilesTemplate && ref.Model != "" &&
+				(in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS)
+		} else if d.plan.FilesExcluded() {
+			d.err = directErr
+		}
 		if first.PreferredBusy || in.fallback == "" || d.conversion != "" {
+			if headerBlocked && d.err == api.ErrFormatUnavailable {
+				d.err, d.local = nil, errFileHeaders
+			}
 			first.Busy = first.Busy || busy
 			return first
 		}

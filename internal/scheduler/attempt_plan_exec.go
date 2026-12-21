@@ -87,7 +87,12 @@ type selectSession struct {
 	continuationIncompatible bool
 	geminiActionUnsupported  bool
 	mediaUnsupported         bool
+	filesExcluded            bool
 }
+
+// FilesExcluded distinguishes a lane ruled out by Files isolation from a
+// missing route or a valid lane with no capacity.
+func (p *selectSession) FilesExcluded() bool { return p != nil && p.filesExcluded }
 
 // MediaUnsupported distinguishes a proven transport mismatch from a missing route.
 func (p *selectSession) MediaUnsupported() bool {
