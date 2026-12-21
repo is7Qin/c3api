@@ -333,26 +333,19 @@ func runAnthropicTTLLane(t *testing.T, upURL string) *domain.UsageLog {
 	return store.logs[0]
 }
 
-// message_delta 的输入是累计快照。715 恰好进入长档，冲突的快照不能拼出长档。
+// message_delta 的净输入和缓存读逐字段取最后一次有效值，完整输入 715 恰好进入长档。
 func TestProxyAnthropicLateInput(t *testing.T) {
 	const (
-		net  = `"input_tokens":10,`
-		read = `"cache_read_input_tokens":5,`
-		both = net + read
-		zero = `"input_tokens":0,"cache_read_input_tokens":0,`
+		net      = `"input_tokens":10,`
+		read     = `"cache_read_input_tokens":5,`
+		both     = net + read
+		tenZero  = net + `"cache_read_input_tokens":0,`
+		fiveFive = `"input_tokens":5,` + read
+		zero     = `"input_tokens":0,"cache_read_input_tokens":0,`
 	)
-	prices := promptPrices()
-	for _, v := range prices.variants["gpt-4o"] {
-		if v.CtxMin != nil {
-			*v.CtxMin = 715
-		}
-	}
 	// 普通写 400、1h 写 300；第四列为混合均价，1h 仍按 60e9 单独计费。
 	short := [4]int64{8e9, 40e9, 4e8, 31_428_571_429}
 	long := [4]int64{16e9, 60e9, 8e8, 37_142_857_143}
-	full := usageTuple{it: 10, cr: 5, ot: 20, cc: 700, cc1h: 300}
-	netOnly := usageTuple{it: 10, ot: 20, cc: 700, cc1h: 300}
-	readOnly := usageTuple{cr: 5, ot: 20, cc: 700, cc1h: 300}
 	for _, lane := range []struct {
 		format domain.RequestFormat
 		post   func(*testing.T, *Proxy) *httptest.ResponseRecorder
@@ -360,14 +353,46 @@ func TestProxyAnthropicLateInput(t *testing.T) {
 		{domain.FormatAnthropic, postAnthropicStream},
 		{domain.FormatOpenAIChat, postChatStream},
 	} {
-		t.Run(string(lane.format), func(t *testing.T) {
-			run := func(start string, deltas ...string) *domain.UsageLog {
-				t.Helper()
+		for _, tc := range []struct {
+			name, start    string
+			deltas         []string
+			it, cr, prompt int64
+			rates          [4]int64
+			cost           int64
+		}{
+			{"late pair", zero, []string{both}, 10, 5, 715, long, 27_364_000},
+			{"repeated pair", "", []string{both, both}, 10, 5, 715, long, 27_364_000},
+			{"late input", zero, []string{net}, 10, 0, 710, short, 22_880_000},
+			{"late read", zero, []string{read}, 0, 5, 705, short, 22_802_000},
+			{"correct after reset", both, []string{zero, "", `"input_tokens":11,"cache_read_input_tokens":6,`}, 11, 6, 717, long, 27_380_800},
+			{"reduce input", both, []string{fiveFive}, 5, 5, 710, short, 22_842_000},
+			{"shift to input", fiveFive, []string{tenZero}, 10, 0, 710, short, 22_880_000},
+			{"shift to read", net, []string{fiveFive}, 5, 5, 710, short, 22_842_000},
+			{"all read", net, []string{`"input_tokens":0,"cache_read_input_tokens":10,`}, 0, 10, 710, short, 22_804_000},
+			{"fill read", net, []string{both}, 10, 5, 715, long, 27_364_000},
+			{"fill input", read, []string{both}, 10, 5, 715, long, 27_364_000},
+			{"only read", net, []string{read}, 10, 5, 715, long, 27_364_000},
+			{"replace zero read", tenZero, []string{read}, 10, 5, 715, long, 27_364_000},
+			{"only input", read, []string{net}, 10, 5, 715, long, 27_364_000},
+			{"raise read", read, []string{net + `"cache_read_input_tokens":6,`}, 10, 6, 716, long, 27_364_800},
+			{"clear both", both, []string{zero}, 0, 0, 700, short, 22_800_000},
+			{"clear input", both, []string{fiveFive, `"cache_read_input_tokens":8,`, `"input_tokens":0,`, `"cache_read_input_tokens":null,`}, 0, 8, 708, short, 22_803_200},
+			{"clear read", both, []string{`"cache_read_input_tokens":0,`, ""}, 10, 0, 710, short, 22_880_000},
+			{"up one", `"input_tokens":9,` + read, []string{net}, 10, 5, 715, long, 27_364_000},
+			{"down one", both, []string{`"input_tokens":9,`}, 9, 5, 714, short, 22_874_000},
+			{"negative input", zero, []string{`"input_tokens":-1,` + read}, 0, 5, 705, short, 22_802_000},
+			{"quoted read", both, []string{`"input_tokens":-1,"cache_read_input_tokens":"4",`}, 10, 4, 714, short, 22_881_600},
+			{"quoted input", both, []string{`"input_tokens":"9","cache_read_input_tokens":-1,`}, 9, 5, 714, short, 22_874_000},
+			{"null and omitted", both, []string{`"input_tokens":null,"cache_read_input_tokens":null,`, ""}, 10, 5, 715, long, 27_364_000},
+			{"invalid numbers", both, []string{`"input_tokens":1.5,"cache_read_input_tokens":1e3,`, `"input_tokens":9223372036854775808,"cache_read_input_tokens":"bad",`}, 10, 5, 715, long, 27_364_000},
+			{"first key wins", both, []string{`"input_tokens":null,"input_tokens":0,"cache_read_input_tokens":4,` + read}, 10, 4, 714, short, 22_881_600},
+		} {
+			t.Run(string(lane.format)+"/"+tc.name, func(t *testing.T) {
 				events := [][2]string{
-					{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"usage":{` + start + `"output_tokens":0,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}}}`},
+					{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"gpt-4o","content":[],"usage":{` + tc.start + `"output_tokens":0,"cache_creation_input_tokens":700,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300}}}}`},
 					{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`},
 				}
-				for _, delta := range deltas {
+				for _, delta := range tc.deltas {
 					events = append(events, [2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{` + delta + `"output_tokens":20,"cache_creation_input_tokens":0}}`})
 				}
 				events = append(events, [2]string{"message_stop", `{"type":"message_stop"}`})
@@ -375,32 +400,28 @@ func TestProxyAnthropicLateInput(t *testing.T) {
 				defer up.Close()
 				store := &captureLogStore{}
 				p := newConvertedTestProxyLogs(t, up.URL, []domain.RequestFormat{domain.FormatAnthropic}, []domain.ProtocolConvert{domain.ProtocolConvertChatToMess}, store, 30*time.Second)
+				prices := promptPrices()
+				for _, v := range prices.variants["gpt-4o"] {
+					if v.CtxMin != nil {
+						*v.CtxMin = 715
+					}
+				}
 				p.bill = &BillingHooks{Resolver: prices, Balances: billing.NewBalances(fakeBalanceLoader{}, nil)}
+				var flow flowCapture
+				p.pipelineFlowAppend = flow.append
 				require.Equal(t, http.StatusOK, lane.post(t, p).Code)
 				rows := drainLogs(t, p, store)
 				require.Len(t, rows, 1)
 				require.Equal(t, lane.format, rows[0].Format)
-				return rows[0]
-			}
-
-			requirePromptBill(t, run(zero, both), full, long, 27_364_000)
-			requirePromptBill(t, run("", both, both), full, long, 27_364_000)
-			requirePromptBill(t, run(zero, net), netOnly, short, 22_880_000)
-			requirePromptBill(t, run(zero, read), readOnly, short, 22_802_000)
-			requirePromptBill(t, run(both, zero, "", `"input_tokens":11,"cache_read_input_tokens":6,`), full, long, 27_364_000)
-			conflict := run(net, `"input_tokens":5,"cache_read_input_tokens":5,`)
-			require.Equal(t, int64(710), pricingPromptTokens(conflict))
-			requirePromptBill(t, conflict, netOnly, short, 22_880_000)
-			compatible := run(net, both)
-			require.Equal(t, int64(715), pricingPromptTokens(compatible))
-			requirePromptBill(t, compatible, full, long, 27_364_000)
-			requirePromptBill(t, run(net, `"input_tokens":0,"cache_read_input_tokens":10,`), netOnly, short, 22_880_000)
-			requirePromptBill(t, run(net, read), netOnly, short, 22_880_000)
-			requirePromptBill(t, run(read, net), readOnly, short, 22_802_000)
-			requirePromptBill(t, run(read, net+`"cache_read_input_tokens":6,`), readOnly, short, 22_802_000)
-			requirePromptBill(t, run(read, both), full, long, 27_364_000)
-			requirePromptBill(t, run(zero, `"input_tokens":-1,`+read), usageTuple{ot: 20, cc: 700, cc1h: 300}, short, 22_800_000)
-		})
+				require.Equal(t, 2, prices.call, "一次预检、一次结算")
+				require.Equal(t, tc.prompt, pricingPromptTokens(rows[0]))
+				require.Equal(t, tc.prompt+20, rows[0].TotalTokens)
+				requirePromptBill(t, rows[0], usageTuple{it: tc.it, cr: tc.cr, ot: 20, cc: 700, cc1h: 300}, tc.rates, tc.cost)
+				outcomes := flow.snapshot()
+				require.Len(t, outcomes, 1)
+				require.Equal(t, AttemptUsage{InputTokens: tc.it, CacheReadTokens: tc.cr, OutputTokens: 20, CacheCreationTokens: 700, CacheCreation1hTokens: 300}, outcomes[0].Usage)
+			})
+		}
 	}
 }
 
@@ -409,7 +430,7 @@ func TestAnthropicLateInputZeroAlloc(t *testing.T) {
 	var it, cr int64
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
 		f, _ := scanAnthropicUsageFrame(delta, false)
-		it, cr = f.completeInput(10, 0)
+		it, cr = f.completeInput(5, 6)
 	}))
 	require.Equal(t, int64(10), it)
 	require.Equal(t, int64(5), cr)
