@@ -25,8 +25,10 @@ import (
 const mediaChat = `{"model":"gpt-4o","messages":[{"role":"user","content":[{"type":"text","text":"listen"},{"type":"input_audio","input_audio":{"format":"wav","data":"AAA="}}]}]}`
 
 const (
-	mediaUserAudio = `{"model":"gpt-4o","input":[{"type":"message","role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AAA="}]}]}`
-	mediaQuoted    = `{"input":[{"role":"user","content":[{"type":"input_text","text":"{\"type\":\"input_audio\",\"file_id\":\"file-1\"}"}]},{"type":"function_call","arguments":"{\"type\":\"input_video_reference\"}"}],"metadata":{"type":"media_user_message","file_id":"file-x"},"tools":[{"type":"function","name":"video_read","description":"input_audio","parameters":{"properties":{"file_id":{"type":"input_audio"}}}}]}`
+	mediaChatReplayEscaped = `{"model":"gpt-4o","\u006dessages":[{"\u0061udio":{"\u0069d":"a"},"content":null,"\u0072ole":"\u0061ssistant"}]}`
+	mediaChatReplay        = `{"model":"gpt-4o","messages":[{"role":"assistant","content":"transcript","audio":{"id":"audio-prev"}},{"role":"user","content":"continue"}]}`
+	mediaUserAudio         = `{"model":"gpt-4o","input":[{"type":"message","role":"user","content":[{"type":"input_audio","audio_url":"data:audio/wav;base64,AAA="}]}]}`
+	mediaQuoted            = `{"input":[{"role":"user","content":[{"type":"input_text","text":"{\"type\":\"input_audio\",\"file_id\":\"file-1\"}"}]},{"type":"function_call","arguments":"{\"type\":\"input_video_reference\"}"}],"metadata":{"type":"media_user_message","file_id":"file-x"},"tools":[{"type":"function","name":"video_read","description":"input_audio","parameters":{"properties":{"file_id":{"type":"input_audio"}}}}]}`
 )
 
 func TestMediaClassifier(t *testing.T) {
@@ -58,6 +60,12 @@ func TestMediaClassifier(t *testing.T) {
 		{"chat tool schema", domain.FormatOpenAIChat, `{"tools":[{"type":"function","function":{"name":"f","parameters":{"properties":{"file_id":{"type":"string"}}}}}]}`, 0},
 		{"other fields", resp, `{"instructions":"input_audio","audio":{"voice":"audio"},"prompt":{"variables":{"type":"input_video_reference"}},"tool_choice":{"type":"function","name":"video_read"}}`, 0},
 		{"chat audio", domain.FormatOpenAIChat, mediaChat, audio},
+		{"chat assistant replay", domain.FormatOpenAIChat, mediaChatReplay, audio},
+		{"chat escaped replay before role", domain.FormatOpenAIChat, mediaChatReplayEscaped, audio},
+		{"chat non-references", domain.FormatOpenAIChat, `{"audio":{"id":"preference"},"metadata":{"audio":{"id":"a"}},"messages":[{"role":"assistant","audio":null},{"role":"assistant","audio":{"id":null}},{"role":"assistant","audio":{"voice":"v"}},{"role":"user","audio":{"id":"a"},"content":"{\"audio\":{\"id\":\"a\"}}"}]}`, 0},
+		{"chat opaque payloads", domain.FormatOpenAIChat, `{"messages":[{"role":"assistant","tool_calls":[{"function":{"arguments":{"audio":{"id":"a"}}}}]}],"tools":[{"type":"function","function":{"parameters":{"properties":{"audio":{"id":"a"}}}}}]}`, 0},
+		{"video with opaque payloads", resp, `{"input":[{"type":"video_read_call","call_id":"v"},{"type":"function_call","arguments":{"call_id":"a","call_id":"b","audio":{},"audio":{}}}],"metadata":{"frames":[],"frames":[]}}`, video},
+		{"video with unrelated output", resp, `{"input":[{"type":"video_read_call","call_id":"v"},{"output":{"frames":[],"frames":[],"audio":{},"audio":{}},"type":"function_call_output"}]}`, video},
 		{"chat video", domain.FormatOpenAIChat, `{"messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://example.invalid"}}]}]}`, video},
 		{"gemini inline", domain.FormatGemini, `{"contents":[{"parts":[{"inlineData":{"mimeType":"AuDio\/wav","data":"AAA="}}]}]}`, audio},
 		{"gemini file", domain.FormatGemini, `{"contents":[{"parts":[{"fileData":{"mimeType":"video/mp4","fileUri":"gs://example/a"}}]}]}`, video},
@@ -94,6 +102,26 @@ func TestMediaAmbiguous(t *testing.T) {
 	} {
 		_, err := inspectMedia([]byte(body), domain.FormatOpenAIResponses, false)
 		require.Error(t, err)
+	}
+}
+
+func TestMediaReplayAmbiguous(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		format domain.RequestFormat
+		body   string
+	}{
+		{"call_id", domain.FormatOpenAIResponses, `{"input":[{"call_id":"a","\u0063all_id":"b","type":"video_metadata_call"}]}`},
+		{"frames", domain.FormatOpenAIResponsesWS, `{"input":[{"output":{"\u0066rames":[],"frames":[]},"type":"video_read_call_output"}]}`},
+		{"audio", domain.FormatOpenAIResponses, `{"input":[{"type":"video_read_call_output","output":{"audio":{},"\u0061udio":null}}]}`},
+		{"assistant id", domain.FormatOpenAIChat, `{"messages":[{"role":"assistant","audio":{"id":"a","\u0069d":"b"}}]}`},
+	} {
+		for _, managed := range []bool{false, true} {
+			t.Run(tc.name+"/files="+strconv.FormatBool(managed), func(t *testing.T) {
+				_, err := inspectMedia([]byte(tc.body), tc.format, managed)
+				require.ErrorIs(t, err, errInvalidMedia)
+			})
+		}
 	}
 }
 
@@ -199,10 +227,18 @@ func TestMediaManagedLimits(t *testing.T) {
 }
 
 func TestMediaNoNewAllocs(t *testing.T) {
-	for _, body := range [][]byte{[]byte(`{"model":"gpt-4o","input":"hi"}`), []byte(mediaQuoted), []byte(mediaUserAudio)} {
+	const resp, chat = domain.FormatOpenAIResponses, domain.FormatOpenAIChat
+	for _, tc := range []struct {
+		format domain.RequestFormat
+		body   string
+	}{
+		{resp, `{"model":"gpt-4o","input":"hi"}`}, {resp, mediaQuoted}, {resp, mediaUserAudio}, {resp, mediaClientVideo},
+		{chat, mediaChatReplay}, {chat, mediaChatReplayEscaped},
+	} {
+		body := []byte(tc.body)
 		for _, managed := range []bool{false, true} {
 			require.Zero(t, testing.AllocsPerRun(500, func() {
-				if _, err := inspectMedia(body, domain.FormatOpenAIResponses, managed); err != nil {
+				if _, err := inspectMedia(body, tc.format, managed); err != nil {
 					panic(err)
 				}
 			}))
@@ -275,6 +311,76 @@ func TestMediaNoLossyConversion(t *testing.T) {
 			} else {
 				require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
 			}
+		})
+	}
+}
+
+func TestMediaChatReplay(t *testing.T) {
+	const path = "/v1/chat/completions"
+	for _, managed := range []bool{false, true} {
+		t.Run("files="+strconv.FormatBool(managed), func(t *testing.T) {
+			up, capture := newPatchUpstream(t, 200, `{"model":"gpt-4o","choices":[]}`)
+			p := newTestProxyFormat(t, up.URL, domain.FormatOpenAIChat)
+			f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
+			f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+			if managed {
+				p.cfg.FilesModel, p.cfg.FilesTemplateID = "gpt-4o", 99
+				f.cfg.FilesModel, f.cfg.FilesTemplateID = "gpt-4o", 99
+			}
+			for i, body := range []string{mediaChatReplay, mediaChatReplayEscaped} {
+				require.Equal(t, 200, postMedia(p, path, body).Code)
+				require.Equal(t, body, string(capture.snapshot()[i].Body))
+				w := postMedia(f.Proxy, path, body)
+				require.Equal(t, 400, w.Code, w.Body.String())
+				require.Contains(t, w.Body.String(), errMediaUnsupported.msg)
+			}
+			require.Empty(t, f.calls)
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, f.admission.account.Load())
+			ri, _ := f.sched.Runtime(1)
+			require.Nil(t, ri.LastUsedAt)
+		})
+	}
+}
+
+func TestMediaDisabledDirectFallback(t *testing.T) {
+	const chat, resp = domain.FormatOpenAIChat, domain.FormatOpenAIResponses
+	for _, tc := range []struct {
+		name    string
+		formats []domain.RequestFormat
+		status  int
+	}{
+		{"missing target", []domain.RequestFormat{chat}, 404},
+		{"missing target no wait", []domain.RequestFormat{chat}, 404},
+		{"present target", []domain.RequestFormat{chat, resp}, 400},
+		{"held target", []domain.RequestFormat{chat, resp}, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAdmissionRoute(t, tc.formats...)
+				f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+				f.accounts[0].Enabled = false
+				f.reload(t)
+				switch tc.name {
+				case "missing target no wait":
+					f.waiting = nil
+				case "held target":
+					f.hold(t, resp)
+				}
+				w := postMedia(f.Proxy, "/v1/chat/completions", mediaChat)
+				require.Equal(t, tc.status, w.Code, w.Body.String())
+				if tc.status == 400 {
+					require.Contains(t, w.Body.String(), errMediaUnsupported.msg)
+				}
+				require.Empty(t, w.Header().Get("Retry-After"))
+				require.Empty(t, f.calls)
+				require.Empty(t, f.attempts.snapshot())
+				require.Zero(t, f.admission.account.Load())
+				if tc.name == "present target" {
+					ri, _ := f.sched.Runtime(2)
+					require.Nil(t, ri.LastUsedAt)
+				}
+			})
 		})
 	}
 }

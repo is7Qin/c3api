@@ -100,6 +100,11 @@ func (in *firstRoute) nativeResponses() bool {
 	return (in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS) && in.ref.Format == string(in.rm.format)
 }
 
+// A configured but lossy target can prove model presence, never win a lease.
+func (in *firstRoute) canConvert() bool {
+	return in.fallback != "" && in.media.needs == 0 && len(in.media.files) == 0
+}
+
 func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
 	native := in.nativeResponses()
 	if native {
@@ -200,44 +205,50 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			}
 			return first
 		}
-		if d.conversion == "" && in.media.needs != 0 && ref.Model != "" && errors.Is(d.err, api.ErrTransportUnsupported) {
-			d.err, d.local = nil, errMediaUnsupported
+		staticMiss := errors.Is(d.err, api.ErrFormatUnavailable) || errors.Is(d.err, api.ErrNoAvailable)
+		if in.pin == nil && !staticMiss && !errors.Is(d.err, api.ErrAttemptsExhausted) {
+			first.Busy = false
 			return first
 		}
-		if in.pin != nil {
+		if d.conversion == "" {
+			directErr, directBusy = d.err, first.Busy
+			if in.pin == nil && !first.PreferredBusy && in.canConvert() {
+				d.conversion = in.fallback
+				ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
+				continue
+			}
+		}
+		// Only a real fallback can supersede capacity or a proven direct
+		// refusal. An exact pin can prove exclusion too, before stale handling.
+		first.Busy = first.Busy || directBusy
+		switch {
+		case staticMiss && ref.Model != "" && errors.Is(directErr, api.ErrAttemptsExhausted):
+			d.err = directErr
+		case staticMiss && ref.Model != "" && errors.Is(directErr, api.ErrTemplateExcluded) && in.direct.Scope.Mode == domain.TemplateExclude && in.nativeResponses():
+			d.err, d.local = nil, errFileHeaders
+		case ref.Model != "" && in.media.needs != 0 && errors.Is(directErr, api.ErrTransportUnsupported):
+			d.err, d.local = nil, errMediaUnsupported
+		case in.pin != nil:
 			d.err = nil
 			if first.Contended || (first.Busy && p.waiting == nil) {
 				d.local = errTooMany
 			} else if !first.Busy {
 				d.local = errContStale
 			}
-			return first
-		}
-		staticMiss := errors.Is(d.err, api.ErrFormatUnavailable) || errors.Is(d.err, api.ErrNoAvailable)
-		if !staticMiss && !errors.Is(d.err, api.ErrAttemptsExhausted) {
-			first.Busy = false
-			return first
-		}
-		if d.conversion == "" {
-			directErr, directBusy = d.err, first.Busy
-		}
-		if first.PreferredBusy || in.fallback == "" || d.conversion != "" {
-			// Missing or statically ineligible alternatives cannot erase a
-			// named direct lane's capacity miss or override refusal. A real
-			// fallback wins; an empty model cannot pass Attempt.Validate.
-			if staticMiss && in.ref.Model != "" {
-				switch {
-				case errors.Is(directErr, api.ErrAttemptsExhausted):
-					d.err = directErr
-				case errors.Is(directErr, api.ErrTemplateExcluded) && in.direct.Scope.Mode == domain.TemplateExclude && in.nativeResponses():
-					d.err, d.local = nil, errFileHeaders
+		case in.media.needs != 0 && in.fallback != "":
+			// Never reserve or watch a lossy target. Only an absent or empty
+			// direct route needs this lookup; an empty model cannot validate.
+			if ref.Model == "" {
+				d.err = api.ErrFormatUnavailable
+			} else if staticMiss {
+				ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
+				_, d.err = p.newPlan(in.identity, ref, in.execution, in.eligibility(ref, in.fallback))
+				if d.err == nil {
+					d.local = errMediaUnsupported
 				}
 			}
-			first.Busy = first.Busy || directBusy
-			return first
 		}
-		d.conversion = in.fallback
-		ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
+		return first
 	}
 }
 
@@ -264,7 +275,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			grace = time.Now().Add(p.cfg.AffinityWaitTimeout)
 		}
 		// Only this direct, binding-only class is unambiguous without a winner.
-		if in.prevID != "" && in.pin == nil && in.fallback == "" && d.plan.BindingOnly() {
+		if in.prevID != "" && in.pin == nil && !in.canConvert() && d.plan.BindingOnly() {
 			class := d.plan.CanonicalClass()
 			d.binding, d.local = p.contResolveClass(ctx, in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, class)
 			if !d.checkWait(in) || d.local != nil {

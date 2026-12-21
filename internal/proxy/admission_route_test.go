@@ -418,13 +418,18 @@ func TestAdmissionRouteBlanketMissingFallbackNoWait(t *testing.T) {
 		{"gpt-4o", 429, "1"},
 		{"", 404, ""},
 	} {
-		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+tc.model+`","messages":[]}`))
-		r.Header.Set("Authorization", "Bearer ck-1")
-		w := httptest.NewRecorder()
-		f.HandleChat(w, r)
-		require.Equal(t, tc.status, w.Code, "model=%q: %s", tc.model, w.Body.String())
-		require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
-		require.Empty(t, f.calls)
+		media := mediaChat
+		if tc.model == "" {
+			media = strings.Replace(media, `"model":"gpt-4o",`, "", 1)
+		}
+		for _, body := range []string{`{"model":"` + tc.model + `","messages":[]}`, media} {
+			w := postMedia(f.Proxy, "/v1/chat/completions", body)
+			require.Equal(t, tc.status, w.Code, "model=%q: %s", tc.model, w.Body.String())
+			require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+			require.Empty(t, f.calls)
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, f.admission.account.Load())
+		}
 	}
 }
 

@@ -669,6 +669,52 @@ func TestFileResourceGateOnWake(t *testing.T) {
 	}
 }
 
+func TestFileHeaderContinuationPin(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"project", 400}, {"organization no wait", 400}, {"stale K", 409}, {"stale fingerprint", 409}, {"missing previous", 410},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fileRoute(t, resp, resp)
+			target, a := f.hold(t, resp)
+			require.Equal(t, f.cfg.FilesTemplateID, target.TemplateID)
+			target.Handle.Release()
+			r := contResponsesReq(admissionFollowUp)
+			header := "OpenAI-Project"
+			switch tc.name {
+			case "organization no wait":
+				header, f.waiting = "OpenAI-Organization", nil
+			case "stale K":
+				a.IdentityRevision++
+			case "stale fingerprint":
+				a.CandidateFingerprint = strings.Repeat("f", 64)
+			case "missing previous":
+				r = contResponsesReq(strings.Replace(admissionFollowUp, "resp_prev", "resp_missing", 1))
+			}
+			hook := f.bind(t, a)
+			r.Header.Set(header, "private-override")
+			w := httptest.NewRecorder()
+			f.HandleResponses(w, r)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == 400 {
+				require.Contains(t, w.Body.String(), errFileHeaders.msg)
+				require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+			}
+			require.NotContains(t, w.Body.String(), "private-")
+			require.EqualValues(t, 1, hook.n.Load())
+			require.Empty(t, f.calls)
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, f.admission.account.Load())
+			ri, _ := f.sched.Runtime(2)
+			require.NotNil(t, ri.LastUsedAt, "ordinary sibling should win provisionally")
+			require.Zero(t, ri.Concurrency, "provisional lease must be released")
+		})
+	}
+}
+
 func TestFileHeaderAffectsOnlyDedicatedTemplate(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	f := fileRoute(t, resp, resp)
@@ -789,7 +835,18 @@ func TestFileWSFirstAndFollowups(t *testing.T) {
 				first = admissionWSFirst
 			}
 			if how == "project handshake" || how == "mixed project" {
-				c := dialPatchWS(t, contWSServer(t, f.Proxy), http.Header{"OpenAI-Organization": {"other"}})
+				gw := contWSServer(t, f.Proxy)
+				headers := http.Header{"OpenAI-Organization": {"other"}}
+				if how == "mixed project" {
+					_, err := store.CreateOrRefresh(t.Context(), 1, 10, contRouteID(t, ws, "gpt-4o", domain.OpResponsesWS), contProtocolWS, "resp_prev", b.ID, rec.Binding.Fingerprint, b.IdentityRevision)
+					require.NoError(t, err)
+					pinned := dialPatchWS(t, gw, headers)
+					defer pinned.CloseNow()
+					require.NoError(t, pinned.Write(t.Context(), websocket.MessageText, []byte(`{"type":"response.create",`+admissionFollowUp[1:])))
+					requireFileWSError(t, readResponsesWSFrame(t, pinned), 400)
+					require.Zero(t, upgrades.Load())
+				}
+				c := dialPatchWS(t, gw, headers)
 				defer c.CloseNow()
 				hook.n.Store(0)
 				require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(admissionWSFirst)))

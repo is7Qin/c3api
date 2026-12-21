@@ -202,26 +202,12 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		writeInvalidRequestError(w, format, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Withhold the lossy lane before reservation, including all wake/recheck
-	// passes. A busy native account must still wait or return its normal 429.
-	_, fallback, _ := convertedRoute(rm.meta.ProtocolConverts, format)
-	if in.media.needs == 0 && len(in.media.files) == 0 {
-		in.fallback = fallback
-	}
+	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
 	if ic, ok := route.caller.(*imagesCaller); ok {
 		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
 	}
 	d := p.admitFirst(&in)
 	if d.err != nil || d.local != nil {
-		if fallback != in.fallback && reqModel != "" && errors.Is(d.err, api.ErrFormatUnavailable) {
-			// A configured direction alone does not prove that the model exists.
-			// Check the target route without ever reserving the lossy transport.
-			ref := scheduler.RouteRefFor(groupID, string(fallback.Target()), reqModel)
-			_, d.err = p.newPlan(in.identity, ref, in.execution, in.eligibility(ref, fallback))
-			if d.err == nil {
-				d.local = errMediaUnsupported
-			}
-		}
 		p.rejectFirst(w, &in, &d, start)
 		return
 	}

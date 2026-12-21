@@ -64,7 +64,8 @@ func inspectMedia(body []byte, format domain.RequestFormat, managed bool) (media
 		return mediaInput{}, nil
 	}
 	s := mediaScan{format: format, managed: managed}
-	if !s.walk(bytes.TrimSpace(body), mediaRoot, 0) || s.duplicate && (s.needs != 0 || len(s.files) != 0) {
+	valid, duplicate := s.walk(bytes.TrimSpace(body), mediaRoot, 0)
+	if !valid || duplicate && (s.needs != 0 || len(s.files) != 0) {
 		return mediaInput{}, errInvalidMedia
 	}
 	if len(s.files) > 0 && s.previousRaw != nil {
@@ -79,11 +80,11 @@ func inspectMedia(body []byte, format domain.RequestFormat, managed bool) (media
 
 type mediaScan struct {
 	mediaInput
-	previousRaw        []byte
-	duplicatePrevious  bool
-	format             domain.RequestFormat
-	managed, duplicate bool
-	refs, audio        int // count occurrences: each carrier needs checking, even after a previous match
+	previousRaw       []byte
+	duplicatePrevious bool
+	format            domain.RequestFormat
+	managed           bool
+	refs, audio       int // count occurrences: each carrier needs checking, even after a previous match
 }
 
 type mediaScope uint8
@@ -96,6 +97,7 @@ const (
 	mediaTool
 	mediaFunctionResponse // only parts, never the function's arbitrary response object
 	mediaData             // Gemini inlineData / fileData
+	mediaChatAudio        // Chat messages[].audio, never top-level output preferences
 	mediaReplay           // video call output object
 	mediaReplayPart       // output.audio or output.frames[]
 	mediaSchemaOwner      // function declaration or structured output format
@@ -108,52 +110,86 @@ var mediaKeys = [...]string{
 	"tools", "additional_tools", "tool_choice", "inlineData", "fileData", "mimeType",
 	"inline_data", "file_data", "mime_type", "input_audio", "audio_url", "video_url", "file_id",
 	"systemInstruction", "system_instruction", "video_id", "execution", "functionResponse", "function_response",
-	"frames", "audio",
+	"frames", "audio", "call_id", "id",
 }
+
+const _ uint32 = 1 << (len(mediaKeys) - 1) // keep every key representable in seen
 
 // Walk only the structural scopes selected below. Arrays inherit their scope.
 // All raw values alias the request; only short keys, tags and IDs are decoded.
-func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
+func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) (ok, duplicate bool) {
 	if scope == mediaSkip || len(raw) == 0 || raw[0] != '{' && raw[0] != '[' {
-		return true
+		return true, false
 	}
 	if depth >= 16 {
-		return false // never silently truncate an unchecked subtree
+		return false, false // never silently truncate an unchecked subtree
 	}
 	var seen uint32
+	var duplicateReplay bool
 	var carrier mediaCarrier
 	for i := skipSpace(raw, 1); i < len(raw)-1; {
 		var key string
 		if raw[0] == '{' {
 			k, next := parseJSONString(raw, i)
-			if len(k) <= 6*32 { // longest possible escaped spelling of a relevant key
-				key = string(decodeUnicodeEscapes(k))
+			if len(k) <= 6*32 && bytes.Contains(k, backslashUBytes) {
+				// Reuse a known spelling without allocating for escaped replay keys.
+				for _, name := range mediaKeys {
+					if modelStringEquals(raw[i:next], name) {
+						key = name
+						break
+					}
+				}
+				if key == "" && s.managed {
+					key = string(decodeUnicodeEscapes(k))
+				}
+			} else if len(k) <= 32 {
+				key = string(k)
 			}
-			i = skipSpace(raw, skipSpace(raw, next)+1)
 			for bit, name := range mediaKeys {
 				if key == name {
 					mask := uint32(1) << bit
-					s.duplicate = s.duplicate || seen&mask != 0
+					// The fallback Files walk searches opaque data for unauthorized
+					// references; arbitrary keys there are not protocol fields.
+					if seen&mask != 0 && scope != mediaRejectFile && scope != mediaPrompt && scope != mediaSchemaOwner {
+						duplicate = true
+					}
 					seen |= mask
 					break
 				}
 			}
+			i = skipSpace(raw, skipSpace(raw, next)+1)
 		}
 		end := skipValue(raw, i)
 		value := raw[i:end]
 		child, refs, audio := scope, s.refs, s.audio
 		if raw[0] == '{' {
 			if s.managed && (key == "file_ids" || key == "file_id" && !s.addFile(scope, value)) {
-				return false
+				return false, false
 			}
 			child = s.field(scope, key, value)
 		} else if s.managed && scope != mediaPrompt && (scope == mediaRoot || value[0] == '[') {
 			child = mediaRejectFile // nested arrays cannot stand in for an item
 		}
-		if !s.walk(value, child, depth+1) {
-			return false
+		if valid, dup := s.walk(value, child, depth+1); !valid {
+			return false, false
+		} else if dup {
+			// Object-valued output is opaque unless its enclosing item is a
+			// video replay. Its type may come after the output.
+			if child == mediaReplay {
+				duplicateReplay = true
+			} else {
+				duplicate = true
+			}
 		}
-		if raw[0] == '{' && (scope == mediaItem && s.responses() || scope == mediaPart && s.managed) {
+		if scope == mediaItem && s.format == domain.FormatOpenAIChat {
+			// Role can follow the reference; both must belong to this message.
+			if key == "role" && modelStringEquals(value, "assistant") {
+				carrier.role = true
+			}
+			if child == mediaChatAudio && s.audio != audio {
+				carrier.audio = carrierDirect
+			}
+		} else if raw[0] == '{' && (scope == mediaItem && s.responses() || scope == mediaPart && s.managed) {
 			carrier.observe(key, value, s.refs != refs, s.audio != audio)
 		}
 		i = skipSpace(raw, end)
@@ -161,10 +197,16 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) bool {
 			i = skipSpace(raw, i+1)
 		}
 	}
-	if scope == mediaItem && carrier.audio != 0 && !carrier.valid(scope, carrier.audio) {
-		s.needs |= credential.MediaEnvelope
+	if scope == mediaItem && carrier.audio != 0 {
+		if s.format == domain.FormatOpenAIChat {
+			if carrier.role {
+				s.needs |= credential.MediaAudio
+			}
+		} else if !carrier.valid(scope, carrier.audio) {
+			s.needs |= credential.MediaEnvelope
+		}
 	}
-	return carrier.files == 0 || carrier.valid(scope, carrier.files)
+	return carrier.files == 0 || carrier.valid(scope, carrier.files), duplicate || duplicateReplay && carrier.valid(scope, carrierReplayOutput)
 }
 
 // Type and role may follow content. Check each enclosing item once, keeping
@@ -272,11 +314,15 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 			if s.format != domain.FormatGemini && (!s.managed || value[0] == '[') {
 				return mediaPart
 			}
+		case "audio":
+			if scope == mediaItem && s.format == domain.FormatOpenAIChat && value[0] == '{' {
+				return mediaChatAudio
+			}
 		case "output":
 			if s.responses() && value[0] == '[' {
 				return mediaPart
 			}
-			if s.managed && s.responses() && value[0] == '{' {
+			if scope == mediaItem && s.responses() && value[0] == '{' {
 				return mediaReplay
 			}
 		case "tools", "additional_tools": // additional_tools input item
@@ -311,8 +357,12 @@ func (s *mediaScan) field(scope mediaScope, key string, value []byte) mediaScope
 		if key == "mimeType" || key == "mime_type" {
 			s.needs |= mediaMIME(value)
 		}
+	case mediaChatAudio:
+		if key == "id" && value[0] == '"' && len(value) > 2 {
+			s.audio++
+		}
 	case mediaReplay:
-		if key == "frames" && value[0] == '[' || key == "audio" && value[0] == '{' {
+		if s.managed && (key == "frames" && value[0] == '[' || key == "audio" && value[0] == '{') {
 			return mediaReplayPart
 		}
 	case mediaPrompt:
