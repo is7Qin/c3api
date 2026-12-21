@@ -141,223 +141,6 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	sel.Handle.Release()
 }
 
-func TestMediaReservation(t *testing.T) {
-	const resp = domain.FormatOpenAIResponses
-	s := newTestScheduler(t, []*domain.Account{siwcAcc(1, 1), oauthAcc(2, 1), siwcAcc(3, 1)})
-	route := RouteRefFor(10, string(resp), "m")
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2), Degraded: ccDegraded(3)})
-	id := AttemptPlanIdentity{RequestID: "media"}
-	eligibility := Eligibility{Required: domain.MediaTransport(credential.MediaVideo)}
-	base, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
-	require.NoError(t, err)
-	plan := base
-	sel, got, err := s.ReserveFirst(&plan, &FirstReservation{})
-	require.NoError(t, err)
-	sel.Handle.Release()
-	require.EqualValues(t, 2, got.AccountID)
-	require.EqualValues(t, 1, got.Ordinal)
-	require.Nil(t, got.PreviousAttemptID)
-	_, _, err = s.ReserveAttempt(&plan)
-	require.ErrorIs(t, err, ErrAttemptsExhausted)
-	last, ok := plan.CurrentAttempt()
-	require.True(t, ok)
-	require.Equal(t, got, last)
-	for _, skipped := range []int64{1, 3} {
-		ri, _ := s.Runtime(skipped)
-		require.Nil(t, ri.LastUsedAt)
-		require.Zero(t, ri.Concurrency)
-	}
-
-	// A replaced leaf does not prove the old plan was incompatible.
-	m := s.Loader().(*memLoader)
-	m.mu.Lock()
-	m.byGroup[10] = []*domain.Account{siwcAcc(1, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
-	m.mu.Unlock()
-	s.InvalidateGroup(10)
-	s.compileOnce()
-	_, _, err = s.ReserveAttempt(&base)
-	require.ErrorIs(t, err, ErrAttemptsExhausted)
-	require.NotErrorIs(t, err, api.ErrTransportUnsupported)
-	fresh, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
-	require.NoError(t, err)
-	first := FirstReservation{Watch: admissionTicket(t)}
-	concSetCur(s, 1, 1)
-	_, _, err = s.ReserveFirst(&fresh, &first)
-	require.ErrorIs(t, err, ErrFormatUnavailable)
-	require.ErrorIs(t, err, api.ErrTransportUnsupported)
-	require.False(t, first.Busy || first.Watch.Armed())
-	_, ok = fresh.CurrentAttempt()
-	require.False(t, ok)
-}
-
-func TestMediaTransportScope(t *testing.T) {
-	const resp = domain.FormatOpenAIResponses
-	named := tpl(41, resp, []string{"m"})
-	named.BaseURL = "https://provider.example"
-	s := newTestScheduler(t, []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), oauthAcc(3, 1)})
-	route := RouteRefFor(10, string(resp), "m")
-	id := AttemptPlanIdentity{RequestID: "mixed"}
-	e := Eligibility{Required: domain.MediaTransport(credential.MediaVideo), Scope: domain.TemplateScope{ID: 41, Mode: domain.TemplateExclude}}
-	for _, n := range []int64{1, 2, 3} {
-		concSetCur(s, n, 1)
-	}
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
-	require.NoError(t, err)
-	first := FirstReservation{Watch: admissionTicket(t)}
-	outside, err := s.NewAttemptPlan(id, route, Execution{}, Eligibility{Required: e.Required, Scope: domain.TemplateScope{ID: 99, Mode: domain.TemplateOnly}})
-	require.NoError(t, err)
-	_, _, err = s.ReserveFirst(&outside, &first)
-	require.Equal(t, api.ErrTemplateExcluded, err, "an out-of-scope mismatch is not transport evidence")
-	require.False(t, first.Busy || first.Watch.Armed())
-	_, _, err = s.ReserveFirst(&plan, &first)
-	require.Equal(t, api.ErrTransportUnsupported, err, "only in-scope candidates count toward mismatch")
-	require.ErrorIs(t, err, api.ErrFormatUnavailable)
-	require.False(t, first.Busy || first.Watch.Armed())
-	require.Zero(t, plan.attemptedCnt)
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3)})
-	plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
-	require.NoError(t, err)
-	stale := plan
-	_, _, err = s.ReserveFirst(&plan, &first)
-	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-	require.True(t, first.Busy && first.Watch.Armed())
-	require.Zero(t, plan.attemptedCnt)
-	m := s.Loader().(*memLoader)
-	m.mu.Lock()
-	m.byGroup[10] = []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
-	m.mu.Unlock()
-	s.InvalidateGroup(10)
-	s.compileOnce()
-	_, _, err = s.ReserveAttempt(&stale)
-	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "a stale in-scope candidate is indeterminate")
-	for _, n := range []int64{1, 2, 3} {
-		ri, _ := s.Runtime(n)
-		require.Nil(t, ri.LastUsedAt)
-	}
-}
-
-func TestFilesTemplateReservation(t *testing.T) {
-	const resp, ws = domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS
-	for _, tc := range []struct {
-		name, origin string
-		valid        bool
-	}{
-		{"normal", "https://provider.example", true}, {"root", "https://provider.example:8443/", true},
-		{"loopback", "http://127.0.0.1:8080", true}, {"v6", "http://[::1]:8080/", true},
-		{"prefix", "https://provider.example/zen", false}, {"encoded root", "https://provider.example/%2F", false},
-		{"plaintext", "http://provider.example", false}, {"localhost", "http://localhost", false},
-		{"userinfo", "https://user@provider.example", false}, {"query", "https://provider.example?", false}, {"fragment", "https://provider.example#", false},
-		{"override", "https://provider.example", false}, {"wrong provider", "https://provider.example", false},
-		{"custom", "https://provider.example", false}, {"special", "https://provider.example", false}, {"unknown", "https://provider.example", false},
-		{"patch", "https://provider.example", false}, {"extra format", "https://provider.example", false}, {"WS only", "https://provider.example", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			template := tpl(1, resp, []string{"m"})
-			template.BaseURL = tc.origin
-			a := acc(1, template, 1)
-			format := resp
-			switch tc.name {
-			case "override":
-				a.BaseURL = new(tc.origin)
-			case "wrong provider":
-				template.CredentialType = credential.TypeSIWC
-			case "special":
-				template.CredentialType = credential.TypeResponsesSpecial
-			case "custom":
-				template.CredentialType = credential.TypeCustom
-			case "unknown":
-				template.CredentialType = ""
-			case "patch":
-				template.Upstream = domain.NewTemplateUpstream(nil, &domain.RequestPatch{})
-			case "extra format":
-				template.SupportedFormats = []domain.RequestFormat{resp, domain.FormatOpenAIImages}
-			case "WS only":
-				format, template.SupportedFormats = ws, []domain.RequestFormat{ws}
-			case "root":
-				format, template.SupportedFormats = ws, []domain.RequestFormat{ws, resp}
-			}
-			s := newTestScheduler(t, []*domain.Account{a, acc(2, tpl(2, format, []string{"m"}), 1)})
-			route := RouteRefFor(10, string(format), "m")
-			publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-			id := AttemptPlanIdentity{RequestID: "managed"}
-			e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateOnly}}
-			plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
-			require.NoError(t, err)
-			first := FirstReservation{Watch: admissionTicket(t)}
-			sel, a1, err := s.ReserveFirst(&plan, &first)
-			if tc.valid {
-				require.NoError(t, err)
-				require.EqualValues(t, 1, a1.AccountID)
-				sel.Handle.Release()
-				abandoned := plan
-				abandoned.AbandonLastAttempt()
-				_, _, err = s.ReserveAttempt(&abandoned)
-				require.ErrorIs(t, err, api.ErrAttemptsExhausted, "excluded tail cannot supersede an abandoned reservation")
-				_, _, err = s.ReserveAttempt(&plan)
-				require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-				last, ok := plan.CurrentAttempt()
-				require.True(t, ok)
-				require.Equal(t, a1, last)
-			} else {
-				require.Equal(t, api.ErrTemplateExcluded, err)
-				require.ErrorIs(t, fmt.Errorf("wrapped: %w", err), api.ErrFormatUnavailable)
-				require.False(t, first.Busy || first.Watch.Armed())
-				_, ok := plan.CurrentAttempt()
-				require.False(t, ok)
-			}
-			// Ineligible dedicated templates must not be used even for plain requests or retries.
-			e.Scope.Mode = domain.TemplateNative
-			if tc.valid {
-				e.Scope.Mode = domain.TemplateExclude
-			}
-			plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
-			require.NoError(t, err)
-			sel, a1, err = s.ReserveAttempt(&plan)
-			require.NoError(t, err)
-			require.EqualValues(t, 2, a1.AccountID)
-			require.EqualValues(t, 1, a1.Ordinal)
-			sel.Handle.Release()
-			_, _, err = s.ReserveAttempt(&plan)
-			require.ErrorIs(t, err, ErrAttemptsExhausted)
-			if !tc.valid {
-				ri, _ := s.Runtime(1)
-				require.Nil(t, ri.LastUsedAt)
-			}
-		})
-	}
-}
-
-func TestFilesSameOriginOverrideInvalidatesPlan(t *testing.T) {
-	const resp = domain.FormatOpenAIResponses
-	template := tpl(1, resp, []string{"m"})
-	template.BaseURL = "https://provider.example"
-	s := newTestScheduler(t, []*domain.Account{acc(1, template, 1)})
-	route := RouteRefFor(10, string(resp), "m")
-	id := AttemptPlanIdentity{RequestID: "file"}
-	e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateNative}}
-	old, err := s.NewAttemptPlan(id, route, Execution{}, e)
-	require.NoError(t, err)
-	replaced := acc(1, template, 1)
-	replaced.BaseURL = new(template.BaseURL)
-	m := s.Loader().(*memLoader)
-	m.mu.Lock()
-	m.byGroup[10] = []*domain.Account{replaced}
-	m.mu.Unlock()
-	s.InvalidateGroup(10)
-	s.compileOnce()
-	current, err := s.NewAttemptPlan(id, route, Execution{}, e)
-	require.NoError(t, err)
-	_, _, err = s.ReserveAttempt(&old)
-	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "stale is not proof")
-	_, _, err = s.ReserveAttempt(&current)
-	require.ErrorIs(t, err, api.ErrTemplateExcluded)
-	_, _, err = s.ReserveAttempt(&current)
-	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "an empty scan cannot inherit a scope refusal")
-	ri, _ := s.Runtime(1)
-	require.Nil(t, ri.LastUsedAt)
-}
-
 func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	fixed := tpl(1, domain.FormatGemini, []string{"m"})
 	fixed.CredentialType = credential.TypeCustom
@@ -693,4 +476,221 @@ func TestRuntimeLastUsedAtProjection(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, failAt.UnixNano(), ri2.LastUsedAt.UnixNano(),
 		"已 disabled 的幂等早退不得刷新触碰时刻")
+}
+
+func TestMediaReservation(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	s := newTestScheduler(t, []*domain.Account{siwcAcc(1, 1), oauthAcc(2, 1), siwcAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2), Degraded: ccDegraded(3)})
+	id := AttemptPlanIdentity{RequestID: "media"}
+	eligibility := Eligibility{Required: domain.MediaTransport(credential.MediaVideo)}
+	base, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
+	require.NoError(t, err)
+	plan := base
+	sel, got, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	sel.Handle.Release()
+	require.EqualValues(t, 2, got.AccountID)
+	require.EqualValues(t, 1, got.Ordinal)
+	require.Nil(t, got.PreviousAttemptID)
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	last, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, got, last)
+	for _, skipped := range []int64{1, 3} {
+		ri, _ := s.Runtime(skipped)
+		require.Nil(t, ri.LastUsedAt)
+		require.Zero(t, ri.Concurrency)
+	}
+
+	// A replaced leaf does not prove the old plan was incompatible.
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{siwcAcc(1, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&base)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	require.NotErrorIs(t, err, api.ErrTransportUnsupported)
+	fresh, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	concSetCur(s, 1, 1)
+	_, _, err = s.ReserveFirst(&fresh, &first)
+	require.ErrorIs(t, err, ErrFormatUnavailable)
+	require.ErrorIs(t, err, api.ErrTransportUnsupported)
+	require.False(t, first.Busy || first.Watch.Armed())
+	_, ok = fresh.CurrentAttempt()
+	require.False(t, ok)
+}
+
+func TestMediaTransportScope(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	named := tpl(41, resp, []string{"m"})
+	named.BaseURL = "https://provider.example"
+	s := newTestScheduler(t, []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), oauthAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	id := AttemptPlanIdentity{RequestID: "mixed"}
+	e := Eligibility{Required: domain.MediaTransport(credential.MediaVideo), Scope: domain.TemplateScope{ID: 41, Mode: domain.TemplateExclude}}
+	for _, n := range []int64{1, 2, 3} {
+		concSetCur(s, n, 1)
+	}
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+	plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	outside, err := s.NewAttemptPlan(id, route, Execution{}, Eligibility{Required: e.Required, Scope: domain.TemplateScope{ID: 99, Mode: domain.TemplateOnly}})
+	require.NoError(t, err)
+	_, _, err = s.ReserveFirst(&outside, &first)
+	require.Equal(t, api.ErrTemplateExcluded, err, "an out-of-scope mismatch is not transport evidence")
+	require.False(t, first.Busy || first.Watch.Armed())
+	_, _, err = s.ReserveFirst(&plan, &first)
+	require.Equal(t, api.ErrTransportUnsupported, err, "only in-scope candidates count toward mismatch")
+	require.ErrorIs(t, err, api.ErrFormatUnavailable)
+	require.False(t, first.Busy || first.Watch.Armed())
+	require.Zero(t, plan.attemptedCnt)
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3)})
+	plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	stale := plan
+	_, _, err = s.ReserveFirst(&plan, &first)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+	require.True(t, first.Busy && first.Watch.Armed())
+	require.Zero(t, plan.attemptedCnt)
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&stale)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "a stale in-scope candidate is indeterminate")
+	for _, n := range []int64{1, 2, 3} {
+		ri, _ := s.Runtime(n)
+		require.Nil(t, ri.LastUsedAt)
+	}
+}
+
+func TestFilesTemplateReservation(t *testing.T) {
+	const resp, ws = domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS
+	for _, tc := range []struct {
+		name, origin string
+		valid        bool
+	}{
+		{"normal", "https://provider.example", true}, {"root", "https://provider.example:8443/", true},
+		{"loopback", "http://127.0.0.1:8080", true}, {"v6", "http://[::1]:8080/", true},
+		{"prefix", "https://provider.example/zen", false}, {"encoded root", "https://provider.example/%2F", false},
+		{"plaintext", "http://provider.example", false}, {"localhost", "http://localhost", false},
+		{"userinfo", "https://user@provider.example", false}, {"query", "https://provider.example?", false}, {"fragment", "https://provider.example#", false},
+		{"override", "https://provider.example", false}, {"wrong provider", "https://provider.example", false},
+		{"custom", "https://provider.example", false}, {"special", "https://provider.example", false}, {"unknown", "https://provider.example", false},
+		{"patch", "https://provider.example", false}, {"extra format", "https://provider.example", false}, {"WS only", "https://provider.example", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := tpl(1, resp, []string{"m"})
+			template.BaseURL = tc.origin
+			a := acc(1, template, 1)
+			format := resp
+			switch tc.name {
+			case "override":
+				a.BaseURL = new(tc.origin)
+			case "wrong provider":
+				template.CredentialType = credential.TypeSIWC
+			case "special":
+				template.CredentialType = credential.TypeResponsesSpecial
+			case "custom":
+				template.CredentialType = credential.TypeCustom
+			case "unknown":
+				template.CredentialType = ""
+			case "patch":
+				template.Upstream = domain.NewTemplateUpstream(nil, &domain.RequestPatch{})
+			case "extra format":
+				template.SupportedFormats = []domain.RequestFormat{resp, domain.FormatOpenAIImages}
+			case "WS only":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws}
+			case "root":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws, resp}
+			}
+			s := newTestScheduler(t, []*domain.Account{a, acc(2, tpl(2, format, []string{"m"}), 1)})
+			route := RouteRefFor(10, string(format), "m")
+			publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+			id := AttemptPlanIdentity{RequestID: "managed"}
+			e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateOnly}}
+			plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
+			require.NoError(t, err)
+			first := FirstReservation{Watch: admissionTicket(t)}
+			sel, a1, err := s.ReserveFirst(&plan, &first)
+			if tc.valid {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, a1.AccountID)
+				sel.Handle.Release()
+				abandoned := plan
+				abandoned.AbandonLastAttempt()
+				_, _, err = s.ReserveAttempt(&abandoned)
+				require.ErrorIs(t, err, api.ErrAttemptsExhausted, "excluded tail cannot supersede an abandoned reservation")
+				_, _, err = s.ReserveAttempt(&plan)
+				require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+				last, ok := plan.CurrentAttempt()
+				require.True(t, ok)
+				require.Equal(t, a1, last)
+			} else {
+				require.Equal(t, api.ErrTemplateExcluded, err)
+				require.ErrorIs(t, fmt.Errorf("wrapped: %w", err), api.ErrFormatUnavailable)
+				require.False(t, first.Busy || first.Watch.Armed())
+				_, ok := plan.CurrentAttempt()
+				require.False(t, ok)
+			}
+			// Ineligible dedicated templates must not be used even for plain requests or retries.
+			e.Scope.Mode = domain.TemplateNative
+			if tc.valid {
+				e.Scope.Mode = domain.TemplateExclude
+			}
+			plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
+			require.NoError(t, err)
+			sel, a1, err = s.ReserveAttempt(&plan)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, a1.AccountID)
+			require.EqualValues(t, 1, a1.Ordinal)
+			sel.Handle.Release()
+			_, _, err = s.ReserveAttempt(&plan)
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			if !tc.valid {
+				ri, _ := s.Runtime(1)
+				require.Nil(t, ri.LastUsedAt)
+			}
+		})
+	}
+}
+
+func TestFilesSameOriginOverrideInvalidatesPlan(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	template := tpl(1, resp, []string{"m"})
+	template.BaseURL = "https://provider.example"
+	s := newTestScheduler(t, []*domain.Account{acc(1, template, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	id := AttemptPlanIdentity{RequestID: "file"}
+	e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateNative}}
+	old, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	replaced := acc(1, template, 1)
+	replaced.BaseURL = new(template.BaseURL)
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{replaced}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	current, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	_, _, err = s.ReserveAttempt(&old)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "stale is not proof")
+	_, _, err = s.ReserveAttempt(&current)
+	require.ErrorIs(t, err, api.ErrTemplateExcluded)
+	_, _, err = s.ReserveAttempt(&current)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "an empty scan cannot inherit a scope refusal")
+	ri, _ := s.Runtime(1)
+	require.Nil(t, ri.LastUsedAt)
 }

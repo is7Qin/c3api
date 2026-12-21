@@ -17,14 +17,6 @@ import (
 
 const mediaClientVideo = `{"model":"gpt-4o","tools":[{"type":"video_read","execution":"client"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"client","video_id":"private-video"}]},{"type":"video_read_call","id":"vr_1","call_id":"call_1","video_id":"private-video","execution":"client","status":"completed"},{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[{"timestamp_seconds":1,"image_url":"data:image/png;base64,AA=="}]}}]}`
 
-func mediaBPS(t *testing.T, f *admissionFixture, id int64) {
-	t.Helper()
-	_, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)})
-	a.MaxConcurrency = 1
-	f.accounts[id-1] = a
-	f.reload(t)
-}
-
 func TestMediaProviderOnly(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	for _, tc := range []struct {
@@ -39,7 +31,7 @@ func TestMediaProviderOnly(t *testing.T) {
 				if tc.name != "disabled sibling" {
 					f.accounts[1].Template.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIChat}
 				}
-				mediaBPS(t, f, 1)
+				f.replaceWithBPS(t, 1)
 				body := mediaUserAudio
 				switch tc.name {
 				case "held":
@@ -76,7 +68,7 @@ func TestMediaPreferredAndWake(t *testing.T) {
 	for _, parked := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			f := newAdmissionRoute(t, resp, resp)
-			mediaBPS(t, f, 1)
+			f.replaceWithBPS(t, 1)
 			publishAdmissionAffinity(f.Proxy, resp, 1, 2)
 			bad, _ := f.hold(t, resp)
 			require.EqualValues(t, 1, bad.AccountID)
@@ -118,7 +110,7 @@ func TestMediaFailureAndContinuation(t *testing.T) {
 			want = 2
 		} else {
 			f = newAdmissionRoute(t, resp, resp)
-			mediaBPS(t, f, 2)
+			f.replaceWithBPS(t, 2)
 		}
 		f.status, f.cfg.FailoverAttempts = 500, 2
 		w := postMedia(f.Proxy, "/v1/responses", body)

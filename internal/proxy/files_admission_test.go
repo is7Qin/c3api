@@ -385,7 +385,7 @@ func TestFileMediaTransportScope(t *testing.T) {
 			if tc.name == "excluded plus incompatible" {
 				f.accounts[2].Template.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIChat}
 			}
-			mediaBPS(t, f, 2)
+			f.replaceWithBPS(t, 2)
 			if tc.name == "disabled sibling" {
 				f.sched.FailAccount(3)
 			}
@@ -448,7 +448,7 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 				f.accounts[0].Template.SupportedFormats = []domain.RequestFormat{resp, chat}
 				f.reload(t)
 			case "busy direct and mixed static fallback":
-				mediaBPS(t, f, 3)
+				f.replaceWithBPS(t, 3)
 			}
 			if tc.disabled {
 				f.cfg.FilesModel, f.cfg.FilesTemplateID = "", 0
@@ -498,7 +498,7 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 func TestFileConvertedResponsesRepinKeepsEligibility(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	f := fileRoute(t, resp, resp, resp)
-	mediaBPS(t, f, 2)
+	f.replaceWithBPS(t, 2)
 	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
 	for _, id := range []int64{1, 2} { // named namespace, then native-only provider
 		in := f.firstRoute(r, rm, "repin", "gpt-4o", 32)

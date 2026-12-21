@@ -272,6 +272,14 @@ func TestAdmissionRouteRejection(t *testing.T) {
 	}
 }
 
+func (f *admissionFixture) replaceWithBPS(t *testing.T, id int64) {
+	t.Helper()
+	_, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)})
+	a.MaxConcurrency = 1
+	f.accounts[id-1] = a
+	f.reload(t)
+}
+
 func TestConvertedResponsesSkipsNativeOnlyProvider(t *testing.T) {
 	for _, tc := range []struct {
 		dir        domain.ProtocolConvert
@@ -289,7 +297,7 @@ func TestConvertedResponsesSkipsNativeOnlyProvider(t *testing.T) {
 						formats = append(formats, domain.FormatOpenAIResponses)
 					}
 					f := newAdmissionRoute(t, formats...)
-					mediaBPS(t, f, 1)
+					f.replaceWithBPS(t, 1)
 					f.key("ck-1", 1, tc.dir)
 					r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 					r.Header.Set("Authorization", "Bearer ck-1")
@@ -316,7 +324,7 @@ func TestConvertedResponsesSkipsNativeOnlyProvider(t *testing.T) {
 
 func TestConvertedResponsesHeldNativeNeverWatched(t *testing.T) {
 	f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
-	mediaBPS(t, f, 1)
+	f.replaceWithBPS(t, 1)
 	_, a := f.hold(t, domain.FormatOpenAIResponses)
 	require.EqualValues(t, 1, a.AccountID, "native Responses can reserve BPS")
 	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
@@ -336,7 +344,7 @@ func TestConvertedResponsesWakeOnlyOnCompatibleCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const format = domain.FormatOpenAIResponses
 		f := newAdmissionRoute(t, format, format)
-		mediaBPS(t, f, 1)
+		f.replaceWithBPS(t, 1)
 		f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
 		publishAdmissionAffinity(f.Proxy, format, 1, 2)
 		native, _ := f.hold(t, format)
@@ -356,7 +364,7 @@ func TestConvertedResponsesWakeOnlyOnCompatibleCapacity(t *testing.T) {
 func TestConvertedResponsesRetryKeepsUpstreamFailure(t *testing.T) {
 	const format = domain.FormatOpenAIResponses
 	f := newAdmissionRoute(t, format, format)
-	mediaBPS(t, f, 1)
+	f.replaceWithBPS(t, 1)
 	f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
 	publishAdmissionAffinity(f.Proxy, format, 2, 1)
 	f.waiting = nil
@@ -380,7 +388,7 @@ func TestAdmissionRouteBusyMissingFallback(t *testing.T) {
 			}
 			f := newAdmissionRoute(t, formats...)
 			if target == "incompatible" {
-				mediaBPS(t, f, 1)
+				f.replaceWithBPS(t, 1)
 			}
 			f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
 			f.hold(t, domain.FormatOpenAIChat)
