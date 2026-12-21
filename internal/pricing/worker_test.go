@@ -282,14 +282,29 @@ func TestSyncFetchFailureKeepsOldPrices(t *testing.T) {
 
 func TestSyncPartialUpsertErrorStillReloads(t *testing.T) {
 	// 仓库部分成功（分批独立事务）仍返回错误：已落库的批立即生效 → 刷新快照。
-	f := &fakeFetcher{result: &FetchResult{PriceEntries: []*domain.PriceEntry{{Model: "m"}}}}
+	_, result := parseOneEntry(t, tokenMatrix)
+	f := &fakeFetcher{result: result}
 	u := &fakeUpserter{n: 100, err: errors.New("batch 2 failed")}
 	reloads := 0
 	w := NewSyncWorker(SyncWorkerConfig{Fetcher: f, Repo: u, Settings: &fakeSettings{url: "https://u"}, Reload: func() { reloads++ }, Log: nil})
 
 	err := w.Sync(context.Background())
-	require.Error(t, err, "部分失败错误透传（调用方告警）")
+	require.ErrorIs(t, err, u.err, "部分失败错误透传（调用方告警）")
+	require.Zero(t, u.variantCount()) // entry write failed
 	require.Equal(t, 1, reloads, "部分落库仍刷新快照")
+}
+
+func TestSyncSourceReadFailureStillReloads(t *testing.T) {
+	_, result := parseOneEntry(t, tokenMatrix)
+	u := &fakeUpserter{n: 1, errManual: errors.New("read sources failed")}
+	w := newTestWorker(&fakeFetcher{result: result}, u, &fakeSettings{url: "local"})
+	reloads := 0
+	w.reload = func() { reloads++ }
+	require.ErrorIs(t, w.Sync(t.Context()), u.errManual)
+	_, err := w.SyncNow(t.Context())
+	require.ErrorIs(t, err, u.errManual)
+	require.Zero(t, u.variantCount())
+	require.Equal(t, 2, reloads, "条目已提交，两条路径都要重载")
 }
 
 // TestSyncVariantLine 变体行独立落库

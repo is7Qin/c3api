@@ -100,14 +100,16 @@ func TestSyncNowErrorContracts(t *testing.T) {
 	})
 
 	t.Run("entries failure still reloads", func(t *testing.T) {
+		_, result := parseOneEntry(t, tokenMatrix)
 		u := &fakeUpserter{err: errors.New("db down")}
 		reloads := 0
 		w := NewSyncWorker(SyncWorkerConfig{
-			Fetcher: &fakeFetcher{result: &FetchResult{PriceEntries: []*domain.PriceEntry{{Model: "m"}}}}, Repo: u,
+			Fetcher: &fakeFetcher{result: result}, Repo: u,
 			Settings: &fakeSettings{url: "https://u"}, Reload: func() { reloads++ },
 		})
 		_, err := w.SyncNow(context.Background())
-		require.Error(t, err)
+		require.ErrorIs(t, err, u.err)
+		require.Zero(t, u.variantCount()) // entry write failed
 		require.Equal(t, 1, reloads, "已落库批立即生效 → 仍刷新快照")
 	})
 }

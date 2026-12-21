@@ -8,9 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
-	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/pricingresult"
 	"github.com/is7qin/c3api/internal/service/errors"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -36,9 +34,7 @@ type SnapshotReader interface {
 	PriceModels() map[string]struct{}
 }
 
-// SyncNow 执行一次手动同步（fetch → 文本价 upsert → image/变体价 upsert →
-// reload）：管理端 POST /pricing/sync 与 cron Sync 同源不同形——本路径多
-// manual 变体守卫（手工定价优先：过滤同名 liteLLM 变体）+ 返回统计。
+// SyncNow 执行管理端 POST /pricing/sync，与定时 Sync 共用落库和重载路径，另返回统计。
 // 错误契约：fetcher 未装配 → "pricing: fetcher not injected"；source_url 空 →
 // serviceerr.ErrInvalidInput 包装（端点 400）；fetch 失败 → ErrPriceFetch 包装
 // （端点 502）。条目落库失败仍 reload（已落库批立即生效），变体失败同样。
@@ -63,44 +59,11 @@ func (w *SyncWorker) SyncNow(ctx context.Context) (*SyncStats, error) {
 			Err: fmt.Errorf("%w: %w", ErrPriceFetch, err),
 		}, serviceerr.ErrUpstream)
 	}
-	entries := res.PriceEntries
-	n, err := w.repo.UpsertPriceEntriesFromLiteLLM(ctx, entries)
-	if err != nil {
-		if w.reload != nil {
-			w.reload()
-		}
-		return nil, err
-	}
-	if len(res.Variants) > 0 {
-		filtered := res.Variants
-		if manualModels, merr := w.repo.ManualEntryModels(ctx); merr == nil && len(manualModels) > 0 {
-			manualSet := make(map[string]struct{}, len(manualModels))
-			for _, m := range manualModels {
-				manualSet[m] = struct{}{}
-			}
-			// 手工定价优先：过滤掉 liteLLM 的同名变体（in-place，与原 service
-			// retain 循环同语义——DeleteFunc 额外把尾部清零）。
-			filtered = slices.DeleteFunc(filtered, func(v *domain.PriceVariant) bool {
-				_, isManual := manualSet[v.Model]
-				return isManual
-			})
-		}
-		if len(filtered) > 0 {
-			if verr := func() error {
-				_, e := w.repo.UpsertPriceVariantsFromLiteLLM(ctx, filtered)
-				return e
-			}(); verr != nil {
-				err = verr
-			}
-		}
-	}
-	if w.reload != nil {
-		w.reload()
-	}
+	n, _, err := w.persist(ctx, res)
 	if err != nil {
 		return nil, err
 	}
-	return &SyncStats{Rows: len(entries), Skipped: res.Skipped, Updated: n, Variants: len(res.Variants)}, nil
+	return &SyncStats{Rows: len(res.PriceEntries), Skipped: res.Skipped, Updated: n, Variants: len(res.Variants)}, nil
 }
 
 // Preview 预览一次同步（fetch + 快照 membership 比较）：零写库。

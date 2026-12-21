@@ -497,7 +497,7 @@ func TestBillingE2E(t *testing.T) {
 		"CacheReadPerM":  float64(0.25),
 		"CacheWritePerM": float64(1.25),
 		// spec 2026-12-01-cache-ttl-billing：1h 键 5e-6 USD/token ×1e6 token ×1e9 单位
-		// = 5e9 单位/1M → API 回显 5.0 USD/1M。它**不**生成变体（下面仍断言恰 4 条）。
+		// = 5e9 单位/1M → API 回显 5.0 USD/1M。它只落基底，不生成变体。
 		"CacheWrite1hPerM": float64(5.0),
 	} {
 		got, ok := row[field]
@@ -505,10 +505,27 @@ func TestBillingE2E(t *testing.T) {
 		require.Equal(t, want, got, "字段 %s 值", field)
 	}
 	require.Equal(t, "litellm", row["Source"], "sync 行 source=litellm")
-	// 矩阵字段迁至变体：priority/flex 替换档 + ctx_min 分段 + fast 万分倍率
+	// 首条命中：组合档排在单条件之前，fast 倍率最后。
 	c, rb14v := env.admin(http.MethodGet, "/prices/variants?model=e2e-litellm-model", nil)
 	require.Equal(t, 200, c, "variants list: %s", rb14v)
-	vrows := jsonGet(t, rb14v, "rows").([]any)
+	allRows := jsonGet(t, rb14v, "rows").([]any)
+	require.Len(t, allRows, 6)
+	for i, want := range [][7]any{
+		// tier, ctx_min, input, output, cache read, cache write, multiplier
+		{"priority", 256000.0, 3.0, 15.0, 0.3, 1.5, nil},
+		{"flex", 256000.0, 1.2, 6.0, 0.12, 0.6, nil},
+		{"priority", nil, 5.0, 20.0, 0.5, 2.5, nil},
+		{"flex", nil, 2.0, 8.0, 0.2, 1.0, nil},
+		{nil, 256000.0, 1.5, 7.5, 0.15, 0.75, nil},
+		{"fast", nil, nil, nil, nil, nil, 6.0},
+	} {
+		vm := allRows[i].(map[string]any)
+		require.Equal(t, float64(i+1), vm["Seq"])
+		require.Nil(t, vm["CtxMax"])
+		require.Equal(t, want, [7]any{vm["ServiceTier"], vm["CtxMin"], vm["SetInputPerM"], vm["SetOutputPerM"],
+			vm["SetCacheReadPerM"], vm["SetCacheCreationPerM"], vm["multiplier"]}, "variant seq=%d", i+1)
+	}
+	vrows := allRows[2:]
 	require.Len(t, vrows, 4, "litellm 行变体：priority/flex/above/fast")
 	for _, vr := range vrows {
 		vm := vr.(map[string]any)
