@@ -12,7 +12,7 @@ package proxy
 //  1. 三个方向因此**新增**尾部字节（ChatToResp 的 `[DONE]`、ChatToGemini 的
 //     finish+usage+`[DONE]` 三帧、MessToResp 的 message_delta+message_stop），且每样
 //     **恰好一次**；
-//  2. 本就没有终态的方向（ChatToMess）字节零变化——恒装不等于恒产；
+//  2. ChatToMess 缺 message_delta 时不补成功——恒装不等于恒产；
 //  3. gemini 客户端的 JSON 数组模式在**上游已自产终态**（mapper 已置 done）后仍以
 //     `]` 收尾 ⇒ 代理侧**禁止**再写 `if mapper.Done()` 守卫（那会让 `gw.close(nil)`
 //     永不可达，体停在 `[{…}` 且 `json.Valid=false`）。
@@ -127,8 +127,7 @@ func TestConvertedCleanEOFMessToRespAppendsMessageStopExactlyOnce(t *testing.T) 
 		"message_stop 是最后一帧：%q", out)
 }
 
-// A2-0 恒装 ≠ 恒产：ChatToMess 的 Finish 返回 nil（chat 客户端的终态由源帧决定），
-// 故装与不装逐字节相同——干净 EOF 不得凭空多出 `[DONE]`。
+// A2-0 恒装 ≠ 恒产：ChatToMess 没见过 message_delta，干净 EOF 不得凭空多出 `[DONE]`。
 func TestConvertedCleanEOFNoTerminalDirectionAppendsNothing(t *testing.T) {
 	srv := rawSSEUpstream(t,
 		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
@@ -147,7 +146,42 @@ func TestConvertedCleanEOFNoTerminalDirectionAppendsNothing(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	out := rec.Body.String()
 	require.Contains(t, out, `"content":"he"`)
-	require.NotContains(t, out, "[DONE]", "该方向无终态：恒装 Terminal 也不得产出字节：%q", out)
+	require.NotContains(t, out, "[DONE]", "没有 message_delta 不补终态：%q", out)
+}
+
+// 真实的 unexpected EOF：只有 message_stop 已交付后才可忽略读错。
+func TestConvertedMessReceiptReadError(t *testing.T) {
+	const start = `{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":300}}}}` + "\n\ndata: " +
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}` + "\n\ndata: " +
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":20,"output_tokens":4}}`
+	for _, tc := range []struct{ name, tail string }{
+		{"before stop", ""},
+		{"after stop", "\n\ndata: " + `{"type":"message_stop"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, _ := newCodexAbortUpstream(t, start+tc.tail)
+			store := &captureLogStore{}
+			p := newConvertedTestProxyLogs(t, up.URL, []domain.RequestFormat{domain.FormatAnthropic}, []domain.ProtocolConvert{domain.ProtocolConvertChatToMess}, store, 30*time.Second)
+			rec := postChatStream(t, p)
+			require.Equal(t, http.StatusOK, rec.Code)
+			body := rec.Body.String()
+			rows := drainLogs(t, p, store)
+			require.Len(t, rows, 1)
+			require.Equal(t, int64(20), rows[0].InputTokens)
+			require.Equal(t, int64(300), rows[0].CacheCreationTokens)
+			require.Equal(t, int64(300), rows[0].CacheCreation1hTokens)
+			if tc.tail == "" {
+				require.NotEqual(t, domain.ErrNone, rows[0].ErrorType)
+				require.Contains(t, body, "event: error")
+				require.NotContains(t, body, "[DONE]")
+				require.NotContains(t, body, `"usage"`)
+			} else {
+				require.Equal(t, domain.ErrNone, rows[0].ErrorType)
+				require.NotContains(t, body, "event: error")
+				requireChatReceipt(t, body, 320, 4, 0, 300)
+			}
+		})
+	}
 }
 
 // A2b gemini 客户端三方向的 **JSON 数组模式**收尾：上游**自己发了终态**

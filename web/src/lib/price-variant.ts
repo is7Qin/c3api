@@ -67,9 +67,9 @@ export function condSummary(t: TFunction, r: VariantCondition): string {
   const parts: string[] = []
   if (r.service_tier) parts.push(r.service_tier)
   if (r.ctx_min != null || r.ctx_max != null) {
-    if (r.ctx_min != null && r.ctx_max != null) parts.push(`${r.ctx_min}–${r.ctx_max}`)
+    if (r.ctx_min != null && r.ctx_max != null) parts.push(`[${r.ctx_min}, ${r.ctx_max})`)
     else if (r.ctx_min != null) parts.push(`≥${r.ctx_min}`)
-    else parts.push(`≤${r.ctx_max}`)
+    else parts.push(`<${r.ctx_max}`)
   }
   if (r.time_start || r.time_end) {
     if (r.time_start && r.time_end) parts.push(`${r.time_start}–${r.time_end}`)

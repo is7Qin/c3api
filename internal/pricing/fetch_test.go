@@ -89,6 +89,8 @@ var (
 	ultrafastGoldenPriorityOut = int64(20_000_000_000) // 2e-05
 	ultrafastGoldenFlexIn      = int64(1_000_000_000)  // 1e-06
 	ultrafastGoldenFlexOut     = int64(5_000_000_000)  // 5e-06
+	ultrafastGoldenTierRead    = int64(200_000_000)    // priority/flex 2e-07
+	ultrafastGoldenTierWrite   = int64(5_000_000_000)  // priority/flex 5e-06
 )
 
 // requireTierVariant 按档位取变体（缺失 → Fail）。
@@ -121,8 +123,7 @@ func requireOrderedVariants(t *testing.T, vars []*domain.PriceVariant, n int) []
 // TestParsePriceEntryUltrafastVariant fixture#1 复合形态：priority/flex/
 // ultrafast 三档 + above 对 + provider fast 全带。断言恰好 5 条变体、顺序为
 // [priority, flex, ultrafast, above, fast]（ultrafast 必须先于通用 above）、
-// 各档精确值（毫分/1M），priority/flex 的 cache 键不映射（字段恒 nil）——
-// 后者的 cache 键是有效正值，否则「未映射」与「值无效」同为 nil、golden 恒真。
+// 三个档位的输入、输出、缓存读写均按发布价映射（单位/1M）。
 func TestParsePriceEntryUltrafastVariant(t *testing.T) {
 	jsonStr := `{
   "gpt-6.2-sol": {
@@ -165,13 +166,13 @@ func TestParsePriceEntryUltrafastVariant(t *testing.T) {
 	pri := requireTierVariant(t, res.Variants, "priority")
 	require.Equal(t, ultrafastGoldenPriorityIn, *pri.SetInputPerM)
 	require.Equal(t, ultrafastGoldenPriorityOut, *pri.SetOutputPerM)
-	require.Nil(t, pri.SetCacheReadPerM, "priority cache 键不映射")
-	require.Nil(t, pri.SetCacheCreationPerM, "priority cache 键不映射")
+	require.Equal(t, &ultrafastGoldenTierRead, pri.SetCacheReadPerM)
+	require.Equal(t, &ultrafastGoldenTierWrite, pri.SetCacheCreationPerM)
 	flex := requireTierVariant(t, res.Variants, "flex")
 	require.Equal(t, ultrafastGoldenFlexIn, *flex.SetInputPerM)
 	require.Equal(t, ultrafastGoldenFlexOut, *flex.SetOutputPerM)
-	require.Nil(t, flex.SetCacheReadPerM, "flex cache 键不映射")
-	require.Nil(t, flex.SetCacheCreationPerM, "flex cache 键不映射")
+	require.Equal(t, &ultrafastGoldenTierRead, flex.SetCacheReadPerM)
+	require.Equal(t, &ultrafastGoldenTierWrite, flex.SetCacheCreationPerM)
 
 	// ultrafast：4 分量全映射
 	ultra := requireTierVariant(t, res.Variants, "ultrafast")
@@ -307,13 +308,13 @@ func TestParsePriceEntryUltrafastEdgeValues(t *testing.T) {
 				pri := requireTierVariant(t, vars, "priority")
 				require.Equal(t, ultrafastGoldenPriorityIn, *pri.SetInputPerM)
 				require.Equal(t, ultrafastGoldenPriorityOut, *pri.SetOutputPerM)
-				require.Nil(t, pri.SetCacheReadPerM)
-				require.Nil(t, pri.SetCacheCreationPerM)
+				require.Equal(t, &ultrafastGoldenTierRead, pri.SetCacheReadPerM)
+				require.Equal(t, &ultrafastGoldenTierWrite, pri.SetCacheCreationPerM)
 				flex := requireTierVariant(t, vars, "flex")
 				require.Equal(t, ultrafastGoldenFlexIn, *flex.SetInputPerM)
 				require.Equal(t, ultrafastGoldenFlexOut, *flex.SetOutputPerM)
-				require.Nil(t, flex.SetCacheReadPerM)
-				require.Nil(t, flex.SetCacheCreationPerM)
+				require.Equal(t, &ultrafastGoldenTierRead, flex.SetCacheReadPerM)
+				require.Equal(t, &ultrafastGoldenTierWrite, flex.SetCacheCreationPerM)
 			},
 		},
 	}

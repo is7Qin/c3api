@@ -51,13 +51,17 @@ describe('condSummary', () => {
   it('组合 tier · 区间 · 星期名（经 t 解析），` · ` 分隔', () => {
     assert.equal(
       condSummary(t, { service_tier: 'priority', ctx_min: 100, ctx_max: 200, dow_mask: 0b0000010 }),
-      'priority · 100–200 · dowMon'
+      'priority · [100, 200) · dowMon'
     )
   })
 
-  it('单边界 / 时间窗 / 无条件', () => {
+  it('输入区间含下限、不含上限', () => {
     assert.equal(condSummary(t, { ctx_min: 128000 }), '≥128000')
-    assert.equal(condSummary(t, { ctx_max: 128000 }), '≤128000')
+    assert.equal(condSummary(t, { ctx_max: 272000 }), '<272000')
+    assert.equal(condSummary(t, { ctx_min: 100, ctx_max: 200 }), '[100, 200)')
+  })
+
+  it('时间窗 / 无条件', () => {
     assert.equal(condSummary(t, { time_start: '09:00', time_end: '18:00' }), '09:00–18:00')
     assert.equal(condSummary(t, {}), '—')
   })

@@ -6,7 +6,6 @@ package repository_test
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
 
 // TestManualEntryModels_PG verifies ManualEntryModels returns only manual source models.
@@ -33,43 +33,84 @@ func TestManualEntryModels_PG(t *testing.T) {
 	require.NotContains(t, models, liteModel)
 }
 
-// TestVariantGuard_ManualEntrySurvives_PG is the PG-mode sync guard test for
-// create manual entry + custom variants for model X; simulate sync that would emit X's variants; assert admin variants survive via ManualEntryModels filtering.
 func TestVariantGuard_ManualEntrySurvives_PG(t *testing.T) {
 	repos := newPGReposShared(t)
-	ctx := context.Background()
-	model := "pg-variant-guard-model"
-	_, err := repos.PriceEntries.UpsertManual(ctx, &repository.PriceEntryManual{Model: model, Mode: domain.PriceModeToken, InputPerM: new(int64(100000)), OutputPerM: new(int64(200000))})
+	ctx := t.Context()
+	_, err := repos.PriceEntries.UpsertManual(ctx, &repository.PriceEntryManual{Model: "manual", Mode: domain.PriceModeToken})
 	require.NoError(t, err)
-	// custom admin variants
-	adminMult := 5000
-	_, err = repos.PriceVariants.ReplaceBatch(ctx, model, []*domain.PriceVariant{{Model: model, Seq: 99, MultBP: &adminMult}})
+	_, err = repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{{Model: "auto", Mode: domain.PriceModeToken}})
 	require.NoError(t, err)
-	// simulate litellm sync attempting to replace variants for same model (service layer should filter; repo layer would delete)
-	// Here we verify that ManualEntryModels correctly identifies manual model so service would filter.
-	manuals, err := repos.PriceEntries.ManualEntryModels(ctx)
+	old, err := repos.PriceVariants.ReplaceBatch(ctx, "manual", []*domain.PriceVariant{{Seq: 99, MultBP: new(5000)}})
 	require.NoError(t, err)
-	isManual := slices.Contains(manuals, model)
-	require.True(t, isManual, "manual entry should be recognized")
-	// ensure variants still exist and are admin's
-	vars, err := repos.PriceVariants.ListByModel(ctx, model)
+	require.Len(t, old, 1)
+
+	n, err := repos.UpsertPriceVariantsFromLiteLLM(ctx, []*domain.PriceVariant{
+		{Model: "manual", Seq: 1, MultBP: new(20000)},
+		{Model: "orphan", Seq: 1, MultBP: new(20000)},
+		{Model: "auto", Seq: 1, MultBP: new(20000)},
+		{Model: "auto", Seq: 2, MultBP: new(30000)},
+	})
 	require.NoError(t, err)
-	require.Len(t, vars, 1)
-	require.Equal(t, 99, vars[0].Seq)
-	require.Equal(t, 5000, *vars[0].MultBP)
-	// simulate filtered sync: do NOT call ReplaceBatch for manual model
-	// verify that calling ReplaceBatch directly would clobber (to prove guard needed)
-	// (this is just sanity)
-	otherMult := 20000
-	_, err = repos.PriceVariants.ReplaceBatch(ctx, model, []*domain.PriceVariant{{Model: model, Seq: 1, MultBP: &otherMult}})
+	require.Equal(t, 2, n, "only committed automatic variants count")
+	manual, err := repos.ListPriceVariants(ctx, "manual")
 	require.NoError(t, err)
-	vars2, err := repos.PriceVariants.ListByModel(ctx, model)
+	require.Equal(t, old, manual)
+	require.Equal(t, 99, manual[0].Seq)
+	require.Equal(t, 5000, *manual[0].MultBP)
+	orphan, err := repos.ListPriceVariants(ctx, "orphan")
 	require.NoError(t, err)
-	require.Len(t, vars2, 1)
-	require.Equal(t, 1, vars2[0].Seq, "direct ReplaceBatch clobbers — proving service filter essential")
-	// restore admin variants
-	_, err = repos.PriceVariants.ReplaceBatch(ctx, model, []*domain.PriceVariant{{Model: model, Seq: 99, MultBP: &adminMult}})
+	require.Empty(t, orphan)
+	auto, err := repos.ListPriceVariants(ctx, "auto")
 	require.NoError(t, err)
+	require.Len(t, auto, 2)
+
+	// 管理员仍可直接改写手工模型并读回，也可显式清空。
+	edited, err := repos.PriceVariants.ReplaceBatch(ctx, "manual", []*domain.PriceVariant{{Seq: 1, MultBP: new(20000)}})
+	require.NoError(t, err)
+	require.Len(t, edited, 1)
+	require.Equal(t, 1, edited[0].Seq)
+	cleared, err := repos.PriceVariants.ReplaceBatch(ctx, "manual", nil)
+	require.NoError(t, err)
+	require.Empty(t, cleared)
+}
+
+func TestVariantGuardConcurrentTakeoverPG(t *testing.T) {
+	repos := newPGReposShared(t)
+	admin, monitor := pgSharedConn(t), pgSharedConn(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	_, err := repos.UpsertPriceEntriesFromLiteLLM(ctx, []*domain.PriceEntry{{Model: "m", Mode: domain.PriceModeToken}})
+	require.NoError(t, err)
+	old, err := repos.PriceVariants.ReplaceBatch(ctx, "m", []*domain.PriceVariant{{Seq: 99, MultBP: new(5000)}})
+	require.NoError(t, err)
+	tx, err := admin.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(t.Context())
+	_, err = tx.Exec(ctx, `UPDATE price_entries SET source='manual' WHERE model='m'`)
+	require.NoError(t, err)
+
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := repos.UpsertPriceVariantsFromLiteLLM(ctx, []*domain.PriceVariant{{Model: "m", Seq: 1, MultBP: new(20000)}})
+		done <- result{n, err}
+	}()
+	// 只有 PG 确认导入正在等本事务的锁，才提交接管。
+	require.NoError(t, pgtest.WaitForBlockedWriter(ctx, monitor))
+	require.NoError(t, tx.Commit(ctx))
+	select {
+	case r := <-done:
+		require.NoError(t, r.err)
+		require.Zero(t, r.n)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	rows, err := repos.ListPriceVariants(ctx, "m")
+	require.NoError(t, err)
+	require.Equal(t, old, rows)
 }
 
 // TestDeletePriceEntryCascadeManual_PG verifies manual entry+variant →

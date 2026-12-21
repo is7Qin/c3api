@@ -163,16 +163,10 @@ func chatPromptDetails(cr, cc int64) map[string]any {
 //	content_block_start       → tool_use → tool_calls 前导 chunk（id+name）
 //	content_block_delta       → text_delta → content delta chunk /
 //	                            input_json_delta → tool_calls arguments delta
-//	message_delta             → 收尾 chunk（finish_reason，不含 usage）
-//	                            + 单独 usage 帧（choices 为空）+ [DONE]
-//	message_stop              → 丢弃（收尾已在 message_delta 发出）
+//	message_delta             → 累计用量与停因；message_stop 或干净 EOF 才发三帧收尾
 //	error                     → data-only {"error":{...}} 帧（chat 流式错误约定）
 //	其余 → 丢弃
-func (m *StreamMapper) mapMessToChat(name string, data []byte) ([]byte, bool) {
-	ev, err := decodeObj(data)
-	if err != nil {
-		return nil, true
-	}
+func (m *StreamMapper) mapMessToChat(name string, ev map[string]any) ([]byte, bool) {
 	switch name {
 	case "message_start":
 		if m.started {
@@ -225,38 +219,33 @@ func (m *StreamMapper) mapMessToChat(name string, data []byte) ([]byte, bool) {
 		}
 		return nil, true
 	case "message_delta":
-		if m.done {
-			return nil, true
-		}
-		m.done = true
-		reason := "stop"
-		if d, ok := ev["delta"].(map[string]any); ok {
-			r, _ := str(d, "stop_reason")
-			reason = messStopToChatFinish(r)
+		// 首个 delta 即使没给停因也记下默认 stop；后续纯用量修正不抹掉已有停因。
+		d, _ := ev["delta"].(map[string]any)
+		if r, _ := str(d, "stop_reason"); r != "" || m.reason == "" {
+			m.reason = messStopToChatFinish(r)
 		}
 		if u, ok := ev["usage"].(map[string]any); ok {
 			m.ot = intOr0(u, "output_tokens")
-			// message_delta 带累计字段时覆盖 message_start。
 			m.mergeMessUsage(u)
 		}
-		prompt := m.messInputTotal()
-		usage := map[string]any{
-			"prompt_tokens": prompt, "completion_tokens": m.ot, "total_tokens": prompt + m.ot,
-		}
-		if m.cached > 0 || m.cacheCreate > 0 {
-			usage["prompt_tokens_details"] = chatPromptDetails(m.cached, m.cacheCreate)
-		}
-		// finish 帧不含 usage；下一帧 choices 为空且只含 usage。
-		finish := m.chatFrame(map[string]any{}, reason, nil)
-		usageFrame := m.chatUsageOnlyFrame(usage)
-		out := append(finish, usageFrame...)
-		return append(out, []byte("data: [DONE]\n\n")...), false
-	case "error":
-		if e, ok := ev["error"].(map[string]any); ok {
-			msg, _ := str(e, "message")
-			return EncodeFrame("", map[string]any{"error": map[string]any{"message": msg}}), false
-		}
-		return nil, true
 	}
 	return nil, true
+}
+
+// messChatTerminal 只在见过 message_delta 后收尾，不能把截断的正文补成成功。
+func (m *StreamMapper) messChatTerminal() []byte {
+	if m.done || m.reason == "" {
+		return nil
+	}
+	m.done = true
+	prompt := m.messInputTotal()
+	usage := map[string]any{
+		"prompt_tokens": prompt, "completion_tokens": m.ot, "total_tokens": prompt + m.ot,
+	}
+	if m.cached > 0 || m.cacheCreate > 0 {
+		usage["prompt_tokens_details"] = chatPromptDetails(m.cached, m.cacheCreate)
+	}
+	finish := m.chatFrame(map[string]any{}, m.reason, nil)
+	out := append(finish, m.chatUsageOnlyFrame(usage)...)
+	return append(out, "data: [DONE]\n\n"...)
 }

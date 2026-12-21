@@ -86,13 +86,13 @@ func (s *anthropicCacheState) finalize() (cc, cc1h int64) {
 // 2026-12-03-cache-ttl-perf R1/R2）。零分配、帧内切片不外带。
 //
 // 两组位语义**分离**：扫描器内部的 seen 掩码只决定「这个键还要不要看」
-// （首现即置位、无论解析成败）；这里的 *Set 位是**解析成功**位，只服务跨帧
-// presence（merge 时覆盖旧值）。
+// （首现即置位、无论解析成败）；这里的 *Set 位只服务跨帧合并，表示解析成功
+// （净输入和缓存读还须非负，显式 0 有效）。
 type anthropicUsageFrame struct {
 	it, ot, cr, cc         int64
 	fiveMin, oneHour       int64
 	web, fetch             int64
-	ccSet                  bool
+	itSet, crSet, ccSet    bool
 	fiveMinSet, oneHourSet bool
 	webSet, fetchSet       bool
 }
@@ -184,7 +184,8 @@ func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, 
 		case 12: // input_tokens
 			if seen&seenInput == 0 && bytes.Equal(key, inputTokensKeyBytes) {
 				seen |= seenInput
-				f.it, _ = scanIntValueOK(val)
+				v, ok := scanIntValueOK(val)
+				f.it, f.itSet = v, ok && v >= 0
 			}
 		case 13: // output_tokens
 			if seen&seenOutput == 0 && bytes.Equal(key, outputTokensKeyBytes) {
@@ -196,8 +197,8 @@ func scanAnthropicUsageFrame(data []byte, inMessage bool) (anthropicUsageFrame, 
 				seen |= seenCacheRead
 				// 读点 2/4：缓存读在这里归一非负（cc 不走这里——扁平 total 由
 				// mergeCacheState 只增不减吸收，明细负值由 finalize 吞掉）。
-				v, _ := scanIntValueOK(val)
-				f.cr = clampCacheCount(v)
+				v, ok := scanIntValueOK(val)
+				f.cr, f.crSet = clampCacheCount(v), ok && v >= 0
 			}
 		case 27: // cache_creation_input_tokens（扁平 total）
 			if seen&seenCacheCreate == 0 && bytes.Equal(key, cacheCreationInputTokensKeyBytes) {
@@ -340,6 +341,17 @@ func (f *anthropicUsageFrame) scanToolUseDetail(v []byte) {
 		}
 		return
 	}
+}
+
+// completeInput 按字段采纳 message_delta 最后一次有效的累计值；缺报或无效时沿用旧值。
+func (f *anthropicUsageFrame) completeInput(it, cr int64) (int64, int64) {
+	if f.itSet {
+		it = f.it
+	}
+	if f.crSet {
+		cr = f.cr
+	}
+	return it, cr
 }
 
 // mergeCacheState 把一帧扫描结果合并进跨帧缓存状态（spec R2；零分配）：

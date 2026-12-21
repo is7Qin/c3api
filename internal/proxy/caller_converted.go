@@ -28,7 +28,7 @@ import (
 // 协议调用上游（与 responsesCaller/anthropicCaller 同构），响应反向转换回
 // 客户端协议：
 //   - 流式：每帧经 protoconv.StreamMapper 映射后写出（sserelay Mapper；
-//     OnEvent 仍见原始帧 → 用量提取与模板 caller 逐字同构）
+//     用量按原始帧采样，Messages 与回执共用同一组计数）
 //   - 非流式：上游响应 JSON 整体 ConvertResponse 转换
 //
 // 日志按客户端协议记录（buildLog format 参数 = 客户端格式——客户端视角的
@@ -55,7 +55,10 @@ func (m *convertedStreamMapper) geminiWriter() *geminiFrameWriter {
 }
 
 func (m *convertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) {
-	frame, drop := m.Map(string(ev.Event), ev.Data)
+	return m.encodeMapped(m.Map(string(ev.Event), ev.Data))
+}
+
+func (m *convertedStreamMapper) encodeMapped(frame []byte, drop bool) ([]byte, bool) {
 	if drop {
 		return nil, true
 	}
@@ -85,6 +88,51 @@ func writeConvertedStreamError(out *sserelay.Output, gw *geminiFrameWriter, clie
 		return
 	}
 	writeClientStreamError(out, client, err, terminalSeen)
+}
+
+// convertedStreamUsage 把 relay 采样的分量留在同一处，避免闭包逐项捕获计数。
+// 只有 Messages 需要合并写入明细，并在构造回执时冻结计数。
+type convertedStreamUsage struct {
+	it, ot, cr, cc, cc1h int64
+	cache                anthropicCacheState
+	tools                domain.ToolCallCounts
+	sealed               bool
+}
+
+func (u *convertedStreamUsage) observeMessages(name string, data []byte) {
+	if u.sealed {
+		return
+	}
+	var f anthropicUsageFrame
+	var ok bool
+	switch name {
+	case "message_start":
+		if f, ok = scanAnthropicUsageFrame(data, true); !ok {
+			return
+		}
+		u.it, u.cr = f.it, f.cr
+	case "message_delta":
+		u.ot = 0 // 缺 usage 的 delta 仍重置输出。
+		if f, ok = scanAnthropicUsageFrame(data, false); !ok {
+			return
+		}
+		u.it, u.cr = f.completeInput(u.it, u.cr)
+		u.ot = f.ot
+	default:
+		return
+	}
+	f.mergeCacheState(&u.cache)
+	f.mergeToolUse(&u.tools)
+}
+
+// 有效 stop/error 在构造帧前调用；缺帧则在 EOF 补帧前或失败出口调用。
+// 这里只管用量，终态幂等仍归 FinishOnce。
+func (u *convertedStreamUsage) sealMessages(m *protoconv.StreamMapper) {
+	if !u.sealed {
+		u.cc, u.cc1h = u.cache.finalize()
+		m.ApplyMessagesUsage(u.it, u.ot, u.cr, u.cc)
+		u.sealed = true
+	}
 }
 
 // streamSupported 流式能力查询的间接层（测试可替换）：未接线的方向必须在这里
@@ -169,18 +217,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		interval := writeClientStreamHeaders(w, r, gw, p.cfg.StreamKeepaliveInterval)
 		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
-		var it, ot, cr, cc, cc1h int64
+		var sampled convertedStreamUsage
 		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
 		var gusage geminiUsageFields
-		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2，仅 Anthropic
-		// target 有信号；其余 target finalize 恒 0）：明细只在 message_start，
-		// delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
-		var cache anthropicCacheState
-		// 宿主工具/图片计数（spec 2026-11-29 §4.3「转换车道按 target」）：
-		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门
-		// 与原生车道同源）；Anthropic 目标走 usage.server_tool_use 按键 presence。
+		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门与原生车道同源）。
 		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
-		var aTools domain.ToolCallCounts
 		// 首帧到达即记录 TTFT（写出前 seam）；用量仍按目标协议原始帧提取。
 		var ttft *int64
 		// 异步续接（仅 resp→mess 方向）：首个可续接映射结果 id 出现时快照入队
@@ -188,22 +229,33 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		var contEnqueued bool
 		var lastDrop bool
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
-			Output:   out,
-			Terminal: mapper.finish,
+			Output: out,
+			Terminal: func() []byte {
+				if target == domain.FormatAnthropic {
+					sampled.sealMessages(mapper.StreamMapper)
+				}
+				return mapper.finish()
+			},
 			Mapper: func(ev sserelay.Event) ([]byte, bool) {
-				mapped, drop := mapper.mapEvent(ev)
-				lastDrop = drop
-				return mapped, drop
+				var mapped []byte
+				if target == domain.FormatAnthropic {
+					// 映射与原帧采样共用一次事件名推断，不跨回调保留帧字节。
+					name := string(ev.EventName())
+					seal := func() { sampled.sealMessages(mapper.StreamMapper) }
+					mapped, lastDrop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal))
+					sampled.observeMessages(name, ev.Data)
+				} else {
+					mapped, lastDrop = mapper.mapEvent(ev)
+				}
+				return mapped, lastDrop
 			},
 			OnEvent: func(ev sserelay.Event) {
-				// 采样与续接入队统一到写出前 seam（含 drop 帧仍回调；用量走原始帧）。
+				// TTFT 与续接入队在写出前记录（含 drop 帧仍回调）。
 				if ttft == nil {
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}
-				// 用量提取走原始帧（与模板 caller 逐字同构；映射只影响写出字节）。
-				// 原始 ev.Data 在 StreamMapper 转换前提取，转换后改写不影响用量。
-				// EventName：缺 event: 名帧按 data.type 推断（非规范上游）。
+				// Messages 已在上方复用事件名采样；其余协议同样只读原始帧。
 				switch target {
 				case domain.FormatOpenAIResponses:
 					// 宿主工具/图片计数 + usage：上游是 Responses，帧语义与原生
@@ -218,34 +270,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// **不含 failed**——失败轮的 usage 不入账）。
 					if info.usageTerminal() {
 						if t, ok := responsesCompletedUsage(ev.Data); ok {
-							it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
-						}
-					}
-				case domain.FormatAnthropic:
-					switch string(ev.EventName()) {
-					case "message_start":
-						// 单遍扫描：明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值
-						// （cc 在出口由 finalize 覆盖，避免漏掉 delta 扁平累计）。
-						if f, ok := scanAnthropicUsageFrame(ev.Data, true); ok {
-							it, cr = f.it, f.cr
-							f.mergeCacheState(&cache)
-							f.mergeToolUse(&aTools)
-						}
-					case "message_delta":
-						// 先置 0：delta 帧缺 usage 时 ot 必须归零（不继承 start 值）。
-						ot = 0
-						// 单遍扫描：宿主工具 + 扁平 cache total；只合并、禁止帧内 finalize（R1.2）。
-						if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
-							ot = f.ot
-							f.mergeCacheState(&cache)
-							f.mergeToolUse(&aTools)
+							sampled.it, sampled.ot, sampled.cr, sampled.cc = t.it, t.ot, t.cr, t.cc
 						}
 					}
 				case domain.FormatOpenAIChat:
 					// chat 用量只在末帧（choices:[] + usage 对象）出现；中间帧的
 					// usage 键存在但值为 null —— chatStreamUsage 已内建存在判定。
 					if t, ok := chatStreamUsage(ev.Data); ok {
-						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
+						sampled.it, sampled.ot, sampled.cr, sampled.cc = t.it, t.ot, t.cr, t.cc
 					}
 				case domain.FormatGemini:
 					// gemini 的 usageMetadata 是**累计值**：**逐字段**存在才覆盖、
@@ -284,8 +316,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 		}
 		if target == domain.FormatGemini {
-			it, ot, cr = gusage.tuple()
+			sampled.it, sampled.ot, sampled.cr = gusage.tuple()
+		} else if target == domain.FormatAnthropic {
+			sampled.sealMessages(mapper.StreamMapper) // 失败/中止可能未经过终态或 EOF。
 		}
+		it, ot, cr, cc, cc1h := sampled.it, sampled.ot, sampled.cr, sampled.cc, sampled.cc1h
 		img := counts.imageCount()
 		tools := counts.toolCounts()
 		// total 不在此处算（spec 2026-12-07-stats-cache-accounting §2）：usageTuple
@@ -297,10 +332,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 构造，不用一个共享字面量 `cc1h: cc1h`（否则未来重构失去「显式 0」保护）。
 		var u usageTuple
 		if target == domain.FormatAnthropic {
-			tools = aTools
-			// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一
-			// 状态。
-			cc, cc1h = cache.finalize()
+			tools = sampled.tools
 			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 		} else {
 			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: 0, calls: img, tools: tools}

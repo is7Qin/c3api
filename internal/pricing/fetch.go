@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -66,22 +65,10 @@ func (f *httpFetcher) Fetch(ctx context.Context, sourceURL string) (*FetchResult
 }
 
 type litellmEntry struct {
-	InputCostPerToken                    *float64 `json:"input_cost_per_token"`
-	OutputCostPerToken                   *float64 `json:"output_cost_per_token"`
-	CacheReadInputTokenCost              *float64 `json:"cache_read_input_token_cost"`
-	CacheCreationInputTokenCost          *float64 `json:"cache_creation_input_token_cost"`
-	InputCostPerTokenPriority            *float64 `json:"input_cost_per_token_priority"`
-	OutputCostPerTokenPriority           *float64 `json:"output_cost_per_token_priority"`
-	CacheReadInputTokenCostPriority      *float64 `json:"cache_read_input_token_cost_priority"`
-	CacheCreationInputTokenCostPriority  *float64 `json:"cache_creation_input_token_cost_priority"`
-	InputCostPerTokenFlex                *float64 `json:"input_cost_per_token_flex"`
-	OutputCostPerTokenFlex               *float64 `json:"output_cost_per_token_flex"`
-	CacheReadInputTokenCostFlex          *float64 `json:"cache_read_input_token_cost_flex"`
-	CacheCreationInputTokenCostFlex      *float64 `json:"cache_creation_input_token_cost_flex"`
-	InputCostPerTokenUltrafast           *float64 `json:"input_cost_per_token_ultrafast"`
-	OutputCostPerTokenUltrafast          *float64 `json:"output_cost_per_token_ultrafast"`
-	CacheReadInputTokenCostUltrafast     *float64 `json:"cache_read_input_token_cost_ultrafast"`
-	CacheCreationInputTokenCostUltrafast *float64 `json:"cache_creation_input_token_cost_ultrafast"`
+	InputCostPerToken           *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken          *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost     *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost *float64 `json:"cache_creation_input_token_cost"`
 	// CacheCreationInputTokenCostAbove1hr 是 LiteLLM 的 **1h TTL** 缓存写价键
 	// （spec 2026-12-01-cache-ttl-billing R2.1；LiteLLM PR #14620）。只落
 	// PriceEntry.CacheWrite1hPerM 基底，**不**映射进任何 tier/above/fast 变体
@@ -132,31 +119,6 @@ func Parse(data []byte, log *logx.Logger) (*FetchResult, error) {
 	return res, nil
 }
 
-// tierVariant 构造一档 tier 变体（priority/flex/ultrafast 共用唯一实现）：
-// 各分量取有效值（validCost：非 NaN/Inf 且 > 0）换算单位/1M；允许分量缺省
-// （cache-only / input-only 变体合法）；四分量均无效 → nil（不生成变体，
-// 请求回落基础/above 价，与 litellm 分量级回落语义一致）。
-func tierVariant(model string, seq int, tier string, in, out, cacheRead, cacheCreation *float64) *domain.PriceVariant {
-	set := func(v *float64) *int64 {
-		if !validCost(v) {
-			return nil
-		}
-		m := toMilliCentsPerMillion(*v)
-		return &m
-	}
-	setIn, setOut := set(in), set(out)
-	setCacheRead, setCacheCreation := set(cacheRead), set(cacheCreation)
-	if setIn == nil && setOut == nil && setCacheRead == nil && setCacheCreation == nil {
-		return nil
-	}
-	st := tier
-	return &domain.PriceVariant{
-		Model: model, Seq: seq, ServiceTier: &st,
-		SetInputPerM: setIn, SetOutputPerM: setOut,
-		SetCacheReadPerM: setCacheRead, SetCacheCreationPerM: setCacheCreation,
-	}
-}
-
 func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*domain.PriceEntry, []*domain.PriceVariant, bool) {
 	var e litellmEntry
 	if err := json.Unmarshal(raw, &e); err != nil {
@@ -198,45 +160,7 @@ func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*doma
 	}
 	pe.Provider = e.Provider
 	pe.SupportsPromptCaching = e.SupportsPromptCaching
-	var vars []*domain.PriceVariant
-	seq := 1
-	// priority/flex 的 cache 键与 above_* cache 键不映射（缓存走基础价）；
-	// ultrafast 映射其基础 cache 键；两档 cache 差异为存量计费口径。
-	if v := tierVariant(model, seq, "priority", e.InputCostPerTokenPriority, e.OutputCostPerTokenPriority, nil, nil); v != nil {
-		vars = append(vars, v)
-		seq++
-	}
-	if v := tierVariant(model, seq, "flex", e.InputCostPerTokenFlex, e.OutputCostPerTokenFlex, nil, nil); v != nil {
-		vars = append(vars, v)
-		seq++
-	}
-	// ultrafast 必须晚于 flex、先于通用 above_* 变体（resolver 按 seq 升序首中
-	// 即停——长上下文档位不得被 above 截胡）；seq 顺延既有计数器，禁止硬编码。
-	if v := tierVariant(model, seq, "ultrafast", e.InputCostPerTokenUltrafast, e.OutputCostPerTokenUltrafast, e.CacheReadInputTokenCostUltrafast, e.CacheCreationInputTokenCostUltrafast); v != nil {
-		vars = append(vars, v)
-		seq++
-	}
-	aboveMap := extractAboveAll(model, raw)
-	type ab struct {
-		n    int64
-		vals [2]*int64
-	}
-	var abs []ab
-	for n, v := range aboveMap {
-		abs = append(abs, ab{n: n, vals: v})
-	}
-	for i := 0; i < len(abs); i++ {
-		for j := i + 1; j < len(abs); j++ {
-			if abs[j].n > abs[i].n {
-				abs[i], abs[j] = abs[j], abs[i]
-			}
-		}
-	}
-	for _, a := range abs {
-		nv := a.n * 1000
-		vars = append(vars, &domain.PriceVariant{Model: model, Seq: seq, CtxMin: &nv, SetInputPerM: a.vals[0], SetOutputPerM: a.vals[1]})
-		seq++
-	}
+	vars := tokenVariants(model, raw)
 	if e.ProviderSpecificEntry != nil && e.ProviderSpecificEntry.Fast != nil {
 		v := e.ProviderSpecificEntry.Fast
 		if !math.IsNaN(*v) && !math.IsInf(*v, 0) {
@@ -248,49 +172,10 @@ func parsePriceEntry(model string, raw json.RawMessage, log *logx.Logger) (*doma
 				m = int(math.Round(f))
 			}
 			st := "fast"
-			vars = append(vars, &domain.PriceVariant{Model: model, Seq: seq, ServiceTier: &st, MultBP: &m})
-			seq++
+			vars = append(vars, &domain.PriceVariant{Model: model, Seq: len(vars) + 1, ServiceTier: &st, MultBP: &m})
 		}
 	}
 	return pe, vars, true
-}
-
-func extractAboveAll(model string, raw json.RawMessage) map[int64][2]*int64 {
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil
-	}
-	out := make(map[int64][2]*int64)
-	for k, v := range m {
-		var n int64
-		var prefix string
-		var idx int
-		if strings.HasPrefix(k, "input_cost_per_token_above_") && strings.HasSuffix(k, "k_tokens") {
-			prefix = "input_cost_per_token_above_"
-			idx = 0
-		} else if strings.HasPrefix(k, "output_cost_per_token_above_") && strings.HasSuffix(k, "k_tokens") {
-			prefix = "output_cost_per_token_above_"
-			idx = 1
-		} else {
-			continue
-		}
-		rest := k[len(prefix) : len(k)-len("k_tokens")]
-		fmt.Sscanf(rest, "%d", &n)
-		var f float64
-		if json.Unmarshal(v, &f) != nil || f <= 0 {
-			continue
-		}
-		milli := toMilliCentsPerMillion(f)
-		arr := out[n]
-		arr[idx] = &milli
-		out[n] = arr
-	}
-	for n, a := range out {
-		if a[0] == nil || a[1] == nil {
-			delete(out, n)
-		}
-	}
-	return out
 }
 
 func parseImagePriceEntry(model string, raw json.RawMessage) (*domain.PriceEntry, bool) {
@@ -363,8 +248,12 @@ func validCost(v *float64) bool {
 // 而是在这里用同一个常量做同一算式（系数唯一来源仍是 domain.MoneyUnitsPerUSD，
 // 不存在第二个标度常量）。
 func toMilliCentsPerMillion(perTokenUSD float64) int64 {
-	// 价存「单位/1M tokens」：1e6 token × MoneyUnitsPerUSD 单位/USD。
-	return int64(math.Round(perTokenUSD * float64(domain.MoneyUnitsPerUSD) * 1e6))
+	return int64(roundedUnitsPerMillion(perTokenUSD))
+}
+
+// 条件报价需要在转 int64 前检查舍入后的值是否可表示。
+func roundedUnitsPerMillion(perTokenUSD float64) float64 {
+	return math.Round(perTokenUSD * float64(domain.MoneyUnitsPerUSD) * 1e6)
 }
 
 func toMilliCentsPerImage(perImageUSD float64) int64 {

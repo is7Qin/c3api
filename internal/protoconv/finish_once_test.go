@@ -19,9 +19,7 @@ import (
 // 方向返回 nil，装了 `sserelay.Config.Terminal` 也只是写出零字节。因此本表是
 // protoconv 面的**唯一**真值：新增方向时先在这里裁决，代理侧不需要改安装规则。
 func TestFinishOnceTwelveDirections(t *testing.T) {
-	// 唯一「不产终态」的方向：chat 客户端 + mess 上游。chat 的终态是
-	// `data: [DONE]`，而 ChatToMess 不改写源帧（上游 mess 的 message_stop 由
-	// chat 目标自己的映射给出），mapper 在 EOF 处无可补。
+	// 空流唯一「不产终态」的方向：ChatToMess 至少见过一个 message_delta 才可补成功。
 	noTerminal := map[domain.ProtocolConvert]bool{
 		domain.ProtocolConvertChatToMess: true,
 	}

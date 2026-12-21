@@ -7,6 +7,7 @@ package pricing
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -33,7 +34,7 @@ type SettingReader interface {
 
 // Upserter 拉取价落库（*repository.Repository 实现；500/批独立事务 + manual
 // 行级互斥 WHERE source != 'manual'，部分成功可接受）。统一单表 + 变体批量。
-// ManualEntryModels 供手动 SyncNow 变体守卫（手工定价优先）；cron Sync 不用。
+// ManualEntryModels 仅作预过滤；变体写事务仍须锁定同名 litellm 条目。
 type Upserter interface {
 	UpsertPriceEntriesFromLiteLLM(ctx context.Context, rows []*domain.PriceEntry) (int, error)
 	UpsertPriceVariantsFromLiteLLM(ctx context.Context, variants []*domain.PriceVariant) (int, error)
@@ -113,13 +114,36 @@ func (w *SyncWorker) Start(ctx context.Context) error {
 // 幂等，未 Start 时也安全。
 func (w *SyncWorker) Close(ctx context.Context) error { return nil }
 
-// Sync 执行一次完整同步（fetch → 文本价 upsert → image 价 upsert → function
-// 价 upsert → reload）：cron 循环内部路径；管理端手动触发走 SyncNow（含
-// manual 变体守卫 + 统计，见 manual.go）；错误由调用方决定告警语义（worker
-// 循环内 Warn 后等下个周期）。
-// 三线扩展：image 价与 function 价均与文本价独立判定、独立落库；拉取成功后
-// 同样刷新对应快照（Reload 装配点由调用方聚合 pricing + image + function
-// 三重载）。
+// persist 返回实际写入的条目数和变体数。各批独立提交，失败时也要重载已提交的部分。
+func (w *SyncWorker) persist(ctx context.Context, res *FetchResult) (int, int, error) {
+	if w.reload != nil {
+		defer w.reload()
+	}
+	n, err := w.repo.UpsertPriceEntriesFromLiteLLM(ctx, res.PriceEntries)
+	if err != nil || len(res.Variants) == 0 {
+		return n, 0, err
+	}
+	models, err := w.repo.ManualEntryModels(ctx)
+	if err != nil {
+		return n, 0, err
+	}
+	variants := res.Variants
+	if len(models) > 0 {
+		// 跳过已知手工模型的逐模型事务，不改写拉取结果。
+		manual := make(map[string]bool, len(models))
+		for _, model := range models {
+			manual[model] = true
+		}
+		variants = slices.DeleteFunc(slices.Clone(variants), func(v *domain.PriceVariant) bool { return manual[v.Model] })
+		if len(variants) == 0 {
+			return n, 0, nil
+		}
+	}
+	nVar, err := w.repo.UpsertPriceVariantsFromLiteLLM(ctx, variants)
+	return n, nVar, err
+}
+
+// Sync 执行启动和定时同步；管理端手动触发走 SyncNow（另返回统计，见 manual.go）。
 func (w *SyncWorker) Sync(ctx context.Context) error {
 	start := w.now()
 	url := w.settings.PriceSourceURL()
@@ -131,18 +155,7 @@ func (w *SyncWorker) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	n, err := w.repo.UpsertPriceEntriesFromLiteLLM(ctx, res.PriceEntries)
-	var nVar int
-	var varErr error
-	if len(res.Variants) > 0 {
-		nVar, varErr = w.repo.UpsertPriceVariantsFromLiteLLM(ctx, res.Variants)
-		if err == nil {
-			err = varErr
-		}
-	}
-	if w.reload != nil {
-		w.reload()
-	}
+	n, nVar, err := w.persist(ctx, res)
 	if err == nil {
 		w.log.Info("pricing: sync done",
 			logx.Int("rows", len(res.PriceEntries)),

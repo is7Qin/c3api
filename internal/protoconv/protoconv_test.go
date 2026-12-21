@@ -562,7 +562,75 @@ func TestMapMessToChatStream(t *testing.T) {
 	require.Contains(t, out, `"finish_reason":"tool_calls"`, "tool_use → tool_calls")
 	require.Contains(t, out, `"usage":{"completion_tokens":20,"prompt_tokens":15,"prompt_tokens_details":{"cache_write_tokens":2,"cached_tokens":3},"total_tokens":35}`, "用量在 finish 帧之后的单独帧（cache_creation → cache_write_tokens）")
 	require.Contains(t, out, "data: [DONE]")
-	require.NotContains(t, out, `"message_stop"`, "message_stop 丢弃（收尾已在 message_delta）")
+	require.NotContains(t, out, `"message_stop"`, "message_stop 转成 Chat 收尾，不透传源事件")
+}
+
+func TestMapMessToChatReceipt(t *testing.T) {
+	const stop = `{"type":"message_stop"}`
+	for _, tc := range []struct{ end, reason, finish string }{
+		{"stop", "tool_use", "tool_calls"},
+		{"eof", "max_tokens", "length"},
+	} {
+		t.Run(tc.end, func(t *testing.T) {
+			m := NewStreamMapper(domain.ProtocolConvertChatToMess)
+			frame, drop := m.Map("", []byte(`{"type":"message_start","message":{"id":"a","model":"m","usage":{"input_tokens":10,"cache_read_input_tokens":3}}}`))
+			require.False(t, drop)
+			require.Contains(t, string(frame), `"role":"assistant"`)
+			for _, data := range []string{
+				`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+				`{"type":"message_delta","delta":{"stop_reason":"` + tc.reason + `"},"usage":{"input_tokens":5,"output_tokens":4}}`,
+				`{"type":"message_delta","usage":{"cache_read_input_tokens":7,"output_tokens":6}}`,
+			} {
+				frame, drop = m.Map("", []byte(data))
+				require.Empty(t, string(frame), "delta 不得提前交付终态")
+				require.True(t, drop)
+				require.False(t, m.Done())
+			}
+			if tc.end == "stop" {
+				frame, drop = m.Map("", []byte(stop))
+				require.False(t, drop)
+			} else {
+				frame = m.FinishOnce()
+			}
+			validateFrames(t, frame)
+			parts := strings.Split(string(frame), "\n\n")
+			require.Len(t, parts, 4)
+			require.Contains(t, parts[0], `"finish_reason":"`+tc.finish+`"`)
+			require.NotContains(t, parts[0], `"usage"`)
+			require.Contains(t, parts[1], `"choices":[]`)
+			require.Contains(t, parts[1], `"usage":{"completion_tokens":6,"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":7},"total_tokens":18}`)
+			require.Equal(t, "data: [DONE]", parts[2])
+			require.True(t, m.Done())
+			for _, late := range []string{stop, `{"type":"message_delta","usage":{"input_tokens":99}}`, `[DONE]`, `{"type":"error","error":{"message":"late"}}`} {
+				frame, drop = m.Map("", []byte(late))
+				require.True(t, drop)
+				require.Empty(t, frame)
+			}
+			require.Empty(t, m.FinishOnce())
+		})
+	}
+
+	t.Run("no delta", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertChatToMess)
+		frame, drop := m.Map("", []byte(stop))
+		require.True(t, drop)
+		require.Empty(t, frame)
+		require.False(t, m.Done(), "没有交付终态")
+		_, _ = m.Map("message_delta", []byte(`{"usage":{"output_tokens":9}}`))
+		require.Empty(t, m.FinishOnce(), "停止后才到的 delta 不会把空消息变成成功")
+	})
+	t.Run("error", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertChatToMess)
+		frame, _ := m.Map("message_delta", []byte(`{"usage":{"output_tokens":3}}`))
+		require.Empty(t, frame)
+		frame, drop := m.Map("error", []byte(`{"error":{"message":"boom"}}`))
+		require.False(t, drop)
+		require.Equal(t, "data: {\"error\":{\"message\":\"boom\"}}\n\n", string(frame))
+		frame, drop = m.Map("", []byte(stop))
+		require.True(t, drop)
+		require.Empty(t, frame)
+		require.Empty(t, m.FinishOnce())
+	})
 }
 
 // --- 缺 event: 名（data-only）帧不丢 ---
@@ -1243,6 +1311,7 @@ func TestAPIAlignChatStreamUsageFrame(t *testing.T) {
 	out := mapAll(t, domain.ProtocolConvertChatToMess,
 		"message_start", `{"type":"message_start","message":{"id":"msg_1","model":"m","usage":{"input_tokens":10,"cache_read_input_tokens":3,"cache_creation_input_tokens":2}}}`,
 		"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+		"message_stop", `{"type":"message_stop"}`,
 	)
 	finish := strings.Index(out, `"finish_reason":"stop"`)
 	usage := strings.Index(out, `"choices":[]`)
@@ -1285,7 +1354,7 @@ func TestAPIAlignDisableParallel(t *testing.T) {
 // TestStreamMapperDoneFinish 终止态查询与按方向补发帧（codex converted 适配层流末
 // 补发用）：Done() 仅在产出终态后为真；Finish() 按方向返回与目标 mapper 自产终止
 // **相同形态**的帧（MessToResp → message_delta ++ message_stop；
-// ChatToResp → data: [DONE]；RespToMess → response.completed；其余方向 → nil）。
+// ChatToResp → data: [DONE]；RespToMess → response.completed；ChatToMess 空流 → nil）。
 func TestStreamMapperDoneFinish(t *testing.T) {
 	// ChatToResp：初始 Done=false，Finish= data: [DONE]。
 	c := NewStreamMapper(domain.ProtocolConvertChatToResp)
@@ -1313,6 +1382,6 @@ func TestStreamMapperDoneFinish(t *testing.T) {
 	require.True(t, r.Done(), "Finish 产出终态后 Done=true")
 	require.Nil(t, r.Finish(), "恰好一次（m.done 去重）")
 
-	// 无定义的方向 → nil。
+	// ChatToMess 未见 message_delta，不补成功终态。
 	require.Nil(t, NewStreamMapper(domain.ProtocolConvertChatToMess).Finish())
 }

@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"sort"
 
+	entsql "entgo.io/ent/dialect/sql"
+
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
+	"github.com/is7qin/c3api/internal/ent/priceentry"
 	"github.com/is7qin/c3api/internal/ent/pricevariant"
 )
 
@@ -28,10 +31,13 @@ func (r *PriceVariantRepo) UpsertFromLiteLLM(ctx context.Context, variants []*do
 	}
 	total := 0
 	for model, lst := range byModel {
-		if _, err := r.ReplaceBatch(ctx, model, lst); err != nil {
+		applied, err := r.replace(ctx, model, lst, true)
+		if err != nil {
 			return total, err
 		}
-		total += len(lst)
+		if applied {
+			total += len(lst)
+		}
 	}
 	return total, nil
 }
@@ -62,27 +68,44 @@ func (r *PriceVariantRepo) ListAll(ctx context.Context) ([]*domain.PriceVariant,
 
 // ReplaceBatch 批量整体替换该模型变体集：删除旧集 + 插入新集（事务）。
 func (r *PriceVariantRepo) ReplaceBatch(ctx context.Context, model string, variants []*domain.PriceVariant) ([]*domain.PriceVariant, error) {
-	// validation: seq unique already enforced by DB, but pre-check
+	if _, err := r.replace(ctx, model, variants, false); err != nil {
+		return nil, err
+	}
+	return r.ListByModel(ctx, model)
+}
+
+func (r *PriceVariantRepo) replace(ctx context.Context, model string, variants []*domain.PriceVariant, imported bool) (bool, error) {
 	seqs := make(map[int]bool)
 	for _, v := range variants {
 		if v.MultBP == nil && v.SetInputPerM == nil && v.SetOutputPerM == nil && v.SetCacheReadPerM == nil && v.SetCacheCreationPerM == nil && v.SetPricePerCall == nil && v.SetImgInTokPerM == nil && v.SetImgOutTokPerM == nil && v.SetPricePerImage == nil {
-			return nil, fmt.Errorf("variant seq %d: at least one effect required", v.Seq)
+			return false, fmt.Errorf("variant seq %d: at least one effect required", v.Seq)
 		}
 		if seqs[v.Seq] {
-			return nil, fmt.Errorf("duplicate seq %d", v.Seq)
+			return false, fmt.Errorf("duplicate seq %d", v.Seq)
 		}
 		seqs[v.Seq] = true
 	}
 	sort.Slice(variants, func(i, j int) bool { return variants[i].Seq < variants[j].Seq })
-	// crude transaction via client: delete then create loop
-	// use ent Tx if available via driver? Use client.Tx
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
-		return nil, err
+		return false, err
+	}
+	defer tx.Rollback()
+	if imported {
+		// 条目批写后管理员仍可接管：在删写变体的同一事务中锁定并复核来源。
+		_, err := tx.PriceEntry.Query().Where(
+			priceentry.ModelEQ(model), priceentry.SourceEQ(priceentry.SourceLitellm),
+			func(s *entsql.Selector) { s.ForUpdate() },
+		).OnlyID(ctx)
+		if ent.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
 	}
 	if _, err := tx.PriceVariant.Delete().Where(pricevariant.ModelEQ(model)).Exec(ctx); err != nil {
-		_ = tx.Rollback()
-		return nil, err
+		return false, err
 	}
 	for _, v := range variants {
 		cre := tx.PriceVariant.Create().SetModel(model).SetSeq(v.Seq)
@@ -132,14 +155,13 @@ func (r *PriceVariantRepo) ReplaceBatch(ctx context.Context, model string, varia
 			cre = cre.SetSetPricePerImage(*v.SetPricePerImage)
 		}
 		if _, err := cre.Save(ctx); err != nil {
-			_ = tx.Rollback()
-			return nil, err
+			return false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return false, err
 	}
-	return r.ListByModel(ctx, model)
+	return true, nil
 }
 
 // DeleteByModel 删除该模型全部变体（纯原语，无源守卫；调用方负责事务与
