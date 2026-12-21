@@ -43,7 +43,7 @@ func searchCapableTpl(id int64, models []string) *domain.Template {
 // ③ responses 桶不变（同组 siwc 仍可选 responses）；④ 组内无 search 能力模板 ⇒
 // `ErrFormatUnavailable`（**回归守卫：基线已绿**——判别力来自 TestSelectSearch 的
 // 手写 golden 与 proxy 的 TestSearchRouteGate）；⑤ model mapping 差分必须经
-// `NewAttemptPlan{ApplyModelMapping:true|false}`（`Select` 恒 true，拿它断言
+// `Execution{ApplyModelMapping:true|false}`（`Select` 恒 true，拿它断言
 // 「不映射」什么也测不到）。
 func TestSearchRouteTopologyGated(t *testing.T) {
 	t.Run("① 桶键集 == 引用的等价契约（f=openai-search）", func(t *testing.T) {
@@ -240,7 +240,7 @@ func TestSearchRouteTopologyGated(t *testing.T) {
 			{true, "upstream-b", domain.ModelMappingModeExplicit, "upstream-b"},
 			{false, "gpt-4o", domain.ModelMappingModeInvalid, ""},
 		} {
-			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{ApplyModelMapping: tc.applyMapping}, route)
+			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, Execution{ApplyModelMapping: tc.applyMapping}, Eligibility{})
 			require.NoError(t, err)
 			sel, _, err := s.ReserveAttempt(&plan)
 			require.NoError(t, err)
@@ -253,7 +253,7 @@ func TestSearchRouteTopologyGated(t *testing.T) {
 		// wiring：`Select` 恒 true（本包不留恒真参数，故这里只钉这条等价）。
 		sel, err := s.Select(10, domain.FormatOpenAISearch, "gpt-4o")
 		require.NoError(t, err)
-		require.Equal(t, "upstream-b", sel.Model, "Select ≡ NewAttemptPlan{ApplyModelMapping:true}")
+		require.Equal(t, "upstream-b", sel.Model, "Select ≡ Execution{ApplyModelMapping:true}")
 		sel.Handle.Release()
 	})
 }

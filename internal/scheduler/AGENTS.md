@@ -7,8 +7,10 @@
 
 - 内存优先的账号调度：规则事件投递（`internal/rule` 的 typed Throttle/FailAccount）、
   预编译路由计划执行、账号并发槽、静态快照（`StaticView`）与出口解析。
-- 选号入口：`NewAttemptPlan` / `NewAttemptPlanWithCacheAffinity`（`attempt_plan_reservation.go`）
+- 选号入口：`Scheduler.NewAttemptPlan(identity, route, execution, eligibility)`（`attempt_plan_reservation.go`）
   → `ReserveAttempt(plan)` 返回 `*Selection` + `Attempt`；proxy 失败转移靠计划推进。
+  身份只绑定请求、用户、实际命中路由类、请求模型和唯一根代际；`Execution` 管预算、映射、亲和与
+  会话意图。亲和槽位只看 `HasAffinity`，零哈希或没有可用路由环都不抹掉槽位意图。
 - 首次派发可用 `ReserveFirst(plan, first)`：与 `ReserveAttempt` 共用 `reserveOnView` 的
   候选门、占槽与装配，**调度器不等待**。`Busy` 只报告全部其它门已过、正上限本地或集群
   并发拒绝的失败扫描；CAS 竞争至多重试一次，单纯失手不算满。`Prefer` 只在真实亲和域有
@@ -28,7 +30,7 @@
   - 槽位路径：`IdentityFor(first)` 取槽位会话身份（`first` = `!AnalyzeConversationInput(payload).FollowUp()`；
     `Sink=nil`、`Turn.State=""`，不带也不捕获 turn-state）；`StepIdentity()` 仅在成功取到
     usage 且上游连接已归还后调用一次；
-  - 会话路径：`Conversation`（= `AttemptPlanIdentity.Conversation`）、
+  - 会话路径：`Conversation`（凭据能力收窄后的 `Execution.Conversation`）、
     `CacheDomain`（生效缓存域，私有域 = `private:<账号ID>`）、`InstallationID`。
 - 槽位池：`identity_pool.go`（`claimCodexSession`、上界 `maxIdentityPoolSlots` 1024）；
   跨实例账号并发视图：`concsync.go`；槽位会话续期 worker：`slot_session_worker.go`
@@ -55,17 +57,17 @@
 - 预留分配上限：`conversation_selection_test.go` 的 `TestReserveConversationNoNewAllocs`
   钉住 `NewAttemptPlan + ReserveAttempt + Release` ≤ `reserveConversationBaseAllocs`
   （BASE 实测 5 次分配），带不带 `Conversation` 都不得超过（C3-15）。
-- `AttemptPlanIdentity.RequireGeminiAction` 只由 Gemini `:countTokens` 置位。`reserveOnView`
-  在**当前叶通过 planKey 围栏后、默认桶模型投影与动态门前**用 `domain.UpstreamPathExpandsAction`
-  过滤；不另建桶，不改质量键、普通生成或 search 独立桶。首次遍历非空且逐个确认不支持才回
-  `ErrFormatUnavailable` + `plan.GeminiActionUnsupported()`；过期叶、空计划、有能力但忙/冷却
-  不算缺动作。不支持的候选不写 LastUsedAt、不占尝试预算和 ordinal。只有成功预留才更新
-  `CurrentAttempt` 的定位；扫描被拒的尾部不覆盖上一次真实预留。
-- `AttemptPlanIdentity.Conversation=true` 时 `reserveOnView` **不认领** Codex 槽位：槽位池
+- `Eligibility.Required` 是按值绑定的正向传输能力集，零值不限制。`newSnapshotStatic` 由
+  `planKey` 覆盖的凭据类型和上游配置经 `domain.TransportFor` 一次派生供给。`reserveOnView` 在
+  **当前叶通过 planKey 围栏后、默认桶模型投影与动态门前**只做子集判断，不按协议分支、不另建桶。
+  仅钉选过滤后非空、全部已核实且缺所需能力、从未发生过预留时返回 `api.ErrTransportUnsupported`；
+  过期叶、空扫描、可兼容但忙/冷却或已有预留（含已放弃）都不能推断。证据只属于当次扫描。
+  拒选不写 LastUsedAt、不订阅、不占尝试预算和 ordinal、不覆盖 `CurrentAttempt`。
+- `Selection.Conversation=true` 时 `reserveOnView` **不认领** Codex 槽位：槽位池
   无占用、无推进，`IdentityFor` 返回零值。会话路径的身份由 SDK 会话簿合成，所以
   installation 只能从 `Selection.InstallationID` 取，不得复用 `IdentityFor`（零值语义是
   “匿名”，复用会静默变成不带身份）。
-- **`Selection.Conversation = plan.identity.Conversation ∧ 凭据面可参与会话簿`**
+- **`Selection.Conversation = Execution.Conversation ∧ 凭据面可参与会话簿`**
   （`credential.SupportsConversationBook` ⇒ face == Codex 后端面）。收窄只发生在 codex
   通道：非 codex 类型保持计划原值。后果是 siwc **恒认领**槽位——它带对话标识时也不能走
   会话簿（平台面 + `WithConversation` 会被 SDK 拒绝）。认领按亲和：有粘性键 ⇒
@@ -115,7 +117,7 @@
 - **新格式若可作「上游目标」，必须同时登记 `formatSpecs`**（`routing_compiler_support.go`）：
   该表是「格式 ⇒ caller kind + 上游动作」的唯一派发表，编译车道按它的 `operation` 扇出
   route class，选号时 `RouteRefFor` 也按它填 `OperationTag`。缺条目 ⇒ 该格式不编译任何路由、
-  且 `selectSessionForView` 因 `OperationTag == ""` 恒返 `ErrFormatUnavailable`（404）。
+  且 `Scheduler.NewAttemptPlan` 因 `OperationTag == ""` 恒返 `ErrFormatUnavailable`（404）。
   先例：`chat_to_gemini` 的 gemini 目标 —— `{callerKind: CallerConverted, operation: OpGeminiGenerate}`
   （`callerKind` 是**编译身份**的一部分：它同时喂 `QualityClassID` 的 caller 输入，
   **不是**「有没有直通车道」的判据。gemini 有原生直通 caller（proxy 的

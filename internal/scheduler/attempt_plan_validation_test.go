@@ -16,7 +16,7 @@ func TestNewAttemptPlan_rejectsDuplicateAfterFixedStorageCapacity(t *testing.T) 
 	}
 
 	// When
-	_, err := NewAttemptPlan(AttemptPlanIdentity{}, decision)
+	_, err := newSelectSession(AttemptPlanIdentity{}, decision, Execution{}, Eligibility{})
 
 	// Then
 	var invalid *InvalidRouteDecisionError
@@ -46,7 +46,7 @@ func TestNewAttemptPlan_rejectsDuplicateAndOutOfRangeFallbackIndexes(t *testing.
 			}}
 
 			// When
-			_, err := NewAttemptPlan(AttemptPlanIdentity{}, decision)
+			_, err := newSelectSession(AttemptPlanIdentity{}, decision, Execution{}, Eligibility{})
 
 			// Then
 			var invalid *InvalidRouteDecisionError
@@ -83,7 +83,7 @@ func TestNewAttemptPlan_rejectsMalformedExploreMetadata(t *testing.T) {
 			tt.mutate(&explore)
 
 			// When
-			_, err := NewAttemptPlan(AttemptPlanIdentity{}, &RouteDecision{Explore: explore})
+			_, err := newSelectSession(AttemptPlanIdentity{}, &RouteDecision{Explore: explore}, Execution{}, Eligibility{})
 
 			// Then
 			var invalid *InvalidRouteDecisionError
@@ -96,7 +96,7 @@ func TestNewAttemptPlan_rejectsMalformedExploreMetadata(t *testing.T) {
 
 func TestNewAttemptPlan_acceptsEmptyExploreMetadata(t *testing.T) {
 	// When
-	plan, err := NewAttemptPlan(AttemptPlanIdentity{}, &RouteDecision{})
+	plan, err := newSelectSession(AttemptPlanIdentity{}, &RouteDecision{}, Execution{}, Eligibility{})
 
 	// Then
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestNewAttemptPlan_rejectsNilDecisionWithoutPanic(t *testing.T) {
 	var decision *RouteDecision
 
 	// When
-	_, err := NewAttemptPlan(AttemptPlanIdentity{}, decision)
+	_, err := newSelectSession(AttemptPlanIdentity{}, decision, Execution{}, Eligibility{})
 
 	// Then
 	var invalid *InvalidRouteDecisionError
@@ -121,7 +121,7 @@ func TestNewAttemptPlan_keepsPublishedDecisionPointer(t *testing.T) {
 	decision := &RouteDecision{Primary: ccPrimary(1)}
 
 	// When
-	plan, err := NewAttemptPlan(AttemptPlanIdentity{}, decision)
+	plan, err := newSelectSession(AttemptPlanIdentity{}, decision, Execution{}, Eligibility{})
 
 	// Then
 	require.NoError(t, err)

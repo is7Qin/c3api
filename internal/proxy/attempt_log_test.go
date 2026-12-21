@@ -190,7 +190,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sink := &captureAttemptSink{}
 		p, _, errStore := attemptLogProxy(t, up.URL, 1, sink)
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-handled", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-handled", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-handled", 10, time.Now(), "gpt-4o", nil,
@@ -206,7 +206,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sink := &captureAttemptSink{}
 		p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-4xx", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-4xx", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		rec := httptest.NewRecorder()
 		p.failoverLoopWithPlan(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
@@ -233,7 +233,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sink := &captureAttemptSink{}
 		p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-cancel", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-cancel", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // 客户端在首字节前就断了
@@ -263,7 +263,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sink := &captureAttemptSink{}
 		p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-4xx-empty", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-4xx-empty", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		// 上游 401 且 **没有** body：既没有 message 也没有 callErr 文本。
 		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
@@ -287,7 +287,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 		p.cfg.FailoverAttempts = 1
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-fatal", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-fatal", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-fatal", 10, time.Now(), "gpt-4o", nil,
@@ -423,7 +423,7 @@ func TestAttemptLogsFatal4xxExhaustedSameErrorType(t *testing.T) {
 	p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 	p.cfg.FailoverAttempts = 1 // fatal 不重试 ⇒ 直接耗尽
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-fatal-4xx", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-fatal-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		domain.FormatOpenAIChat, "req-fatal-4xx", 10, time.Now(), "gpt-4o", nil,
@@ -469,7 +469,7 @@ func TestAttemptLogsNoRetryObservations(t *testing.T) {
 			p.cfg.FailoverAttempts = 2
 			rec, tap := wireObserverHarness(t, p)
 			sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-				scheduler.AttemptPlanIdentity{RequestID: "no-retry", UserID: 1})
+				scheduler.AttemptPlanIdentity{RequestID: "no-retry", UserID: 1}, scheduler.Execution{})
 			require.NoError(t, err)
 			p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 				domain.FormatOpenAIChat, "no-retry", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt,
@@ -602,7 +602,7 @@ func TestWriteSurfaceRowsGolden4xx(t *testing.T) {
 	sink := &captureAttemptSink{}
 	p, usageStore, errStore := attemptLogProxy(t, up.URL, 2, sink)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-golden-4xx", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-golden-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		domain.FormatOpenAIChat, "req-golden-4xx", 10, time.Now(), "gpt-4o", nil,
@@ -643,7 +643,7 @@ func BenchmarkFailoverLoopHandledDispatch(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-					scheduler.AttemptPlanIdentity{RequestID: "req-bench", UserID: 1})
+					scheduler.AttemptPlanIdentity{RequestID: "req-bench", UserID: 1}, scheduler.Execution{})
 				if err != nil {
 					b.Fatal(err)
 				}

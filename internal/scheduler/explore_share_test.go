@@ -16,7 +16,7 @@ import (
 // returning the (account, lane) sequence. Exercises the real Reserve path.
 func walkAll(t *testing.T, identity AttemptPlanIdentity, decision *RouteDecision) ([]int64, []AttemptLane) {
 	t.Helper()
-	plan, err := NewAttemptPlan(identity, decision)
+	plan, err := newSelectSession(identity, decision, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	var ids []int64
 	var lanes []AttemptLane
@@ -162,7 +162,7 @@ func TestExploreShare_laneDistribution(t *testing.T) {
 	exploreFirst := 0
 	for i := range n {
 		id := AttemptPlanIdentity{RequestID: fmt.Sprintf("dist-%d", i), UserID: int64(i % 97)}
-		plan, err := NewAttemptPlan(id, dec)
+		plan, err := newSelectSession(id, dec, Execution{}, Eligibility{})
 		require.NoError(t, err)
 		a, err := plan.Reserve(func(int64) bool { return true })
 		require.NoError(t, err)
@@ -187,7 +187,7 @@ func TestExploreShare_laneDistribution(t *testing.T) {
 
 func mustReserveFirst(t *testing.T, id AttemptPlanIdentity, dec *RouteDecision) (Attempt, error) {
 	t.Helper()
-	plan, err := NewAttemptPlan(id, dec)
+	plan, err := newSelectSession(id, dec, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	return plan.Reserve(func(int64) bool { return true })
 }
@@ -231,7 +231,7 @@ func TestExploreShare_unsetBPStaysPrimaryFirst(t *testing.T) {
 		Degraded: ccDegraded(4),
 	}
 	for i := range 200 {
-		plan, err := NewAttemptPlan(AttemptPlanIdentity{RequestID: fmt.Sprintf("bp0-%d", i)}, dec)
+		plan, err := newSelectSession(AttemptPlanIdentity{RequestID: fmt.Sprintf("bp0-%d", i)}, dec, Execution{}, Eligibility{})
 		require.NoError(t, err)
 		require.False(t, plan.exploreFirst)
 		a, err := plan.Reserve(func(int64) bool { return true })
@@ -249,7 +249,7 @@ func TestExploreShare_sampleServedExactlyOnceExploreFirst(t *testing.T) {
 	found := false
 	for i := 0; i < 1000 && !found; i++ {
 		candidate := AttemptPlanIdentity{RequestID: fmt.Sprintf("scan-%d", i)}
-		plan, err := NewAttemptPlan(candidate, dec)
+		plan, err := newSelectSession(candidate, dec, Execution{}, Eligibility{})
 		require.NoError(t, err)
 		if plan.exploreFirst {
 			id, found = candidate, true
@@ -274,7 +274,7 @@ func TestExploreShare_sampleServedExactlyOnceExploreFirst(t *testing.T) {
 
 func planSampleIdx(t *testing.T, id AttemptPlanIdentity, dec *RouteDecision) int {
 	t.Helper()
-	plan, err := NewAttemptPlan(id, dec)
+	plan, err := newSelectSession(id, dec, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	require.True(t, plan.sampleValid)
 	return plan.sampleIdx
@@ -301,9 +301,9 @@ func TestExploreShare_affinityPreservesLanes(t *testing.T) {
 	const hash uint64 = 12345
 	preferred, ok := ring.Lookup(hash)
 	require.True(t, ok)
-	plan, err := NewAttemptPlan(AttemptPlanIdentity{RequestID: "aff-1"}, dec)
+	plan, err := newSelectSession(AttemptPlanIdentity{RequestID: "aff-1"}, dec, Execution{HasAffinity: true, AffinityHash: hash}, Eligibility{})
 	require.NoError(t, err)
-	require.True(t, plan.ApplyCacheAffinity(hash))
+	require.True(t, plan.affinitySet)
 	var seq []int64
 	for {
 		a, err := plan.Reserve(func(int64) bool { return true })
@@ -344,7 +344,7 @@ func TestExploreShare_validationRejectsBPOutOfRange(t *testing.T) {
 				ExploreBP: bp,
 			},
 		}
-		_, err := NewAttemptPlan(AttemptPlanIdentity{RequestID: "bp-bad"}, dec)
+		_, err := newSelectSession(AttemptPlanIdentity{RequestID: "bp-bad"}, dec, Execution{}, Eligibility{})
 		require.ErrorIs(t, err, ErrInvalidRouteDecision, "bp=%d", bp)
 	}
 }

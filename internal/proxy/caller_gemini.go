@@ -434,13 +434,14 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 
 	// 生成可用写死动作的模板，计数则必须展开 {action}，否则会把计数发成生成。
 	in := p.firstRoute(r, rm, reqID, model, cap(body))
-	in.identity.RequireGeminiAction = true
+	in.required = domain.TransportDynamicAction
+	in.nonInference = true
 	d := p.admitFirst(&in)
 	if err := d.err; err != nil {
 		// 只有转换车道或所有模板均不支持动作才计数。无路由且无方向仍是普通
 		// 选号失败；忙/冷却、计划未就绪保留 429/503 和 Retry-After。
 		_, _, converted := convertedRoute(rm.meta.ProtocolConverts, domain.FormatGemini)
-		if errors.Is(err, api.ErrFormatUnavailable) && (converted || d.plan.GeminiActionUnsupported()) {
+		if errors.Is(err, api.ErrTransportUnsupported) || (converted && errors.Is(err, api.ErrFormatUnavailable)) {
 			p.geminiCountTokensFailClosed(w)
 			return
 		}

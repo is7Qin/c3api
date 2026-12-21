@@ -55,7 +55,7 @@ func TestWSFirstFrameFailureRetriesSecondCandidateBarrier(t *testing.T) {
 	require.NoError(t, s.InvalidateAllSync())
 	publishTestRoutes(t, s)
 
-	plan, err := s.NewAttemptPlan(scheduler.AttemptPlanIdentity{RequestID: "r1", UserID: 1}, scheduler.RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"))
+	plan, err := s.NewAttemptPlan(scheduler.AttemptPlanIdentity{RequestID: "r1", UserID: 1}, scheduler.RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), scheduler.Execution{}, scheduler.Eligibility{})
 	require.NoError(t, err)
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)

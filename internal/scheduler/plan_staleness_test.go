@@ -53,7 +53,7 @@ func rotateTokenKNeutral(m *memLoader, token, refresh string) {
 // 会话手里的即为旧计划。
 func bindStalePlan(t *testing.T, s *Scheduler, route RouteRef, reqID string) AttemptPlan {
 	t.Helper()
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: reqID, ApplyModelMapping: true}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: reqID}, route, Execution{ApplyModelMapping: true}, Eligibility{})
 	require.NoError(t, err)
 	return plan
 }
@@ -123,7 +123,7 @@ func TestCompiledPlanInvalidatedByUpstreamKeyChange(t *testing.T) {
 	require.Error(t, err, "identity change must invalidate the compiled plan")
 
 	// 新编译的计划在新视图上正常预留（打断只针对旧计划）。
-	fresh, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fresh", ApplyModelMapping: true}, route)
+	fresh, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fresh"}, route, Execution{ApplyModelMapping: true}, Eligibility{})
 	require.NoError(t, err)
 	sel, _, err := s.ReserveAttempt(&fresh)
 	require.NoError(t, err)

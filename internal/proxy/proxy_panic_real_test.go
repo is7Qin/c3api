@@ -23,7 +23,7 @@ func (p *panicProxyAttempt) call(ctx context.Context, w http.ResponseWriter, r *
 
 func TestProxyRealPanicReleasesLease(t *testing.T) {
 	px := newTestProxy(t, "http://127.0.0.1:9", 1)
-	sel, plan, attempt, err := px.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "req", UserID: 1})
+	sel, plan, attempt, err := px.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "req", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req", plan.Identity().RequestID)
