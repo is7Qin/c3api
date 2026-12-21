@@ -13,21 +13,23 @@ const (
 // SupportsManagedFiles reports eligibility for the dedicated Files namespace.
 func SupportsManagedFiles(t Type) bool { return typeCapsTable[t].managedFiles }
 
-// SupportsMedia checks transport fidelity, not the model's capabilities or entitlement.
-func SupportsMedia(t Type, needs Media) bool {
-	if needs == 0 {
-		return true
-	}
+// MediaCapabilities describes transport fidelity, not model entitlement.
+func (t Type) MediaCapabilities() Media {
 	caps, ok := typeCapsTable[t]
 	if !ok { // The zero face is also FaceStaticKey.
-		return false
+		return 0
 	}
 	switch caps.face {
 	case FaceStaticKey, FaceCodexBackend:
-		return true
+		return MediaAudio | MediaVideo | MediaEnvelope
 	case FaceSIWCPlatform:
-		return needs == MediaAudio
+		return MediaAudio
 	default:
-		return false
+		return 0
 	}
+}
+
+// SupportsMedia checks a followup against the already selected transport.
+func SupportsMedia(t Type, needs Media) bool {
+	return needs == 0 || needs&^t.MediaCapabilities() == 0
 }

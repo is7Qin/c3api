@@ -57,7 +57,7 @@ func firstHeaderValue(h http.Header, canonicalKey string) string {
 //   - 只有"只发 `Thread-Id`"的请求新增粘性（r8 新增，此前它完全不参与）。
 //
 // 哈希 basis 是跨版本契约（参与键集合 + CacheAffinityHash 实现）：同一个 hash 同时喂
-// 缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
+// 缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
 // （`Pool.ClaimAffine`），所以**任何参与键集合的变更都是破坏性变更**（滚动升级期同
 // 对话可能两套 session/两个缓存域，首次部署冷启动一次）。见 `internal/proxy/AGENTS.md`。
 func (ch convHeaders) sessionAffinity() (uint64, bool) {

@@ -2,34 +2,9 @@
 package scheduler
 
 import (
-	"net"
-	"net/url"
-	"slices"
-	"strings"
-
 	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
-	"github.com/is7qin/c3api/internal/domain"
 )
-
-// Check once at snapshot construction, not while scanning or reserving. The
-// normal fingerprint gate validates host/port; Files also forbids URL prefixes.
-func filesTemplate(t *domain.Template) bool {
-	if !credential.SupportsManagedFiles(t.CredentialType) || t.Upstream != nil {
-		return false
-	}
-	formats := t.SupportedFormats
-	if !slices.Contains(formats, domain.FormatOpenAIResponses) ||
-		len(formats) != 1 && (len(formats) != 2 || !slices.Contains(formats, domain.FormatOpenAIResponsesWS)) {
-		return false
-	}
-	u, err := url.Parse(t.BaseURL)
-	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(t.BaseURL, "?#") ||
-		u.Path != "" && u.Path != "/" || u.RawPath != "" || strings.HasSuffix(u.Host, ":") {
-		return false
-	}
-	return u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()
-}
 
 // AdmissionPin constrains the first lease to one resolved identity.
 type AdmissionPin struct {

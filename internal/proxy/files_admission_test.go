@@ -345,6 +345,76 @@ func TestFileNamespaceIsolation(t *testing.T) {
 	}
 }
 
+func TestGeminiCountTokensTransportScope(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		formats := []domain.RequestFormat{domain.FormatGemini}
+		if fixed {
+			formats = append(formats, domain.FormatGemini)
+		}
+		f := fileRoute(t, formats...)
+		want := GeminiCountTokensUnsupported()
+		if fixed {
+			tpl := f.accounts[1].Template
+			tpl.CredentialType = credential.TypeCustom
+			tpl.Upstream = domain.NewTemplateUpstream(map[string]string{"gemini": "models/{model}:generateContent"}, nil)
+			f.reload(t)
+			want++ // only the in-scope fixed action proves a mismatch
+		}
+		w := postMedia(f.Proxy, "/v1beta/models/gpt-4o:countTokens", `{"contents":[]}`)
+		require.Equal(t, 404, w.Code, w.Body.String())
+		require.Equal(t, want, GeminiCountTokensUnsupported())
+		require.Empty(t, f.calls)
+		require.Empty(t, f.attempts.snapshot())
+		for _, a := range f.accounts {
+			ri, _ := f.sched.Runtime(a.ID)
+			require.Nil(t, ri.LastUsedAt)
+		}
+	}
+}
+
+func TestFileMediaTransportScope(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"excluded plus incompatible", 400}, {"disabled sibling", 429}, {"lossless winner", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fileRoute(t, resp, resp, resp)
+			if tc.name == "excluded plus incompatible" {
+				f.accounts[2].Template.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIChat}
+			}
+			mediaBPS(t, f, 2)
+			if tc.name == "disabled sibling" {
+				f.sched.FailAccount(3)
+			}
+			f.key("ck-1", 1, domain.ProtocolConvertRespToChat)
+			r := contResponsesReq(mediaClientVideo)
+			r.Header.Set("OpenAI-Organization", "")
+			w := httptest.NewRecorder()
+			f.HandleResponses(w, r)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.status == 400 {
+				require.Contains(t, w.Body.String(), errMediaUnsupported.msg)
+			}
+			if tc.status == 200 {
+				require.Len(t, f.calls, 1)
+				require.EqualValues(t, 3, f.calls[0].AccountID)
+				require.EqualValues(t, 1, f.calls[0].Ordinal)
+			} else {
+				require.Empty(t, f.calls)
+				require.Empty(t, f.attempts.snapshot())
+			}
+			require.Zero(t, f.admission.account.Load())
+			for _, id := range []int64{1, 2} {
+				ri, _ := f.sched.Runtime(id)
+				require.Nil(t, ri.LastUsedAt)
+			}
+		})
+	}
+}
+
 func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 	const resp, chat = domain.FormatOpenAIResponses, domain.FormatOpenAIChat
 	for _, tc := range []struct {
@@ -355,10 +425,13 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 		winner                   int64
 	}{
 		{"project and missing conversion", []domain.RequestFormat{resp}, true, false, false, 400, 0},
+		{"project and empty conversion", []domain.RequestFormat{resp, chat}, true, false, false, 400, 0},
+		{"project and excluded conversion", []domain.RequestFormat{resp}, true, false, false, 400, 0},
 		{"project and usable conversion", []domain.RequestFormat{resp, chat}, true, false, false, 200, 2},
 		{"project and busy conversion", []domain.RequestFormat{resp, chat}, true, true, false, 429, 0},
 		{"project and missing model", []domain.RequestFormat{resp, chat}, true, false, false, 404, 0},
 		{"busy direct and dedicated fallback", []domain.RequestFormat{resp, chat}, false, true, false, 429, 0},
+		{"busy direct and mixed static fallback", []domain.RequestFormat{resp, chat, resp}, false, true, false, 429, 0},
 		{"ready direct and dedicated fallback", []domain.RequestFormat{resp, chat}, false, false, false, 200, 2},
 		{"missing direct and dedicated fallback", []domain.RequestFormat{resp}, false, false, false, 404, 0},
 		{"busy direct and usable fallback", []domain.RequestFormat{resp, chat, resp}, false, true, false, 200, 3},
@@ -367,6 +440,16 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := fileRoute(t, tc.formats...)
 			f.waiting = nil
+			switch tc.name {
+			case "project and empty conversion":
+				f.accounts[1].Enabled = false
+				f.reload(t)
+			case "project and excluded conversion":
+				f.accounts[0].Template.SupportedFormats = []domain.RequestFormat{resp, chat}
+				f.reload(t)
+			case "busy direct and mixed static fallback":
+				mediaBPS(t, f, 3)
+			}
 			if tc.disabled {
 				f.cfg.FilesModel, f.cfg.FilesTemplateID = "", 0
 			}
@@ -391,6 +474,8 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 			require.Equal(t, tc.status, w.Code, w.Body.String())
 			if tc.status == 400 {
 				require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+				require.Contains(t, w.Body.String(), errFileHeaders.msg)
+				require.Empty(t, w.Header().Get("Retry-After"))
 			}
 			if tc.status == 429 {
 				require.Equal(t, "1", w.Header().Get("Retry-After"))
@@ -407,6 +492,30 @@ func TestFileFallbackKeepsDirectRefusal(t *testing.T) {
 				require.Nil(t, ri.LastUsedAt)
 			}
 		})
+	}
+}
+
+func TestFileConvertedResponsesRepinKeepsEligibility(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	f := fileRoute(t, resp, resp, resp)
+	mediaBPS(t, f, 2)
+	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+	for _, id := range []int64{1, 2} { // named namespace, then native-only provider
+		in := f.firstRoute(r, rm, "repin", "gpt-4o", 32)
+		in.fallback = domain.ProtocolConvertChatToResp
+		d := f.admitFirst(&in)
+		require.NoError(t, d.err)
+		require.Nil(t, d.local)
+		require.EqualValues(t, 3, d.attempt.AccountID)
+		bound := fileRecordFor(t, f.accounts[id-1], "file-A").Binding
+		d.binding = &bound
+		in.pinTo(d.attempt.RouteClassID, &d)
+		d.dropLease()
+		f.acquireFirst(&in, &d)
+		require.Same(t, errContStale, d.local)
+		require.Nil(t, d.sel)
+		ri, _ := f.sched.Runtime(id)
+		require.Nil(t, ri.LastUsedAt)
 	}
 }
 

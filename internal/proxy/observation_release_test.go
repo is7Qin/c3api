@@ -235,7 +235,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		p := newTestProxy(t, up.URL, 1)
 		rec, flow := wireObserverHarness(t, p)
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-304", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-304", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil)
 		require.NotNil(t, dispatch)
@@ -257,7 +257,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		p := newTestProxy(t, up.URL, 1)
 		rec, flow := wireObserverHarness(t, p)
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-owner", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-owner", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil)
 		require.NotNil(t, dispatch)
@@ -280,7 +280,7 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		p := newTestProxy(t, up.URL, 1)
 		rec, flow := wireObserverHarness(t, p)
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-			scheduler.AttemptPlanIdentity{RequestID: "req-nondispatched", UserID: 1})
+			scheduler.AttemptPlanIdentity{RequestID: "req-nondispatched", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil)
 		require.NotNil(t, dispatch)

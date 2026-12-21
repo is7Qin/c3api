@@ -22,7 +22,7 @@ import (
 func planBase(t *testing.T, p *Proxy) AttemptOutcome {
 	t.Helper()
 	_, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-carry", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-carry", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	return pipelineBase(attempt)
 }

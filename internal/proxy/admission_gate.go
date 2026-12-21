@@ -77,10 +77,10 @@ func (p *Proxy) refreshGate(r *http.Request, rm *reqMeta, model *string) (*gateS
 
 // resumeGate 是读体后从零持有恢复的入口。账号等待中的 deadline 和未消费的
 // 账号唤醒仍由外层持有；若又卡在门禁，先传递唤醒，再注册新票。
-func (p *Proxy) resumeGate(r *http.Request, rm *reqMeta, model string, size int, peer <-chan struct{}, noInferencePolicy bool) *formatError {
+func (p *Proxy) resumeGate(r *http.Request, rm *reqMeta, model string, size int, peer <-chan struct{}, nonInference bool) *formatError {
 	parsed := &model
-	if noInferencePolicy {
-		// countTokens 和 Files 资源没有转换/档位决议，仍重验授权、配额、并发上限。
+	if nonInference {
+		// 非推理操作不冻结转换/档位决议；仍要重验授权、配额、并发上限。
 		parsed = nil
 	}
 	return p.waitGate(r, rm, parsed, size, peer, nil, gateSlot{})

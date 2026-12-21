@@ -37,7 +37,21 @@ const (
 
 type Attempt = api.Attempt
 
-type AttemptReservation func(accountID int64) bool
+// Execution controls how to walk and dispatch the plan, not which accounts qualify.
+type Execution struct {
+	MaxAttempts       uint8 // successful reservations; 0 or above the dedup bound uses the bound
+	ApplyModelMapping bool
+	AffinityHash      uint64
+	HasAffinity       bool // slot intent survives a zero hash or an absent routing ring
+	Conversation      bool // request intent; narrowed at lease assembly for Codex credentials
+}
+
+// Eligibility narrows the template pool before checking transport capabilities.
+// The zero value imposes neither restriction.
+type Eligibility struct {
+	Required domain.Transport
+	Scope    domain.TemplateScope
+}
 
 // fnvOffset64 / fnvPrime64 are the standard FNV-1a 64-bit offset basis and
 // prime. Single source of truth for every FNV site in this package（测试基准除外）.

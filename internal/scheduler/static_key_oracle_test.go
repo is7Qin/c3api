@@ -90,7 +90,7 @@ func frozenPlanKey(acc domain.Account, tpl *domain.Template, gids []int64) (plan
 	if tpl != nil {
 		k.credentialType = tpl.CredentialType
 		// The Files policy itself is covered by TestFilesTemplateReservation.
-		if acc.BaseURL == nil && filesTemplate(tpl) {
+		if acc.BaseURL == nil && tpl.SupportsManagedFiles() {
 			k.flags = k.flags.with(planKeyManagedFiles)
 		}
 		if tpl.StripImageTools {

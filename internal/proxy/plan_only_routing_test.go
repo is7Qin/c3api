@@ -42,7 +42,7 @@ func TestSelectWithPlan_NoCompiledDecision_FailsClosedWithTypedError(t *testing.
 	addAnthropicStaticNoDecision(t, p, up.URL)
 
 	sel, plan, _, err := p.selectWithPlan(10, domain.FormatAnthropic, "claude-x",
-		scheduler.AttemptPlanIdentity{RequestID: "req-noplan", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-noplan", UserID: 1}, scheduler.Execution{})
 	require.ErrorIs(t, err, api.ErrFormatUnavailable)
 	require.Nil(t, sel, "no selection may be produced without a compiled plan")
 	// the session is a stack value — the error path yields its zero value.
@@ -135,7 +135,7 @@ func TestShouldRetryWithPlan_UsesCanonicalAttemptVerdicts(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
 
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-retry", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-retry", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req-retry", plan.Identity().RequestID)
@@ -166,7 +166,7 @@ func TestRetryOutcomeForAttempt_CarriesCanonicalIdentity(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
 
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-ident", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-ident", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	defer sel.HandleOrDetached().Release()
 	// the threaded settle value and the session derivation coincide.

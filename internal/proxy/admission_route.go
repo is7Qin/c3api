@@ -23,10 +23,12 @@ type firstRoute struct {
 	rm               *reqMeta
 	ref              api.RouteRef
 	identity         api.AttemptPlanIdentity
+	execution        scheduler.Execution
+	direct           scheduler.Eligibility
+	nonInference     bool // countTokens and Files have no conversion/tier decision to recheck
 	size             int
 	media            mediaInput
 	files            []continuation.FileRecord // exact owner snapshot; revalidated after waiting
-	fileResource     bool                      // no inference tier or conversion policy on Files operations
 	fallback         domain.ProtocolConvert
 	skipDirect       bool
 	prevID, protocol string
@@ -36,8 +38,9 @@ type firstRoute struct {
 
 func (p *Proxy) firstRoute(r *http.Request, rm *reqMeta, reqID, model string, size int) firstRoute {
 	return firstRoute{r: r, rm: rm, size: size,
-		ref: scheduler.RouteRefFor(rm.meta.GroupID, string(rm.format), model),
-		identity: api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID, ApplyModelMapping: rm.format != domain.FormatOpenAISearch,
+		ref:      scheduler.RouteRefFor(rm.meta.GroupID, string(rm.format), model),
+		identity: api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID},
+		execution: scheduler.Execution{ApplyModelMapping: rm.format != domain.FormatOpenAISearch,
 			AffinityHash: rm.AffinityHash, HasAffinity: rm.HasAffinity, Conversation: rm.hasConv && p.conversations != nil},
 	}
 }
@@ -93,35 +96,61 @@ func (d *firstDispatch) checkWait(in *firstRoute) bool {
 	return false
 }
 
+func (in *firstRoute) nativeResponses() bool {
+	return (in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS) && in.ref.Format == string(in.rm.format)
+}
+
 func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
-	native := in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS
+	native := in.nativeResponses()
 	if native {
-		in.identity.Media = in.media.needs // shared by every rescan, repin and real retry
+		in.direct.Required = domain.MediaTransport(in.media.needs)
 	}
 	if p.filesEnabled() {
-		in.identity.FilesTemplateID = p.cfg.FilesTemplateID
-		in.identity.AllowFilesTemplate = native && !fileHeaderOverride(in.r.Header)
-		if len(in.media.files) > 0 || in.fileResource {
-			in.identity.RequireFilesTemplate = true
+		in.direct.Scope = domain.TemplateScope{ID: p.cfg.FilesTemplateID, Mode: domain.TemplateExclude}
+		if native && !fileHeaderOverride(in.r.Header) {
+			in.direct.Scope.Mode = domain.TemplateNative
+		}
+		if len(in.media.files) > 0 || native && in.nonInference { // managed reference or Files operation
 			if d.local = p.admissionInterrupted(in.r.Context(), nil); d.local != nil {
 				return
 			}
+			if in.direct.Scope.Mode != domain.TemplateNative {
+				d.local = errFileHeaders
+				return
+			}
+			in.direct.Scope.Mode = domain.TemplateOnly
 			if d.local = p.prepareFiles(in, &d); d.local != nil {
 				return
 			}
 		}
 	}
 	p.acquireFirst(in, &d)
-	if in.identity.RequireFilesTemplate && d.local == errContStale {
+	if in.direct.Scope.Mode == domain.TemplateOnly && d.local == errContStale {
 		d.local = errFileStale
 	}
 	return
 }
 
+// A repin retains its conversion; a wake starts over on the direct lane. Derive
+// the converted demand by value so neither can change the other's plan.
+func (in *firstRoute) eligibility(ref api.RouteRef, conversion domain.ProtocolConvert) scheduler.Eligibility {
+	if conversion == "" {
+		return in.direct
+	}
+	var e scheduler.Eligibility
+	if ref.Format == string(domain.FormatOpenAIResponses) {
+		e.Required = domain.TransportConvertedResponses
+	}
+	if in.direct.Scope.Mode != domain.TemplateOff {
+		e.Scope = domain.TemplateScope{ID: in.direct.Scope.ID, Mode: domain.TemplateExclude}
+	}
+	return e
+}
+
 func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
-	prefer := p.waiting != nil && p.cfg.AffinityWaitTimeout > 0 && in.identity.HasAffinity && in.pin == nil
+	prefer := p.waiting != nil && p.cfg.AffinityWaitTimeout > 0 && in.execution.HasAffinity && in.pin == nil
 	first := p.scanFirst(in, d, prefer, nil, nil)
-	if first.Busy && p.waiting == nil && in.identity.RequireFilesTemplate {
+	if first.Busy && p.waiting == nil && in.direct.Scope.Mode == domain.TemplateOnly {
 		d.err, d.local = nil, errTooMany
 	}
 	if first.Busy && p.waiting != nil {
@@ -143,21 +172,21 @@ func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *admission.Ticket, grant *admission.Signal) scheduler.FirstReservation {
 	first := scheduler.FirstReservation{Watch: watch, Grant: grant, Pin: in.pin}
 	ref := in.ref
-	var busy, headerBlocked bool
 	var directErr error
+	var directBusy bool
 	if in.pin == nil {
 		d.conversion = ""
 	}
 	for {
 		d.err = api.ErrFormatUnavailable
 		if !in.skipDirect || d.conversion != "" {
-			d.plan, d.err = p.newPlan(in.identity, ref)
+			d.plan, d.err = p.newPlan(in.identity, ref, in.execution, in.eligibility(ref, d.conversion))
 			if d.err == nil {
 				if in.pin != nil && d.plan.CanonicalClass() != ref.RouteClassID {
 					d.local = errContStale
 					return first
 				}
-				if p.waiting == nil && in.pin == nil && !in.identity.RequireFilesTemplate {
+				if p.waiting == nil && in.pin == nil && in.direct.Scope.Mode != domain.TemplateOnly {
 					d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
@@ -171,7 +200,7 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			}
 			return first
 		}
-		if d.plan.MediaUnsupported() && ref.Model != "" {
+		if d.conversion == "" && in.media.needs != 0 && ref.Model != "" && errors.Is(d.err, api.ErrTransportUnsupported) {
 			d.err, d.local = nil, errMediaUnsupported
 			return first
 		}
@@ -184,28 +213,29 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			}
 			return first
 		}
-		if !errors.Is(d.err, api.ErrFormatUnavailable) && !errors.Is(d.err, api.ErrNoAvailable) && !errors.Is(d.err, api.ErrAttemptsExhausted) {
+		staticMiss := errors.Is(d.err, api.ErrFormatUnavailable) || errors.Is(d.err, api.ErrNoAvailable)
+		if !staticMiss && !errors.Is(d.err, api.ErrAttemptsExhausted) {
 			first.Busy = false
 			return first
 		}
-		// A Files-excluded fallback is not an alternative. Keep the direct
-		// outcome even when the no-wait fast path had no Busy hint. A real
-		// fallback (including a busy one) still outranks a header refusal.
 		if d.conversion == "" {
-			directErr = d.err
-			headerBlocked = d.plan.FilesExcluded() && !in.identity.AllowFilesTemplate && ref.Model != "" &&
-				(in.rm.format == domain.FormatOpenAIResponses || in.rm.format == domain.FormatOpenAIResponsesWS)
-		} else if d.plan.FilesExcluded() {
-			d.err = directErr
+			directErr, directBusy = d.err, first.Busy
 		}
 		if first.PreferredBusy || in.fallback == "" || d.conversion != "" {
-			if headerBlocked && d.err == api.ErrFormatUnavailable {
-				d.err, d.local = nil, errFileHeaders
+			// Missing or statically ineligible alternatives cannot erase a
+			// named direct lane's capacity miss or override refusal. A real
+			// fallback wins; an empty model cannot pass Attempt.Validate.
+			if staticMiss && in.ref.Model != "" {
+				switch {
+				case errors.Is(directErr, api.ErrAttemptsExhausted):
+					d.err = directErr
+				case errors.Is(directErr, api.ErrTemplateExcluded) && in.direct.Scope.Mode == domain.TemplateExclude && in.nativeResponses():
+					d.err, d.local = nil, errFileHeaders
+				}
 			}
-			first.Busy = first.Busy || busy
+			first.Busy = first.Busy || directBusy
 			return first
 		}
-		busy = first.Busy
 		d.conversion = in.fallback
 		ref = scheduler.RouteRefFor(ref.GroupID, string(in.fallback.Target()), ref.Model)
 	}
@@ -283,7 +313,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			if !a.delayed && !grace.IsZero() {
 				a.delayed, a.delayedLane = true, d.conversion
 			}
-			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.identity.RequireGeminiAction || in.fileResource); e != nil {
+			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.nonInference); e != nil {
 				d.local = e
 				return
 			}

@@ -159,7 +159,7 @@ func TestPlanContinuationBitFromCompiledRoutes(t *testing.T) {
 			require.Equal(t, !tc.wantIncompatible, dec.ContinuationNativeOnly,
 				"RouteDecision.ContinuationNativeOnly 必须等于「全部候选原生支持续接」")
 
-			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-cont"}, route)
+			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-cont"}, route, Execution{}, Eligibility{})
 			require.NoError(t, err)
 			require.Equal(t, tc.wantIncompatible, plan.ContinuationIncompatible(),
 				"计划只读位必须与编译期结论同源（有人可能不支持 ⇒ fail-closed 解析）")

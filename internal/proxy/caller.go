@@ -216,7 +216,8 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		if fallback != in.fallback && reqModel != "" && errors.Is(d.err, api.ErrFormatUnavailable) {
 			// A configured direction alone does not prove that the model exists.
 			// Check the target route without ever reserving the lossy transport.
-			_, d.err = p.newPlan(in.identity, scheduler.RouteRefFor(groupID, string(fallback.Target()), reqModel))
+			ref := scheduler.RouteRefFor(groupID, string(fallback.Target()), reqModel)
+			_, d.err = p.newPlan(in.identity, ref, in.execution, in.eligibility(ref, fallback))
 			if d.err == nil {
 				d.local = errMediaUnsupported
 			}

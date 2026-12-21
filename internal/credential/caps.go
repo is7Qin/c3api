@@ -70,18 +70,18 @@ const FaceBoundaryHint = "static-key / codex backend / BPS / SIWC platform"
 // 为什么还要拆成两张：一张 `map[Type]caps` 允许每个类型各自声明一个「账号 ext 是否可用」
 // 位，于是「通道是 static、却声称账号 ext 可用」这种自相矛盾的行在类型上是**可写**的，
 // 只能靠逐行肉眼核对。把这一列搬到 `map[Channel]…` 之后，同一通道的全部类型共用一格，
-// 矛盾状态不可表达；剩下的五列（face / validTplExt / supportsContinuation / loginOnly /
-// oauthColumns）与通道无函数关系，才是真正需要逐类型声明的东西。
+// 矛盾状态不可表达；其余列（face / validTplExt / managedFiles / supportsContinuation /
+// loginOnly / oauthColumns）与通道无函数关系，才是真正需要逐类型声明的东西。
 //
 // 加列前先回答：它是否由通道唯一决定？是 ⇒ 进 channelCapsTable；否 ⇒ 进 typeCapsTable。
 //
 // channelCaps 是**通道级**事实：键就是 Channel，每个通道恰好一格。
-//
-// 今天只有一列；它的存在本身就是「通道决定的位不许逐类型声明」这条规则的载体。
 type channelCaps struct {
 	// validAcctExt 该通道的账号 ext 子表可用——即非静态通道（今天：codex + bps）。
 	// 它是通道属性：同一通道的所有类型对「账号记录能不能挂 ext」不可能有不同答案。
 	validAcctExt bool
+	// convertedResponses 由通道的 Responses 适配器决定，与服务端续接能力无关。
+	convertedResponses bool
 }
 
 // channelCapsTable 是通道级事实的唯一真相。**每个合法 Channel 都必须有一行**：
@@ -89,9 +89,15 @@ type channelCaps struct {
 // Channel，并额外断言 typeCapsTable 里出现的每个 ch 在这里都有行——漏一行的后果是
 // ValidAccountExt 静默恒 false（零值），而不是报错。
 var channelCapsTable = map[Channel]channelCaps{
-	ChannelStaticKey: {validAcctExt: false},
-	ChannelCodex:     {validAcctExt: true},
-	ChannelBPS:       {validAcctExt: true},
+	ChannelStaticKey: {validAcctExt: false, convertedResponses: true},
+	ChannelCodex:     {validAcctExt: true, convertedResponses: true},
+	ChannelBPS:       {validAcctExt: true, convertedResponses: false},
+}
+
+// SupportsConvertedResponses 仅已知且有转换适配器的通道接受转换后的 Responses。
+func (t Type) SupportsConvertedResponses() bool {
+	c, ok := typeCapsTable[t]
+	return ok && channelCapsTable[c.ch].convertedResponses
 }
 
 // typeCaps 是**类型级**事实：与通道无函数关系的列 + 类型→通道的身份映射。

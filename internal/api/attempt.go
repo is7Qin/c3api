@@ -7,7 +7,6 @@ package api
 import (
 	"fmt"
 
-	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -24,7 +23,7 @@ import (
 // 策略**，不是纯形状检查。策略变化（例如允许探针尝试 ordinal 0）必须改本文件，
 // 而且那是**调度语义变更**，不是"清理契约"。本类型不变式的主人仍是 internal/scheduler。
 //
-// 依赖纪律：本文件只 import fmt + credential + domain，且 domain 用到的是**请求词汇**
+// 依赖纪律：本文件只 import fmt + domain，且 domain 用到的是**请求词汇**
 // （CallerKind / OperationTag 的闭集合法性），不是路由或调度决策词汇
 // （FormatOpenAIChat / RouteClassIDHex 之类）。api 对 domain 是整包白名单，
 // 没有符号级门禁 ⇒ 这条是**约定**，破坏它不会变红，只能在评审里守。
@@ -35,31 +34,6 @@ type AttemptPlanIdentity struct {
 	RouteClassID      string
 	RequestedModel    string
 	RoutingGeneration uint64
-	// MaxAttempts bounds successful dispatches (1..8). 0 means unset and
-	// falls back to the control plane's fixed dedup array bound
-	// (domain.MaxFailoverAttempts == 8; the constant itself lives in
-	// internal/scheduler, which this package must not import); values >8
-	// clamp to 8. The proxy stamps its normalized proxy.failover_attempts here.
-	MaxAttempts       uint8
-	ApplyModelMapping bool
-	AffinityHash      uint64
-	HasAffinity       bool
-	// Conversation 请求带对话标识且会话簿已装配：这是**计划级意图**——它进入
-	// `Selection.Conversation` 时还要与控制面的能力位合取
-	// （`AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`），因此
-	// `Selection.Conversation` 可能比本字段更窄（siwc：带对话标识但会话簿不可用）。
-	// 为真的那条链上预留**不认领**槽位（身份由 SDK 会话簿按对话合成）。零值 = 槽位路径。
-	Conversation bool
-	// RequireGeminiAction 仅 countTokens 置位：预留前要求模板能展开 {action}。
-	// 请求局部约束，不改变路由桶、质量键或普通生成的模板资格。
-	RequireGeminiAction bool
-	// Media constrains only native Responses transports, not route or quality identity.
-	Media credential.Media
-	// The named template is reserved for native Responses and Files. These
-	// request-local restrictions survive every rescan and failover.
-	AllowFilesTemplate   bool
-	RequireFilesTemplate bool
-	FilesTemplateID      int64
 }
 
 type AttemptLane string

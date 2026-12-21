@@ -12,9 +12,21 @@ import (
 
 func mustNewAttemptPlan(t *testing.T, identity AttemptPlanIdentity, decision *RouteDecision) AttemptPlan {
 	t.Helper()
-	plan, err := NewAttemptPlan(identity, decision)
+	plan, err := newSelectSession(identity, decision, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	return plan
+}
+
+// Reserve walks a synthetic decision without a scheduler. Real reservations
+// always pass through reserveOnView, never a caller-supplied predicate.
+func (p *selectSession) Reserve(reserve func(int64) bool) (Attempt, error) {
+	attempt, _, err := p.reserve(nil, func(c CompiledCandidate) (CompiledCandidate, bool) {
+		if !reserve(c.AccountID) {
+			return c, false
+		}
+		return p.projectCandidate(c), true
+	})
+	return attempt, err
 }
 
 // testCC builds stub compiled candidates for pure-plan unit tests (no

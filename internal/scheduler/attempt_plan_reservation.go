@@ -2,11 +2,12 @@
 package scheduler
 
 import (
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// selectSessionForView binds a compiled route to one already-loaded immutable
+// NewAttemptPlan binds a compiled route to one immutable
 // routing root. An exact route miss falls back to the compiled default bucket
 // (model ""). The session is a stack value — never boxed.
 //
@@ -15,7 +16,8 @@ import (
 // not kept as a fast path). RouteClassID is borrowed from the found
 // RouteDecision (the stored per-route field IS the intern); the session never
 // computes hex.
-func selectSessionForView(identity AttemptPlanIdentity, route RouteRef, v *RoutingView) (AttemptPlan, error) {
+func (s *Scheduler) NewAttemptPlan(identity AttemptPlanIdentity, route RouteRef, execution Execution, eligibility Eligibility) (AttemptPlan, error) {
+	v := s.view.Load()
 	identity.RequestedModel = route.Model
 	if v == nil || v.static == nil {
 		return AttemptPlan{}, ErrGroupNotFound
@@ -40,31 +42,7 @@ func selectSessionForView(identity AttemptPlanIdentity, route RouteRef, v *Routi
 	}
 	identity.RouteClassID = decision.RouteClassID
 	identity.RoutingGeneration = v.generation
-	sess, err := newSelectSession(identity, decision)
-	if err != nil {
-		return AttemptPlan{}, err
-	}
-	sess.generation = v.generation
-	if identity.HasAffinity {
-		sess.ApplyCacheAffinity(identity.AffinityHash)
-	}
-	return sess, nil
-}
-
-// NewAttemptPlan binds a compiled route to one immutable routing root. An
-// exact route miss falls back to the compiled default bucket (model "").
-// Stack value return — the request path never boxes the session.
-func (s *Scheduler) NewAttemptPlan(identity AttemptPlanIdentity, route RouteRef) (AttemptPlan, error) {
-	return selectSessionForView(identity, route, s.view.Load())
-}
-
-func (s *Scheduler) NewAttemptPlanWithCacheAffinity(identity AttemptPlanIdentity, route RouteRef, keyHash uint64) (AttemptPlan, error) {
-	plan, err := s.NewAttemptPlan(identity, route)
-	if err != nil {
-		return AttemptPlan{}, err
-	}
-	plan.ApplyCacheAffinity(keyHash)
-	return plan, nil
+	return newSelectSession(identity, decision, execution, eligibility)
 }
 
 // planAllCandidatesNativeContinuation 报告计划的候选车道里的候选是否**全部**原生
@@ -181,20 +159,19 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	if v == nil || v.static == nil {
 		return nil, Attempt{}, ErrAttemptsExhausted
 	}
-	if plan.reservationStarted && plan.generation != v.generation && !plan.cachedStaticVerdict(v) {
+	if plan.reservationStarted && plan.identity.RoutingGeneration != v.generation && !plan.cachedStaticVerdict(v) {
 		return nil, Attempt{}, ErrAttemptsExhausted
 	}
 	instances := s.instancesN()
 	cluster := s.concView.Load()
-	applyMapping := plan.identity.ApplyModelMapping
+	applyMapping := plan.execution.ApplyModelMapping
 	byID := v.static.byID
 	facts := v.static.facts
 	// admittedFinance 捕获**本次放行候选**的财务上下文：与准入判定同一次视图
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
-	var visited, missingAction, missingMedia int
-	var filesExcluded bool
+	var visited, excluded, incompatible int
 	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
 			pin := first.Pin
@@ -225,39 +202,25 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		if av.tpl == nil {
 			return c, false
 		}
-		// The inbound format, not the conversion target, grants access to the
-		// dedicated namespace. Apply this even to retries and plain text.
-		if id := plan.identity.FilesTemplateID; id > 0 {
-			eligible := !plan.identity.RequireFilesTemplate
-			if av.tpl.ID == id {
-				eligible = plan.identity.AllowFilesTemplate && c.PlanKey.flags.has(planKeyManagedFiles) &&
-					(plan.route.Format == string(domain.FormatOpenAIResponses) || plan.route.Format == string(domain.FormatOpenAIResponsesWS))
-			}
-			if !eligible {
-				visited-- // not a route for this request; no effect on capability or capacity
-				filesExcluded = true
-				return c, false
-			}
-		}
-		// Only current leaves can prove a transport mismatch. Never watch or
-		// charge a slot to an account that would discard part of the request.
-		if !credential.SupportsMedia(av.tpl.CredentialType, plan.identity.Media) {
-			missingMedia++
+		// Only current leaves can prove exclusion. Outside candidates offer
+		// no evidence about the capabilities of this request's pool.
+		scope := plan.eligibility.Scope
+		if scope.Mode != domain.TemplateOff && !scope.Allows(av.tpl.ID, c.PlanKey.flags.has(planKeyManagedFiles)) {
+			excluded++
 			return c, false
 		}
-		// 只在当前叶通过 planKey 围栏后判断动作；有能力但忙/冷却不是不支持。
-		if plan.identity.RequireGeminiAction && !domain.UpstreamPathExpandsAction(av.tpl.CredentialType, av.tpl.Upstream) {
-			missingAction++
+		if !av.transport.Supports(plan.eligibility.Required) {
+			incompatible++
 			return c, false
 		}
-		// 空地址等原因可使指纹缺失，影响预留但不影响模板的动作判定。
+		// 空地址等原因可使指纹缺失，影响预留但不影响静态能力。
 		if c.Fingerprint == "" {
 			return c, false
 		}
 		if s.latch != nil && s.latch.IsLatched(av.acc.ID, c.Fingerprint, av.acc.IdentityRevision) {
 			return c, false
 		}
-		// 默认桶的模型映射和质量键按请求生成；排除无动作候选后再投影，
+		// 默认桶的模型映射和质量键按请求生成；排除不兼容候选后再投影，
 		// 健康门与预留结果共用同一份投影。
 		c = plan.projectCandidate(c)
 		q := c.QualityFor(applyMapping)
@@ -310,18 +273,13 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		return c, true
 	})
 	if err != nil {
-		// 只有首次遍历的每个候选都明确缺能力才算不支持。空计划、过期叶和
-		// 有能力但暂不可用的候选都不是证据；换号耗尽也不能覆盖真实失败。
-		if filesExcluded && visited == 0 && !plan.reservationStarted {
-			plan.filesExcluded = true
-			return nil, Attempt{}, ErrFormatUnavailable
-		}
-		if visited > 0 && !plan.reservationStarted {
-			plan.mediaUnsupported = missingMedia == visited
-			plan.geminiActionUnsupported = missingAction == visited
-			if plan.mediaUnsupported || plan.geminiActionUnsupported {
-				return nil, Attempt{}, ErrFormatUnavailable
+		// 证据只属于本次扫描。空计划、过期叶、可兼容的候选或已发生过预留
+		// （包括已放弃的预留）都不能推断为不支持。
+		if visited > 0 && excluded+incompatible == visited && !plan.reservationStarted {
+			if excluded == visited {
+				return nil, Attempt{}, api.ErrTemplateExcluded
 			}
+			return nil, Attempt{}, api.ErrTransportUnsupported
 		}
 		return nil, Attempt{}, err
 	}
@@ -372,7 +330,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 			// 会话路径的账号级事实：快照构建期已定型（同 egress），这里只拷字段。
 			CacheDomain:    curAv.cacheDomain,
 			InstallationID: curAv.installationID,
-			// 会话路径 = 计划身份想要会话簿 ∧ **本凭据面能参与会话簿**。
+			// 会话路径 = 请求想要会话簿 ∧ **本凭据面能参与会话簿**。
 			//
 			// 第二个合取项是 r8 的收窄点：会话簿只服务 codex 后端面
 			// （`credential.SupportsConversationBook` = face == FaceCodexBackend），而
@@ -383,7 +341,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 			//
 			// 非 codex 通道保持计划原值：它们不认领槽位、也不用会话簿，这个位对它们
 			// 没有第二条消费点（`conversation_selection_test.go` 钉住 api_key 仍为 true）。
-			Conversation: plan.identity.Conversation && bookable,
+			Conversation: plan.execution.Conversation && bookable,
 			// 续接派发政策位（构造期定型，构造期一次赋值）：判据**不是通道**，而是两条
 			// 逐 Type 能力位的合取（见 skipContinuationFor 的注释）——"没有原生续接，
 			// 也不吃绑定账本"才跳过解析，此时 previous_response_id 原样留给 SDK 丢弃
@@ -405,13 +363,13 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 内**，避免后置校验异常路径泄漏会话）。仅 codex 凭据认领（claimCodexSession
 	// 内判定），非 codex → nil。池注册表取自本视图静态根——与门禁 limit 同源。
 	//
-	// 判据是**收窄后的** `selected.Conversation`（不是 plan.identity.Conversation）：
-	// SIWC 计划身份可能带对话标识，但它的凭据面不能参与会话簿 ⇒ 必须认领槽位（否则
+	// 判据是**收窄后的** `selected.Conversation`（不是 plan.execution.Conversation）：
+	// SIWC 请求可能带对话标识，但它的凭据面不能参与会话簿 ⇒ 必须认领槽位（否则
 	// 平台面既没有会话簿也没有持久身份）。codex 面不变（Conversation 原值 ⇒ 不认领）。
 	//
 	// 亲和：有粘性键就按它选槽位（ClaimAffine），否则旋转游标。
 	if !selected.Conversation {
-		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, plan.identity.AffinityHash, plan.identity.HasAffinity)
+		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, plan.execution.AffinityHash, plan.execution.HasAffinity)
 	}
 	// 财务上下文随选中固定（供给准入门放行时同一次视图读取捕获；§4.2/§4.6）：
 	// 收尾只按本值落账，不再 Load/查 owner。

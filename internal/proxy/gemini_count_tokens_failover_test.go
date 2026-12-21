@@ -21,6 +21,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/quality"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/usage"
 )
 
@@ -382,7 +383,7 @@ func TestGeminiCountTokensTemporarilyUnavailable(t *testing.T) {
 			p, sink, usageStore, errStore := geminiCountTokensFailoverProxy(t, []*domain.Account{a, b}, 1)
 			if status == http.StatusTooManyRequests {
 				reserve := func(id string) *api.Selection {
-					sel, _, _, err := p.selectWithPlan(10, domain.FormatGemini, "gemini-2.5-pro", api.AttemptPlanIdentity{RequestID: id, UserID: 1, ApplyModelMapping: true})
+					sel, _, _, err := p.selectWithPlan(10, domain.FormatGemini, "gemini-2.5-pro", api.AttemptPlanIdentity{RequestID: id, UserID: 1}, scheduler.Execution{ApplyModelMapping: true})
 					require.NoError(t, err)
 					return sel
 				}

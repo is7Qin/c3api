@@ -490,9 +490,11 @@ func TestSupportsMedia(t *testing.T) {
 		{TypeCodexOAuth, all}, {TypeCodexPAT, all}, {TypeSIWC, MediaAudio},
 		{TypeBPS, 0}, {"", 0}, {"unknown", 0},
 	} {
+		require.Equal(t, tc.pass, tc.typ.MediaCapabilities(), "type %q", tc.typ)
 		for needs := Media(0); needs <= all; needs++ {
 			require.Equal(t, needs&^tc.pass == 0, SupportsMedia(tc.typ, needs), "type %q, needs %d", tc.typ, needs)
 		}
+		require.False(t, SupportsMedia(tc.typ, all+1), "unknown features are never proven")
 	}
 }
 
@@ -555,7 +557,18 @@ func TestConversationBookCapabilityIsNotContinuation(t *testing.T) {
 	require.True(t, contOnly.SupportsContinuation(), "替身的能力位是 true —— 两位必须独立")
 }
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**12 个布尔谓词全部必须
+func TestConvertedResponsesTransport(t *testing.T) {
+	want := map[Type]bool{
+		TypeAPIKey: true, TypeResponsesSpecial: true, TypeCustom: true,
+		TypeCodexOAuth: true, TypeCodexPAT: true, TypeSIWC: true, TypeBPS: false,
+	}
+	require.Len(t, want, len(typeCapsTable))
+	for typ, supported := range want {
+		require.Equal(t, supported, typ.SupportsConvertedResponses(), "%s", typ)
+	}
+}
+
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**13 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
@@ -584,6 +597,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"UsesOAuthColumns", Type.UsesOAuthColumns},
 		{"HasUsageFace", Type.HasUsageFace},
 		{"SupportsConversationBook", Type.SupportsConversationBook},
+		{"SupportsConvertedResponses", Type.SupportsConvertedResponses},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {

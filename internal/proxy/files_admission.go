@@ -103,9 +103,6 @@ func (p *Proxy) fileContinuation(ctx context.Context, rm *reqMeta, protocol, pre
 // Resolve independent constraints before even a provisional reservation. The
 // matched class may be the default bucket, not the requested model alias.
 func (p *Proxy) prepareFiles(in *firstRoute, d *firstDispatch) *formatError {
-	if !in.identity.AllowFilesTemplate {
-		return errFileHeaders
-	}
 	if p.cont == nil {
 		return errFileUnavailable
 	}
@@ -115,7 +112,7 @@ func (p *Proxy) prepareFiles(in *firstRoute, d *firstDispatch) *formatError {
 	if e := p.resolveFiles(in); e != nil {
 		return e
 	}
-	plan, err := p.newPlan(in.identity, in.ref)
+	plan, err := p.newPlan(in.identity, in.ref, in.execution, in.direct)
 	if err != nil {
 		if errors.Is(err, api.ErrPlanNotReady) {
 			return errFileUnavailable
@@ -161,7 +158,7 @@ func (p *Proxy) admitFileResource(r *http.Request, rm *reqMeta, reqID string, re
 		return firstDispatch{local: errFileUnavailable}
 	}
 	in := p.firstRoute(r, rm, reqID, p.cfg.FilesModel, 0)
-	in.fileResource = true
+	in.nonInference = true
 	if rec != nil {
 		in.media.files = []string{rec.ID}
 		in.files = []continuation.FileRecord{*rec}

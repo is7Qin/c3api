@@ -16,6 +16,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 const admissionWSFirst = `{"type":"response.create","model":"gpt-4o","input":"one","tags":[]}`
@@ -107,7 +108,7 @@ func TestAdmissionWSNoNewAllocs(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 	rm := &reqMeta{meta: activeKey(1, 1, 10), format: format, HasAffinity: true, AffinityHash: 42}
 	base := testing.AllocsPerRun(500, func() {
-		s, _, _, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "req-ws", UserID: 1, ApplyModelMapping: true, HasAffinity: true, AffinityHash: 42})
+		s, _, _, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "req-ws", UserID: 1}, scheduler.Execution{ApplyModelMapping: true, HasAffinity: true, AffinityHash: 42})
 		if err != nil {
 			panic(err)
 		}

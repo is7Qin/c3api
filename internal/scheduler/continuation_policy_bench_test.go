@@ -60,7 +60,7 @@ func BenchmarkPlanContinuationDecision(b *testing.B) {
 		identity := AttemptPlanIdentity{RequestID: "bench-pin"}
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			p, err := newSelectSession(identity, dec)
+			p, err := newSelectSession(identity, dec, Execution{}, Eligibility{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -69,7 +69,7 @@ func BenchmarkPlanContinuationDecision(b *testing.B) {
 	})
 
 	b.Run("data_plane_read", func(b *testing.B) {
-		p, err := newSelectSession(AttemptPlanIdentity{RequestID: "bench-read"}, dec)
+		p, err := newSelectSession(AttemptPlanIdentity{RequestID: "bench-read"}, dec, Execution{}, Eligibility{})
 		if err != nil {
 			b.Fatal(err)
 		}

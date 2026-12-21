@@ -17,8 +17,7 @@ import (
 // BYTE-IDENTICALLY: per-request [(accountID, lane, ordinal, attemptID, prev)]
 // plus terminal errors, linkage, mapping projection, fence verdicts and the
 // borrowed RouteClassID. This file uses only the preserved scheduler boundary
-// (NewAttemptPlan + ReserveAttempt + AbandonLastAttempt + ApplyCacheAffinity)
-// so it compiles unchanged across the v4 rewrite; only the golden table below
+// (NewAttemptPlan + ReserveAttempt + AbandonLastAttempt). The golden table below
 // is the oracle — any single element mismatch fails parity outright.
 //
 // Fixed determinism: explore sampling derives from the fixed RequestID hash
@@ -31,7 +30,7 @@ import (
 // a predicate here.
 func driveSession(t *testing.T, s *Scheduler, id AttemptPlanIdentity, route RouteRef, n int) []string {
 	t.Helper()
-	plan, err := s.NewAttemptPlan(id, route)
+	plan, err := s.NewAttemptPlan(id, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	var out []string
 	for range n {
@@ -88,7 +87,7 @@ func TestSelectSessionParity_responsesExploreDegraded(t *testing.T) {
 		Degraded: ccDegraded(4),
 	})
 	var got []string
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-r1"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-r1"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	for range 5 {
 		sel, a, rerr := s.ReserveAttempt(&plan)
@@ -118,7 +117,7 @@ func TestSelectSessionParity_anthropicRejectSkip(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8), acc(3, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatAnthropic), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-a1"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-a1"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	// Reject 1 and 2 at the gate by latching them, accept 3: skip-and-continue
 	// consumes no attempt for the rejects.
@@ -148,7 +147,7 @@ func TestSelectSessionParity_searchOpaque(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIResponses), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-s1", ApplyModelMapping: false}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-s1"}, route, Execution{ApplyModelMapping: false}, Eligibility{})
 	require.NoError(t, err)
 	sel, a, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -163,7 +162,7 @@ func TestSelectSessionParity_wsFirstFrameRetry(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIResponsesWS), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-w1"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-w1"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -190,11 +189,11 @@ func TestSelectSessionParity_cacheAffinity(t *testing.T) {
 	ac3.CacheDomain = &sharedB
 	s := newTestScheduler(t, []*domain.Account{ac1, ac2, ac3})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3), CacheDomainRing: mustCacheDomainRing(t, []string{sharedA, sharedB}), CacheDomainAccounts: []CacheDomainAccount{{AccountID: 1, Domain: sharedA}, {AccountID: 2, Domain: sharedA}, {AccountID: 3, Domain: sharedB}}})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-aff"}, route)
+	ring := mustCacheDomainRing(t, []string{sharedA, sharedB})
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3), CacheDomainRing: ring, CacheDomainAccounts: []CacheDomainAccount{{AccountID: 1, Domain: sharedA}, {AccountID: 2, Domain: sharedA}, {AccountID: 3, Domain: sharedB}}})
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-aff"}, route, Execution{HasAffinity: true, AffinityHash: CacheAffinityHashForDomain(t, ring, sharedB)}, Eligibility{})
 	require.NoError(t, err)
-	ring := plan.route.CacheDomainRing
-	require.True(t, plan.ApplyCacheAffinity(CacheAffinityHashForDomain(t, ring, sharedB)))
+	require.True(t, plan.affinitySet)
 	sel, a, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), a.AccountID, "affinity phase 0 serves the preferred domain first")
@@ -211,7 +210,7 @@ func TestSelectSessionParity_hardContinuation(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8), acc(3, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-hc", MaxAttempts: 3}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-hc"}, route, Execution{MaxAttempts: 3}, Eligibility{})
 	require.NoError(t, err)
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -239,7 +238,7 @@ func TestSelectSessionParity_exhaustion(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-ex"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-ex"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	// Latch everything: every candidate rejects at the gate.
 	for _, id := range []int64{1, 2} {
@@ -258,7 +257,7 @@ func TestSelectSessionParity_generationFence(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-g1"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-g1"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	oldGen := plan.Identity().RoutingGeneration
 	s.PublishDecisionForTest(route, &RouteDecision{Primary: ccPrimary(1, 2)})
@@ -281,7 +280,7 @@ func TestSelectSessionParity_defaultBucket(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8)})
 	def := RouteRefFor(10, string(domain.FormatOpenAIChat), "")
 	publishAttemptDecision(s, def, &RouteDecision{Primary: ccPrimary(1)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-def"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "no-such-model"))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-def"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "no-such-model"), Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel, a, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -304,7 +303,7 @@ func TestSelectSessionParity_maxAttempts(t *testing.T) {
 	// Explicit 2.
 	s2 := mk()
 	r2 := routeOf(s2)
-	p2, err := s2.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-n2", MaxAttempts: 2}, r2)
+	p2, err := s2.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-n2"}, r2, Execution{MaxAttempts: 2}, Eligibility{})
 	require.NoError(t, err)
 	n := 0
 	for {
@@ -320,7 +319,7 @@ func TestSelectSessionParity_maxAttempts(t *testing.T) {
 	// Zero normalizes to 8.
 	s0 := mk()
 	r0 := routeOf(s0)
-	p0, err := s0.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-n0"}, r0)
+	p0, err := s0.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-n0"}, r0, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	n = 0
 	for {
@@ -344,7 +343,7 @@ func TestSelectSessionParity_mappingOnOff(t *testing.T) {
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
 	// ON.
-	pon, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-map-on", ApplyModelMapping: true}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"))
+	pon, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-map-on"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"), Execution{ApplyModelMapping: true}, Eligibility{})
 	require.NoError(t, err)
 	selOn, aOn, err := s.ReserveAttempt(&pon)
 	require.NoError(t, err)
@@ -353,7 +352,7 @@ func TestSelectSessionParity_mappingOnOff(t *testing.T) {
 	require.Equal(t, qualityClassHexForWithOp(domain.FormatOpenAIChat, "upstream-model", domain.OpChatCompletions), aOn.QualityClassID)
 	selOn.Handle.Release()
 	// OFF.
-	poff, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-map-off", ApplyModelMapping: false}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"))
+	poff, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-map-off"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"), Execution{ApplyModelMapping: false}, Eligibility{})
 	require.NoError(t, err)
 	selOff, aOff, err := s.ReserveAttempt(&poff)
 	require.NoError(t, err)
@@ -374,13 +373,13 @@ func TestSelectSessionParity_imagesOpTags(t *testing.T) {
 	s.PublishDecisionForTest(er, &RouteDecision{Primary: ccPrimary(2)})
 	require.Equal(t, string(domain.OpImagesGenerations), gr.OperationTag)
 	require.Equal(t, string(domain.OpImagesEdits), er.OperationTag)
-	pg, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-img-g"}, gr)
+	pg, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-img-g"}, gr, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	selG, aG, err := s.ReserveAttempt(&pg)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), aG.AccountID)
 	selG.Handle.Release()
-	pe, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-img-e"}, er)
+	pe, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-img-e"}, er, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	selE, aE, err := s.ReserveAttempt(&pe)
 	require.NoError(t, err)
@@ -399,7 +398,7 @@ func TestSelectSessionParity_linkageAndBorrow(t *testing.T) {
 	s := parityScheduler(t, []*domain.Account{acc(1, tplx, 8), acc(2, tplx, 8)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-l1", UserID: 42}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-l1", UserID: 42}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
