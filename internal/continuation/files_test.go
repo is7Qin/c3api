@@ -109,6 +109,28 @@ func TestFileLookupBatch(t *testing.T) {
 	require.Zero(t, h.n.Load())
 }
 
+func TestFilePublishWriteFailure(t *testing.T) {
+	for _, command := range []string{"EXPIREAT", "SET"} {
+		t.Run(command, func(t *testing.T) {
+			mr, s, owner, rec := fileFixture(t)
+			ctx := t.Context()
+			// Force just this subcommand to return an error without changing ACLs.
+			broken := strings.Replace(publishFileLua, "'"+command+"'", "'FAIL_TEST_WRITE'", 1)
+			require.ErrorIs(t, s.writeFile(ctx, owner, rec, broken), errFileRedis)
+			require.Empty(t, mr.Keys(), "a failed publication cannot leave a permanent or dangling member")
+			require.NoError(t, s.PublishFile(ctx, owner, rec))
+			next := rec
+			next.ID = "file-next"
+			require.Error(t, s.writeFile(ctx, owner, next, broken))
+			got, err := s.ListFiles(ctx, owner)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, rec.ID, got[0].ID)
+			require.NoError(t, s.PublishFile(ctx, owner, next))
+		})
+	}
+}
+
 func TestFileConcurrentPublication(t *testing.T) {
 	_, s, owner, rec := fileFixture(t)
 	ctx := t.Context()
@@ -213,6 +235,53 @@ func TestFileRevokeFenceExpires(t *testing.T) {
 	got, err := s.LookupFiles(ctx, owner, []string{rec.ID})
 	require.NoError(t, err)
 	require.Equal(t, next.CreatedAt, got[0].CreatedAt)
+}
+
+func TestFileShortenedRecordExpiry(t *testing.T) {
+	for _, op := range []string{"lookup", "list", "revoke"} {
+		t.Run(op, func(t *testing.T) {
+			mr, s, owner, rec := fileFixture(t)
+			ctx := t.Context()
+			require.NoError(t, s.PublishFile(ctx, owner, rec))
+			key := filePrefix + rec.ID
+			mr.SetTTL(key, time.Minute)
+			switch op {
+			case "lookup":
+				got, err := s.LookupFiles(ctx, owner, []string{rec.ID})
+				require.Error(t, err)
+				require.Empty(t, got)
+				require.Equal(t, time.Minute, mr.TTL(key), "reads must never renew")
+			case "list":
+				got, err := s.ListFiles(ctx, owner)
+				require.Error(t, err)
+				require.Empty(t, got)
+				require.Equal(t, time.Minute, mr.TTL(key))
+			case "revoke":
+				err := s.RevokeFile(ctx, owner, rec)
+				mr.FastForward(time.Minute)
+				mr.SetTime(time.Unix(rec.CreatedAt+60, 0))
+				owner.KeyID++
+				require.ErrorIs(t, s.PublishFile(ctx, owner, rec), ErrFileConflict)
+				require.Error(t, err, "malformed expiry must not authorize provider DELETE")
+				v, err := mr.Get(key)
+				require.NoError(t, err)
+				require.Empty(t, v)
+				require.Equal(t, 59*time.Minute, mr.TTL(key))
+			}
+		})
+	}
+}
+
+func TestFileShortenedIndexScore(t *testing.T) {
+	mr, s, owner, rec := fileFixture(t)
+	ctx := t.Context()
+	require.NoError(t, s.PublishFile(ctx, owner, rec))
+	_, err := mr.ZAdd(owner.index(), float64(rec.CreatedAt+60), rec.ID)
+	require.NoError(t, err)
+	require.Error(t, s.RevokeFile(ctx, owner, rec))
+	require.Equal(t, time.Hour, mr.TTL(filePrefix+rec.ID), "a corrupt score must never shorten the global claim")
+	_, err = s.LookupFiles(ctx, owner, []string{rec.ID})
+	require.Error(t, err)
 }
 
 func TestFileServerTimeAndHardExpiry(t *testing.T) {
@@ -443,5 +512,18 @@ func TestFilesRedis8(t *testing.T) {
 	ttl, err := c.PTTL(ctx, filePrefix+rec.ID).Result()
 	require.NoError(t, err)
 	require.Positive(t, ttl)
+	require.LessOrEqual(t, ttl, time.Hour)
+
+	short := rec
+	short.ID += "-short"
+	require.NoError(t, s.PublishFile(ctx, owner, short))
+	defer func() { require.NoError(t, c.Del(ctx, filePrefix+short.ID).Err()) }()
+	require.NoError(t, c.PExpire(ctx, filePrefix+short.ID, time.Minute).Err())
+	_, err = s.LookupFiles(ctx, owner, []string{short.ID})
+	require.Error(t, err)
+	require.Error(t, s.RevokeFile(ctx, owner, short))
+	ttl, err = c.PTTL(ctx, filePrefix+short.ID).Result()
+	require.NoError(t, err)
+	require.Greater(t, ttl, time.Minute)
 	require.LessOrEqual(t, ttl, time.Hour)
 }
