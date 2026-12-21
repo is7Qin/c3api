@@ -407,6 +407,11 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
 		}
 		latency := time.Since(callStart)
+		// 每跳独立，只剥 SDK 调用失败交接的最外一层，原错误交给全部既有处置。
+		evidence, _ := callErr.(*codex403Failure)
+		if evidence != nil {
+			callErr = evidence.err
+		}
 		// 通用上游拒绝观测（spec siwc-platform-input-normalization §3.2.2 / V7）：
 		// 落点唯一，三条硬约束——在 `if handled { return }` 之后（终态不观测）、在
 		// `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本污染）、在
@@ -430,6 +435,9 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
 		p.recordFailedDispatch(callCtx, failure, reqID, format, callErr, lastErrMsg, latency, upstreamKeyOf(sel))
 		if terminate {
+			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
+				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport)
+			}
 			return
 		}
 		// plan-aware retry gating: committed/ambiguous/client-cancel/hard-continuation

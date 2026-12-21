@@ -147,25 +147,16 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 		return DeclCredential
 	case d.Status == 404:
 		return DeclNotFound
-	case d.familyHit(declCredentialCodes):
-		return DeclCredential
-	case d.familyHit(declEndpointCodes):
-		return DeclNotFound
-	case d.familyHit(declCapacityCodes):
-		return DeclRateLimited
-	case d.familyHit(declNotIncludedCodes):
-		// 排在容量族之后、请求族之前：它既不是瞬态（不是容量族），也不是「请求本身
-		// 被拒」（上游拒的是**计划**，不是这一次请求）。放在请求族之前同样是因为
-		// `familyHit` 两侧都认 `Type`——上游实测载荷会带 `type:"invalid_request_error"`，
-		// 不前移则具体的「计划未含」码永远输给泛型类型。
-		return DeclNotIncluded
-	case d.familyHit(declRequestCodes):
-		return DeclRejected
+	}
+	family := d.KnownFamily()
+	switch {
+	case family != DeclNone && family != DeclUpstream:
+		return family
 	case d.RetryAfter && (d.Declared || d.Status != 200):
-		// 族键都未命中时的兜底：时间界说明「稍后再试」。成功响应（200 且无声明）
-		// 上的 Retry-After 只是限流提示，不得把「无可用输出」改写成限流。
+		// 时间界优先于服务器族，但不覆盖其余族；成功响应（200 且无声明）上的
+		// Retry-After 只是限流提示，不得把「无可用输出」改写成限流。
 		return DeclRateLimited
-	case d.familyHit(declServerCodes):
+	case family == DeclUpstream:
 		// 序 12 的**族键**半边：已识别的端点故障族先于 429（`429 + server_error`
 		// 是上游自报的端点故障，不是限流）。
 		return DeclUpstream
@@ -186,6 +177,26 @@ func (d UpstreamDecl) Class() UpstreamDeclClass {
 	default:
 		// 1xx 与 2xx≠200：保持 upstream error（不破「codex 新格式结论顺序」）。
 		return DeclUpstream
+	}
+}
+
+// KnownFamily 只认声明中的精确族键，不从状态、重试提示或裸声明推断；未命中返回 DeclNone。
+func (d UpstreamDecl) KnownFamily() UpstreamDeclClass {
+	switch {
+	case d.familyHit(declCredentialCodes):
+		return DeclCredential
+	case d.familyHit(declEndpointCodes):
+		return DeclNotFound
+	case d.familyHit(declCapacityCodes):
+		return DeclRateLimited
+	case d.familyHit(declNotIncludedCodes):
+		return DeclNotIncluded
+	case d.familyHit(declRequestCodes):
+		return DeclRejected
+	case d.familyHit(declServerCodes):
+		return DeclUpstream
+	default:
+		return DeclNone
 	}
 }
 

@@ -300,8 +300,14 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			}
 			return p.codexFirstFrameFailed(r, reqID, groupID, start, sel, reqModel, st.client, fwErr)
 		}
+		// 拨号前早退均返回空句柄。收尾会释放选号、关闭客户端，先冻结资格和行标记。
+		eligible := prep != (sdkbridge.Prepared{}) && ctx.Err() == nil
+		rowXID := api.SnapshotRowXID(sel)
 		if stop, code, msg, callErr := p.handleCodexDialError(r, reqID, groupID, start, sel, reqModel, st.client, dialErr); stop {
 			// 501/本地拒绝/4xx 已收尾（错误帧与记录已落），请求终止不再转移
+			if eligible {
+				p.codex.ObserveResponses403(prep, dialErr, reqID, rowXID, sdkbridge.WSDial, domain.CodexResponsesTransportWS)
+			}
 			return 0, nil, nil, true, nil
 		} else {
 			// 429/5xx/网络错误/**账号级终止**走 failover 转移，分类与冷却由循环

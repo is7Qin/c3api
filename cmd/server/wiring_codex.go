@@ -182,7 +182,7 @@ func newCodexFace(d codexDeps) *codexFace {
 		GroupSource:             repos.Accounts,
 		Publisher:               schedGroupPub{pub},
 		ReadPersistedCredential: repos.AccountExts.GetOwnedAccountCredential,
-	}, sdkbridge.Options{WarnGate: warnGate})
+	}, sdkbridge.Options{WarnGate: warnGate, InstanceSrc: src})
 	f.codex = codexAdapter
 	// quality-sync lane（intelligent-routing）：500ms Redis 当前分钟绝对
 	// 快照发布 + 5s PG quality/flow UPSERT。单实例一个串行 loop（worker.GoLoop

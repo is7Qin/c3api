@@ -124,6 +124,10 @@ func TestCodexFailureChainWiring(t *testing.T) {
 	require.Equal(t, gateName, codexGateIdent.Name,
 		"适配层必须与失效链共享**同一个** WarnGate 实例（判死观测与丢弃留痕同一口径）")
 
+	src, isIdent := litValue(codexOptsLit, "InstanceSrc").(*ast.Ident)
+	require.True(t, isIdent, "403 观测必须使用已有的实例来源")
+	require.Equal(t, "src", src.Name)
+
 	// ④ 字段顺序也是契约：新增的 `Invalidator`/`WarnGate` 必须落在 `Latch` **之前**，
 	// 且 `Latch` 与 `Publisher` 必须**相邻**（Latch 在前）。
 	//

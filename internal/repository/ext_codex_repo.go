@@ -795,7 +795,7 @@ func nullStrPtr(v sql.NullString) *string {
 // 统一由 projectExtIdentity 在拿到模板上下文后完成。
 //
 // extra 是投影列与父行 (K, E) **之后**的额外扫描目标（额度面用它同一条语句读出
-// 模板类型）。快照路径不传 extra ⇒ 直接传 11 个目标（零分配），不走 dest 切片。
+// 模板类型）。快照路径不传 extra，末列读 ext 行 xmin，不另建 dest 切片。
 func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
 	var (
 		ext              domain.AccountExt
@@ -812,7 +812,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 	)
 	if len(extra) == 0 {
 		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch); err != nil {
+			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &ext.SnapshotRowXID); err != nil {
 			return nil, err
 		}
 	} else {

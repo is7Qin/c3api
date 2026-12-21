@@ -6,6 +6,7 @@ package repository_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -338,6 +339,49 @@ func snapshotExtOf(t *testing.T, repos *repository.Repository, groupID, accountI
 	}
 	t.Fatalf("快照必须含账号 %d（组 %d）", accountID, groupID)
 	return nil
+}
+
+func TestPGAccountExtSnapshotRowXID(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx := context.Background()
+	expires := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
+	acc, _ := seedPGOAuthExt(t, repos, "snapshot-xid", "old", "rt", &expires)
+	g := seedPGGroup(t, repos, "g")
+	require.NoError(t, repos.Accounts.SetAccountGroups(ctx, acc.ID, []int64{g.ID}))
+
+	all, err := repos.Groups.LoadGroupsAccounts(ctx)
+	require.NoError(t, err)
+	require.Len(t, all[g.ID], 1)
+	old := all[g.ID][0]
+	require.NotNil(t, old.Ext)
+	oldXID := old.Ext.SnapshotRowXID
+	require.Positive(t, oldXID)
+	loadScoped := func() *domain.Account {
+		t.Helper()
+		members, err := repos.Groups.LoadGroupAccounts(ctx, g.ID)
+		require.NoError(t, err)
+		require.Len(t, members, 1)
+		require.NotNil(t, members[0].Ext)
+		return members[0]
+	}
+	scopedXID := loadScoped().Ext.SnapshotRowXID
+	require.Equal(t, oldXID, scopedXID)
+	raw, err := json.Marshal(old.Ext)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "SnapshotRowXID")
+	require.NotContains(t, string(raw), "snapshot_row_xid")
+
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(acc.ID, old.IdentityRevision, "old", "new", "rt", &expires)))
+	fresh := loadScoped()
+	newXID := fresh.Ext.SnapshotRowXID
+	require.Positive(t, newXID)
+	require.NotEqual(t, oldXID, newXID)
+	require.Equal(t, old.IdentityRevision, fresh.IdentityRevision)
+	require.Equal(t, old.FailureEpoch, fresh.FailureEpoch)
+	require.Equal(t, "new", *fresh.Ext.CodexOAuthToken)
+	require.Equal(t, "old", *old.Ext.CodexOAuthToken)
+	require.Equal(t, oldXID, old.Ext.SnapshotRowXID)
 }
 
 // TestPGAccountExtSnapshotLoad account_ext → 调度器快照 Account.Ext 合并：

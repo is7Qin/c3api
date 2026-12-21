@@ -6,6 +6,14 @@ package api
 
 import "github.com/is7qin/c3api/internal/domain"
 
+// SnapshotRowXID 只投影本次选号冻结的扩展行标记，0 表示未知。仅供诊断。
+func SnapshotRowXID(s *Selection) int64 {
+	if s == nil || s.Ext == nil {
+		return 0
+	}
+	return s.Ext.SnapshotRowXID
+}
+
 // LogMappedModel 返回可选的 mapped_model 审计值。隐式映射在用量日志里**故意**
 // 看起来没映射（与 ClientResponseModel 的"客户端看到的模型"是相反问题）。
 func (s *Selection) LogMappedModel(reqModel string) string {

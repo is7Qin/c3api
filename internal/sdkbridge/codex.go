@@ -73,7 +73,8 @@ type Codex struct {
 	// （`FailureDeps.WarnGate`），于是两条路径共享同一份限频口径。nil = 空门
 	// （`Allow` 恒 true，不节流）；`NewCodex` 在未注入时默认构造一个实例级门，
 	// 因此既有未注入 Options 的调用点既不会 panic 也不会丢掉限频。
-	warnGate *WarnGate
+	warnGate    *WarnGate
+	instanceSrc string
 }
 
 // (SetTransport setter deleted by hygiene: transport is a construction-time
@@ -245,6 +246,8 @@ type Options struct {
 	// nil)`（实例级、无包级全局），保证未注入 Options 的既有调用点不 panic 且
 	// 限频行为不变。
 	WarnGate *WarnGate
+	// InstanceSrc 复用组合根的实例来源，仅用于进程诊断。
+	InstanceSrc string
 }
 
 // NewCodex 构造 codex 适配层。failure 为统一失效回调（适配层构造注册
@@ -263,7 +266,11 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 	}
 	wsCache := codexWSConnCacheCapacity
 	warnGate := (*WarnGate)(nil)
+	var instanceSrc string
 	for _, o := range opts {
+		if o.InstanceSrc != "" {
+			instanceSrc = o.InstanceSrc
+		}
 		if o.WSConnCache > 0 {
 			wsCache = o.WSConnCache
 		}
@@ -277,6 +284,7 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		warnGate = NewWarnGate(credentialWarnInterval, nil)
 	}
 	return &Codex{
+		instanceSrc:   instanceSrc,
 		warnGate:      warnGate,
 		clients:       clients,
 		failure:       failure,

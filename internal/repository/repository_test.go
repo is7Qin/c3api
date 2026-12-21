@@ -359,7 +359,7 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 			"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch"}))
+			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "xmin"}))
 	// 出口代理全表扫描（spec-proxy-pool §4.1：`Account.ProxyID` → `Account.Proxy`
 	// 展开）。代理是小表，零参数全扫描；空结果 ⇒ 全部直连（Proxy 留 nil）。
 	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
@@ -403,15 +403,15 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.expectDone(t)
 }
 
-// accountExtRowFixture ext 投影行（列序 = accountExtProjectionColumns + 父行 K + 父行 E）。
+// accountExtRowFixture ext 投影行（列序 = accountExtProjectionColumns + 父行 K + 父行 E + ext 行 xmin）。
 // revision / epoch 刻意与 accounts 行的 identity_revision / failure_epoch 取不同值：
 // 快照里"凭据 + (K, E)"必须成对来自同一条语句。
 func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
 	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch"}).
+		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "xmin"}).
 		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch)
+			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, int64(47))
 }
 
 // TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
