@@ -407,7 +407,7 @@ export function PriceVariantEditorDialog({
     setRowErr(null)
   }
 
-  // 实时预览最终价（倍率态，pricing 页口径）
+  // 仅以基底价演示倍率效果，不在前端解析档位价。
   const previewMultVal = Number(multiplierStr)
   const previewMultValid = multiplierStr !== '' && Number.isFinite(previewMultVal) && previewMultVal >= 0 && previewMultVal <= 10
   // 预览值是 **USD/1M tokens**（API 的 `input_per_m` 就是 USD，服务端边界用
@@ -463,8 +463,8 @@ export function PriceVariantEditorDialog({
                   {sortedLocal.map(r => (
                     <TableRow key={r.seq}>
                       <TableCell className="font-mono text-sm">{r.seq}</TableCell>
-                      <TableCell className="text-xs max-w-64 truncate" title={condSummary(t, r)}>{condSummary(t, r)}</TableCell>
-                      <TableCell className="text-xs">
+                      <TableCell className="text-xs max-w-64 whitespace-normal" title={condSummary(t, r)}>{condSummary(t, r)}</TableCell>
+                      <TableCell className="text-xs whitespace-normal">
                         {effectSummary(r)}
                         {copyFromBase && !baseEntry && isUnconditionalRow(r) && (
                           <span className="ml-2 text-[11px] text-muted-foreground">{t('pricing.variants.unconditionalBaseTag')}</span>
@@ -510,15 +510,19 @@ export function PriceVariantEditorDialog({
                   {t('pricing.variants.effectOverride')}
                 </label>
               </div>
+              {copyFromBase && baseEntry && mode === 'token' && (
+                <p className="text-xs text-muted-foreground">{t('pricing.variants.groupEffectHint')}</p>
+              )}
               {effectMode === 'multiplier' ? (
                 <div className="space-y-1.5">
                   <Label htmlFor="var-multiplier">{t('pricing.variants.multiplierLabel')}</Label>
                   <Input id="var-multiplier" type="number" min={0} max={10} step="any" value={multiplierStr} onChange={e => { setMultiplierStr(e.target.value); setRowErr(null) }} placeholder="1.5" />
                   {(previewInput != null || previewOutput != null) && previewMultValid && (
                     <p className="text-xs text-muted-foreground">
-                      {previewInput != null && t('pricing.variants.finalInput', { value: formatPricePerMillion(previewInput) })}
+                      {t('pricing.variants.baseExample')}{' '}
+                      {previewInput != null && t('pricing.variants.exampleInput', { value: formatPricePerMillion(previewInput) })}
                       {previewInput != null && previewOutput != null && ' · '}
-                      {previewOutput != null && t('pricing.variants.finalOutput', { value: formatPricePerMillion(previewOutput) })}
+                      {previewOutput != null && t('pricing.variants.exampleOutput', { value: formatPricePerMillion(previewOutput) })}
                     </p>
                   )}
                 </div>
@@ -596,6 +600,7 @@ export function PriceVariantEditorDialog({
                 </div>
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-muted-foreground">{t('pricing.variants.groupTokenRange')}</p>
+                  {mode === 'token' && <p className="text-xs text-muted-foreground">{t('pricing.variants.textRangeHint')}</p>}
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
                       <Label htmlFor="var-ctx-min">{t('pricing.variants.ctxMinLabel')}</Label>

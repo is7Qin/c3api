@@ -7,6 +7,8 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { filterCatalog, priceRows, variantCondition, variantEffect } from './model-catalog.ts'
 import type { CatalogGroup, CatalogModel, CatalogVariant } from './model-catalog.ts'
+import type { TFunction } from 'i18next'
+import { condSummary, effectSummary, upsertFromRow, variantRowFromAPI } from './price-variant.ts'
 
 const group = (name: string, models: string[]): CatalogGroup => ({
   Group: { ID: 1, Name: name },
@@ -72,6 +74,20 @@ describe('priceRows', () => {
   it('Mode=null（无价）/未知 → 空数组（调用方显示 —）', () => {
     assert.deepEqual(priceRows({ Model: 'x', Variants: [] }), [])
     assert.deepEqual(priceRows({ Model: 'x', Mode: 'weird', Variants: [] }), [])
+  })
+})
+
+it('目录与编辑器往返保留服务档位、输入下限和四项单价', () => {
+  const t = ((key: string) => key) as unknown as TFunction
+  const v: CatalogVariant = {
+    Seq: 1, ServiceTier: 'priority', CtxMin: 272000,
+    SetInputPerM: 32, SetOutputPerM: 120, SetCacheReadPerM: 1.6, SetCacheCreationPerM: 40,
+  }
+  assert.equal(condSummary(t, variantCondition(v)), 'priority · ≥272000')
+  assert.equal(effectSummary(variantEffect(v)), 'in $32/M · out $120/M · cacheRead $1.6/M · cacheWrite $40/M')
+  assert.deepEqual(upsertFromRow(variantRowFromAPI({ Model: 'x', ...v })), {
+    seq: 1, service_tier: 'priority', ctx_min: 272000,
+    set_input_per_m: 32, set_output_per_m: 120, set_cache_read_per_m: 1.6, set_cache_creation_per_m: 40,
   })
 })
 
