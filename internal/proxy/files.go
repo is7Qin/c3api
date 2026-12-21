@@ -44,7 +44,8 @@ func (w filesWriter) WriteHeader(status int) {
 // no inference price check, retry loop, attempt outcome or usage record.
 func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
 	w := filesWriter{out, http.NewResponseController(out), p.cfg.UpstreamTimeout}
-	defer w.SetWriteDeadline(time.Time{})
+	// net/http clears the deadline after its final buffered flush, before
+	// connection reuse. Clearing here would leave that flush unbounded.
 	w.Header().Set("Cache-Control", "private, no-store")
 	reqID := newReqID()
 	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponses, reqID, time.Now(), true)

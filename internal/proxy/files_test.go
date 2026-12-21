@@ -2,6 +2,7 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
@@ -264,20 +265,24 @@ func TestFilesScopeAndPagination(t *testing.T) {
 	}
 }
 
-type filesBlockedWriter struct {
-	*httptest.ResponseRecorder
-	conn     net.Conn
+type filesDeadlineConn struct {
+	net.Conn
 	deadline time.Time
-	err      error
 }
 
-func (w *filesBlockedWriter) SetWriteDeadline(deadline time.Time) error {
-	w.deadline = deadline
-	return w.conn.SetWriteDeadline(deadline)
+func (c *filesDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+type filesBlockedWriter struct {
+	*httptest.ResponseRecorder
+	*filesDeadlineConn
+	err error
 }
 
 func (w *filesBlockedWriter) Write(b []byte) (int, error) {
-	n, err := w.conn.Write(b)
+	n, err := w.Conn.Write(b)
 	w.err = err
 	return n, err
 }
@@ -296,7 +301,7 @@ func TestFilesJSONBackpressure(t *testing.T) {
 		server, client := net.Pipe()
 		// No reader: only the gateway write deadline should unblock Write.
 		watchdog := time.AfterFunc(3*time.Second, func() { _ = client.Close() })
-		w := &filesBlockedWriter{ResponseRecorder: httptest.NewRecorder(), conn: server}
+		w := &filesBlockedWriter{ResponseRecorder: httptest.NewRecorder(), filesDeadlineConn: &filesDeadlineConn{Conn: server}}
 		r := httptest.NewRequest("GET", tc.path, nil)
 		r.Header.Set("Authorization", "Bearer "+tc.key)
 		AIRouter(p).ServeHTTP(w, r)
@@ -305,11 +310,110 @@ func TestFilesJSONBackpressure(t *testing.T) {
 		_ = client.Close()
 		require.Equal(t, tc.status, w.Code)
 		require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
-		require.Zero(t, w.deadline, "do not leave a stale deadline on a reusable connection")
+		require.NotZero(t, w.deadline, "deadline must cover finalization after the handler returns")
 		require.Zero(t, p.Inflight())
 		require.Zero(t, p.auth.InFlightUsers()[1])
 	}
 	filesStatus(t, p, httptest.NewRequest("GET", "/v1/files", nil), 200)
+}
+
+// Give net/http one real, unbuffered connection. Serve returns after the
+// second Accept; the first request still runs through finishRequest.
+type filesPipeListener struct {
+	conn     net.Conn
+	accepted bool
+}
+
+func (l *filesPipeListener) Accept() (net.Conn, error) {
+	if l.accepted {
+		return nil, net.ErrClosed
+	}
+	l.accepted = true
+	return l.conn, nil
+}
+func (l *filesPipeListener) Addr() net.Addr { return l.conn.LocalAddr() }
+func (l *filesPipeListener) Close() error   { return nil }
+
+func TestFilesFinalFlush(t *testing.T) {
+	for _, mode := range []string{"JSON", "content", "keepalive"} {
+		t.Run(mode, func(t *testing.T) {
+			p, _, a := filesFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, "WAVE")
+			})
+			rec := fileRecordFor(t, a, "file-A")
+			rec.Bytes = 4
+			require.NoError(t, p.cont.PublishFile(t.Context(), issuingOwner, rec))
+			p.cfg.UpstreamTimeout = 200 * time.Millisecond
+			server, client := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			require.NoError(t, client.SetDeadline(time.Now().Add(4*time.Second)))
+			state := make(chan http.ConnState, 3)
+			srv := http.Server{Handler: AIRouter(p), ConnState: func(_ net.Conn, s http.ConnState) {
+				if s == http.StateClosed || s == http.StateIdle {
+					state <- s
+				}
+			}}
+			conn := &filesDeadlineConn{Conn: server}
+			require.ErrorIs(t, srv.Serve(&filesPipeListener{conn: conn}), net.ErrClosed)
+			request := func(path string) {
+				_, err := fmt.Fprintf(client, "GET %s HTTP/1.1\r\nHost: local\r\nAuthorization: Bearer ck-1\r\n\r\n", path)
+				require.NoError(t, err)
+			}
+			if mode == "keepalive" {
+				br := bufio.NewReader(client)
+				for _, path := range []string{"/v1/files", filesPath + "/content"} {
+					request(path)
+					resp, err := http.ReadResponse(br, nil)
+					require.NoError(t, err)
+					body, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					require.NoError(t, err)
+					require.Equal(t, 200, resp.StatusCode)
+					if path == "/v1/files" {
+						require.Equal(t, "file-A", gjson.GetBytes(body, "data.0.id").String())
+					} else {
+						require.Equal(t, "WAVE", string(body))
+					}
+					select {
+					case s := <-state:
+						require.Equal(t, http.StateIdle, s)
+						require.Zero(t, conn.deadline, "no stale deadline on a reusable connection")
+					case <-time.After(2 * time.Second):
+						t.Fatal("connection did not become reusable")
+					}
+				}
+				return
+			}
+			if mode == "content" {
+				request(filesPath + "/content")
+			} else {
+				request("/v1/files")
+			}
+			// No client read: even small responses buffered by net/http must time out.
+			select {
+			case s := <-state:
+				require.Equal(t, http.StateClosed, s)
+			case <-time.After(2 * time.Second):
+				t.Fatal("final net/http flush still blocked after the Files deadline")
+			}
+			require.Zero(t, p.Inflight())
+		})
+	}
+}
+
+func TestFilesCancellationDoesNotFlush(t *testing.T) {
+	p, _, _ := filesFixture(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected upstream call") })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	r := httptest.NewRequest("GET", "/v1/files", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer ck-1")
+	w := &httptest.ResponseRecorder{Body: new(bytes.Buffer)} // Code stays zero only if nothing was committed.
+	AIRouter(p).ServeHTTP(w, r)
+	require.Zero(t, w.Code)
+	require.False(t, w.Flushed)
+	require.Empty(t, w.Body.String())
+	require.Zero(t, p.Inflight())
 }
 
 func TestFilesGuardAndPinnedDelete(t *testing.T) {
