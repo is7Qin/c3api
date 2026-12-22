@@ -78,8 +78,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
 		}
 		var gw geminiFrameWriter
-		interval := writeClientStreamHeaders(w, r, &gw, p.cfg.StreamKeepaliveInterval)
-		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		out := newClientStreamOutput(w, r, &gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		// gemini 的 usageMetadata 是**累计值快照**：逐字段 presence 覆盖（T3-0
 		// 冻结口径），缺失键保持——不能用"对象存在"当开关。

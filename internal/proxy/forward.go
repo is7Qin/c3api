@@ -58,9 +58,9 @@ type Config struct {
 	// LowBalanceConcThresholdMilli 触发阈值（单位；config.proxy.low_balance_threshold_usd
 	// × MoneyUnitsPerUSD 取整）。余额快照存在且严格小于它时把用户级上限钳为 LowBalanceConcCap。
 	LowBalanceConcThresholdMilli int64
-	// StreamKeepaliveInterval SSE 客户端保活注释间隔（config.proxy.stream_keepalive_interval
-	// 映射；默认 10s，0 = 关闭通用定时心跳）。五路 + images 经 Output 的保活由它
-	// 驱动（images 自身 SDK 保活不受影响）。
+	// StreamKeepaliveInterval 上游响应后的客户端保活间隔（config.proxy.stream_keepalive_interval
+	// 映射；默认 10s，0 = 关闭通用定时心跳）。Gemini SSE 写 `\n\n`，JSON 数组不发心跳；
+	// 其它 SSE 写 `: keepalive\n`（codex images 自身 SDK 保活不受影响）。
 	StreamKeepaliveInterval time.Duration
 	// 仅在总预算和等待位都为正时启用；亲和等待包含在总预算内。
 	ConcurrencyWaitTimeout time.Duration

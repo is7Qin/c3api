@@ -17,19 +17,25 @@
   `:streamGenerateContent`（T1）与 `:countTokens`（spec `gemini-native-passthrough` §5.3 S2）
   三条（**不注册**裸 `/v1beta/models/{model}`——chi v5.3.1 会把 `:countTokens` 吞进
   `{model}`），
-  `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。请求一律进
+  `internal/server` 把 `/v1beta/*` 挂进**同一个** `inflightLimiter` 组。两个生成动作进
   `gemini.go handleGemini` → `normalizeGeminiAuth`（凭据归一，**无条件**删
   `X-Goog-Api-Key`——网关卡就在这里被读成 `Authorization: Bearer`，`Del` 是让它
   只剩一种写法的**第一道**；`relayDeny` 已收编该键（spec `backlog-behavior-fixes`
   F1：二道防线，且是**非 gemini 路由**上唯一的那道）→
   `handleFormatWith(format, formatParams{Model, Stream})`（`caller.go`，**唯一编排**；
-  四格式恒传零值 `formatParams{}`）。`readGeminiBody` 共用 URL 模型、JSON 和顶层重复键校验；
+  四格式恒传零值 `formatParams{}`）。三个动作共用 `readGeminiBody` 校验 URL 模型、JSON 和顶层重复键。
+  生成请求校验通过后，`readAndParseFormatBody` 从显式会话头提取路由亲和（直通与转换共用）；
+  `:countTokens` 和发现面不参与亲和。
   原生车道用 URL 模型记账，`sel.Model` 生成上游路径，`bodyPatch` 后只剥离存在的顶层
   `model`/`stream`。仅回退转换时在 `convertRequest` 前注入 URL 模型。
   响应编码唯一在 `geminiFrameWriter`：普通与 Codex 转换共用 `convertedStreamMapper`，
   逐帧和 `FinishOnce` 产物都先回填 `modelVersion`，再按客户端编码；直通不回填。
   `?alt=sse` → `data:` 行，缺省 → 官方 **JSON 数组**（`application/json` + `[`/`,`/`]`，
-  保活必须关）。**流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
+  保活必须关）。直通、普通转换与 Codex 转换都在上游 200 后由 `newClientStreamOutput`
+  按**客户端**编码选择定时保活：仅 Gemini SSE 写空分隔符 `\n\n`，不造 `data:` 帧；
+  其它 SSE 客户端（含 Chat → Gemini）仍写 `: keepalive\n`。心跳不计 TTFT 或用量，
+  不覆盖等待上游响应头的时间；不保证旧版 Gemini JS SDK 能解析空分隔符。
+  **流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
   `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
   google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
   `err != nil` 时不会被调用）。数组模式有**两个**收尾点、靠 `geminiFrameWriter.closed`
@@ -99,6 +105,10 @@
   （`ErrFormatUnavailable`/`ErrNoAvailable`/`ErrAttemptsExhausted`）才由 `convertedRoute`
   兜底转成目标协议 ⇒ 「有 gemini 模板 ⇒ 直通胜出；只有方向、无 gemini 模板 ⇒ 转换」。
   **禁止**另写「有方向就走转换」的分支（`TestGeminiLanePrecedence` 两个场景钉住）。
+  Gemini → Responses 与其它转换到 Responses 的车道共用 `TransportConvertedResponses`：
+  无论有无会话头，首次预留、重扫和换号都跳过只支持直连的 BPS，不为它等待。无直通路由且
+  回退候选全为 BPS 时返回 Gemini 格式 404，不计入 `countTokens`；直通满载且回退目标缺失或
+  不兼容时仍可等直通，关闭等待则返回 429。
   直通调用器只做「出网 + 原样写出 + 记录」，**禁止**复制以下唯一实现：
   `readGeminiFormatBody`（读后）、`geminiUpstreamPath`/`stripGeminiEnvelope`/
   `x-goog-api-key`（wire 面，与 T3 的三个 gemini 上游方向同源）、`geminiUsage`（用量）、
@@ -383,6 +393,9 @@
   标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
   （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
   `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
+- **Gemini 生成例外**：`readConvHeaders(...).sessionAffinity()` 只按上述粘性顺序取三个头的首值，
+  首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
+  不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
   hash 同时喂两处——缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
@@ -1195,6 +1208,6 @@ close 字节」在**两种客户端编码下都同形**——`?alt=sse` 收尾�
 补一次，二者与「Terminal 恰好写出同样字节」无法区分。因此
 `TestGeminiNativeStreamSSEEncoding` / `...ArrayEncoding` 的**机械判据只能证「无额外
 帧」**（帧序列逐字节等于上游帧的重新编码 + 恰好一个 `]`），证不到「代码里没有
-Terminal」。这半条由**代码评审**承担：`caller_gemini.go` 的 `sserelay.NewOutput`
-调用点必须保持 `OutputOptions` 里没有任何 `Terminal` 字段，且将来要改成合成终态
+Terminal」。这半条由**代码评审**承担：`caller_gemini.go` 的原生 `sserelay.Relay`
+调用点必须保持 `sserelay.Config` 不传 `Terminal`，且将来要改成合成终态
 时必须单独走 spec 修订 + A/B（不是"补个断言"就完事）。

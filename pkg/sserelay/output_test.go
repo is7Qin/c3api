@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -86,6 +87,85 @@ func TestOutputHeartbeatShapeAndCadence(t *testing.T) {
 	require.True(t, o.Committed(), "心跳是真实可见输出 → committed")
 	require.False(t, o.BusinessFrameSent(), "心跳不算业务帧")
 	require.False(t, o.WriteFailed())
+}
+
+func TestOutputEmptyHeartbeatTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sw := &safeWriter{}
+		out := NewOutput(sw, time.Second, OutputOptions{EmptyHeartbeat: true})
+		defer out.Release()
+		<-time.After(time.Second)
+		synctest.Wait()
+		require.Equal(t, "\n\n", sw.String())
+		require.Equal(t, 1, sw.Flushes())
+		require.True(t, out.Committed())
+		require.False(t, out.BusinessFrameSent())
+
+		// 心跳不占首帧即时 flush；下一次心跳先单独排空第二帧。
+		_, err := out.WriteFrame([]byte("data: A\n\n"))
+		require.NoError(t, err)
+		require.Equal(t, "\n\ndata: A\n\n", sw.String())
+		require.True(t, out.BusinessFrameSent())
+		_, err = out.WriteFrame([]byte("data: B\n\n"))
+		require.NoError(t, err)
+		require.Equal(t, "\n\ndata: A\n\n", sw.String())
+		<-time.After(time.Second)
+		synctest.Wait()
+		out.Finish()
+		require.NoError(t, out.Heartbeat())
+		<-time.After(time.Second)
+		require.Equal(t, "\n\ndata: A\n\ndata: B\n\n\n\n", sw.String())
+		require.Equal(t, 4, sw.Flushes())
+		require.Zero(t, out.pendingBusiness)
+	})
+}
+
+func TestOutputEmptyHeartbeatFailure(t *testing.T) {
+	boom := errors.New("client gone")
+	for _, tc := range []struct {
+		name string
+		w    http.ResponseWriter
+	}{
+		{"write", &errorOnceWriter{err: boom}},
+		{"flush", &flushErrWriter{err: boom}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				out := NewOutput(tc.w, time.Second, OutputOptions{Ctx: ctx, Cancel: cancel, EmptyHeartbeat: true})
+				defer out.Release()
+				<-time.After(time.Second)
+				synctest.Wait()
+				out.StopTimer()
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.ErrorIs(t, out.IOErr(), boom)
+				require.True(t, out.SelfCanceled())
+				require.True(t, out.WriteFailed())
+				require.False(t, out.BusinessFrameSent())
+				require.True(t, out.nextHeartbeat.IsZero())
+				wrote, err := out.WriteFrame([]byte("data: late\n\n"))
+				require.NoError(t, err)
+				require.False(t, wrote)
+			})
+		})
+	}
+}
+
+func TestOutputEmptyHeartbeatCheckout(t *testing.T) {
+	for range 3 {
+		sw := &safeWriter{}
+		out := NewOutput(sw, 0, OutputOptions{EmptyHeartbeat: true})
+		require.NoError(t, out.Heartbeat())
+		out.Release()
+		require.Equal(t, "\n\n", sw.String())
+
+		defaultWriter := &safeWriter{}
+		out = NewOutput(defaultWriter, 0, OutputOptions{})
+		require.NoError(t, out.Heartbeat())
+		out.Release()
+		require.Equal(t, ": keepalive\n", defaultWriter.String())
+	}
 }
 
 // TestOutputVisibleOutputResetsHeartbeat：成功可见输出（业务帧真实下行）重置

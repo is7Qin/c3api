@@ -57,6 +57,10 @@
   不要在别处写第二份。
 - **`inLine` 续片状态机**：跨 chunk 的事件行拼接在这里；改了要跑全量中继测试。
 - **池化复用 buffer**，热路径零额外分配为目标。
+- `OutputOptions.EmptyHeartbeat` 由调用方按客户端选择，每次取池都在启动定时器前赋值。
+  默认 `: keepalive\n`，开启后只写 `\n\n`；定时和显式 `Heartbeat()` 共用同一写锁与
+  `writeHeartbeatLocked`，先排空业务再独立 flush。心跳可置 `Committed`，不计
+  `BusinessFrameSent`，不占首帧即时 flush。`interval<=0` 只关定时器，不禁显式心跳。
 - **`PayloadError` 命中路径不是零增长**：新增 `Code` 字段让 `PayloadError` 结构体
   **32 → 48 B**（`unsafe.Sizeof` 实测；**+16 B/次分配**）。命中路径的每 op 增量 = 该路径上
   **发生尺寸增长的那几次**分配 × 16 B ⇒ **+32…+48 B/op**（实测 `Nested`/`Empty`/`Nested4K` **+32**、

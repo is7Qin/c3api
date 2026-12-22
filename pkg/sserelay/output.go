@@ -13,8 +13,7 @@ import (
 	"time"
 )
 
-// heartbeatFrame 是网关双侧保活注释帧的恒定字节（单换行）。openai-go 共享
-// ssestream 上层 Stream.Next() 对 `\n\n` 形态会报错，故恒 `: keepalive\n`。
+// heartbeatFrame 是默认保活注释（单换行，避免让客户端派发空事件）。
 const heartbeatFrame = ": keepalive\n"
 
 // SetSSEHeaders 写入 SSE 响应头三件套（text/event-stream）——单一 SSE 头助手，
@@ -60,6 +59,8 @@ type OutputOptions struct {
 	Cancel context.CancelFunc
 	// FlushBytes 缓冲阈值；<=0 时默认 4096。
 	FlushBytes int
+	// EmptyHeartbeat 用空分隔符 `\n\n` 代替默认的 `: keepalive\n` 注释。
+	EmptyHeartbeat bool
 }
 
 // Output 是统一下行 owner：持真实 wire、唯一串行锁与自有写缓冲，负责完整帧
@@ -84,6 +85,7 @@ type Output struct {
 	selfCanceled    bool // writeFailed 由 Output 自身取消上游 ctx 引发（非客户端先取消）
 	finished        bool // 禁一切写
 	released        bool // 已归还池（Release 幂等）
+	emptyHeartbeat  bool // 心跳只写空分隔符
 	lastErr         error
 
 	flushBytes    int
@@ -115,6 +117,7 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 	o.selfCanceled = false
 	o.finished = false
 	o.released = false
+	o.emptyHeartbeat = opts.EmptyHeartbeat
 	o.lastErr = nil
 	o.flushBytes = opts.FlushBytes
 	if o.flushBytes <= 0 {
@@ -212,7 +215,7 @@ func (o *Output) WriteFrame(frame []byte) (bool, error) {
 	return true, nil
 }
 
-// Heartbeat 写 `: keepalive\n`；成功可见后更新 nextHeartbeat。到点外的显式
+// Heartbeat 按构造时的选项写保活字节；成功可见后更新 nextHeartbeat。到点外的显式
 // 调用（images SDK 驱动）也走此路径。finished/writeFailed 后拒绝写。
 func (o *Output) Heartbeat() error {
 	o.mu.Lock()
@@ -224,7 +227,7 @@ func (o *Output) Heartbeat() error {
 }
 
 // writeHeartbeatLocked 独立心跳写：先排空残余业务（使心跳字节不与业务字节混批）
-// → 写注释帧 → flush → 结算（businessBefore 恒为 0，心跳字节不计业务）→ 重置
+// → 写保活字节 → flush → 结算（businessBefore 恒为 0，心跳字节不计业务）→ 重置
 // nextHeartbeat。flush 失败不得视为可见成功（不更新 nextHeartbeat）。须持 mu。
 func (o *Output) writeHeartbeatLocked() error {
 	// 心跳字节不计业务：先排空残余业务（若有），使本次心跳写入即便触发隐式 flush
@@ -236,7 +239,11 @@ func (o *Output) writeHeartbeatLocked() error {
 	}
 	// 排空后缓冲应为空；仍以实测 businessBefore（FIFO 前端）结算，防御性正确。
 	businessBefore := o.bw.Buffered()
-	n, err := o.bw.WriteString(heartbeatFrame)
+	frame := heartbeatFrame
+	if o.emptyHeartbeat {
+		frame = "\n\n"
+	}
+	n, err := o.bw.WriteString(frame)
 	o.settleWireLocked(businessBefore, businessBefore+n, o.bw.Buffered())
 	if err != nil {
 		o.failLocked(err)

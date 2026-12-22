@@ -133,8 +133,8 @@ func (p *Proxy) handleGemini(w http.ResponseWriter, r *http.Request, stream bool
 	}, w, r)
 }
 
-// readGeminiFormatBody 只取 URL 元数据，不扫描亲和/会话键。原生车道始终用原体；
-// 只有选号回退到协议转换时才把 URL 模型写进转换器输入。
+// readGeminiFormatBody 校验原体并取 URL 元数据；头部亲和由调用方在校验通过后处理。
+// 此处不改写原体，只有选号回退到协议转换时才把 URL 模型写进转换器输入。
 func (p *Proxy) readGeminiFormatBody(body []byte, fp formatParams, w http.ResponseWriter) (reqModel string, stream bool, out []byte, ok bool) {
 	out, ok = readGeminiBody(body, fp.Model, w)
 	return fp.Model, fp.Stream != nil && *fp.Stream, out, ok
@@ -184,6 +184,13 @@ type geminiFrameWriter struct {
 	// 已发 `data: [DONE]` 后非常规终止时 caller 补的收尾）——没有这一位就可能
 	// 写出两个 `]`（`json.Valid=false`），有它则两处都安全可调。
 	closed bool
+}
+
+// newClientStreamOutput 上游 200 后按客户端编码选择保活；只有 Gemini SSE 用空分隔符。
+func newClientStreamOutput(w http.ResponseWriter, r *http.Request, gw *geminiFrameWriter, interval time.Duration, opts sserelay.OutputOptions) *sserelay.Output {
+	interval = writeClientStreamHeaders(w, r, gw, interval)
+	opts.EmptyHeartbeat = gw != nil && !gw.array
+	return sserelay.NewOutput(w, interval, opts)
 }
 
 // writeClientStreamHeaders 只设置头，不提前提交。非 Gemini 车道传 nil，仍走 SSE。

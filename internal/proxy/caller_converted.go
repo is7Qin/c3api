@@ -214,8 +214,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		mapper := convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(c.dir), client: client, clientModel: sel.ClientResponseModel(reqModel)}
 		gw := mapper.geminiWriter()
-		interval := writeClientStreamHeaders(w, r, gw, p.cfg.StreamKeepaliveInterval)
-		out := sserelay.NewOutput(w, interval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
+		out := newClientStreamOutput(w, r, gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		defer out.Release()
 		var sampled convertedStreamUsage
 		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
