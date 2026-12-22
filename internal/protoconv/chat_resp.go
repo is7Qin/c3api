@@ -120,7 +120,8 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	if retention != "" {
 		extra += len(`,"prompt_cache_retention":`) + len(retention)
 	}
-	out := make([]byte, 0, len(body)+64+min(extra, 2*len(msgs.Raw)+len(tools.Raw)))
+	const slack = 64
+	out := make([]byte, 0, len(body)+slack+min(extra, 2*len(msgs.Raw)+len(tools.Raw)))
 	out = append(out, '{')
 	first := true
 	if msgs.Exists() && msgs.IsArray() {
@@ -130,6 +131,15 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		first = false
 		out = append(out, `"input":`...)
 		out = appendChatInputItems(out, msgs)
+		// 多条 legacy function 结果可复用同一长 call_id，原数组长度低估展开量。
+		// 余下原文已含缓存参数。忽略键名、结构变化的小偏差，明显放不下时
+		// 一次留够尾部，避免先为 key、再为 schema 或工具连续扩容。
+		if rest := len(body) - len(msgs.Raw); extra != 0 && rest > cap(out)-len(out)+slack {
+			// 最小工具 {"function":{}} 补 type 后含分隔符 16→20 B，增幅最大。
+			grown := make([]byte, len(out), len(out)+rest+slack+len(tools.Raw)/4)
+			copy(grown, out)
+			out = grown
+		}
 	}
 	if maxCT.Exists() {
 		out = appendField(out, &first, "max_output_tokens", maxCT.Raw)

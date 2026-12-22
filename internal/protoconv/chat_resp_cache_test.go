@@ -127,6 +127,15 @@ func chatCacheBodies() []chatCacheCase {
 	const fields = `,"prompt_cache_key":"abc","prompt_cache_retention":"24h"}`
 	multi := compact[:len(compact)-1] + strings.Repeat(`,{"role":"assistant","content":"yes"},{"role":"user","content":"next"}`, 16) + `]`
 	long := strings.Replace(fields, "abc", strings.Repeat("k", 64<<10), 1)
+	// legacy function 按名配对，每条结果都会写回声明中同一份转义 id。
+	legacy := func(idLen, keyLen int) string {
+		id := strings.Repeat("\\u0061", idLen)
+		msgs := `[{"role":"assistant","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"f","arguments":"{}"}}]}` +
+			strings.Repeat(`,{"role":"function","name":"f","content":"x"}`, 32) + `]`
+		return `{"model":"m","messages":` + msgs + `,"prompt_cache_key":"` + strings.Repeat("k", keyLen) + `"`
+	}
+	schema := `,"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"string","description":"` + strings.Repeat("z", 4096) + `"}}}`
+	tools := `,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","description":"` + strings.Repeat("z", 4096) + `"}}}]`
 	return []chatCacheCase{
 		{"compact", compact + fields, 2},
 		{"retention", compact + `,"prompt_cache_retention":"24h"}`, 2},
@@ -136,6 +145,9 @@ func chatCacheBodies() []chatCacheCase {
 		{"multi-turn", multi + fields, 5},
 		{"growth-boundary", `{"model":"m","messages":[` + strings.Repeat(`{"role":"user","content":""},`, 10) + `{"role":"user","content":""}],"prompt_cache_key":"x","prompt_cache_retention":"24h"}`, 3},
 		{"multi-long-key", multi + long, 2},
+		{"legacy-schema", legacy(64, 14600) + schema + `}`, 8},
+		{"legacy-schema-tools", legacy(128, 32000) + schema + tools + `}`, 8},
+		{"legacy-minimal-tools", legacy(64, 14600) + `,"tools":[` + strings.Repeat(`{"function":{}},`, 256) + `{"function":{}}]}`, 6},
 	}
 }
 
@@ -158,6 +170,15 @@ func TestChatCacheConversionAllocs(t *testing.T) {
 				// 旧预留 142+64=206，旧输出 179，保留两键后不可多一次扩容。
 				require.Len(t, body, 142)
 				require.Len(t, out, 235)
+				require.Equal(t, 1.0, allocs, "借用输入后只分配一次输出缓冲")
+			case "legacy-schema":
+				require.Equal(t, 20785, len(body))
+				require.Equal(t, 33431, len(out))
+			case "legacy-schema-tools":
+				require.Equal(t, 42767, len(body))
+				require.Equal(t, 67688, len(out))
+			case "legacy-minimal-tools":
+				require.Equal(t, 34389, len(out))
 			case "long-key", "multi-long-key":
 				require.Less(t, cap(out), len(body)+4096, "长 key 已在输入长度内，不再预留一份")
 			}
