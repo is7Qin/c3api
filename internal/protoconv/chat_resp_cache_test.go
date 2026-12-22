@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
+// deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
+
+package protoconv
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
+)
+
+func TestChatCacheFields(t *testing.T) {
+	const both = `{"prompt_cache_key":"ab","prompt_cache_retention":"24h"}`
+	const key = `{"prompt_cache_key":"ab"}`
+	const retention = `{"prompt_cache_retention":"in-memory"}`
+	const old = `{"messages":[{"role":"user","content":"hi"}],"model":"m","tools":[{"type":"function","function":{"name":"f"}}]}`
+	const oldOut = `{"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user","type":"message"}],"model":"m","tools":[{"name":"f","type":"function"}]}`
+	long := `{"prompt_cache_key":"` + strings.Repeat("a", 64<<10) + `"}`
+	for _, tc := range []struct{ name, body, want string }{
+		{"both", both, both},
+		{"only key", key, key},
+		{"only retention", retention, retention},
+		{"opaque", `{"prompt_cache_key":" \tA\"\\b "}`, `{"prompt_cache_key":" \tA\"\\b "}`},
+		{"whitespace", `{"prompt_cache_key":" "}`, `{"prompt_cache_key":" "}`},
+		{"long", long, long},
+		{"escaped names and values", `{"\u0070rompt_cache_retention":"\u00324h","\u0070rompt_cache_key":"\u0061b"}`, `{"prompt_cache_key":"\u0061b","prompt_cache_retention":"\u00324h"}`},
+		{"escaped in-memory", `{"prompt_cache_retention":"\u0069n-memory"}`, `{"prompt_cache_retention":"\u0069n-memory"}`},
+		{"escaped duplicate", `{"\u0070rompt_cache_key":"x","prompt_cache_key":"y","\u0070rompt_cache_retention":"24h","prompt_cache_retention":"in-memory"}`, `{}`},
+		{"order", `{"reasoning_effort":"low","prompt_cache_retention":"in-memory","prompt_cache_key":"a","parallel_tool_calls":false}`, `{"parallel_tool_calls":false,"prompt_cache_key":"a","prompt_cache_retention":"in-memory","reasoning":{"effort":"low","summary":"auto"}}`},
+		{"case sensitive", `{"Prompt_cache_key":"a","Prompt_cache_retention":"24h","prompt_cache_retention":"24H"}`, `{}`},
+		{"empty", `{"prompt_cache_key":"","prompt_cache_retention":""}`, `{}`},
+		{"null", `{"prompt_cache_key":null,"prompt_cache_retention":null}`, `{}`},
+		{"non strings", `{"prompt_cache_key":1,"prompt_cache_retention":true}`, `{}`},
+		{"containers", `{"prompt_cache_key":["a"],"prompt_cache_retention":{"ttl":"24h"}}`, `{}`},
+		{"bad key", `{"prompt_cache_key":false,"prompt_cache_retention":"in-memory"}`, retention},
+		{"unknown retention", `{"prompt_cache_key":"ab","prompt_cache_retention":"1h"}`, key},
+		{"no trimming", `{"prompt_cache_retention":" in-memory "}`, `{}`},
+		{"no inference", `{"user":"u","conversation_id":"c","session_id":"s","prompt_cache_options":{"prompt_cache_key":"a","prompt_cache_retention":"24h"}}`, `{"user":"u"}`},
+		{"nested independent", `{"metadata":{"prompt_cache_key":"nested"},"prompt_cache_key":"ab"}`, `{"metadata":{"prompt_cache_key":"nested"},"prompt_cache_key":"ab"}`},
+		{"duplicate key", `{"prompt_cache_key":"x","prompt_cache_key":"y","prompt_cache_retention":"in-memory"}`, retention},
+		{"duplicate retention", `{"prompt_cache_retention":null,"prompt_cache_key":"ab","prompt_cache_retention":"24h"}`, key},
+		{"third key", `{"\u0070rompt_cache_key":null,"prompt_cache_key":"x","prompt_cache_key":"x","prompt_cache_retention":"in-memory"}`, retention},
+		{"third retention", `{"\u0070rompt_cache_retention":"24h","prompt_cache_retention":"24h","prompt_cache_retention":"24h","prompt_cache_key":"ab"}`, key},
+		{"max tokens last wins", `{"max_tokens":1,"max_tokens":7}`, `{"max_output_tokens":7}`},
+		{"old fields last win", `{
+			"messages":[{"role":"user","content":"old"}],"\u006dessages":[],
+			"model":"old","\u006dodel":"m","\u006dax_tokens":1,
+			"max_completion_tokens":2,"\u006dax_completion_tokens":3,
+			"temperature":0,"\u0074emperature":1,
+			"top_p":0,"\u0074op_p":0.5,
+			"parallel_tool_calls":null,"\u0070arallel_tool_calls":false,
+			"stream":false,"\u0073tream":true,
+			"store":false,"\u0073tore":true,
+			"user":"old","\u0075ser":null,
+			"metadata":null,"\u006detadata":{"n": 1},
+			"reasoning_effort":"high","\u0072easoning_effort":"none",
+			"tool_choice":null,"\u0074ool_choice":"auto",
+			"response_format":null,"\u0072esponse_format":{"type":"text"},
+			"tools":null,"\u0074ools":[]
+		}`,
+			`{"input":[],"max_output_tokens":3,"metadata":{"n": 1},"model":"m","parallel_tool_calls":false,"reasoning":{"effort":"none","summary":"auto"},"store":true,"stream":true,"temperature":1,"tool_choice":"auto","text":{"format":{"type":"text"}},"tools":[],"top_p":0.5}`},
+		{"old input and tools", old, oldOut},
+		{"with input and tools", old[:len(old)-1] + `,` + both[1:], strings.Replace(oldOut, `,"tools":`, `,`+both[1:len(both)-1]+`,"tools":`, 1)},
+		{"top null", `null`, `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ConvertRequest([]byte(tc.body), domain.ProtocolConvertChatToResp)
+			require.NoError(t, err)
+			require.Equal(t, len(tc.want), len(out))
+			require.Equal(t, tc.want, string(out))
+		})
+	}
+	for _, bad := range []string{`{"prompt_cache_key":"a"`, `[]`, `"not an object"`} {
+		body := []byte(bad)
+		out, err := ConvertRequest(body, domain.ProtocolConvertChatToResp)
+		require.Error(t, err)
+		require.Nil(t, out)
+		msg := strings.Clone(err.Error())
+		clear(body)
+		require.EqualError(t, err, msg)
+	}
+	for _, dir := range []domain.ProtocolConvert{domain.ProtocolConvertChatToMess, domain.ProtocolConvertChatToGemini} {
+		without, err := ConvertRequest([]byte(old), dir)
+		require.NoError(t, err)
+		with, err := ConvertRequest([]byte(old[:len(old)-1]+`,`+both[1:]), dir)
+		require.NoError(t, err)
+		require.Equal(t, without, with, "unrelated direction: %s", dir)
+	}
+}
+
+// ConvertRequest 返回后调用方可立即复用输入缓冲，包括工具配对和丢弃计数路径。
+func TestChatCacheOutputOwnsBytes(t *testing.T) {
+	const src = `{"model":"m","prompt_cache_key":"key","prompt_cache_retention":"24h",
+		"messages":[{"role":"user","content":"hello"},
+			{"role":"assistant","tool_calls":[{"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"call1","content":"ok"},
+			{"role":"tool","tool_call_id":"orphan","content":"dropped"}],
+		"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
+	const orphan = "chat_to_resp|req|tool_result_orphan"
+	ResetDropCounts()
+	t.Cleanup(ResetDropCounts)
+	body := []byte(src)
+	out, err := ConvertRequest(body, domain.ProtocolConvertChatToResp)
+	require.NoError(t, err)
+	require.Equal(t, src, string(body))
+	want := string(out)
+	clear(body)
+	require.Equal(t, want, string(out))
+	require.Contains(t, want, `"prompt_cache_key":"key","prompt_cache_retention":"24h"`)
+	require.Contains(t, want, `"call_id":"call1","output":"ok"`)
+	require.Contains(t, want, `"parameters":{"type":"object"}`)
+	require.NotContains(t, want, "dropped")
+	require.EqualValues(t, 1, DropCounts()[orphan])
+}
+
+type chatCacheCase struct {
+	name, body string
+	baseAllocs float64
+}
+
+func chatCacheBodies() []chatCacheCase {
+	const compact = `{"model":"m","messages":[{"role":"user","content":"a"},{"role":"user","content":"a"}]`
+	const fields = `,"prompt_cache_key":"abc","prompt_cache_retention":"24h"}`
+	multi := compact[:len(compact)-1] + strings.Repeat(`,{"role":"assistant","content":"yes"},{"role":"user","content":"next"}`, 16) + `]`
+	long := strings.Replace(fields, "abc", strings.Repeat("k", 64<<10), 1)
+	return []chatCacheCase{
+		{"compact", compact + fields, 2},
+		{"retention", compact + `,"prompt_cache_retention":"24h"}`, 2},
+		{"long-key", compact + long, 2},
+		{"absent", compact + `}`, 3},
+		{"invalid", compact + `,"prompt_cache_key":null,"prompt_cache_retention":"1h"}`, 2},
+		{"multi-turn", multi + fields, 5},
+		{"growth-boundary", `{"model":"m","messages":[` + strings.Repeat(`{"role":"user","content":""},`, 10) + `{"role":"user","content":""}],"prompt_cache_key":"x","prompt_cache_retention":"24h"}`, 3},
+		{"multi-long-key", multi + long, 2},
+	}
+}
+
+func TestChatCacheConversionAllocs(t *testing.T) {
+	for _, tc := range chatCacheBodies() {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			allocs := testing.AllocsPerRun(100, func() {
+				var err error
+				benchSink, err = ConvertRequest(body, domain.ProtocolConvertChatToResp)
+				if err != nil {
+					t.Fatal(err)
+				}
+			})
+			out := benchSink
+			t.Logf("input=%d output=%d capacity=%d allocs=%.0f", len(body), len(out), cap(out), allocs)
+			require.LessOrEqual(t, allocs, tc.baseAllocs)
+			switch tc.name {
+			case "compact":
+				// 旧预留 142+64=206，旧输出 179，保留两键后不可多一次扩容。
+				require.Len(t, body, 142)
+				require.Len(t, out, 235)
+			case "long-key", "multi-long-key":
+				require.Less(t, cap(out), len(body)+4096, "长 key 已在输入长度内，不再预留一份")
+			}
+		})
+	}
+}
+
+func BenchmarkChatCacheConvert(b *testing.B) {
+	for _, tc := range chatCacheBodies() {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				var err error
+				benchSink, err = ConvertRequest(body, domain.ProtocolConvertChatToResp)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(body)), "input-B")
+			b.ReportMetric(float64(len(benchSink)), "output-B")
+			b.ReportMetric(float64(cap(benchSink)), "capacity-B")
+		})
+	}
+}
