@@ -79,23 +79,23 @@ func TestClaimCodexSessionOnlyCodexAndFallback(t *testing.T) {
 	reg := &identitypool.Registry{Pools: map[int64]*identitypool.Pool{7: pool}}
 
 	// 非 codex 通道 → nil（BPS 通道同样不认领：它没有 codex 会话池）
-	session, owner := s.claimCodexSession(reg, 7, credential.ChannelStaticKey, 0, false)
+	session, owner := s.claimCodexSession(reg, 7, credential.ChannelStaticKey, 0, slotRotate)
 	require.Nil(t, session)
 	require.Nil(t, owner)
 	// 无池 → nil
-	session, owner = s.claimCodexSession(reg, 99, credential.ChannelCodex, 0, false)
+	session, owner = s.claimCodexSession(reg, 99, credential.ChannelCodex, 0, slotRotate)
 	require.Nil(t, session)
 	require.Nil(t, owner)
 
 	// 认领入池会话
-	session, owner = s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false)
+	session, owner = s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, slotRotate)
 	require.NotNil(t, session)
 	require.Same(t, pool, owner, "返回所属池（代际/退役出口）")
 	require.True(t, session.Busy())
 
 	// 全忙兜底：临时身份不落池、不计 busy、无池。
-	s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false) // 占满第二会话
-	ephem, ephPool := s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, false)
+	s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, slotRotate) // 占满第二会话
+	ephem, ephPool := s.claimCodexSession(reg, 7, credential.ChannelCodex, 0, slotRotate)
 	require.NotNil(t, ephem)
 	require.False(t, ephem.Busy(), "兜底临时身份不落池（不计 busy）")
 	require.Nil(t, ephPool, "兜底身份无池（无代际/退役面）")

@@ -44,8 +44,9 @@ type selectSession struct {
 	walkSeg       uint8
 	walkPos       int
 	affinitySet   bool
-	// hashed affinity key only — the affinityDom heap string is deleted.
-	// The domain string is borrowed per next() call from the route-owned ring.
+	prefixSet     bool
+	// A prefix hint and domain affinity are mutually exclusive. Only
+	// affinitySet enables the domain walk and preferred-capacity reporting.
 	affinityHash uint64
 	affinPhase   uint8
 	total        int
@@ -175,6 +176,35 @@ func NewAttemptPlan(identity AttemptPlanIdentity, decision *RouteDecision) (Atte
 	return newSelectSession(identity, decision)
 }
 
+// PreferPrefix accepts one hint on a fresh Responses plan. triedCnt survives
+// both rejected candidates and abandoned reservations. Zero is a valid hash.
+func (p *selectSession) PreferPrefix(hash uint64) {
+	if p == nil || p.route == nil || p.route.Format != string(domain.FormatOpenAIResponses) ||
+		p.total == 0 || p.triedCnt != 0 || p.reservationStarted || p.prefixSet ||
+		p.identity.HasAffinity || p.affinitySet || p.identity.Conversation {
+		return
+	}
+	p.affinityHash, p.prefixSet = hash, true
+}
+
+type slotPreference uint8
+
+const (
+	slotRotate slotPreference = iota
+	slotExplicit
+	slotPrefix
+)
+
+func (p *selectSession) slotChoice() (uint64, slotPreference) {
+	if p.identity.HasAffinity {
+		return p.identity.AffinityHash, slotExplicit
+	}
+	if p.prefixSet {
+		return p.affinityHash, slotPrefix
+	}
+	return 0, slotRotate
+}
+
 // ApplyCacheAffinity arms the soft preference without materializing order:
 // the walker serves preferred-domain candidates first, then spill, preserving
 // lane order within each phase and consulting every candidate at most once.
@@ -187,7 +217,7 @@ func (p *selectSession) ApplyCacheAffinity(hash uint64) bool {
 	if _, ok := p.route.CacheDomainRing.Lookup(hash); !ok {
 		return false
 	}
-	p.affinitySet = true
+	p.affinitySet, p.prefixSet = true, false
 	p.affinityHash = hash
 	p.affinPhase = 0
 	p.resetWalk()
