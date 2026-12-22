@@ -707,7 +707,7 @@ func TestAdmissionGatePolicyAfterBody(t *testing.T) {
 			p.bill = &BillingHooks{Balances: reloadBalances(t, map[int64]int64{1: 10}), TierPolicy: func(billing.Tier) billing.TierPolicyMode { return policy }}
 			r, rm := holdAdmissionGate(t, p, "ck-1")
 			r.Body = io.NopCloser(bytes.NewBufferString(`{"model":"m","service_tier":"flex"}`))
-			model, _, body, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "r", 10, time.Now())
+			model, _, body, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "r", 10, time.Now())
 			require.True(t, ok)
 			rm.releaseGate()
 			switch tc {

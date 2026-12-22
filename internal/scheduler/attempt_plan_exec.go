@@ -2,6 +2,7 @@
 package scheduler
 
 import (
+	"math/bits"
 	"slices"
 	"sort"
 	"strconv"
@@ -43,13 +44,16 @@ type selectSession struct {
 	primaryServed bool
 	walkSeg       uint8
 	walkPos       int
-	affinitySet   bool // usable ring preference only; execution.HasAffinity controls slot choice
+	affinitySet   bool // usable ring preference only; execution.HasAffinity controls explicit slots
 	affinPhase    uint8
+	prefixSet     bool
+	prefixPick    uint16 // pending Explore.Ordered index + 1 (compiler caps the table at 65535)
+	prefixHash    uint64
 	total         int
 	tried         [MaxAttemptPlanAccounts]int64
-	triedCnt      uint8
 	attempted     [MaxAttemptPlanAccounts]int64
 	attemptIDs    [MaxAttemptPlanAccounts]string
+	triedCnt      uint8
 	attemptedCnt  uint8
 	ordinal       uint8
 	// lastSeg/lastPos locate the last settled candidate inside the immutable
@@ -127,9 +131,7 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, exe
 	}
 	if len(decision.Explore.Ordered) > 0 && decision.Explore.Total > 0 && len(decision.Explore.Cumulative) == len(decision.Explore.Ordered) {
 		ticket := exploreHashForPlan(identity, 0) % decision.Explore.Total
-		idx := sort.Search(len(decision.Explore.Cumulative), func(i int) bool {
-			return decision.Explore.Cumulative[i] > ticket
-		})
+		idx := exploreIndex(decision.Explore.Cumulative, ticket)
 		if idx >= 0 && idx < len(decision.Explore.Ordered) {
 			p.sampleIdx, p.sampleValid = idx, true
 		}
@@ -155,6 +157,48 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, exe
 		p.total++
 	}
 	return p, nil
+}
+
+func exploreIndex(cumulative []uint64, ticket uint64) int {
+	return sort.Search(len(cumulative), func(i int) bool { return cumulative[i] > ticket })
+}
+
+// PreferPrefix accepts one hint on a fresh Responses plan. triedCnt survives
+// both rejected candidates and abandoned reservations. Zero is a valid hash.
+func PreferPrefix(p *AttemptPlan, hash uint64) {
+	if p == nil || p.route == nil || p.route.Format != string(domain.FormatOpenAIResponses) ||
+		p.total == 0 || p.triedCnt != 0 || p.reservationStarted || p.prefixSet ||
+		p.execution.HasAffinity || p.execution.Conversation {
+		return
+	}
+	p.prefixHash, p.prefixSet = hash, true
+	d := p.route
+	if !d.validated || !d.prefixEligible || len(d.Primary) != 0 || !p.sampleValid || len(d.Explore.Ordered) <= 1 {
+		return
+	}
+	// Keep the request's original weighted sample as the immediate fallback.
+	ticket, _ := bits.Mul64(hash, d.Explore.Total)
+	if idx := exploreIndex(d.Explore.Cumulative, ticket); idx != p.sampleIdx {
+		p.prefixPick = uint16(idx + 1)
+	}
+}
+
+type slotPreference uint8
+
+const (
+	slotRotate slotPreference = iota
+	slotExplicit
+	slotPrefix
+)
+
+func (p *selectSession) slotChoice() (uint64, slotPreference) {
+	if p.execution.HasAffinity {
+		return p.execution.AffinityHash, slotExplicit
+	}
+	if p.prefixSet {
+		return p.prefixHash, slotPrefix
+	}
+	return 0, slotRotate
 }
 
 func (p *selectSession) domainOf(id int64) string {
@@ -184,10 +228,10 @@ func (p *selectSession) candidateAt(seg uint8, pos int) (CompiledCandidate, bool
 		}
 		return p.route.Primary[pos], true
 	case 1:
-		if !p.sampleValid || p.sampleIdx < 0 || p.sampleIdx >= len(p.route.Explore.Ordered) {
+		if !p.sampleValid || pos < 0 || pos >= len(p.route.Explore.Ordered) {
 			return CompiledCandidate{}, false
 		}
-		return p.route.Explore.Ordered[p.sampleIdx], true
+		return p.route.Explore.Ordered[pos], true
 	case 2:
 		if pos < 0 || pos >= len(p.route.Explore.Fallback) {
 			return CompiledCandidate{}, false
@@ -275,22 +319,18 @@ func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, uint8, in
 				continue
 			}
 		case 1:
-			// Explore-first sessions serve the sample before Primary;
-			// primary-first sessions serve it after. Either way the sample
-			// yields exactly once (tried[] dedups any revisit).
-			if p.exploreFirst && !p.primaryServed {
+			seg, pos = 1, p.sampleIdx
+			if p.prefixPick != 0 {
+				// Leave segment 1 armed for the sample. The promoted account
+				// enters tried[0], so its later fallback entry is always skipped.
+				pos = int(p.prefixPick) - 1
+				p.prefixPick = 0
+			} else if p.exploreFirst && !p.primaryServed {
 				p.walkSeg, p.walkPos = 0, 0
 			} else {
 				p.walkSeg, p.walkPos = 2, 0
 			}
-			if p.sampleValid {
-				if c, ok = p.candidateAt(1, 0); !ok {
-					continue
-				}
-				seg, pos = 1, p.sampleIdx
-			} else {
-				continue
-			}
+			c, ok = p.candidateAt(seg, pos)
 		case 2:
 			if p.walkPos < len(p.route.Explore.Fallback) {
 				if c, ok = p.candidateAt(2, p.walkPos); !ok {
@@ -356,7 +396,10 @@ func (p *selectSession) projectCandidate(c CompiledCandidate) CompiledCandidate 
 	format := domain.RequestFormat(p.route.Format)
 	op := domain.OperationTag(p.route.OperationTag)
 	c.Quality = qualityClassHexForWithOp(format, c.MappedModel, op)
-	c.QualityRaw = qualityClassHexForWithOp(format, c.RequestedModel, op)
+	c.QualityRaw = c.Quality
+	if c.MappedModel != c.RequestedModel {
+		c.QualityRaw = qualityClassHexForWithOp(format, c.RequestedModel, op)
+	}
 	return c
 }
 

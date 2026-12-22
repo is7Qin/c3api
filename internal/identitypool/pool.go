@@ -272,24 +272,33 @@ func (p *Pool) ClaimAffine(hash uint64) *Session {
 	return p.claimFrom(hash % uint64(len(p.slots)))
 }
 
-// claimFrom 从位次 `base` 起逐槽 CAS 扫一个空闲会话（全忙返回 nil）。**唯二的两个
-// 认领入口共用的实现**（F6）：起点怎么算（旋转游标 / 亲和哈希）是调用方的语义，
-// 而"从起点起绕一圈、`reserve` 注入点、CAS 成功即返回"是同一条不变式——两处各抄一份
-// 的话，改一处忘一处就是"亲和路径和普通路径的认领语义悄悄分叉"。
-//
-// 0 alloc：只读切片 + 原子 CAS；`reserve` 注入点在生产恒 nil（一次判断），
-// 测试面用它把"已判空闲、尚未写 busy"这一步停下来做交错断言。
+// TryClaimSlot 只试 hash % K 一次。失手返回 nil，不推进游标，调用方可接普通 Claim。
+func (p *Pool) TryClaimSlot(hash uint64) *Session {
+	if k := p.Len(); k != 0 {
+		return p.trySlot(hash % uint64(k))
+	}
+	return nil
+}
+
+// claimFrom 从旋转游标或显式亲和起点绕池一周，全忙返回 nil。
 func (p *Pool) claimFrom(base uint64) *Session {
-	h := p.hooks
 	k := uint64(len(p.slots))
 	for i := range k {
-		s := p.slots[(base+i)%k]
-		if h != nil && h.reserve != nil && !s.busy.Load() {
-			h.reserve()
-		}
-		if s.busy.CompareAndSwap(false, true) {
+		if s := p.trySlot((base + i) % k); s != nil {
 			return s
 		}
+	}
+	return nil
+}
+
+// trySlot 是三个认领入口共用的独占点。测试可在空闲判断和 CAS 之间设屏障。
+func (p *Pool) trySlot(index uint64) *Session {
+	s := p.slots[index]
+	if h := p.hooks; h != nil && h.reserve != nil && !s.busy.Load() {
+		h.reserve()
+	}
+	if s.busy.CompareAndSwap(false, true) {
+		return s
 	}
 	return nil
 }

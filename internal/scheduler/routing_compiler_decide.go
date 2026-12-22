@@ -208,8 +208,17 @@ func assembleRouteDecision(filtered []compilerCandidateFacts, rk routeKey, rr Ro
 	for _, facts := range filtered {
 		byID[facts.accountID] = facts
 	}
+	// A BPS candidate even in Degraded rules out promotion. The fingerprint
+	// already covers the credential type in the canonical route bytes.
+	prefixEligible := rk.format == domain.FormatOpenAIResponses && len(primaryIDs)+len(degradedIDs)+len(exploreIDs) > 0
 	mk := func(id int64, lane AttemptLane) CompiledCandidate {
-		return compileCandidate(byID[id], lane)
+		c := compileCandidate(byID[id], lane)
+		if prefixEligible {
+			t := c.PlanKey.credentialType
+			ch := credential.ChannelOf(t)
+			prefixEligible = c.Fingerprint != "" && t.Valid() && (ch == credential.ChannelStaticKey || ch == credential.ChannelCodex)
+		}
+		return c
 	}
 	primary := make([]CompiledCandidate, 0, len(primaryIDs))
 	for _, id := range primaryIDs {
@@ -242,6 +251,7 @@ func assembleRouteDecision(filtered []compilerCandidateFacts, rk routeKey, rr Ro
 		Explore:             ExploreDecision{Ordered: ordered, Weights: weights, Cumulative: cumulative, Total: total, Fallback: fallback, ExploreBP: exploreBP},
 		CacheDomainRing:     ring,
 		CacheDomainAccounts: accounts,
+		prefixEligible:      prefixEligible,
 		// 续接兼容性在**编译期**定型（候选三表此后不变），计划构造期只拷这一位。
 		// 车道选择与旧实现逐条一致：Primary ∪ Explore.Ordered ∪ Degraded。
 		ContinuationNativeOnly: planAllCandidatesNativeContinuation(primary, ordered, degraded, credential.Type.SupportsContinuation),

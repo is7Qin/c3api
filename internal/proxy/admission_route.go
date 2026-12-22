@@ -34,6 +34,23 @@ type firstRoute struct {
 	prevID, protocol string
 	client           *websocket.Conn // upgraded WS only; no callback allocation on an immediate win
 	pin              *scheduler.AdmissionPin
+
+	prefixMessages []byte // borrowed until the first fallback scan or the end of admitFirst
+	prefixHash     uint64
+	prefixOK       bool
+}
+
+func (in *firstRoute) applyChatPrefix(plan *scheduler.AttemptPlan) {
+	if in.rm.format != domain.FormatOpenAIChat || in.pin != nil || in.prevID != "" || in.rm.HasAffinity || in.rm.hasConv {
+		return
+	}
+	if in.prefixMessages != nil {
+		in.prefixHash, in.prefixOK = chatPrefixHash(in.prefixMessages, in.rm.meta.KeyID, in.ref.GroupID, in.ref.Model)
+		in.prefixMessages = nil // Remember misses too. Each wake builds a fresh plan.
+	}
+	if in.prefixOK {
+		scheduler.PreferPrefix(plan, in.prefixHash)
+	}
 }
 
 func (p *Proxy) firstRoute(r *http.Request, rm *reqMeta, reqID, model string, size int) firstRoute {
@@ -106,6 +123,7 @@ func (in *firstRoute) canConvert() bool {
 }
 
 func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
+	defer func() { in.prefixMessages = nil }()
 	native := in.nativeResponses()
 	if native {
 		in.direct.Required = domain.MediaTransport(in.media.needs)
@@ -190,6 +208,9 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 				if in.pin != nil && d.plan.CanonicalClass() != ref.RouteClassID {
 					d.local = errContStale
 					return first
+				}
+				if d.conversion == domain.ProtocolConvertChatToResp {
+					in.applyChatPrefix(&d.plan)
 				}
 				if p.waiting == nil && in.pin == nil && in.direct.Scope.Mode != domain.TemplateOnly {
 					d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)

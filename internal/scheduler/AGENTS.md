@@ -43,9 +43,18 @@
   `Pool/Session/Spec` 布局 golden 不变）。store 预算**一个 publisher.mu 临界区一个**：
   `reloadLocked` 在入口派生一次 `batchStageTimeout`（无期限时），invalidate 批透传它
   已有的那一个；失败走 `slotSessionFailed`（按账号 1/min），退化账号一次性 warn。
-- 认领：`Claim` / `ClaimAffine` 共用 `identitypool.Pool.claimFrom(base)`（起点怎么算才是
-  入口的语义）；亲和槽位忙 ⇒ 顺延到 `Claim`，那是**释放竞态的廉价重试**（上一笔同对话
-  可能刚归还），仍全忙才退临时身份。
+- `PreferPrefix` 仅在未开始遍历且无显式亲和、无会话标识的 Responses 计划上接受一次提示。
+  哈希只在私有计划中保存，不改 `Identity()`，不启用缓存域分段和 `Preferred` / `PreferredBusy`。
+  编译器在装配三条车道时折叠 `prefixEligible`。非空 Responses 路由的全部候选都必须有指纹、
+  凭据类型有效且属静态或 Codex 通道。任一车道含 BPS 即保留原顺序，槽位仍可接受提示。
+  仅已验证且合格、无 Primary、有多个有效 Explore 候选的计划会前置一个账号。以哈希与总权重
+  乘积的高 64 位查原累计表，首选与原样本不同时先尝试首选，再接原样本及完整尾部。
+  `tried` 从首次检查即去重，忙、冷却、放弃或重试均不重扫首选。构造时已指定 `Execution.HasAffinity`
+  的计划即使哈希为零或域环不可用也不接受前缀提示。
+  默认模型桶按请求投影时，映射前后同名共用质量键，异名分别计算。
+- 槽位认领只在成功预留后执行。显式 `HasAffinity` 按 `Execution.AffinityHash` 经 `ClaimAffine` 环扫一周，
+  全忙再 `Claim` 接住刚归还的会话。前缀提示只 `TryClaimSlot` 一次，失手立即 `Claim`。
+  其它请求直接 `Claim`。普通轮转仍全忙才退临时身份。
 
 ## 关键不变量
 
@@ -72,8 +81,8 @@
 - **`Selection.Conversation = Execution.Conversation ∧ 凭据面可参与会话簿`**
   （`credential.SupportsConversationBook` ⇒ face == Codex 后端面）。收窄只发生在 codex
   通道：非 codex 类型保持计划原值。后果是 siwc **恒认领**槽位——它带对话标识时也不能走
-  会话簿（平台面 + `WithConversation` 会被 SDK 拒绝）。认领按亲和：有粘性键 ⇒
-  `ClaimAffine(hash)`（从 `hash % K` 起逐槽 CAS），否则旋转游标 `Claim`。
+  会话簿（平台面 + `WithConversation` 会被 SDK 拒绝）。此时有显式粘性键走
+  `ClaimAffine(hash)`，无键走旋转游标 `Claim`。无对话标识时也可接受前缀提示。
 - `cacheDomain` / `installationID` 在快照构建期（`newSnapshotStatic`）一次定型，**仅 Codex
   凭据**填，非 Codex 为空；预留只做字段拷贝（私有域拼接放进预留会每次分配）。源字段已在
   静态键里，换值即换叶子。

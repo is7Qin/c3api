@@ -117,6 +117,9 @@ type RouteDecision struct {
 	// 判据来源见 planAllCandidatesNativeContinuation：能力位来自 internal/credential
 	// 的逐 Type caps（SupportsContinuation），与执行通道是两条轴。
 	ContinuationNativeOnly bool
+	// prefixEligible is derived from the format and fingerprinted candidates
+	// in all three lanes. Only a compiler-validated route may promote a pick.
+	prefixEligible bool
 	// Incident is the expose-only mark (detect + surface: never reorders
 	// lanes, never throttles, never probes). Zero = no incident.
 	Incident RouteIncident
@@ -184,6 +187,7 @@ func cloneRouteDecision(in *RouteDecision) *RouteDecision {
 		CacheDomainAccounts:    append([]CacheDomainAccount(nil), in.CacheDomainAccounts...),
 		Incident:               in.Incident,
 		ContinuationNativeOnly: in.ContinuationNativeOnly,
+		prefixEligible:         in.prefixEligible,
 		validated:              false,
 	}
 	return out

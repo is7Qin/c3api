@@ -20,7 +20,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}, conversations: new(sdkbridge.Book)}
 	for _, stream := range []bool{false, true} {
 		fp := formatParams{Model: "gpt-4o", Stream: geminiStreamParam(stream)}
-		body := fmt.Sprintf(`{"model":"wrong","stream":%t,"contents":[],"session_id":"sid","conversation_id":"cid","prompt_cache_key":"pck","cachedContent":"cachedContents/1"}`, !stream)
+		body := fmt.Sprintf(`{"model":"wrong","stream":%t,"contents":[],"messages":[{"role":"user","content":"start"}],"session_id":"sid","conversation_id":"cid","prompt_cache_key":"pck","cachedContent":"cachedContents/1"}`, !stream)
 		for _, tc := range []struct {
 			name   string
 			header http.Header
@@ -36,8 +36,9 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 				r, _ := entryRequest(body, nil)
 				r.Header = tc.header
 				rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatGemini}
-				model, gotStream, raw, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, httptest.NewRecorder(), r, rm, "rid", 10, time.Time{})
+				model, gotStream, raw, messages, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, httptest.NewRecorder(), r, rm, "rid", 10, time.Time{})
 				require.True(t, ok)
+				require.Nil(t, messages)
 				require.Equal(t, fp.Model, model)
 				require.Equal(t, stream, gotStream)
 				require.Equal(t, body, string(raw))
@@ -58,7 +59,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 		t.Run(geminiAction(stream)+"/malformed", func(t *testing.T) {
 			r, _ := entryRequest(`{`, convHdr("s"))
 			w, rm := httptest.NewRecorder(), &reqMeta{}
-			_, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{})
+			_, _, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{})
 			require.False(t, ok)
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			require.False(t, rm.HasAffinity)
@@ -76,7 +77,7 @@ func TestGeminiHeaderAffinityAllocs(t *testing.T) {
 		w, rm := httptest.NewRecorder(), &reqMeta{}
 		allocs := testing.AllocsPerRun(200, func() {
 			_, _ = rd.Seek(0, 0)
-			if _, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{}); !ok {
+			if _, _, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{}); !ok {
 				panic("Gemini entry rejected")
 			}
 		})

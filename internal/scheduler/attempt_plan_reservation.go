@@ -366,10 +366,9 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 判据是**收窄后的** `selected.Conversation`（不是 plan.execution.Conversation）：
 	// SIWC 请求可能带对话标识，但它的凭据面不能参与会话簿 ⇒ 必须认领槽位（否则
 	// 平台面既没有会话簿也没有持久身份）。codex 面不变（Conversation 原值 ⇒ 不认领）。
-	//
-	// 亲和：有粘性键就按它选槽位（ClaimAffine），否则旋转游标。
 	if !selected.Conversation {
-		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, plan.execution.AffinityHash, plan.execution.HasAffinity)
+		hash, mode := plan.slotChoice()
+		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, hash, mode)
 	}
 	// 财务上下文随选中固定（供给准入门放行时同一次视图读取捕获；§4.2/§4.6）：
 	// 收尾只按本值落账，不再 Load/查 owner。

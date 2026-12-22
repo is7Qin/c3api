@@ -230,13 +230,8 @@ func (s *Scheduler) prevIdentityPoolsLocked() *identitypool.Registry {
 // 本次预留所用视图的静态根（与门禁 limit 同源）；全忙兜底 = 临时一次性身份
 // （不落池、无代际/退役面，计一条 warn）——installation/policy 取自池的**不可变
 // 字段**，不在租借之外读任何会话状态。
-// affinity/hasAffinity 是**请求的粘性键**（`rm.AffinityHash` + HasAffinity）：有亲和
-// 就走 `ClaimAffine`（同一对话的连续轮次落在同一槽位，缓存域与会话都稳定），否则沿用
-// 旋转游标 `Claim`（打散并发）。亲和槽位忙 ⇒ `ClaimAffine` 返回 nil，这里的 `Claim`
-// 是**释放竞态的廉价重试**：上一笔同对话的请求可能恰好在上一次扫描结束到这一刻之间
-// 归还了槽位，旋转游标再扫一遍（0 Redis、0 alloc）就能拿到它；同一对话并发 >1 时该
-// 请求拿到另一个会话（R2），再不行才退临时身份。
-func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, affinity uint64, hasAffinity bool) (*identitypool.Session, *identitypool.Pool) {
+// 显式亲和从 hash 起环扫，前缀提示只试一个槽位，避免并发请求从同一热点重复扫描。
+func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, hash uint64, mode slotPreference) (*identitypool.Session, *identitypool.Pool) {
 	if ch != credential.ChannelCodex || pools == nil {
 		return nil, nil
 	}
@@ -244,13 +239,17 @@ func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID in
 	if pool == nil {
 		return nil, nil
 	}
-	if hasAffinity {
-		if session := pool.ClaimAffine(affinity); session != nil {
+	switch mode {
+	case slotExplicit:
+		if session := pool.ClaimAffine(hash); session != nil {
+			return session, pool
+		}
+	case slotPrefix:
+		if session := pool.TryClaimSlot(hash); session != nil {
 			return session, pool
 		}
 	}
-	// 亲和槽位刚被占满（或未带亲和）：普通认领是**释放竞态的廉价重试**——同一对话的
-	// 上一笔可能已经归还，再扫一遍就能拿回它；拿不到才算全忙，退临时身份。
+	// 没有偏好或首选失手都走旋转游标。显式亲和全忙时仍可接住刚归还的会话。
 	if session := pool.Claim(); session != nil {
 		return session, pool
 	}

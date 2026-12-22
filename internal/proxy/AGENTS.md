@@ -381,9 +381,14 @@
   新增/删除站点必须同步该表）。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
-  `prompt_cache_key`、`conversation_id`、`session_id`（复用 `scanKeys` 结果；WS 取首帧）。
+  `prompt_cache_key`、`conversation_id`、`session_id`（REST 复用 `scanRequestFields` 的裸键首值，WS 取首帧）。
   入口只记原始切片，物化只在 Codex 尝试里构造 `ConversationKey` 时发生；转换车道用入口
-  原始头与原始体。标识只进 `ConversationKey`（SHA-256）与粘性哈希，不入日志、不出网。
+  原始头与原始体。提取的标识只用于 `ConversationKey`（SHA-256）与粘性哈希，不额外写入报文或日志。
+  这不改变普通 HTTP 的 `RelayHeaders`，也不抹去独立的显式协议字段：Chat → Responses 与原生
+  Responses 一样，静态上游可收到显式 `prompt_cache_key` 和 `prompt_cache_retention`（可信
+  `request_patch` 最后生效）；SIWC 平台由 SDK 保留显式 body key、过滤 retention。两者都不根据
+  头或会话补 key。OAuth/PAT 后端只按 SDK 会话发 key，匿名不发，不透传客户端 key 原值或 retention。
+  这些字段不保证命中；不要放秘密，上游错误文本若自行回显，既有错误路径仍可能记录或转发。
 - **粘性键（`AffinityHash`）的顺序与对话标识故意不同**（spec
   `platform-session-sticky-slots` §2.3）：粘性是
   `Session-Id > X-Session-Id > Thread-Id > 体键 prompt_cache_key > conversation_id >
@@ -396,6 +401,13 @@
 - **Gemini 生成例外**：`readConvHeaders(...).sessionAffinity()` 只按上述粘性顺序取三个头的首值，
   首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
   不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
+- **匿名 Chat → Responses 补差**：每次首派或唤醒仍先试直连。仅当补差计划构建成功，且无显式亲和、
+  对话标识、钉选或续接时，从原始 `messages` 开头最多 64 KiB 取前缀提示。按请求只算一次，放弃也不重算。
+  `firstRoute` 只借用原体到首次计算或 `admitFirst` 返回，排队按 `cap(body)` 计一次。提示仅供当前计划
+  尝试一个合格的 Explore 账号和一个槽位，忙时立即走原样本及轮转，全部满载才按原规则排队。
+  媒体拒绝时用于确认模型存在的计划不消费提示。补差始终排除 Files 模板并要求 `TransportConvertedResponses`。
+  不触发显式亲和宽限，不开启会话簿或硬绑定，不把提示发给上游或写入日志、Redis。相同开场可能集中到
+  同一账号，前缀相同不保证缓存命中或会话隔离。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
   hash 同时喂两处——缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
@@ -523,8 +535,8 @@
   `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`（`TestConversationWorkerStatsKeys` 对齐 SDK 字段）。
 - 客户端断连不进 failover 分类，未交付记 499（WS 已交付后中止沿用 200/abort）。网关本地错误
   不回显上游原文；原生 WS 的上游事件仍逐帧转发。Codex WS 面不喂任何客户端头（握手头只来自
-  SDK）；客户端会话类头与体中的对话标识、`client_metadata` 不出网
-  （`TestCodexClientIdentityNeverEgress`）。
+  SDK）。**Codex 后端面**不转发客户端会话类头与体中的对话标识、`client_metadata` 原值
+  （`TestCodexClientIdentityNeverEgress`）；与平台面显式 body key 的区别见 `TestChatCacheExplicitWire`。
 - **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
 - **通用上游拒绝观测**（spec `siwc-platform-input-normalization` §3.2.2 / V7，`upstream_reject_observe.go`）：

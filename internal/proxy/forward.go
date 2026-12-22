@@ -1367,9 +1367,25 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 // scanUniqueTopLevelKeys 同时按需收集原始值切片（不跨帧持有），避免 WS 校验模型再扫一遍。
 // keys 至多 64 个（uint64 位图）。只定位顶层字段，不代替入口或 SDK 的 JSON 校验。
 func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string {
+	dup, _ := scanTopLevelFields(body, keys, values, nil, false)
+	return dup
+}
+
+// scanRequestFields 在 json.Valid 后遍历顶层。敏感键按逻辑名称查重（位图上限 64），
+// 六个入口值按裸键首现取原片。即使值已齐也要扫到对象结束，以免漏掉尾部重复。
+// chat 只允许从 true 变 false：遇转义键名、重复身份键或不明确的 messages 即放弃借用。
+func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool) (dup string, messages []byte) {
+	if vals != nil {
+		*vals = [6][]byte{}
+	}
+	return scanTopLevelFields(body, sensitive, nil, vals, chat)
+}
+
+// Unique keys use decoded names. The six REST fields keep their first literal spelling.
+func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]byte, chat bool) (dup string, messages []byte) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
-		return ""
+		return "", nil
 	}
 	i++
 	// 命中位图而非 map：键表是包级固定小切片（当前 2 个），map 会为「model 存在」
@@ -1378,29 +1394,32 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 	for {
 		i = skipSpace(body, i)
 		if i >= len(body) {
-			return ""
+			return "", nil
 		}
 		switch body[i] {
 		case '}':
-			return ""
+			if !chat {
+				return "", nil
+			}
+			return "", messages
 		case ',':
 			i++
 		case '"':
 			next := skipJSONString(body, i)
 			if next < 0 {
-				return ""
+				return "", nil
 			}
 			j := skipSpace(body, next)
 			if j >= len(body) || body[j] != ':' {
-				return ""
+				return "", nil
 			}
 			j = skipSpace(body, j+1)
 			if j >= len(body) {
-				return ""
+				return "", nil
 			}
 			valEnd := skipValue(body, j)
 			if valEnd < 0 {
-				return ""
+				return "", nil
 			}
 			name := body[i+1 : next-1]
 			escaped := bytes.IndexByte(name, '\\') >= 0
@@ -1415,7 +1434,7 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 				}
 				bit := uint64(1) << uint(ki)
 				if seenMask&bit != 0 {
-					return k
+					return k, nil
 				}
 				seenMask |= bit
 				if ki < len(values) {
@@ -1423,8 +1442,33 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 				}
 			}
 			i = valEnd
+			if vals == nil {
+				continue
+			}
+			if chat && escaped {
+				chat = false
+			}
+			if chat && string(name) == "messages" {
+				if messages != nil || body[j] != '[' {
+					chat = false
+				} else {
+					messages = body[j:valEnd]
+				}
+				continue
+			}
+			for ki, k := range requestAffinityKeys {
+				if !bytes.Equal(name, k) {
+					continue
+				}
+				if vals[ki] == nil {
+					vals[ki] = body[j:valEnd]
+				} else if ki >= 3 { // prompt_cache_key / conversation_id / session_id
+					chat = false
+				}
+				break
+			}
 		default:
-			return ""
+			return "", nil
 		}
 	}
 }

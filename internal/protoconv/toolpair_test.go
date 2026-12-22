@@ -326,10 +326,11 @@ func TestToolPairNamelessDeclarationGeminiOnly(t *testing.T) {
 //  2. chat_to_resp 在 k=1..8 上**恒定**——一份工具结果再多也不多分配，证明配对
 //     是"每请求一次"而不是"每条结果一次"（旧的 chat→mess 实现是每条结果重扫）；
 //  3. **溢出面的分配是"存储"而不是"查询"**（B 裁 I2 的取舍记账）：k>8 时第 9 条起进
-//     `spill`，每涨一次容量才多 1 次分配——`chat_to_resp` 实测（HEAD）k=9/16 都是 4、
-//     k=24 是 5、k=50 是 7、k=200 是 9（= 基线的 3 + ⌈log2(k/8)⌉+1 次增长）。**只要
+//     `spill`，每涨一次容量才多 1 次分配。`chat_to_resp` 只读借用输入后，k=1..8
+//     恒为 2，k=9/16 都是 3、k=24 是 4、k=50 是 6、k=200 是 8。**只要
 //     还有结果再查一次就多一次分配，这条就会红**（那是"每条结果重扫/重建"的形状）。
 func TestToolPairAllocsNotAboveBase(t *testing.T) {
+	const chatToRespInlineAllocs = 2.0 // 只读借用输入，精确值比历史上限少一次
 	base := map[domain.ProtocolConvert]map[int]float64{
 		domain.ProtocolConvertChatToResp:   {1: 3, 2: 3, 8: 3},
 		domain.ProtocolConvertChatToMess:   {1: 3, 2: 4, 8: 11},
@@ -346,14 +347,14 @@ func TestToolPairAllocsNotAboveBase(t *testing.T) {
 			require.LessOrEqual(t, allocs, byK[k],
 				"%s k=%d：%.1f allocs/op 高于 BASE 的 %.1f", dir, k, allocs, byK[k])
 			if dir == domain.ProtocolConvertChatToResp {
-				require.Equal(t, byK[1], allocs, "%s k=%d：分配数必须与 k=1 相同（每请求一次配对）", dir, k)
+				require.Equal(t, chatToRespInlineAllocs, allocs, "%s k=%d：分配数必须与 k=1 相同（每请求一次配对）", dir, k)
 			}
 		}
 	}
 
-	// 溢出面：chat_to_resp 的分配数 = 基线 3 + spill 的**容量增长次数**（不是配对次数）。
-	// 数字是 HEAD 实测值（k=9/16 共用首块 cap 8；24 涨到 16；50 → 32/64；200 → 128/256）。
-	spillBlocks := map[int]float64{9: 4, 16: 4, 24: 5, 50: 7, 100: 8, 200: 9}
+	// 溢出面：chat_to_resp 的分配数 = 内联基线 + spill 的容量增长次数。
+	// k=9/16 共用首块 cap 8，24 涨到 16，50 → 32/64，200 → 128/256。
+	spillBlocks := map[int]float64{9: 3, 16: 3, 24: 4, 50: 6, 100: 7, 200: 8}
 	for _, k := range []int{9, 16, 24, 50, 100, 200} {
 		body := toolPairBody(strings.Join(toolPairDecls(k), ","), strings.Join(toolPairResults(k), ","))
 		allocs := testing.AllocsPerRun(20, func() {
@@ -362,8 +363,8 @@ func TestToolPairAllocsNotAboveBase(t *testing.T) {
 			benchSink = out
 		})
 		require.Equal(t, spillBlocks[k], allocs,
-			"chat_to_resp k=%d：%.1f allocs/op ≠ 基线 3 + spill 容量增长 %.0f（多出来的是按结果分配）",
-			k, allocs, spillBlocks[k]-3)
+			"chat_to_resp k=%d：%.1f allocs/op ≠ 内联 %.0f + spill 容量增长 %.0f",
+			k, allocs, chatToRespInlineAllocs, spillBlocks[k]-chatToRespInlineAllocs)
 	}
 }
 

@@ -15,6 +15,7 @@ package protoconv
 import (
 	"encoding/json"
 	"errors"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 
@@ -33,6 +34,8 @@ import (
 //     tool_choice → tool_choice（{type:"function",function:{name}} 扁平化）
 //   - 同名字段透传：model/temperature/top_p/stream/parallel_tool_calls/
 //     user/metadata/store（null 值省略，pass 语义）
+//   - 显式缓存参数独立透传：prompt_cache_key 非空，prompt_cache_retention
+//     只认 in-memory / 24h；同名重复或取值无效只省略该字段
 //   - response_format → text.format；reasoning_effort → reasoning.effort
 //   - resp 无对应参数 → 按规范丢弃
 //
@@ -42,7 +45,9 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	if !json.Valid(body) {
 		return nil, errors.New("invalid JSON")
 	}
-	root := gjson.ParseBytes(body)
+	// 只在本次同步转换内只读借用 body，省去 ParseBytes 的整段复制。
+	// Raw/Str 及工具配对索引不能留到返回后；输出另建缓冲，错误和计数只用常量。
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
 	if !root.IsObject() {
 		// null 体与 map 版对齐：decodeObj 解码 null → nil map → 空输出 {}；
 		// 其余非对象顶层拒绝。
@@ -50,51 +55,77 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 			return nil, errors.New("invalid JSON: top-level must be an object")
 		}
 	}
-	// 预筛：顶层单遍 ForEach 提取各字段原始文本（Raw 零拷贝切片；重复键
-	// 后者覆盖——与 map 解码 last-wins 语义一致）。
+	// ForEach 已解码 k.Str，值仍借用原始 JSON。除缓存参数外沿用 last-wins。
 	var (
 		msgs, maxCT, maxT, toolChoice, tools, respFormat, reasoningEffort gjson.Result
 		model, temperature, topP, stream, parallel, user, metadata, store string
+		cacheKey, retention                                               string
+		seenKey, seenRetention                                            bool
 	)
 	root.ForEach(func(k, v gjson.Result) bool {
-		switch {
-		case gjsonKeyEq(k, "messages"):
+		switch k.Str {
+		case "messages":
 			msgs = v
-		case gjsonKeyEq(k, "max_completion_tokens"):
+		case "max_completion_tokens":
 			maxCT = v
-		case gjsonKeyEq(k, "max_tokens"):
+		case "max_tokens":
 			maxT = v
-		case gjsonKeyEq(k, "tool_choice"):
+		case "tool_choice":
 			toolChoice = v
-		case gjsonKeyEq(k, "tools"):
+		case "tools":
 			tools = v
-		case gjsonKeyEq(k, "response_format"):
+		case "response_format":
 			respFormat = v
-		case gjsonKeyEq(k, "reasoning_effort"):
+		case "reasoning_effort":
 			reasoningEffort = v
-		case gjsonKeyEq(k, "model"):
+		case "model":
 			model = v.Raw
-		case gjsonKeyEq(k, "temperature"):
+		case "temperature":
 			temperature = v.Raw
-		case gjsonKeyEq(k, "top_p"):
+		case "top_p":
 			topP = v.Raw
-		case gjsonKeyEq(k, "stream"):
+		case "stream":
 			stream = v.Raw
-		case gjsonKeyEq(k, "parallel_tool_calls"):
+		case "parallel_tool_calls":
 			parallel = v.Raw
-		case gjsonKeyEq(k, "user"):
+		case "prompt_cache_key":
+			if !seenKey && v.Type == gjson.String && v.Str != "" {
+				cacheKey = v.Raw
+			} else {
+				cacheKey = ""
+			}
+			seenKey = true
+		case "prompt_cache_retention":
+			if !seenRetention && v.Type == gjson.String && (v.Str == "in-memory" || v.Str == "24h") {
+				retention = v.Raw
+			} else {
+				retention = ""
+			}
+			seenRetention = true
+		case "user":
 			user = v.Raw
-		case gjsonKeyEq(k, "metadata"):
+		case "metadata":
 			metadata = v.Raw
-		case gjsonKeyEq(k, "store"):
+		case "store":
 			store = v.Raw
 		}
 		return true
 	})
-	// 输出：按排序键序单缓冲直写（预分配一次，无中间结构）。
-	out := make([]byte, 0, len(body)+64)
+	// 旧缓冲可借用被丢弃的缓存字段来展开消息。只补实际发出的字段大小，
+	// 长 key 已计入 body，额外空间按消息和工具的结构开销封顶。
+	extra := 0
+	if cacheKey != "" {
+		extra = len(`,"prompt_cache_key":`) + len(cacheKey)
+	}
+	if retention != "" {
+		extra += len(`,"prompt_cache_retention":`) + len(retention)
+	}
+	const slack = 64
+	reserve := slack + min(extra, 2*len(msgs.Raw)+len(tools.Raw))
+	out := make([]byte, 0, len(body)+reserve)
 	out = append(out, '{')
 	first := true
+	delayCache := false
 	if msgs.Exists() && msgs.IsArray() {
 		if !first {
 			out = append(out, ',')
@@ -102,6 +133,9 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		first = false
 		out = append(out, `"input":`...)
 		out = appendChatInputItems(out, msgs)
+		// legacy 工具结果可反复展开同一 call_id。消息仍能放入原缓冲、
+		// 但展开量已用完预留时，先写尾部，再按实际长度插入缓存字段。
+		delayCache = extra != 0 && len(out) <= len(body)+slack && len(out) > len(msgs.Raw)+reserve
 	}
 	if maxCT.Exists() {
 		out = appendField(out, &first, "max_output_tokens", maxCT.Raw)
@@ -116,6 +150,19 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	}
 	if rawNotNull(parallel) {
 		out = appendField(out, &first, "parallel_tool_calls", parallel)
+	}
+	appendCache := func(out []byte) []byte {
+		if cacheKey != "" {
+			out = appendField(out, &first, "prompt_cache_key", cacheKey)
+		}
+		if retention != "" {
+			out = appendField(out, &first, "prompt_cache_retention", retention)
+		}
+		return out
+	}
+	cacheAt := len(out)
+	if !delayCache {
+		out = appendCache(out)
 	}
 	// reasoning.summary 必须带 "auto"：只发 effort 时上游仅回 encrypted_content，
 	// chat 客户端看不到任何思考文本（issue 46）。
@@ -162,6 +209,20 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	}
 	if rawNotNull(user) {
 		out = appendField(out, &first, "user", user)
+	}
+	if delayCache {
+		// 工具扁平化可增可减。按实际长度（含右花括号）决定是否扩容，
+		// 空间足够时原地右移尾部。input 已写出，缓存字段都带前导逗号。
+		tail := out[cacheAt:]
+		end := len(out) + extra
+		out = out[:cacheAt]
+		if end+1 > cap(out) {
+			grown := make([]byte, cacheAt, end+1)
+			copy(grown, out)
+			out = grown
+		}
+		copy(out[cacheAt+extra:end], tail)
+		out = appendCache(out)[:end]
 	}
 	out = append(out, '}')
 	return out, nil

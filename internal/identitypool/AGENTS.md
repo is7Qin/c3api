@@ -9,7 +9,7 @@
 
 ## 并发模型（关键，别改成 channel/mutex）
 
-- 认领 = **旋转游标 + 逐槽 CAS**；归还 = `Store(false)`。**无 channel、无 mutex、请求路径零每请求锁**。
+- 认领靠**单槽 CAS** 独占，归还用 `Store(false)`。**无 channel、无 mutex、请求路径零每请求锁**。
 - 会话状态字段是**普通字段**：`busy` 独占保证租借期内只有一个读者/写者，所以不再套 atomic。
 - ⇒ **租借之外可读的字段必须不可变**：轮换策略属于池的构造参数，`policy` 只是建会话时抄下的
   只读副本。`Resize` **不写**已发布的会话（容量变化只迁移会话指针；策略变化开新会话并回收旧线程）。
@@ -36,8 +36,9 @@
     是 fail-closed 的 `ErrSlotKeyEmpty`）；**这一条也是无 store 分配形态的守卫**：
     `TestPoolBuildAllocCeilings` 的 66/8194 只在无 store 快路径上成立。
   - 失败 = 该批整批降级为本地随机 session + 逐槽位回调（限频与文案在调度器），不重试。
-- `ClaimAffine(hash)`：从 `hash % K` 起逐槽 CAS；全忙返回 nil（调用方顺延到 `Claim` 或
-  临时身份）。两个认领入口共用 `claimFrom(base)`（起点怎么算才是调用方的语义）。
+- `Claim()` 轮转起点，`ClaimAffine(hash)` 从 `hash % K` 起步。两者共用 `claimFrom(base)`
+  环扫一周，全忙返回 nil。前缀提示用 `TryClaimSlot(hash)`，只试 `hash % K` 一次且不推进
+  游标，失手由调度器接 `Claim()`。三个入口共用 `trySlot` 的独占 CAS 和测试屏障。
   **认领路径**仍是 0 Redis / 0 alloc——请求热路径不出现任何 store 调用；`identity()`
   的 0 alloc 在 `sdkbridge`（`TestThreadIdentityZeroAlloc`）。
 - 建池分配自 r9 起是**每会话 8 allocs**（7 + `windowID` 预计算那 1 次）：一次性建池

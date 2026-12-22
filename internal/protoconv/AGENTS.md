@@ -37,6 +37,13 @@
   400、流式入口在**写 SSE 头之前** 400——宁可不支持，也不给客户端 `200 + 空流`。
 - **请求侧全部字节级（gjson），响应侧只有 chat→resp 字节级**：其余响应方向是 `decodeObj` 的
   map-based。**响应侧不对称是有意的，别"统一"**（见根 `AGENTS.md` CONVENTIONS）。
+- **Chat → Responses 的显式缓存参数**只看顶层，按解码后的键名精确匹配。`prompt_cache_key`
+  是非空字符串（空白不裁剪），`prompt_cache_retention` 只认字符串 `in-memory` / `24h`。各自唯一才
+  按原始 JSON token 写出，重复（含转义混写）或非法只省略该项。其余旧字段仍是 last-wins。
+  不推导、不加默认值、不转 `prompt_cache_options`。静态上游保留两键，SIWC 平台只保留显式 key，
+  Codex 后端由 SDK 按会话重建 key（无身份不发）。这些协议参数不保证命中。
+  `chatToRespRequest` 在同步调用内只读借用输入。不得把 `Raw` / `Str` 传给持久状态、计数器或异步任务，
+  返回的 JSON 必须独立拥有全部字节（`TestChatCacheOutputOwnsBytes`）。
 - **丢弃必须计数（三元组：方向 + 面 + 字段）**。面不能省——`domain.ProtocolConvert` 表达的是
   **协议对**（`mess_to_chat` 既是"客户端 mess 请求 → chat 请求"，也是"chat 响应 → mess 响应"），
   少了面这一维就分不清"客户端传的文档被丢"还是"上游返回的文档被丢"。
@@ -143,7 +150,7 @@
     `call_id`，正是 S4 修掉的缺陷），任何正确实现都要付一遍索引；两个 k 下的绝对量
     （≤313µs @ k=200，病理请求）与"没有 gjson 重解析"是这条的取舍说明。**别把
     「每请求一遍」读成「总成本与 k 无关」**：查找是线性扫，k 极大时是 O(k²) 次**短字符串
-    比较**（alloc 面：k=200 多 6 次 spill 增长，`chat_to_resp` 3→9）。
+    比较**（k=200 多 6 次 spill 增长，`chat_to_resp` 只读借用输入后为 2→8，历史为 3→9）。
   - **未声明的引用（孤儿）三面一致**：丢弃 + 计**请求面** `tool_result_orphan`
     （`toolResultOrphanKey` = `geminiReqDropToolResultOrphan` 同一个字面）。此前 mess 静默丢、
     resp 照发引用原文（legacy 时写的是函数名 ⇒ 上游 400）、gemini 自算一份。
