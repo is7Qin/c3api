@@ -1083,8 +1083,8 @@
   文件**调 `streamUpstreamStatus`（`caller_anthropic` / `caller_chat` / `caller_converted`
   / `caller_gemini` / `caller_images` / `caller_images_stream` / `caller_responses` 各 1 处，
   另有 `codex_responses_http` 3 处；与 `stream_budget_call_sites_gate_test.go` 打印的
-  「8 个 文件|函数」同一集合，`grep -rn 'return streamUpstreamStatus(' --include='*.go'
-  internal/proxy | wc -l` = **10**），它只归一
+  「8 个 文件|函数」同一集合，`grep -E --exclude='*_test.go'
+  '(return|:=) streamUpstreamStatus\(' internal/proxy/*.go | wc -l` = **10**），它只归一
   2xx-非-200（3xx 原样透传）；images 非流式更连归一都不做（`ImagesRaw` 的
   `resp.StatusCode` 原样 return）。`AttemptOutcome.Validate()` 拒收 1xx/3xx/>599，其中
   **今天可达的只有 3xx（如 304）与 >599**：前者由上游直接回（`streamUpstreamStatus`

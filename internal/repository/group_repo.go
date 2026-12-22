@@ -433,7 +433,7 @@ func (r *GroupRepo) LoadAssignmentMultipliers(ctx context.Context) (map[domain.A
 // 不做全表扫描）。两种情形都是零 IN 参数：参数数不随账号规模增长（PG 65,535 上限
 // 约束见 loadGroupsAccounts 顶部）。
 func (r *GroupRepo) accountExtSnapshot(ctx context.Context, groupID int64) (map[int64]accountExtSnapshotRow, error) {
-	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch
+	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, e.xmin::text::bigint
 FROM account_exts e JOIN accounts a ON a.id = e.account_id`
 	args := []any{}
 	if groupID != 0 {

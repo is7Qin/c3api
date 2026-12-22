@@ -15,6 +15,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpstreamDeclKnownFamily(t *testing.T) {
+	require.Equal(t, DeclNone, (UpstreamDecl{Status: 403}).KnownFamily())
+	for _, tc := range []struct {
+		code, typ string
+		want      UpstreamDeclClass
+	}{
+		{"permission_denied", "", DeclCredential},
+		{"model_not_found", "", DeclNotFound},
+		{"usage_limit_reached", "invalid_request_error", DeclRateLimited},
+		{"usage_not_included", "invalid_request_error", DeclNotIncluded},
+		{"", "invalid_request_error", DeclRejected},
+		{"server_error", "", DeclUpstream},
+		{"SERVER_ERROR", "error", DeclNone},
+	} {
+		d := UpstreamDecl{Status: 403, Declared: true, RetryAfter: true, Code: tc.code, Type: tc.typ}
+		require.Equal(t, tc.want, d.KnownFamily(), "%+v", d)
+	}
+	require.Equal(t, DeclCredential, (UpstreamDecl{Status: 403, Code: "server_error"}).Class())
+	require.Equal(t, DeclRateLimited, (UpstreamDecl{Status: 500, Code: "server_error", RetryAfter: true}).Class())
+}
+
 // TestUpstreamDeclClassTable 逐行钉住 UpstreamDecl 的 16 条优先序（首中即定）。
 //
 // 每一行都对应一个「做错就静默漂一格」的具体错误：

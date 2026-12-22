@@ -248,6 +248,31 @@
   猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
   允许本包 import `codexsdk`，proxy 要查码表只能经这里。
 
+## Codex Responses 403 诊断
+
+- 进程 WARN `codex responses 403 evidence`：用网关生成的 `request_id` 关联原错误行；
+  每个 `instance_src` 内按 `(account_id, entrypoint, stage)` 每分钟最多一条。
+  无记录不等于成功，不能用采样数统计请求。只看 SDK 调用返回的错误：REST 流式开启、
+  非流式（均含协议转换）和 WS 拨号；不观察后续读流、调用返回时已取消的请求、本地拒绝或账号判死。
+  REST 在尝试耗时采样、分类与失败明细投递点之后才观测；WS 在拨号失败时冻结资格，
+  等终态错误帧和关闭处理完成后才观测。均不改变处置。
+- `entrypoint` = `rest_stream|rest_nonstream|ws_dial`。`selected_transport` 是调用选项
+  （转换钉 `http`、WS 拨号钉 `ws`），不是实际链路。`stage=ws_upgrade` 仅当错误链有
+  403 DialError；`dial_refreshed=yes|no` 仅指 SDK 重试标志，不代表刷新成功。
+  `sdk_http_error` 也可能是升级成功后 SDK 在预热或非流式调用中翻译的错误帧，
+  不能推断物理传输，刷新标志 `unknown`。
+- `source_identity_revision` / `source_failure_epoch` 冻结在请求的 Prepared；
+  `entry_current` 是观测时来源条目指针是否仍在表中，`entry_rotation_committed` 是该条目
+  是否已有本地轮转提交，都不能证明上游收到哪个令牌。`snapshot_row_xid` 是所选快照
+  ext 行的 PostgreSQL xmin（0 未知；复用旧叶时仍是旧叶的值）。只在同库、同账号、短时间内
+  比较相等性：XID 可回绕，同一事务多次写可共用，非凭据编辑也能改变它。不同不证明令牌不同，
+  相同也不证明 SDK 鉴权或连接新鲜。
+- `body_shape` = `empty|json|html|other|oversize`，只看 SDK 提供的字节（空白也算空，
+  不证明线上无体）；超过 8192 字节不解析，JSON 深度上限 32。`declared_family` =
+  `credential|endpoint|capacity|not_included|request|server|unknown`，仅按已知 JSON 字符串
+  `error.code`（缺失或空串才回退 `code`）及 `error.type` 判定，不从 403 猜原因。
+  此 WARN 不写报文、头、错误原文、凭据、摘要或进程内凭据代际。
+
 ## BPS 文案表
 
 - `BPSLocalRejectMessage` 是唯一文案映射：只输出固定句或 `invalid request body: <field>`，

@@ -238,6 +238,8 @@ var (
 	// 作对照——没有它，`bookRequest` 的 false 只能证明"没装簿"，证明不了"有能力位拦着"。
 	// 与 testEgressRoundTripper 同款前提：用例必须自行 t.Cleanup 复位。
 	testConversations *sdkbridge.Book
+	// testCodexWarnGate 仅用来在 Allow 取时钟时观察收尾顺序。
+	testCodexWarnGate *sdkbridge.WarnGate
 )
 
 // newTestCodexRespProxyAccs 同上，额外返回账号快照集合（用例要改 ext 后 reload）。
@@ -320,7 +322,7 @@ func newTestCodexRespProxyAccs(t *testing.T, credType credential.Type, accounts 
 	wctx, wcancel := context.WithCancel(context.Background())
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
-	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
+	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{Log: testProxyLog}, sdkbridge.Options{InstanceSrc: "fixture", WarnGate: testCodexWarnGate})
 	p := New(cfg, sched, rec, clients, auth, testProxyLog, bill, errlogW, Deps{Codex: codexAdapter, Conversations: testConversations})
 	return p, store, accs
 }

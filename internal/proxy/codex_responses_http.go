@@ -199,6 +199,19 @@ func (p *Proxy) bookRequest(ctx context.Context, sel *api.Selection, prep sdkbri
 	}, true
 }
 
+// codex403Failure 只从 SDK 调用失败出口把本跳证据交给循环，和读流后的
+// preDeliveryFailure 互斥。循环采完耗时即去掉这一层，原错误（含预算标记）照常分类。
+type codex403Failure struct {
+	err       error
+	prep      sdkbridge.Prepared
+	rowXID    int64
+	entry     sdkbridge.ResponsesEntrypoint
+	transport domain.CodexResponsesTransport
+}
+
+func (e *codex403Failure) Error() string { return e.err.Error() }
+func (e *codex403Failure) Unwrap() error { return e.err }
+
 // nonstreamCodexResponses 直连 codex resp 非流式（薄封装 core：注入直连 output——
 // 合成体原样透传、日志口径 openai-responses）。直连路径逐字节不变。
 func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte) (int, []byte, bool, error) {
@@ -251,8 +264,12 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
-		code := statusOf(err)
-		return code, upstreamBody(err), false, markGatewayBudget(ctx, err)
+		code, rb := statusOf(err), upstreamBody(err)
+		err = markGatewayBudget(ctx, err)
+		if code == http.StatusForbidden {
+			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel), entry: sdkbridge.RESTNonstream, transport: transport}
+		}
+		return code, rb, false, err
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
@@ -346,7 +363,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
-		return streamUpstreamStatus(statusOf(err)), upstreamBody(err), false, err
+		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
+		if code == http.StatusForbidden {
+			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel), entry: sdkbridge.RESTStream, transport: transport}
+		}
+		return code, rb, false, err
 	}
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {

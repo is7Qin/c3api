@@ -23,6 +23,7 @@ Releases follow [Semantic Versioning 2.0.0](https://semver.org/): `vMAJOR.MINOR.
 
 ### Added
 
+- **Codex Responses now logs a sampled `codex responses 403 evidence` warning.** Use `request_id` to correlate a refusal with its instance and account snapshot. `ws_upgrade` identifies a rejected WebSocket upgrade; `sdk_http_error` does not establish the physical transport. The warning excludes credentials, headers and bodies and does not change retries or client responses.
 - **[Managed Files](README.md#managed-files)** is a separate, opt-in `user_data` resource for native Responses. Omit both `proxy.files_model` and `proxy.files_template_id` to keep it off. Enabling it changes direct file authorization across the deployment. Isolate the provider project and drain old sessions before switching. Redis stores expiring ownership and metadata, not bytes; file operations do not generate inference usage.
 - **Native input media** now requires a route that preserves the requested audio, video tools and replay data. Lossy fallbacks are refused rather than silently dropping input. Responses client WebSocket messages follow the HTTP body limit clamped to 16–64 MiB. Provider entitlement is not implied; classification of six upstream audio errors still awaits a Codex SDK release. See [media limits and compatibility](README.md#native-input-media).
 
