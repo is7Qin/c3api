@@ -415,6 +415,35 @@ func TestChatCachePrefixRetry(t *testing.T) {
 	}
 }
 
+func TestChatCachePrefixFilesExclusion(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	files := tpl(41, resp, []string{"m"})
+	files.BaseURL = "https://files.example"
+	other := tpl(42, resp, []string{"m"})
+	s := newTestScheduler(t, []*domain.Account{acc(1, files, 1), acc(2, other, 1)})
+	ref := RouteRefFor(10, string(resp), "m")
+	p, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "chat-files"}, ref,
+		Execution{ApplyModelMapping: true, MaxAttempts: 1},
+		Eligibility{Required: domain.TransportConvertedResponses, Scope: domain.TemplateScope{ID: files.ID, Mode: domain.TemplateExclude}})
+	require.NoError(t, err)
+	require.Empty(t, p.route.Primary)
+	require.Equal(t, []int64{1, 2}, compiledAccountIDs(p.route.Explore.Ordered))
+	require.Equal(t, []int64{2, 1}, prefixOrder(t, p))
+
+	PreferPrefix(&p, 0) // Promote the excluded Files template ahead of the request's sample.
+	sel, got, err := s.ReserveFirst(&p, &FirstReservation{})
+	require.NoError(t, err)
+	defer sel.Handle.Release()
+	require.Equal(t, int64(2), got.AccountID)
+	require.Equal(t, other.ID, sel.TemplateID)
+	require.Equal(t, uint8(1), got.Ordinal)
+	require.Equal(t, []int64{1, 2}, p.tried[:p.triedCnt])
+	ri, ok := s.Runtime(1)
+	require.True(t, ok)
+	require.Nil(t, ri.LastUsedAt)
+	require.Zero(t, ri.Concurrency)
+}
+
 func TestChatCachePrefixRejection(t *testing.T) {
 	for _, gate := range []string{"busy", "cooling", "replaced", "exhausted"} {
 		t.Run(gate, func(t *testing.T) {

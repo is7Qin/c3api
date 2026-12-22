@@ -125,18 +125,12 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	out := make([]byte, 0, len(body)+reserve)
 	out = append(out, '{')
 	first := true
-	delayCache := false
 	if msgs.Exists() && msgs.IsArray() {
-		if !first {
-			out = append(out, ',')
-		}
 		first = false
 		out = append(out, `"input":`...)
 		out = appendChatInputItems(out, msgs)
-		// legacy 工具结果可反复展开同一 call_id。消息仍能放入原缓冲、
-		// 但展开量已用完预留时，先写尾部，再按实际长度插入缓存字段。
-		delayCache = extra != 0 && len(out) <= len(body)+slack && len(out) > len(msgs.Raw)+reserve
 	}
+	inputEnd := len(out)
 	if maxCT.Exists() {
 		out = appendField(out, &first, "max_output_tokens", maxCT.Raw)
 	} else if maxT.Exists() {
@@ -161,6 +155,24 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		return out
 	}
 	cacheAt := len(out)
+	delayCache := false
+	if extra != 0 && !first {
+		// 已写 input 的实际长度决定缓存字段放置。工具尾部保留原有一次性扩容
+		// 路径，纯文本尾部则在前缀已经吃掉初始容量后延后插入，避免 key 和尾部
+		// 跨两个容量档位。
+		if tools.Exists() && tools.IsArray() {
+			limit := inputEnd + len(body) - len(msgs.Raw) + slack + len(tools.Raw)/4
+			if cacheAt+extra+1 > cap(out) {
+				grown := make([]byte, cacheAt, limit)
+				copy(grown, out)
+				out = grown
+			} else {
+				delayCache = limit > cap(out)
+			}
+		} else {
+			delayCache = cacheAt > len(msgs.Raw)+reserve
+		}
+	}
 	if !delayCache {
 		out = appendCache(out)
 	}

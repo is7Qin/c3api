@@ -154,13 +154,17 @@ func chatCacheBodies() []chatCacheCase {
 	multi := compact[:len(compact)-1] + strings.Repeat(`,{"role":"assistant","content":"yes"},{"role":"user","content":"next"}`, 16) + `]`
 	long := strings.Replace(fields, "abc", strings.Repeat("k", 64<<10), 1)
 	// legacy function 按名配对，每条结果都会写回声明中同一份转义 id。
-	legacy := func(idLen, keyLen int) string {
+	legacyResults := func(idLen, keyLen, results int) string {
 		id := strings.Repeat("\\u0061", idLen)
 		msgs := `[{"role":"assistant","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"f","arguments":"{}"}}]}` +
-			strings.Repeat(`,{"role":"function","name":"f","content":"x"}`, 32) + `]`
+			strings.Repeat(`,{"role":"function","name":"f","content":"x"}`, results) + `]`
 		return `{"model":"m","messages":` + msgs + `,"prompt_cache_key":"` + strings.Repeat("k", keyLen) + `"`
 	}
-	schema := `,"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"string","description":"` + strings.Repeat("z", 4096) + `"}}}`
+	legacy := func(idLen, keyLen int) string { return legacyResults(idLen, keyLen, 32) }
+	schemaWithDescription := func(size int) string {
+		return `,"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"string","description":"` + strings.Repeat("z", size) + `"}}}`
+	}
+	schema := schemaWithDescription(4096)
 	tools := `,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","description":"` + strings.Repeat("z", 4096) + `"}}}]`
 	// 标准工具扁平化后缩短，原缓冲已有空间，不能按原文大小推测扩容。
 	msgs := `[{"role":"user","content":"a"}` + strings.Repeat(`,{"role":"user","content":"a"}`, 3) + `]`
@@ -181,6 +185,10 @@ func chatCacheBodies() []chatCacheCase {
 		{"growth-boundary", `{"model":"m","messages":[` + strings.Repeat(`{"role":"user","content":""},`, 10) + `{"role":"user","content":""}],"prompt_cache_key":"x","prompt_cache_retention":"24h"}`, 3},
 		{"multi-long-key", multi + long, 2},
 		{"legacy-schema", legacy(64, 14600) + schema + `}`, 8},
+		// 写 input 已经扩容，随后 key 和尾部不能各自再扩一次。
+		{"legacy-grown-input-user", legacy(192, 21608) + `,"user":"` + strings.Repeat("u", 8192) + `"}`, 7},
+		{"legacy-grown-input-schema-17", legacyResults(128, 8192, 17) + schemaWithDescription(1377) + `}`, 9},
+		{"legacy-grown-input-schema-23", legacyResults(96, 8400, 23) + schemaWithDescription(1024) + `}`, 9},
 		// 输入等长，尾部空白不进入输出，两个 key 结束位置跨过扩容边界。
 		{"legacy-padded-schema", legacy(128, 18000) + schema + `}` + strings.Repeat(" ", 7000), 8},
 		{"legacy-padded-schema-control", legacy(128, 19500) + schema + `}` + strings.Repeat(" ", 5500), 8},
@@ -218,6 +226,15 @@ func TestChatCacheConversionAllocs(t *testing.T) {
 			case "legacy-schema":
 				require.Equal(t, 20785, len(body))
 				require.Equal(t, 33431, len(out))
+			case "legacy-grown-input-user":
+				require.Len(t, body, 32555)
+				require.Len(t, out, 69793)
+			case "legacy-grown-input-schema-17":
+				require.Len(t, body, 11367)
+				require.Len(t, out, 24586)
+			case "legacy-grown-input-schema-23":
+				require.Len(t, body, 11300)
+				require.Len(t, out, 24789)
 			case "legacy-padded-schema":
 				require.Len(t, body, 31569)
 				require.Len(t, out, 49503)
