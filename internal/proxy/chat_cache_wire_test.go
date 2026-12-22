@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -107,6 +108,96 @@ func (f *chatCacheFixture) take(t *testing.T) ([]byte, http.Header) {
 	default:
 		t.Fatal("no upstream request")
 		return nil, nil
+	}
+}
+
+// Assert only counts and predicates. Failures must never print the wire or a session.
+func TestChatCacheAnonymousGrowth(t *testing.T) {
+	const tools = `[{"type":"function","function":{"name":"count","parameters":{"type":"object","properties":{}}}}]`
+	const follow = `,{"role":"assistant","content":"Hello"},{"role":"user","content":"more"}`
+	start := `{"role":"system","content":"` + strings.Repeat("synthetic instruction only. ", 560) + `"},{"role":"user","content":"start"}`
+	run := func(typ credential.Type, slots int, book bool) {
+		t.Run(fmt.Sprintf("%s/K%d/book=%t", typ, slots, book), func(t *testing.T) {
+			f := newChatCacheFixture(t, typ, slots, book)
+			if book {
+				opens, commands, keys := f.p.conversations.Stats().ConvOpens, f.mr.CommandCount(), f.mr.Keys()
+				defer func() {
+					flushBook(t, f.p.conversations)
+					require.Equal(t, opens, f.p.conversations.Stats().ConvOpens)
+					require.Equal(t, commands, f.mr.CommandCount())
+					require.True(t, slices.Equal(keys, f.mr.Keys()))
+				}()
+			}
+			seen := make(map[string]bool)
+			var last, inputPrefix, toolWire string
+			adjacentEqual := 0
+			for i := range 8 {
+				stream := i%2 != 0
+				raw := fmt.Sprintf(`{"model":"gpt-4o","messages":[%s%s],"tools":%s,"stream":%t}`, start, strings.Repeat(follow, i), tools, stream)
+				rec := postChatConv(t, f.p, raw, nil)
+				require.Equal(t, http.StatusOK, rec.Code)
+				body, h := f.take(t)
+				require.Zero(t, len(h.Values("X-Codex-Turn-State")))
+				key := gjson.GetBytes(body, "prompt_cache_key")
+				sid := key.Str
+				if typ == credential.TypeAPIKey || typ == credential.TypeSIWC || slots == 0 {
+					require.False(t, key.Exists())
+					sid = h.Get("session_id")
+				} else {
+					require.True(t, sid == h.Get("Session-Id"))
+				}
+				if slots == 0 {
+					require.True(t, sid == "" && h.Get("Session-Id") == "" && h.Get("X-Client-Request-Id") == "")
+					return
+				}
+				seen[sid] = true
+				if i != 0 && sid == last {
+					adjacentEqual++
+				}
+				last = sid
+				input, tool := gjson.GetBytes(body, "input"), gjson.GetBytes(body, "tools")
+				require.True(t, input.IsArray() && input.Get("#").Int() == int64(2+2*i) && strings.HasPrefix(input.Raw, inputPrefix))
+				require.True(t, tool.Get("0.name").Str == "count" && (i == 0 || tool.Raw == toolWire))
+				inputPrefix, toolWire = strings.TrimSuffix(input.Raw, "]"), tool.Raw
+
+				reply := rec.Body.String()
+				require.True(t, strings.Contains(reply, "Hello"))
+				u := gjson.Get(reply, "usage")
+				if stream {
+					chunks := 0
+					for line := range strings.Lines(reply) {
+						if data, ok := strings.CutPrefix(line, "data: "); ok && gjson.Get(data, "usage").IsObject() {
+							chunks++
+							u = gjson.Get(data, "usage")
+						}
+					}
+					require.Equal(t, 1, chunks)
+					require.Equal(t, 1, strings.Count(reply, "data: [DONE]"))
+				}
+				prompt, cached := u.Get("prompt_tokens").Int(), u.Get("prompt_tokens_details.cached_tokens").Int()
+				require.EqualValues(t, 4096, prompt)
+				require.EqualValues(t, 3072, cached)
+			}
+			require.NoError(t, f.p.rec.Close(context.Background()))
+			rows := storeRows(f.logs)
+			require.Equal(t, 8, len(rows))
+			for _, row := range rows {
+				require.EqualValues(t, 1024, row.InputTokens)
+				require.EqualValues(t, 3072, row.CacheReadTokens)
+				require.EqualValues(t, 4116, row.TotalTokens)
+			}
+			if typ != credential.TypeAPIKey {
+				nonEmpty, unique := !seen[""], len(seen)
+				require.True(t, nonEmpty && unique == 1 && adjacentEqual == 7, "unique=%d adjacentEqual=%d", unique, adjacentEqual)
+			}
+		})
+	}
+	run(credential.TypeAPIKey, 4, false)
+	for _, typ := range []credential.Type{credential.TypeSIWC, credential.TypeCodexOAuth, credential.TypeCodexPAT} {
+		for _, book := range []bool{false, true} {
+			run(typ, 4, book)
+			run(typ, 0, book)
+		}
 	}
 }
 

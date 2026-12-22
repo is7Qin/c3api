@@ -169,7 +169,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
-	reqModel, stream, body, _, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
+	reqModel, stream, body, messages, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
 	if !ok {
 		return
 	}
@@ -197,6 +197,9 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	in.prevID, in.protocol = contPrevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
+	if format == domain.FormatOpenAIChat && in.fallback == domain.ProtocolConvertChatToResp && !rm.HasAffinity && !rm.hasConv {
+		in.prefixMessages = messages
+	}
 	if ic, ok := route.caller.(*imagesCaller); ok {
 		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
 	}

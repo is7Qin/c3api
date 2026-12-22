@@ -375,6 +375,12 @@
   标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
   （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
   `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
+- **匿名 Chat → Responses 补差**：每次首派或唤醒仍先试直连。仅当补差计划构建成功，且无显式亲和、
+  对话标识、钉选或续接时，从原始 `messages` 开头最多 64 KiB 取前缀提示。按请求只算一次，放弃也不重算。
+  `firstRoute` 只借用原体到首次计算或 `admitFirst` 返回，排队按 `cap(body)` 计一次。提示仅供当前计划
+  尝试一个合格的 Explore 账号和一个槽位，忙时立即走原样本及轮转，全部满载才按原规则排队。
+  不触发显式亲和宽限，不开启会话簿或硬绑定，不把提示发给上游或写入日志、Redis。相同开场可能集中到
+  同一账号，前缀相同不保证缓存命中或会话隔离。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
   hash 同时喂两处——缓存域（`ApplyCacheAffinity` → `CacheDomainRing.Lookup`）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
