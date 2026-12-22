@@ -37,7 +37,7 @@ func TestContinuationTemplateIdentityChangeFailsClosed(t *testing.T) {
 	require.EqualValues(t, 1, hits.Load(), "创建派发到绑定账号")
 
 	selB, _, attB, err := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-tpl-before", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-tpl-before", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	selB.Handle.Release()
 
@@ -50,7 +50,7 @@ func TestContinuationTemplateIdentityChangeFailsClosed(t *testing.T) {
 	publishTestRoutes(t, p.sched)
 
 	selA, _, attA, err := p.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-tpl-after", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-tpl-after", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	selA.Handle.Release()
 	require.NotEqual(t, attB.CandidateFingerprint, attA.CandidateFingerprint,

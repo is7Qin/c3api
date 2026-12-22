@@ -440,7 +440,7 @@ func TestAttemptObserverMatrix_preResponse429SingleMarkResult(t *testing.T) {
 	p.cfg.FailoverAttempts = 1
 	rec, fc := wireObserverHarness(t, p)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-429", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-429", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat,
@@ -471,7 +471,7 @@ func TestAttemptObserverMatrix_panicDuringDispatchAbandonsPin(t *testing.T) {
 	p := newTestProxy(t, up.URL, 1)
 	rec, fc := wireObserverHarness(t, p)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-panic", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-panic", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	require.Panics(t, func() {
@@ -502,7 +502,7 @@ func TestAttemptObserverMatrix_attemptContextBeginsAtDispatch(t *testing.T) {
 	p := newTestProxy(t, up.URL, 1)
 	rec, fc := wireObserverHarness(t, p)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-begin", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-begin", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 
 	inflightDuringCall := make(chan int64, 1)

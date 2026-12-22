@@ -86,19 +86,31 @@ func writeCodexInvalidBody(w http.ResponseWriter, err error) {
 // writeCodexInvalidBodyFrame 向客户端写本地拒绝错误帧（不关闭连接：后续帧落点
 // 会话继续；拨号与首帧落点由调用方随后关闭）。
 func writeCodexInvalidBodyFrame(ctx context.Context, client *websocket.Conn, detail map[string]string) error {
+	return writeWSLocalErrorFrame(ctx, client, http.StatusBadRequest, detail)
+}
+
+func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Conn, msg string) error {
+	return writeWSLocalError(ctx, client, http.StatusBadRequest, msg)
+}
+
+func writeWSLocalError(ctx context.Context, client *websocket.Conn, status int, msg string) error {
+	kind := "invalid_request_error"
+	if status >= 500 || status == http.StatusTooManyRequests {
+		kind = "gateway_error"
+	}
+	return writeWSLocalErrorFrame(ctx, client, status, map[string]string{"type": kind, "message": msg})
+}
+
+func writeWSLocalErrorFrame(ctx context.Context, client *websocket.Conn, status int, detail map[string]string) error {
 	frame := codexInvalidBodyFrame
 	if detail != nil {
-		if b, err := json.Marshal(map[string]any{"type": "error", "status": http.StatusBadRequest, "error": detail}); err == nil {
+		if b, err := json.Marshal(map[string]any{"type": "error", "status": status, "error": detail}); err == nil {
 			frame = b
 		}
 	}
 	wctx, cancel := context.WithTimeout(ctx, responsesWSCloseTimeout)
 	defer cancel()
 	return client.Write(wctx, websocket.MessageText, frame)
-}
-
-func writeCodexInvalidBodyFrameMessage(ctx context.Context, client *websocket.Conn, msg string) error {
-	return writeCodexInvalidBodyFrame(ctx, client, map[string]string{"type": "invalid_request_error", "message": msg})
 }
 
 // rejectCodexWSInvalidBody 拨号/首帧落点的本地拒绝：写错误帧并按 relay 前错误策略关闭客户端，

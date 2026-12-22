@@ -32,7 +32,7 @@ func newConversationSched(t *testing.T, accs ...*domain.Account) (*Scheduler, Ro
 
 func reserveOnce(t *testing.T, s *Scheduler, route RouteRef, conv bool) *Selection {
 	t.Helper()
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r", Conversation: conv}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r"}, route, Execution{Conversation: conv}, Eligibility{})
 	require.NoError(t, err)
 	sel, _, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -141,7 +141,7 @@ func TestReserveConversationNoNewAllocs(t *testing.T) {
 		for _, conv := range []bool{false, true} {
 			var sel *Selection
 			allocs := testing.AllocsPerRun(1000, func() {
-				plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r", Conversation: conv}, route)
+				plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "r"}, route, Execution{Conversation: conv}, Eligibility{})
 				if err != nil {
 					t.Fatal(err)
 				}

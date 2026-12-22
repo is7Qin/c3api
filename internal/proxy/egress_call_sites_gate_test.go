@@ -113,6 +113,12 @@ func TestEgressCallSitesDecorated(t *testing.T) {
 	probeFiles := egressPackageSourceFiles(t, repoRelDir(t, "internal/probe"))
 	require.Positive(t, len(probeFiles), "internal/probe 非测试源为 0：门禁在空转")
 
+	// Files has no decorator or inbound headers by design. Inventory these
+	// separately so the decorated method and nil gates remain exact.
+	fileMethods := map[string]outboundMethod{
+		"FilesCreate": {arity: 8}, "FilesDelete": {arity: 5}, "FilesContent": {arity: 5},
+	}
+	var fileCalls []string
 	seen := map[string]bool{}
 	proxyOutboundCalls, proxyRawJSONCalls, probeOutboundCalls := 0, 0, 0
 	scan := func(files []string, isProbe bool) {
@@ -124,6 +130,12 @@ func TestEgressCallSitesDecorated(t *testing.T) {
 			af, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 			require.NoError(t, err)
 
+			for _, site := range collectEgressCalls(af, fset, fileMethods) {
+				require.False(t, isProbe, "%s", site.pos)
+				require.NotNil(t, site.lastArg, "%s", site.pos)
+				require.False(t, isNilIdent(site.lastArg), "%s", site.pos)
+				fileCalls = append(fileCalls, site.file+"|"+site.fn+"|"+site.method)
+			}
 			for _, site := range collectEgressCalls(af, fset, methods) {
 				// 计数按**调用点**（不是去重键）：同一函数里两个 ImagesRaw（流式/
 				// 非流式分支）是两个接线点。
@@ -152,6 +164,10 @@ func TestEgressCallSitesDecorated(t *testing.T) {
 	}
 	scan(proxyFiles, false)
 	scan(probeFiles, true)
+	require.ElementsMatch(t, []string{
+		"files.go|serveFiles|FilesCreate", "files.go|serveFiles|FilesContent",
+		"files.go|serveFiles|FilesDelete", // only after an owner-pinned revoke
+	}, fileCalls)
 
 	require.Equal(t, wantProxyOutboundCalls, proxyOutboundCalls,
 		"proxy 侧 aiclient 出站调用点数量变了（实际 %d）：新增/删除调用点必须同步本门禁与 spec 记账", proxyOutboundCalls)

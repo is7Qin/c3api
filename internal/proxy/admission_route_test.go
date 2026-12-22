@@ -75,7 +75,7 @@ func (f *admissionFixture) reload(t *testing.T) {
 
 func (f *admissionFixture) hold(t *testing.T, format domain.RequestFormat) (*api.Selection, api.Attempt) {
 	t.Helper()
-	s, _, a, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "holder", UserID: 1, ApplyModelMapping: true})
+	s, _, a, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "holder", UserID: 1}, scheduler.Execution{ApplyModelMapping: true})
 	require.NoError(t, err)
 	t.Cleanup(s.Handle.Release)
 	return s, a
@@ -269,6 +269,167 @@ func TestAdmissionRouteRejection(t *testing.T) {
 				require.Equal(t, want, rows[0].StatusCode)
 			})
 		})
+	}
+}
+
+func (f *admissionFixture) replaceWithBPS(t *testing.T, id int64) {
+	t.Helper()
+	_, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)})
+	a.MaxConcurrency = 1
+	f.accounts[id-1] = a
+	f.reload(t)
+}
+
+func TestConvertedResponsesSkipsNativeOnlyProvider(t *testing.T) {
+	for _, tc := range []struct {
+		dir        domain.ProtocolConvert
+		path, body string
+	}{
+		{domain.ProtocolConvertChatToResp, "/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`},
+		{domain.ProtocolConvertMessToResp, "/v1/messages", `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`},
+	} {
+		for _, variant := range []string{"mixed", "only"} {
+			t.Run(string(tc.dir)+"/"+variant, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					formats := []domain.RequestFormat{domain.FormatOpenAIResponses}
+					if variant == "mixed" {
+						formats = append(formats, domain.FormatOpenAIResponses)
+					}
+					f := newAdmissionRoute(t, formats...)
+					f.replaceWithBPS(t, 1)
+					f.key("ck-1", 1, tc.dir)
+					r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+					r.Header.Set("Authorization", "Bearer ck-1")
+					w := httptest.NewRecorder()
+					AIRouter(f.Proxy).ServeHTTP(w, r)
+					if variant == "mixed" {
+						f.dispatched(t, w, 2)
+					} else {
+						require.Equal(t, 404, w.Code, w.Body.String())
+						require.Empty(t, w.Header().Get("Retry-After"))
+						require.Empty(t, f.calls)
+					}
+					ri, ok := f.sched.Runtime(1)
+					require.True(t, ok)
+					require.Nil(t, ri.LastUsedAt)
+					require.Zero(t, ri.Concurrency)
+					require.Empty(t, f.attempts.snapshot())
+					require.Zero(t, f.admission.account.Load())
+				})
+			})
+		}
+	}
+}
+
+func TestConvertedResponsesHeldNativeNeverWatched(t *testing.T) {
+	f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
+	f.replaceWithBPS(t, 1)
+	_, a := f.hold(t, domain.FormatOpenAIResponses)
+	require.EqualValues(t, 1, a.AccountID, "native Responses can reserve BPS")
+	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+	in := f.firstRoute(r, rm, "converted", "gpt-4o", 32)
+	in.fallback = domain.ProtocolConvertChatToResp
+	q := f.waiting.Begin(1, 1, 1, 1, 32)
+	require.NotNil(t, q)
+	defer q.Close()
+	var d firstDispatch
+	first := f.scanFirst(&in, &d, false, q, nil)
+	require.ErrorIs(t, d.err, api.ErrTransportUnsupported)
+	require.False(t, first.Busy)
+	require.False(t, q.Armed())
+}
+
+func TestConvertedResponsesWakeOnlyOnCompatibleCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const format = domain.FormatOpenAIResponses
+		f := newAdmissionRoute(t, format, format)
+		f.replaceWithBPS(t, 1)
+		f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+		publishAdmissionAffinity(f.Proxy, format, 1, 2)
+		native, _ := f.hold(t, format)
+		other, _ := f.hold(t, format)
+		w := httptest.NewRecorder()
+		go f.HandleChat(w, stickyChat("ck-1"))
+		f.parked(t)
+		native.Handle.Release()
+		f.parked(t)
+		require.EqualValues(t, 1, f.admission.account.Load())
+		other.Handle.Release()
+		f.dispatched(t, w, 2)
+		require.Zero(t, f.admission.affinitySpill.Load(), "incompatible preference cannot trigger grace")
+	})
+}
+
+func TestConvertedResponsesRetryKeepsUpstreamFailure(t *testing.T) {
+	const format = domain.FormatOpenAIResponses
+	f := newAdmissionRoute(t, format, format)
+	f.replaceWithBPS(t, 1)
+	f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+	publishAdmissionAffinity(f.Proxy, format, 2, 1)
+	f.waiting = nil
+	f.status, f.cfg.FailoverAttempts = 500, 2
+	w := chatOnce(f.Proxy, "ck-1")
+	require.Equal(t, 502, w.Code, w.Body.String())
+	require.Len(t, f.calls, 1)
+	require.EqualValues(t, 2, f.calls[0].AccountID)
+	require.EqualValues(t, 1, f.calls[0].Ordinal)
+	ri, ok := f.sched.Runtime(1)
+	require.True(t, ok)
+	require.Nil(t, ri.LastUsedAt, "retry must skip the incompatible tail")
+}
+
+func TestAdmissionRouteBusyMissingFallback(t *testing.T) {
+	for _, target := range []string{"absent", "incompatible"} {
+		t.Run(target, func(t *testing.T) {
+			formats := []domain.RequestFormat{domain.FormatOpenAIChat}
+			if target == "incompatible" {
+				formats = append([]domain.RequestFormat{domain.FormatOpenAIResponses}, formats...)
+			}
+			f := newAdmissionRoute(t, formats...)
+			if target == "incompatible" {
+				f.replaceWithBPS(t, 1)
+			}
+			f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+			f.hold(t, domain.FormatOpenAIChat)
+			f.waiting = nil
+			w := chatOnce(f.Proxy, "ck-1")
+			require.Equal(t, 429, w.Code, w.Body.String())
+			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			require.Empty(t, f.calls)
+		})
+	}
+}
+
+func TestAdmissionRouteBlanketMissingFallbackNoWait(t *testing.T) {
+	const format = domain.FormatOpenAIChat
+	f := newAdmissionRoute(t, format)
+	f.accounts[0].Template.Models = nil
+	f.reload(t)
+	f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(format), "gpt-4o"), nil)
+	f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+	f.hold(t, format)
+	f.waiting = nil
+	for _, tc := range []struct {
+		model  string
+		status int
+		retry  string
+	}{
+		{"gpt-4o", 429, "1"},
+		{"", 404, ""},
+	} {
+		media := mediaChat
+		if tc.model == "" {
+			media = strings.Replace(media, `"model":"gpt-4o",`, "", 1)
+		}
+		for _, body := range []string{`{"model":"` + tc.model + `","messages":[]}`, media} {
+			w := postMedia(f.Proxy, "/v1/chat/completions", body)
+			require.Equal(t, tc.status, w.Code, "model=%q: %s", tc.model, w.Body.String())
+			require.Equal(t, tc.retry, w.Header().Get("Retry-After"))
+			require.Empty(t, f.calls)
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, f.admission.account.Load())
+		}
 	}
 }
 
@@ -696,7 +857,7 @@ func admissionBench(tb testing.TB, affinity bool) (direct, enabled func()) {
 	r := chatReq("ck-1")
 	const id = "0123456789abcdef0123456789abcdef"
 	direct = func() {
-		s, _, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", api.AttemptPlanIdentity{RequestID: id, UserID: 1, ApplyModelMapping: true, HasAffinity: affinity, AffinityHash: 42})
+		s, _, _, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o", api.AttemptPlanIdentity{RequestID: id, UserID: 1}, scheduler.Execution{ApplyModelMapping: true, HasAffinity: affinity, AffinityHash: 42})
 		if err != nil {
 			panic(err)
 		}

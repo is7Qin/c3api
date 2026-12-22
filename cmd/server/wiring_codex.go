@@ -219,6 +219,8 @@ func newCodexFace(d codexDeps) *codexFace {
 	f.quotaW = quotaW
 	f.bps = bpsAdapter
 	px := proxy.New(proxy.Config{
+		FilesModel:            cfg.Proxy.FilesModel,
+		FilesTemplateID:       cfg.Proxy.FilesTemplateID,
 		MaxBodySize:           cfg.Proxy.MaxBodySize,
 		UpstreamTimeout:       cfg.Proxy.UpstreamTimeout,
 		UpstreamStreamTimeout: cfg.Proxy.UpstreamStreamTimeout,

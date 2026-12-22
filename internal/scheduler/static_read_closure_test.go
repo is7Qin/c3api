@@ -116,7 +116,7 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.ID":                       {staticPathField, "accountID"},
 	"$S.acc.Name":                     {staticPathField, "name"},
 	"$S.acc.TemplateID":               {staticPathField, "templateID"},
-	"$S.acc.BaseURL":                  {staticPathField, "baseURL"},
+	"$S.acc.BaseURL":                  {staticPathField, "baseURL"},     // nil 与同值覆盖另由 flags.planKeyManagedFiles 区分
 	"$S.acc.UpstreamKey":              {staticPathField, "factsDigest"}, // 上游鉴权键：factsDigest 的 upstreamKey 段（消费面另有 Selection.UpstreamKey 的数据面透传，同源于本路径）
 	"$S.acc.MaxConcurrency":           {staticPathField, "maxConcurrency"},
 	"$S.acc.Enabled":                  {staticPathField, "flags"}, // 承载位 = planKeyFlags 里的一位（与 $S.routable 同一枚字段的两个位，见该类型注释）
@@ -191,8 +191,9 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.groupIDs": {staticPathField, "groupIDsDigest"},
 
 	// --- 派生缓存位点（写目标 + 读回；非源字段） ---
-	"$S.key":     {staticPathDerived, "canonical digest 复用位点：newSnapshotStatic 单次 av.key=k 写入、planKeyOf 读回；源字段读经 $S.acc.*/$S.tpl.*/$S.groupIDs 完整登记"},
-	"$S.payload": {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
+	"$S.transport": {staticPathDerived, "newSnapshotStatic 由 $S.tpl.CredentialType 和 $S.tpl.Upstream（credentialType / upstreamPathsKey）定型；reserveOnView 仅读能力集"},
+	"$S.key":       {staticPathDerived, "canonical digest 复用位点：newSnapshotStatic 单次 av.key=k 写入、planKeyOf 读回；源字段读经 $S.acc.*/$S.tpl.*/$S.groupIDs 完整登记"},
+	"$S.payload":   {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
 	// 单字段读回（spec credential-rotation-propagation §N2）：reserveOnView 在装配
 	// selection 时把摘要**随租借冻结**（`payloadDigest: curAv.payload.payloadDigest`）。
 	// 它是派生位（不是凭据原文），所以归 derived：④ 的"原文只许构造函数读"仍成立，

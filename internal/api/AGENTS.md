@@ -15,14 +15,17 @@
 | `Selection` | 结构体（实测 20 个只读字段） | 一次派发的**具体结构**。数据面直读字段、零成本。**它不是控制面对象**——私有租约/会话状态在 `Selection.Handle` 背后 |
 | `SelectionHandle` | 接口，**恰好 4 个方法**（`Release` / `Thread` / `StepIdentity` / `Credential`） | 控制面私有句柄。数据面只经它触碰生命周期，别的一概不暴露 |
 | `AttemptPlan` | 接口，**恰好 2 个方法**（`ContinuationIncompatible` / `AbandonLastAttempt`） | 计划的窄消费面。`ReserveAttempt` 属控制面编排，**不在**计划接口上 |
-| 运行期选号哨兵 | `errors.go` | 组不存在 / 格式不可路由 / 计划未就绪 / 账号不可用 / 计划尝试耗尽 |
+| 运行期选号哨兵 | `errors.go` | 组不存在 / 格式不可路由 / 计划未就绪 / 账号不可用 / 计划尝试耗尽；静态包装 `ErrTemplateExcluded` 和 `ErrTransportUnsupported` 均属于 `ErrFormatUnavailable`，判定用 `errors.Is` |
 
 `HandleOrDetached` 是数据面**唯一**的句柄取值口：`nil` 或零值 `Selection` ⇒ 分离句柄。
 
-`Selection.Conversation` 的语义是 **`AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`**：
-计划级意图（"这次请求带对话标识且会话簿已装配"）由数据面填，第二个合取项由控制面按
+`AttemptPlanIdentity` 只含请求 ID、用户 ID、实际路由类、请求模型、路由代际。调度器绑定后三项，
+执行选项、候选资格及扫描失败原因不属于身份。
+
+`Selection.Conversation` 在 Codex 通道的语义是 **`Execution.Conversation ∧ 凭据面可参与会话簿`**：
+执行意图（"这次请求带对话标识且会话簿已装配"）由数据面填，第二个合取项由控制面按
 `credential.SupportsConversationBook`（face == Codex 后端面）收紧——所以
-`Selection.Conversation` 可能比 `AttemptPlanIdentity.Conversation` **更窄**（siwc：带对话
+`Selection.Conversation` 可能比 `Execution.Conversation` **更窄**（siwc：带对话
 标识但平台面无会话簿 ⇒ 恒走槽位路径）。数据面只读结论，不按凭据类型分支。
 
 ## 不变量

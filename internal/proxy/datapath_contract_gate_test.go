@@ -107,7 +107,9 @@ const (
 	// selectWithPlan 移到测试夹具，非测试源少一个 *api.Selection 返回位点（99 → 98）。
 	// ws_rounds.go（文件 67 → 68）：observeWSFrame、resolveRaced 和 abortWSRound
 	// 各接收一处 *api.Selection（98 → 101），不新增句柄调用或租约释放。
-	datapathScanFiles     = 68
+	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
+	// files_admission.go、files.go 和 files_upload.go 复用 firstDispatch 和现有租约释放点。
+	datapathScanFiles     = 72
 	datapathContractSites = 101
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47

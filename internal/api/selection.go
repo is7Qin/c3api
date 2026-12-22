@@ -56,7 +56,7 @@ type Selection struct {
 	Ext                     *domain.AccountExt
 	CandidateFingerprint    string
 	// Conversation 本次预留走**会话路径**：
-	// `AttemptPlanIdentity.Conversation ∧ 凭据面可参与会话簿`。
+	// `Execution.Conversation ∧ 凭据面可参与会话簿`（仅 Codex 通道收窄）。
 	//
 	// 第二个合取项是控制面的事（`credential.SupportsConversationBook`：只有 codex
 	// 后端面能参与，平台面 siwc 不能）——它在这里已经**算完**，数据面只读结论：为真时

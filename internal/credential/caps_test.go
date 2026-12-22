@@ -437,6 +437,14 @@ func TestCapsTablesSplitByAxis(t *testing.T) {
 // 把锁。补偿它的是 TestPredicatesOnUnknownType：那条锁的是表外语义（golden 不覆盖
 // 的维度），恰是通道派生最容易翻车的地方。
 
+func TestSupportsManagedFiles(t *testing.T) {
+	for typ := range typeBehaviorGolden {
+		require.Equal(t, typ == TypeAPIKey, SupportsManagedFiles(typ), "%q", typ)
+	}
+	require.False(t, SupportsManagedFiles(""))
+	require.False(t, SupportsManagedFiles("unknown"))
+}
+
 // TestHasUsageFace 上游额度面（`HasUsageFace` = `face` 列的投影）逐类型：**只有**
 // Codex 后端面有额度端点（`wham/usage`），平台面/静态面/BPS 面都没有。
 //
@@ -469,6 +477,24 @@ func TestHasUsageFace(t *testing.T) {
 	for typ := range typeCapsTable {
 		require.Equal(t, typ.UpstreamFace() == FaceCodexBackend, typ.HasUsageFace(),
 			"%q：HasUsageFace 必须恒等于 face == FaceCodexBackend", typ)
+	}
+}
+
+func TestSupportsMedia(t *testing.T) {
+	const all = MediaAudio | MediaVideo | MediaEnvelope
+	for _, tc := range []struct {
+		typ  Type
+		pass Media
+	}{
+		{TypeAPIKey, all}, {TypeResponsesSpecial, all}, {TypeCustom, all},
+		{TypeCodexOAuth, all}, {TypeCodexPAT, all}, {TypeSIWC, MediaAudio},
+		{TypeBPS, 0}, {"", 0}, {"unknown", 0},
+	} {
+		require.Equal(t, tc.pass, tc.typ.MediaCapabilities(), "type %q", tc.typ)
+		for needs := Media(0); needs <= all; needs++ {
+			require.Equal(t, needs&^tc.pass == 0, SupportsMedia(tc.typ, needs), "type %q, needs %d", tc.typ, needs)
+		}
+		require.False(t, SupportsMedia(tc.typ, all+1), "unknown features are never proven")
 	}
 }
 
@@ -531,7 +557,18 @@ func TestConversationBookCapabilityIsNotContinuation(t *testing.T) {
 	require.True(t, contOnly.SupportsContinuation(), "替身的能力位是 true —— 两位必须独立")
 }
 
-// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**12 个布尔谓词全部必须
+func TestConvertedResponsesTransport(t *testing.T) {
+	want := map[Type]bool{
+		TypeAPIKey: true, TypeResponsesSpecial: true, TypeCustom: true,
+		TypeCodexOAuth: true, TypeCodexPAT: true, TypeSIWC: true, TypeBPS: false,
+	}
+	require.Len(t, want, len(typeCapsTable))
+	for typ, supported := range want {
+		require.Equal(t, supported, typ.SupportsConvertedResponses(), "%s", typ)
+	}
+}
+
+// TestPredicatesOnUnknownType 表外类型（非法/未注册）上，**13 个布尔谓词全部必须
 // false**——逐谓词显式枚举，不写「全部谓词」的模糊断言。
 //
 // 为什么单独锁：拆表后通道轴谓词仍全部由 typeCapsTable 的 ch 派生，而 ChannelOf 的零值
@@ -560,6 +597,7 @@ func TestPredicatesOnUnknownType(t *testing.T) {
 		{"UsesOAuthColumns", Type.UsesOAuthColumns},
 		{"HasUsageFace", Type.HasUsageFace},
 		{"SupportsConversationBook", Type.SupportsConversationBook},
+		{"SupportsConvertedResponses", Type.SupportsConvertedResponses},
 	}
 	for _, unknown := range []Type{"", "bogus", "codex_oauth"} {
 		for _, p := range predicates {

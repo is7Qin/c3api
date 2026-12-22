@@ -51,6 +51,38 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
+func TestFilesConfig(t *testing.T) {
+	clearC3APIEnv(t)
+	setenvRequired(t)
+	c, err := Load("")
+	require.NoError(t, err)
+	require.Empty(t, c.Proxy.FilesModel)
+	require.Zero(t, c.Proxy.FilesTemplateID)
+	for _, setting := range []string{
+		`files_model = "model"`, `files_template_id = 1`, `files_model = ""`, `files_template_id = 0`,
+		`files_model = "", files_template_id = 0`, `files_model = " ", files_template_id = 1`,
+		`files_model = " model", files_template_id = 1`, `files_model = "a\nb", files_template_id = 1`,
+		`files_model = "` + strings.Repeat("m", 257) + `", files_template_id = 1`,
+		`files_model = 123, files_template_id = 1`, `files_model = "m", files_template_id = -1`,
+		`files_model = "m", files_template_id = 0`, `files_model = "m", FILES_TEMPLATE_ID = true`,
+		`files_model = "m", files_template_id = 1.5`, `files_model = "m", files_template_id = "0x12"`,
+		`files_model = "m", files_template_id = 1, Files_Template_ID = 2`,
+	} {
+		_, err := Load(writeConfig(t, "proxy = { "+setting+" }"))
+		require.Error(t, err, setting)
+	}
+	c, err = Load(writeConfig(t, `proxy = { files_model = "org/gpt-4o", files_template_id = 42 }`))
+	require.NoError(t, err)
+	require.Equal(t, "org/gpt-4o", c.Proxy.FilesModel)
+	require.EqualValues(t, 42, c.Proxy.FilesTemplateID)
+	t.Setenv("C3API_PROXY_FILES_MODEL", "gpt-4o")
+	t.Setenv("C3API_PROXY_FILES_TEMPLATE_ID", "42")
+	c, err = Load("")
+	require.NoError(t, err)
+	require.Equal(t, "gpt-4o", c.Proxy.FilesModel)
+	require.EqualValues(t, 42, c.Proxy.FilesTemplateID)
+}
+
 func TestAdmissionConfig(t *testing.T) {
 	clearC3APIEnv(t)
 	setenvRequired(t)

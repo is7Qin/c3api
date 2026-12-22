@@ -8,9 +8,12 @@ import (
 	"encoding"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 	_ "time/tzdata" // 单二进制内嵌 IANA 库：Alpine 运行镜像不安装 tzdata。
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/knadh/koanf/parsers/toml/v2"
@@ -122,6 +125,8 @@ type RedisConfig struct {
 }
 
 type ProxyConfig struct {
+	FilesModel             string        `koanf:"files_model"`
+	FilesTemplateID        int64         `koanf:"files_template_id"`
 	MaxBodySize            int64         `koanf:"max_body_size"`
 	MaxInflight            int64         `koanf:"max_inflight"`
 	ConcurrencyWaitTimeout time.Duration `koanf:"concurrency_wait_timeout"`
@@ -278,7 +283,7 @@ func Load(path string) (*Config, error) {
 	if err := k.UnmarshalWithConf("", c, koanf.UnmarshalConf{
 		DecoderConfig: &mapstructure.DecoderConfig{
 			DecodeHook: mapstructure.ComposeDecodeHookFunc(
-				checkAdmissionTypes,
+				checkProxyTypes,
 				mapstructure.StringToTimeDurationHookFunc(),
 				textUnmarshalerHookFunc()),
 			WeaklyTypedInput: true,
@@ -291,12 +296,33 @@ func Load(path string) (*Config, error) {
 }
 
 // 在 WeaklyTypedInput 把 false、0.5 截成 0（关闭等待）或 true 变成 1 个等待位之前拦截。
-func checkAdmissionTypes(_ reflect.Type, to reflect.Type, data any) (any, error) {
+func checkProxyTypes(_ reflect.Type, to reflect.Type, data any) (any, error) {
 	if to != reflect.TypeOf(ProxyConfig{}) {
 		return data, nil
 	}
 	fields, _ := data.(map[string]any)
+	// Only omission disables Files. Catch explicit zero, aliases and weak conversions
+	// before they can select a different deployment-wide namespace.
+	var modelSet, idSet bool
 	for name, value := range fields {
+		switch {
+		case strings.EqualFold(name, "files_model"):
+			model, _ := value.(string)
+			if modelSet || model == "" {
+				return nil, fmt.Errorf("proxy.files_model must be a single non-empty string")
+			}
+			modelSet = true
+		case strings.EqualFold(name, "files_template_id"):
+			id, ok := value.(int64)
+			if raw, isString := value.(string); isString {
+				parsed, err := strconv.ParseInt(raw, 10, 64)
+				id, ok = parsed, err == nil && strconv.FormatInt(parsed, 10) == raw
+			}
+			if idSet || !ok || id <= 0 {
+				return nil, fmt.Errorf("proxy.files_template_id must be a single positive integer")
+			}
+			idSet = true
+		}
 		switch value.(type) {
 		case bool, float64:
 			// 与解码器的字段匹配规则一致，不能只查小写键。
@@ -332,6 +358,12 @@ func checkAdmissionTypes(_ reflect.Type, to reflect.Type, data any) (any, error)
 const routingRetentionMargin = 24 * time.Hour
 
 func validate(c *Config) error {
+	if model := c.Proxy.FilesModel; model != "" || c.Proxy.FilesTemplateID != 0 {
+		if c.Proxy.FilesTemplateID <= 0 || model == "" || len(model) > 256 || !utf8.ValidString(model) ||
+			strings.IndexFunc(model, func(r rune) bool { return !unicode.IsPrint(r) || unicode.IsSpace(r) || r == '*' }) != -1 {
+			return fmt.Errorf("proxy.files_model (one logical model, 1..256 bytes) and proxy.files_template_id (>0) must be set together")
+		}
+	}
 	for _, d := range []struct {
 		path      string
 		value     time.Duration

@@ -276,7 +276,7 @@ func TestFoldProducer_panicClosesChainAsIncomplete(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
 	rec, fc := wireObserverHarness(t, p)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-flow-panic", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-flow-panic", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req-flow-panic", plan.Identity().RequestID)
@@ -319,7 +319,7 @@ func TestFoldProducer_duplicateCompletionAppendsExactlyOnce(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 2, []int64{1, 2})
 	rec, _ := wireObserverHarness(t, p)
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
-		scheduler.AttemptPlanIdentity{RequestID: "req-flow-dup", UserID: 1})
+		scheduler.AttemptPlanIdentity{RequestID: "req-flow-dup", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req-flow-dup", plan.Identity().RequestID)

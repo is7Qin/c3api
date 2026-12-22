@@ -2,6 +2,8 @@
 package scheduler
 
 import (
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -20,6 +22,43 @@ func publishAttemptDecision(s *Scheduler, route RouteRef, decision *RouteDecisio
 	})
 }
 
+func TestExecutionOnlyControlsTheWalk(t *testing.T) {
+	want := reflect.TypeOf(struct {
+		MaxAttempts       uint8
+		ApplyModelMapping bool
+		AffinityHash      uint64
+		HasAffinity       bool
+		Conversation      bool
+	}{})
+	require.True(t, reflect.TypeOf(Execution{}).ConvertibleTo(want), "execution fields must match %s exactly", want)
+}
+
+func TestAttemptPlanIdentityStableAcrossExecutionAndEligibility(t *testing.T) {
+	tmpl := tpl(1, domain.FormatOpenAIResponses, nil)
+	s := newTestScheduler(t, []*domain.Account{acc(1, tmpl, 1), acc(2, tmpl, 1), acc(3, tmpl, 1)})
+	route := RouteRefFor(10, string(domain.FormatOpenAIResponses), "")
+	decision := &RouteDecision{
+		Primary: ccPrimary(1),
+		Explore: ExploreDecision{Ordered: ccExplore(2, 3), Weights: map[int64]int{2: 1, 3: 1}, Cumulative: []uint64{1, 2}, Total: 2, Fallback: fallbackIndexes(0, 1), ExploreBP: 5000},
+	}
+	publishAttemptDecision(s, route, decision)
+	route.Model = "requested"
+	seed := AttemptPlanIdentity{RequestID: "same", UserID: 7, RequestedModel: "old", RouteClassID: "old", RoutingGeneration: 999}
+	plain, err := s.NewAttemptPlan(seed, route, Execution{}, Eligibility{})
+	require.NoError(t, err)
+	changed, err := s.NewAttemptPlan(seed, route,
+		Execution{MaxAttempts: 1, ApplyModelMapping: true, HasAffinity: true, AffinityHash: 42, Conversation: true},
+		Eligibility{Required: domain.TransportConvertedResponses | domain.MediaTransport(credential.MediaVideo), Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateExclude}})
+	require.NoError(t, err)
+	require.Equal(t, AttemptPlanIdentity{RequestID: "same", UserID: 7, RequestedModel: "requested", RouteClassID: decision.RouteClassID, RoutingGeneration: s.View().Generation()}, plain.Identity())
+	require.Equal(t, plain.Identity(), changed.Identity())
+	require.Equal(t, laneHashForPlan(plain.Identity()), laneHashForPlan(changed.Identity()))
+	require.Equal(t, exploreHashForPlan(plain.Identity(), 0), exploreHashForPlan(changed.Identity(), 0))
+	require.True(t, plain.sampleValid && changed.sampleValid)
+	require.Equal(t, plain.sampleIdx, changed.sampleIdx)
+	require.Equal(t, plain.exploreFirst, changed.exploreFirst)
+}
+
 func TestSchedulerNewAttemptPlanReservesExactCompiledRoute(t *testing.T) {
 	tplx := tpl(1, domain.FormatOpenAIChat, []string{"m"})
 	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 1), acc(2, tplx, 1)})
@@ -30,7 +69,7 @@ func TestSchedulerNewAttemptPlanReservesExactCompiledRoute(t *testing.T) {
 		Degraded: ccDegraded(3),
 	})
 
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-1", UserID: 7}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-1", UserID: 7}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	// the query key stays normalized; RouteClassID is borrowed from
 	// the interned published decision.
@@ -65,7 +104,7 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3, 5, 4)})
 
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-2"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-2"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 
 	acc1, ok := s.View().Account(1)
@@ -107,11 +146,15 @@ func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	fixed.CredentialType = credential.TypeCustom
 	fixed.Upstream = domain.NewTemplateUpstream(map[string]string{"gemini": "models/{model}:generateContent"}, nil)
 	dynamic := tpl(2, domain.FormatGemini, []string{"m"})
+	dynamic.CredentialType = credential.TypeCustom
+	dynamic.Upstream = domain.NewTemplateUpstream(map[string]string{"gemini": "models/{model}:{action}"}, nil)
 	s := newTestScheduler(t, []*domain.Account{acc(1, fixed, 1), acc(2, dynamic, 1)})
 	route := RouteRefFor(10, string(domain.FormatGemini), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	identity := AttemptPlanIdentity{RequestID: "count", MaxAttempts: 1, RequireGeminiAction: true}
-	plan, err := s.NewAttemptPlan(identity, route)
+	identity := AttemptPlanIdentity{RequestID: "count"}
+	exec := Execution{MaxAttempts: 1}
+	eligibility := Eligibility{Required: domain.TransportDynamicAction}
+	plan, err := s.NewAttemptPlan(identity, route, exec, eligibility)
 	require.NoError(t, err)
 	stale := plan
 	leases := 0
@@ -125,21 +168,25 @@ func TestReserveAttemptGeminiActionUsesCurrentPlanKey(t *testing.T) {
 	require.Nil(t, got.PreviousAttemptID)
 	require.Equal(t, qualityClassHexForWithOp(domain.FormatGemini, "m", domain.OpGeminiGenerate), got.QualityClassID)
 
-	// 账号 2 换为写死动作的模板。旧计划不得越过 planKey 围栏宣称「全部不支持」。
+	// 仅模板路径改变。旧计划不得越过 planKey 围栏宣称「全部不支持」。
+	changed := *dynamic
+	changed.Upstream = fixed.Upstream
 	m := s.Loader().(*memLoader)
 	m.mu.Lock()
-	m.byGroup[10] = []*domain.Account{acc(1, fixed, 1), acc(2, fixed, 1)}
+	m.byGroup[10] = []*domain.Account{acc(1, fixed, 1), acc(2, &changed, 1)}
 	m.mu.Unlock()
 	s.InvalidateGroup(10)
 	s.compileOnce()
 	_, _, err = s.ReserveAttempt(&stale)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-	require.False(t, stale.GeminiActionUnsupported())
-	fresh, err := s.NewAttemptPlan(identity, route)
+	require.NotErrorIs(t, err, api.ErrTransportUnsupported)
+	fresh, err := s.NewAttemptPlan(identity, route, exec, eligibility)
 	require.NoError(t, err)
 	_, _, err = s.ReserveAttempt(&fresh)
-	require.ErrorIs(t, err, api.ErrFormatUnavailable)
-	require.True(t, fresh.GeminiActionUnsupported())
+	require.Equal(t, api.ErrTransportUnsupported, err)
+	require.ErrorIs(t, fmt.Errorf("wrapped: %w", err), api.ErrFormatUnavailable)
+	_, _, err = s.ReserveAttempt(&fresh)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "a scan with no visits has no inherited proof")
 	require.Equal(t, 1, leases, "过期和无动作的候选都不占槽")
 }
 
@@ -164,9 +211,8 @@ func geminiDefaultPlan(t *testing.T, n, capableID int) (*Scheduler, AttemptPlan)
 	route := RouteRefFor(10, string(domain.FormatGemini), "")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(ids...)})
 	route.Model = "request-model"
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{
-		RequestID: "count", MaxAttempts: 2, RequireGeminiAction: true, ApplyModelMapping: true,
-	}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "count"}, route,
+		Execution{MaxAttempts: 2, ApplyModelMapping: true}, Eligibility{Required: domain.TransportDynamicAction})
 	require.NoError(t, err)
 	return s, plan
 }
@@ -207,12 +253,39 @@ func TestReserveAttemptGeminiActionKeepsCurrentAfterRejectedTail(t *testing.T) {
 	sel, first, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	sel.Handle.Release()
+	abandoned := plan
+	abandoned.AbandonLastAttempt()
+	_, _, err = s.ReserveAttempt(&abandoned)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "an abandoned lease still counts as reservation history")
 	_, _, err = s.ReserveAttempt(&plan)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-	require.False(t, plan.GeminiActionUnsupported())
+	require.NotErrorIs(t, err, api.ErrTransportUnsupported)
 	current, ok := plan.CurrentAttempt()
 	require.True(t, ok)
 	require.Equal(t, first, current)
+}
+
+func TestTransportProofRequiresPostPinVisits(t *testing.T) {
+	s, base := geminiDefaultPlan(t, 2, 2)
+	one := base.route.Primary[0]
+	first := FirstReservation{Pin: &AdmissionPin{AccountID: 1, Fingerprint: one.Fingerprint, IdentityRevision: one.IdentityRevision}}
+	plan := base
+	_, _, err := s.ReserveFirst(&plan, &first)
+	require.ErrorIs(t, err, api.ErrTransportUnsupported, "only the incompatible candidate matches this pin")
+	first.Pin.IdentityRevision++
+	plan = base
+	_, _, err = s.ReserveFirst(&plan, &first)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+	reuseByID(s, 2).runtime.state.Store(&accState{status: domain.StatusDisabled})
+	_, _, err = s.ReserveAttempt(&base)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "a dynamically disabled compatible sibling is not proof")
+
+	route := RouteRefFor(10, string(domain.FormatGemini), "m")
+	publishAttemptDecision(s, route, &RouteDecision{})
+	empty, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, Execution{}, Eligibility{Required: domain.TransportDynamicAction})
+	require.NoError(t, err)
+	_, _, err = s.ReserveAttempt(&empty)
+	require.ErrorIs(t, err, api.ErrNoAvailable)
 }
 
 func TestSchedulerReserveAttemptUsesClusterBorrowSnapshotOnce(t *testing.T) {
@@ -220,7 +293,7 @@ func TestSchedulerReserveAttemptUsesClusterBorrowSnapshotOnce(t *testing.T) {
 	s.SetInstancesProvider(fixedN(2))
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-3"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-3"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	s.concView.Store(&clusterView{accounts: map[int64]concSnap{
 		1: {total: 2, selfLast: 2, at: time.Now()},
@@ -238,7 +311,7 @@ func TestSchedulerReserveAttemptUsesClusterBorrowSnapshotOnce(t *testing.T) {
 
 func TestSchedulerNewAttemptPlanRejectsMissingExactRoute(t *testing.T) {
 	s := newTestScheduler(t, []*domain.Account{acc(1, tpl(1, domain.FormatOpenAIChat, []string{"m"}), 1)})
-	_, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "missing"))
+	_, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "missing"), Execution{}, Eligibility{})
 	require.ErrorIs(t, err, api.ErrFormatUnavailable)
 }
 
@@ -248,23 +321,23 @@ func TestSchedulerNewAttemptPlanRejectsMissingExactRoute(t *testing.T) {
 func TestSchedulerNewAttemptPlanPlanNotReady(t *testing.T) {
 	tplx := tpl(1, domain.FormatOpenAIChat, []string{"m"})
 	s := newTestSchedulerStatic(t, []*domain.Account{acc(1, tplx, 1)})
-	_, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "m"))
+	_, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "m"), Execution{}, Eligibility{})
 	require.ErrorIs(t, err, api.ErrPlanNotReady)
 	require.NotErrorIs(t, err, api.ErrFormatUnavailable)
-	_, err = s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(99, string(domain.FormatOpenAIChat), "m"))
+	_, err = s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(99, string(domain.FormatOpenAIChat), "m"), Execution{}, Eligibility{})
 	require.ErrorIs(t, err, api.ErrGroupNotFound)
 
 	// After the first paired publish the same route binds normally, and an
 	// unroutable model keeps ErrFormatUnavailable (404).
 	wireSources(s, nil, nil)
 	s.compileOnce()
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-ready"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "m"))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-ready"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "m"), Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel, _, rerr := s.ReserveAttempt(&plan)
 	require.NoError(t, rerr)
 	require.Equal(t, int64(1), sel.AccountID)
 	sel.Handle.Release()
-	_, err = s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "missing"))
+	_, err = s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "missing"), Execution{}, Eligibility{})
 	require.ErrorIs(t, err, api.ErrFormatUnavailable)
 }
 
@@ -278,7 +351,7 @@ func TestReserveAttemptPreservesConcurrentFailAccount(t *testing.T) {
 	s := newTestScheduler(t, []*domain.Account{acc(1, tpl, 10)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-race", UserID: 1}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-race", UserID: 1}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	failAt := time.Date(2026, 8, 29, 12, 0, 0, 0, time.UTC)
 	reserveAt := failAt.Add(time.Minute)
@@ -364,7 +437,7 @@ func TestRuntimeLastUsedAtProjection(t *testing.T) {
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
 	usedAt := time.Date(2026, 11, 22, 9, 15, 0, 123456789, time.UTC)
 	s.timeNow = func() time.Time { return usedAt }
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-last-used", UserID: 1}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-last-used", UserID: 1}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	accSnap, ok := s.View().Account(1)
 	require.True(t, ok)
@@ -403,4 +476,221 @@ func TestRuntimeLastUsedAtProjection(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, failAt.UnixNano(), ri2.LastUsedAt.UnixNano(),
 		"已 disabled 的幂等早退不得刷新触碰时刻")
+}
+
+func TestMediaReservation(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	s := newTestScheduler(t, []*domain.Account{siwcAcc(1, 1), oauthAcc(2, 1), siwcAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2), Degraded: ccDegraded(3)})
+	id := AttemptPlanIdentity{RequestID: "media"}
+	eligibility := Eligibility{Required: domain.MediaTransport(credential.MediaVideo)}
+	base, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
+	require.NoError(t, err)
+	plan := base
+	sel, got, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	sel.Handle.Release()
+	require.EqualValues(t, 2, got.AccountID)
+	require.EqualValues(t, 1, got.Ordinal)
+	require.Nil(t, got.PreviousAttemptID)
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	last, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, got, last)
+	for _, skipped := range []int64{1, 3} {
+		ri, _ := s.Runtime(skipped)
+		require.Nil(t, ri.LastUsedAt)
+		require.Zero(t, ri.Concurrency)
+	}
+
+	// A replaced leaf does not prove the old plan was incompatible.
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{siwcAcc(1, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&base)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	require.NotErrorIs(t, err, api.ErrTransportUnsupported)
+	fresh, err := s.NewAttemptPlan(id, route, Execution{}, eligibility)
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	concSetCur(s, 1, 1)
+	_, _, err = s.ReserveFirst(&fresh, &first)
+	require.ErrorIs(t, err, ErrFormatUnavailable)
+	require.ErrorIs(t, err, api.ErrTransportUnsupported)
+	require.False(t, first.Busy || first.Watch.Armed())
+	_, ok = fresh.CurrentAttempt()
+	require.False(t, ok)
+}
+
+func TestMediaTransportScope(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	named := tpl(41, resp, []string{"m"})
+	named.BaseURL = "https://provider.example"
+	s := newTestScheduler(t, []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), oauthAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	id := AttemptPlanIdentity{RequestID: "mixed"}
+	e := Eligibility{Required: domain.MediaTransport(credential.MediaVideo), Scope: domain.TemplateScope{ID: 41, Mode: domain.TemplateExclude}}
+	for _, n := range []int64{1, 2, 3} {
+		concSetCur(s, n, 1)
+	}
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+	plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	outside, err := s.NewAttemptPlan(id, route, Execution{}, Eligibility{Required: e.Required, Scope: domain.TemplateScope{ID: 99, Mode: domain.TemplateOnly}})
+	require.NoError(t, err)
+	_, _, err = s.ReserveFirst(&outside, &first)
+	require.Equal(t, api.ErrTemplateExcluded, err, "an out-of-scope mismatch is not transport evidence")
+	require.False(t, first.Busy || first.Watch.Armed())
+	_, _, err = s.ReserveFirst(&plan, &first)
+	require.Equal(t, api.ErrTransportUnsupported, err, "only in-scope candidates count toward mismatch")
+	require.ErrorIs(t, err, api.ErrFormatUnavailable)
+	require.False(t, first.Busy || first.Watch.Armed())
+	require.Zero(t, plan.attemptedCnt)
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3)})
+	plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	stale := plan
+	_, _, err = s.ReserveFirst(&plan, &first)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+	require.True(t, first.Busy && first.Watch.Armed())
+	require.Zero(t, plan.attemptedCnt)
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{acc(1, named, 1), siwcAcc(2, 1), siwcAcc(3, 1)}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	_, _, err = s.ReserveAttempt(&stale)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "a stale in-scope candidate is indeterminate")
+	for _, n := range []int64{1, 2, 3} {
+		ri, _ := s.Runtime(n)
+		require.Nil(t, ri.LastUsedAt)
+	}
+}
+
+func TestFilesTemplateReservation(t *testing.T) {
+	const resp, ws = domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS
+	for _, tc := range []struct {
+		name, origin string
+		valid        bool
+	}{
+		{"normal", "https://provider.example", true}, {"root", "https://provider.example:8443/", true},
+		{"loopback", "http://127.0.0.1:8080", true}, {"v6", "http://[::1]:8080/", true},
+		{"prefix", "https://provider.example/zen", false}, {"encoded root", "https://provider.example/%2F", false},
+		{"plaintext", "http://provider.example", false}, {"localhost", "http://localhost", false},
+		{"userinfo", "https://user@provider.example", false}, {"query", "https://provider.example?", false}, {"fragment", "https://provider.example#", false},
+		{"override", "https://provider.example", false}, {"wrong provider", "https://provider.example", false},
+		{"custom", "https://provider.example", false}, {"special", "https://provider.example", false}, {"unknown", "https://provider.example", false},
+		{"patch", "https://provider.example", false}, {"extra format", "https://provider.example", false}, {"WS only", "https://provider.example", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			template := tpl(1, resp, []string{"m"})
+			template.BaseURL = tc.origin
+			a := acc(1, template, 1)
+			format := resp
+			switch tc.name {
+			case "override":
+				a.BaseURL = new(tc.origin)
+			case "wrong provider":
+				template.CredentialType = credential.TypeSIWC
+			case "special":
+				template.CredentialType = credential.TypeResponsesSpecial
+			case "custom":
+				template.CredentialType = credential.TypeCustom
+			case "unknown":
+				template.CredentialType = ""
+			case "patch":
+				template.Upstream = domain.NewTemplateUpstream(nil, &domain.RequestPatch{})
+			case "extra format":
+				template.SupportedFormats = []domain.RequestFormat{resp, domain.FormatOpenAIImages}
+			case "WS only":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws}
+			case "root":
+				format, template.SupportedFormats = ws, []domain.RequestFormat{ws, resp}
+			}
+			s := newTestScheduler(t, []*domain.Account{a, acc(2, tpl(2, format, []string{"m"}), 1)})
+			route := RouteRefFor(10, string(format), "m")
+			publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
+			id := AttemptPlanIdentity{RequestID: "managed"}
+			e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateOnly}}
+			plan, err := s.NewAttemptPlan(id, route, Execution{}, e)
+			require.NoError(t, err)
+			first := FirstReservation{Watch: admissionTicket(t)}
+			sel, a1, err := s.ReserveFirst(&plan, &first)
+			if tc.valid {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, a1.AccountID)
+				sel.Handle.Release()
+				abandoned := plan
+				abandoned.AbandonLastAttempt()
+				_, _, err = s.ReserveAttempt(&abandoned)
+				require.ErrorIs(t, err, api.ErrAttemptsExhausted, "excluded tail cannot supersede an abandoned reservation")
+				_, _, err = s.ReserveAttempt(&plan)
+				require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+				last, ok := plan.CurrentAttempt()
+				require.True(t, ok)
+				require.Equal(t, a1, last)
+			} else {
+				require.Equal(t, api.ErrTemplateExcluded, err)
+				require.ErrorIs(t, fmt.Errorf("wrapped: %w", err), api.ErrFormatUnavailable)
+				require.False(t, first.Busy || first.Watch.Armed())
+				_, ok := plan.CurrentAttempt()
+				require.False(t, ok)
+			}
+			// Ineligible dedicated templates must not be used even for plain requests or retries.
+			e.Scope.Mode = domain.TemplateNative
+			if tc.valid {
+				e.Scope.Mode = domain.TemplateExclude
+			}
+			plan, err = s.NewAttemptPlan(id, route, Execution{}, e)
+			require.NoError(t, err)
+			sel, a1, err = s.ReserveAttempt(&plan)
+			require.NoError(t, err)
+			require.EqualValues(t, 2, a1.AccountID)
+			require.EqualValues(t, 1, a1.Ordinal)
+			sel.Handle.Release()
+			_, _, err = s.ReserveAttempt(&plan)
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			if !tc.valid {
+				ri, _ := s.Runtime(1)
+				require.Nil(t, ri.LastUsedAt)
+			}
+		})
+	}
+}
+
+func TestFilesSameOriginOverrideInvalidatesPlan(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	template := tpl(1, resp, []string{"m"})
+	template.BaseURL = "https://provider.example"
+	s := newTestScheduler(t, []*domain.Account{acc(1, template, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	id := AttemptPlanIdentity{RequestID: "file"}
+	e := Eligibility{Scope: domain.TemplateScope{ID: 1, Mode: domain.TemplateNative}}
+	old, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	replaced := acc(1, template, 1)
+	replaced.BaseURL = new(template.BaseURL)
+	m := s.Loader().(*memLoader)
+	m.mu.Lock()
+	m.byGroup[10] = []*domain.Account{replaced}
+	m.mu.Unlock()
+	s.InvalidateGroup(10)
+	s.compileOnce()
+	current, err := s.NewAttemptPlan(id, route, Execution{}, e)
+	require.NoError(t, err)
+	_, _, err = s.ReserveAttempt(&old)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "stale is not proof")
+	_, _, err = s.ReserveAttempt(&current)
+	require.ErrorIs(t, err, api.ErrTemplateExcluded)
+	_, _, err = s.ReserveAttempt(&current)
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "an empty scan cannot inherit a scope refusal")
+	ri, _ := s.Runtime(1)
+	require.Nil(t, ri.LastUsedAt)
 }

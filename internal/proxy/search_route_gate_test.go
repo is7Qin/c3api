@@ -150,7 +150,7 @@ func TestSearchRouteGate(t *testing.T) {
 
 		// 机制：默认桶**缺席** ⇒ 计划阶段就 ErrFormatUnavailable（不是 Validate）。
 		_, err := p.sched.NewAttemptPlan(api.AttemptPlanIdentity{RequestID: "probe"},
-			scheduler.RouteRefFor(10, string(domain.FormatOpenAISearch), ""))
+			scheduler.RouteRefFor(10, string(domain.FormatOpenAISearch), ""), scheduler.Execution{}, scheduler.Eligibility{})
 		require.ErrorIs(t, err, api.ErrFormatUnavailable, "白名单模板 ⇒ 没有 (search,\"\") 桶")
 	})
 
@@ -167,7 +167,7 @@ func TestSearchRouteGate(t *testing.T) {
 		// 机制判别（③ 与 ④ 的分界）：默认桶**存在**，故 404 只可能来自
 		// reservePlanAttempt 的 attempt.Validate() 分支。
 		plan, err := p.sched.NewAttemptPlan(api.AttemptPlanIdentity{RequestID: "probe"},
-			scheduler.RouteRefFor(10, string(domain.FormatOpenAISearch), ""))
+			scheduler.RouteRefFor(10, string(domain.FormatOpenAISearch), ""), scheduler.Execution{}, scheduler.Eligibility{})
 		require.NoError(t, err, "blanket 模板 ⇒ 默认桶 (search,\"\") 存在")
 
 		// 并发槽探针（泄漏守卫的正向对照）：先证「预留 ⇒ 计数 1、Release ⇒ 计数 0」，

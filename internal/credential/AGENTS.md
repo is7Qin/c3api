@@ -6,11 +6,14 @@
   （同一上游 ChatGPT 身份命名空间），BPS 独立，api_key/custom 各自成组。
 - **形态由两张能力表（`caps.go`）单点定义**：`typeCapsTable`（键 `Type`：通道身份 `ch` +
   **上游面 `face`** + `validTplExt` + `supportsContinuation` + `loginOnly` +
-  `oauthColumns`）与 `channelCapsTable`（键 `Channel`：`validAcctExt`）；
+  `oauthColumns` + `managedFiles`）与 `channelCapsTable`（键 `Channel`：`validAcctExt`、`convertedResponses`）；
   `UsesStaticKey`/`IsCodex`/`IsBPS`/`UpstreamFace` 等方法是它们的只读投影。
   加列前的判断句写在 `caps.go` 的治理注释里：**它是否由通道唯一决定？** 是 ⇒ 进
   `channelCapsTable`；否 ⇒ 进 `typeCapsTable`。`face` 走后者——`ChannelCodex` 里就有
   两个面。
+- `Type.MediaCapabilities` 从已知凭据的上游面派生保真能力，供静态传输投影与 WS 后续帧共用：
+  静态与 Codex 后端支持三类已知特性，SIWC 只支持普通音频，BPS 和未知类型不证明任何媒体能力。
+  `SupportsManagedFiles` 是独立的逐类型资格，只有 `api_key` 支持。
 - **五条正交轴，别互相推导**：通道（`ChannelOf`：谁鉴权，今天 codex/bps/static）≠
   上游面（`UpstreamFace`：打哪个上游面，static-key / codex 后端 / BPS / SIWC 平台面）≠
   能力（`supportsContinuation`：能不能服务端续接）≠ 创建面（`LoginOnly`：只能由专属
@@ -49,7 +52,7 @@
   漏行会让 `ValidAccountExt` 静默恒 false）。拆表后 `validAcctExt` 与通道矛盾在类型上不可表达；
   剩下的列之间**不存在跨列不变量**（`ch` ⇔ `validTplExt`、`ch` ⇔ `oauthColumns` 都是错的
   断言：codex-pat 与 codex-oauth 同通道却不同列组）。**golden 仍是唯一的跨类型锁**；
-  表外语义（11 个布尔谓词恒 false、`IdentityGroup` 自成一组）由
+  表外语义（13 个布尔谓词恒 false、`IdentityGroup` 自成一组）由
   `TestPredicatesOnUnknownType` / `TestIdentityGroupOnUnknownType` 单独咬住。
 - 五个消费层目录（repository/service/domain/sdkbridge/probe）的凭据谓词调用点是**预算**，
   只许变短：`predicate_budget_test.go` 逐文件精确计数 `IsCodex`/`IsBPS`/`IsResponsesProvider`

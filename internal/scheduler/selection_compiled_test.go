@@ -74,7 +74,7 @@ func TestNewAttemptPlan_defaultBucketFallback(t *testing.T) {
 	def := RouteRefFor(10, string(domain.FormatOpenAIChat), "")
 	publishAttemptDecision(s, def, &RouteDecision{Primary: ccPrimary(1)})
 
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-def"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "no-such-model"))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-def"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "no-such-model"), Execution{}, Eligibility{})
 	require.NoError(t, err)
 	// the query key stays normalized; RouteClassID is borrowed from
 	// the interned default-bucket decision.
@@ -100,7 +100,7 @@ func TestReserveAttempt_projectsConcreteModelThroughDefaultBucket(t *testing.T) 
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
 
 	// When
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-default-model", ApplyModelMapping: true}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-default-model"}, RouteRefFor(10, string(domain.FormatOpenAIChat), "requested-model"), Execution{ApplyModelMapping: true}, Eligibility{})
 	require.NoError(t, err)
 	sel, attempt, err := s.ReserveAttempt(&plan)
 
@@ -121,7 +121,7 @@ func TestReserveAttempt_fencesStaleLeafAfterStaticReplacement(t *testing.T) {
 	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 4), acc(2, tplx, 4)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fence"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-fence"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 
 	// Replace account 1's static leaf (credential rotation rebuilds the leaf).
@@ -152,7 +152,7 @@ func TestReserveAttempt_firstReserveSucceedsAfterDecisionRepublish(t *testing.T)
 	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 4)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-first"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-first"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	oldGeneration := plan.Identity().RoutingGeneration
 
@@ -178,7 +178,7 @@ func TestReserveAttempt_rejectsPostReleaseReserveAfterDecisionRepublish(t *testi
 	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 4), acc(2, tplx, 4)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-started"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-started"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -207,7 +207,7 @@ func TestReserveAttempt_rejectsPostAbandonReserveAfterDecisionRepublish(t *testi
 	s := newTestScheduler(t, []*domain.Account{acc(1, tplx, 4), acc(2, tplx, 4)})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2)})
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-abandon"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-abandon"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
@@ -244,7 +244,7 @@ func TestReserveAttempt_fencesHealthByQualityClassAndRevision(t *testing.T) {
 		{AccountID: 1, Quality: qc, Identity: fp1, IdentityRevision: 1}: {State: StateOPEN},
 	}))
 
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-h"}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-h"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)

@@ -93,11 +93,12 @@ func TestAttemptPlan_explicitAffinityPrefersDomainAndSpillsWithoutDuplicates(t *
 	a3.CacheDomain = &sharedB
 	s := newTestScheduler(t, []*domain.Account{a1, a2, a3})
 	route := RouteRefFor(10, string(domain.FormatOpenAIChat), "m")
-	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3), CacheDomainRing: mustCacheDomainRing(t, []string{sharedA, sharedB}), CacheDomainAccounts: []CacheDomainAccount{{AccountID: 1, Domain: sharedA}, {AccountID: 2, Domain: sharedA}, {AccountID: 3, Domain: sharedB}}})
+	ring := mustCacheDomainRing(t, []string{sharedA, sharedB})
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2, 3), CacheDomainRing: ring, CacheDomainAccounts: []CacheDomainAccount{{AccountID: 1, Domain: sharedA}, {AccountID: 2, Domain: sharedA}, {AccountID: 3, Domain: sharedB}}})
 
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-affinity", MaxAttempts: 3}, route)
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-affinity"}, route, Execution{MaxAttempts: 3, HasAffinity: true, AffinityHash: CacheAffinityHashForDomain(t, ring, sharedB)}, Eligibility{})
 	require.NoError(t, err)
-	require.True(t, plan.ApplyCacheAffinity(CacheAffinityHashForDomain(t, plan.route.CacheDomainRing, sharedB)))
+	require.True(t, plan.affinitySet)
 
 	first, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)

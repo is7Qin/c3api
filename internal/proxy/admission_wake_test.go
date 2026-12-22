@@ -41,7 +41,7 @@ func holdFourForWake(t *testing.T, f *admissionFixture, layer string) (*admissio
 	f.auth.Upsert("ck-1", m)
 	setLimit := func(n int) { f.accounts[0].MaxConcurrency = n; f.reload(t) }
 	setLimit(4)
-	plan, err := f.newPlan(api.AttemptPlanIdentity{RequestID: "holder"}, scheduler.RouteRefFor(10, string(format), "gpt-4o"))
+	plan, err := f.newPlan(api.AttemptPlanIdentity{RequestID: "holder"}, scheduler.RouteRefFor(10, string(format), "gpt-4o"), scheduler.Execution{}, scheduler.Eligibility{})
 	require.NoError(t, err)
 	first := scheduler.FirstReservation{Watch: f.waiting.Begin(1, 1, 8, 0, 0)}
 	sel, _, err := f.sched.ReserveFirst(&plan, &first)

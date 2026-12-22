@@ -15,7 +15,7 @@ import (
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
 
-// planKeyFlags 是 planKey 里三枚决策布尔**显式打包**的位集合。
+// planKeyFlags 是 planKey 里决策布尔**显式打包**的位集合。
 //
 // 为什么打包，而不是让三枚 bool「恰好相邻」：snapshotStatic 每叶一次堆分配、整块
 // 一次（state.go:138 的 atomic.Pointer[snapshotStatic]），尺寸只通过**分配类**起作用，
@@ -52,6 +52,9 @@ const (
 	planKeyRoutable
 	// planKeyStripImageTools 模板侧的图片工具剥离开关（§5.5b 的 StripImageTools 行）。
 	planKeyStripImageTools
+	// The effective URL alone cannot distinguish inheritance from an
+	// account override equal to the template URL. That change must fence old plans.
+	planKeyManagedFiles
 )
 
 // has 报告 f 是否置位（零分配、可内联）。
@@ -80,8 +83,8 @@ func (f planKeyFlags) with(bit planKeyFlags) planKeyFlags { return f | bit }
 // 实参清单里从来没有它），此前唯一的作用是「改 email 白重建一枚叶子」。
 //
 // 两枚 struct 都只含值语义字段（标量 / `[32]byte` 摘要 / `planKeyFlags`），`==`
-// 仍是唯一算子（沿用 static_key_test.go 的反射守卫）。三枚决策布尔不是三个独立
-// 字段，而是 `planKeyFlags` 里的一位——理由见该类型的注释。
+// 仍是唯一算子（沿用 static_key_test.go 的反射守卫）。各决策布尔只占
+// `planKeyFlags` 里的一位——理由见该类型的注释。
 type planKey struct {
 	// --- §5.5 账号侧（静态快照消费 = 是） ---
 	accountID  int64
@@ -427,6 +430,10 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	k.factsDigest = FactsDigest(facts, av.acc.UpstreamKey, credentialPAT)
 	if tpl := av.tpl; tpl != nil {
 		k.credentialType = tpl.CredentialType
+		av.transport = domain.TransportFor(tpl.CredentialType, tpl.Upstream)
+		if av.acc.BaseURL == nil && tpl.SupportsManagedFiles() {
+			k.flags = k.flags.with(planKeyManagedFiles)
+		}
 		if tpl.StripImageTools {
 			k.flags = k.flags.with(planKeyStripImageTools)
 		}

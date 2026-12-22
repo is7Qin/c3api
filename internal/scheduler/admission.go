@@ -6,7 +6,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 )
 
-// AdmissionPin constrains the first lease to one resolved continuation identity.
+// AdmissionPin constrains the first lease to one resolved identity.
 type AdmissionPin struct {
 	AccountID        int64
 	Fingerprint      string

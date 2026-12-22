@@ -21,6 +21,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -450,7 +451,7 @@ func TestGeminiLaneIdentityUnchanged(t *testing.T) {
 	p := newConvertedTestProxyAccs(t, accs, nil)
 
 	identity := api.AttemptPlanIdentity{
-		RequestID: "00112233445566778899aabbccddeeff", UserID: 1, ApplyModelMapping: true,
+		RequestID: "00112233445566778899aabbccddeeff", UserID: 1,
 	}
 	for _, dir := range domain.AllProtocolConverts() {
 		t.Run(string(dir), func(t *testing.T) {
@@ -458,7 +459,7 @@ func TestGeminiLaneIdentityUnchanged(t *testing.T) {
 			want, ok := geminiIdentityByFormat[tgt]
 			require.True(t, ok, "方向 %s 的目标格式 %s 不在冻结表里", dir, tgt)
 
-			sel, _, attempt, err := p.selectWithPlan(10, tgt, "gemini-2.5-pro", identity)
+			sel, _, attempt, err := p.selectWithPlan(10, tgt, "gemini-2.5-pro", identity, scheduler.Execution{ApplyModelMapping: true})
 			require.NoError(t, err, "目标格式必须能选出账号：%s", tgt)
 			defer sel.HandleOrDetached().Release()
 

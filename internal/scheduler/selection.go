@@ -142,14 +142,13 @@ func (s *selection) leaseAccountForTest() *accountSnapshot {
 // 直接 ErrFormatUnavailable。
 // 调用方完成请求后必须 Release + MarkResult。
 //
-// 映射恒开（`AttemptPlanIdentity.ApplyModelMapping=true`）：本包不留恒真参数——
-// 需要不映射的调用方（proxy 的 `selectWithPlan`，search 面按 opaque 语义选号）
-// 自建 `AttemptPlanIdentity`，开关的语义文档落在该字段上。
+// 映射恒开。需要不映射的调用方（如 proxy 的 search）经 NewAttemptPlan
+// 显式传入 Execution{ApplyModelMapping:false}。
 //
 // the session is a stack value; the scheduler call takes a stack
 // pointer that never escapes (nothing retained across calls).
 func (s *Scheduler) Select(groupID int64, format domain.RequestFormat, model string) (*Selection, error) {
-	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{ApplyModelMapping: true}, RouteRefFor(groupID, string(format), model))
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(groupID, string(format), model), Execution{ApplyModelMapping: true}, Eligibility{})
 	if err != nil {
 		return nil, err
 	}
