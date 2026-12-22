@@ -1362,60 +1362,90 @@ func keyEquals(raw []byte, want string) bool {
 // 都跑，变参会把参数切片堆分配（实测 2 allocs/请求）。
 var sensitiveBodyKeys = []string{"model", "stream"}
 
-// duplicateTopLevelKey 返回 body 顶层**重复出现**的敏感键名（无重复 → 空串）。
-// 前置：json.Valid + 根为 object（handleFormat 已保证）；这里只做单遍字节扫描，
-// 复用 strip_scan.go 的字符串/值跳过原语（零分配）。
-// keys 上限 64（uint64 位图）：超过即错判重复，属实现约束而非运行时分支——当前
-// 唯一调用点传 sensitiveBodyKeys（2 个键），扩容前必须同步改实现。
+// duplicateTopLevelKey 供 WS 和 Gemini 只查重，不收集字段。
 func duplicateTopLevelKey(body []byte, keys []string) string {
+	dup, _ := scanRequestFields(body, keys, nil, false)
+	return dup
+}
+
+// scanRequestFields 在 json.Valid 后遍历顶层。敏感键按逻辑名称查重（位图上限 64），
+// 六个入口值按裸键首现取原片。即使值已齐也要扫到对象结束，以免漏掉尾部重复。
+// chat 只允许从 true 变 false：遇转义键名、重复身份键或不明确的 messages 即放弃借用。
+func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool) (dup string, messages []byte) {
+	if vals != nil {
+		*vals = [6][]byte{}
+	}
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
-		return ""
+		return "", nil
 	}
 	i++
-	// 命中位图而非 map：键表是包级固定小切片（当前 2 个），map 会为「model 存在」
-	// 这种常见情况分配 hmap+bucket（实测 2 allocs/请求）。位图零分配。
 	var seenMask uint64
 	for {
 		i = skipSpace(body, i)
 		if i >= len(body) {
-			return ""
+			return "", nil
 		}
 		switch body[i] {
 		case '}':
-			return ""
+			if !chat {
+				return "", nil
+			}
+			return "", messages
 		case ',':
 			i++
 		case '"':
 			key, next := parseJSONString(body, i)
 			if next < 0 {
-				return ""
+				return "", nil
 			}
 			j := skipSpace(body, next)
 			if j >= len(body) || body[j] != ':' {
-				return ""
+				return "", nil
 			}
 			j = skipSpace(body, j+1)
-			if j >= len(body) {
-				return ""
-			}
 			valEnd := skipValue(body, j)
 			if valEnd < 0 {
-				return ""
+				return "", nil
 			}
-			for ki, k := range keys {
+			for ki, k := range sensitive {
 				if !keyEquals(key, k) {
 					continue
 				}
 				bit := uint64(1) << uint(ki)
 				if seenMask&bit != 0 {
-					return k
+					return k, nil
 				}
 				seenMask |= bit
 			}
 			i = valEnd
+			if vals == nil {
+				continue
+			}
+			if chat && bytes.IndexByte(key, '\\') >= 0 {
+				chat = false
+			}
+			if chat && string(key) == "messages" {
+				if messages != nil || body[j] != '[' {
+					chat = false
+				} else {
+					messages = body[j:valEnd]
+				}
+				continue
+			}
+			for ki, k := range requestAffinityKeys {
+				if !bytes.Equal(key, k) {
+					continue
+				}
+				if vals[ki] == nil {
+					vals[ki] = body[j:valEnd]
+				} else if ki >= 3 { // prompt_cache_key / conversation_id / session_id
+					chat = false
+				}
+				break
+			}
 		default:
-			return ""
+			return "", nil
 		}
 	}
 }

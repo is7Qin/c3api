@@ -115,7 +115,7 @@ func callUpstream(caller UpstreamCaller, ctx context.Context, w http.ResponseWri
 }
 
 // extractTier 提取并归一化请求体 service_tier（resp-ws 专用，纯函数；HTTP 路径
-// 由 handleFormat 的 scanKeys 单遍提取直接判定——同语义不同入口）：gjson 顶层
+// 由 handleFormat 的 scanRequestFields 单遍提取直接判定——同语义不同入口）：gjson 顶层
 // 读取零分配；类型错误（非 string/null）→ error（WS 错误帧语义，调用方决定
 // 写出与拒绝记录）；空/未知 → TierAuto（auto 兜底，无 hasTier 返回——
 // TierPolicy 只对 priority/flex/fast/ultrafast 四档生效，auto 恒透传不策略，
@@ -143,9 +143,9 @@ type formatParams struct {
 // handleFormat 通用转发入口（openai-chat/openai-responses/anthropic/openai-
 // images 四格式共用——从原 HandleXxx 提取）：guardPipeline（鉴权 → reqMeta ctx
 // 注入 → quota → 余额预检 → 两级并发门禁 → 限流，见 pipeline.go）→ 读体 →
-// json.Valid + scanKeys 单遍顶层提取（stream/model/service_tier）→ 选号 →
+// json.Valid + scanRequestFields 单遍查重和提取顶层字段 → 选号 →
 // failoverLoop（chatAttempt + httpSink，precheck=true）→ 耗尽记录写出。差异段
-// 留本文件：读请求阶段（multipart 分支/scanKeys 三键/tier 策略）与 convertedRoute
+// 留本文件：读请求阶段（multipart 分支/JSON 字段/tier 策略）与 convertedRoute
 // 转换补差（chat 专属，不抽象）。门禁热路径全部内存原子（零 DB 零锁——复核仅
 // 预算耗尽的 key 触发，额度边缘低频慢路径）；release 与 quota 扣减在请求结束
 // 统一完成。
@@ -169,7 +169,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
-	reqModel, stream, body, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
+	reqModel, stream, body, _, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
 	if !ok {
 		return
 	}
@@ -307,11 +307,9 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		p.chatAttempt, p.httpSink, true)
 }
 
-// readAndParseFormatBody 读请求体并解析格式差异段（multipart 分支 / JSON 校验
-// + scanKeys 三键 + tier 策略）——handleFormat 的读请求阶段提取（只提函数：字节
-// 语义、错误码/文案、rm 原地补字段、返回体整体与现状逐字不变）。okParsed=false
-// 表示已写出错误响应（调用方直接 return）。
-func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body []byte, okParsed bool) {
+// readAndParseFormatBody 读请求体并解析格式差异段（multipart / JSON 校验、查重、取值及 tier 策略）。
+// 仅 Chat 可随 body 借用原始 messages 数组。okParsed=false 表示已写出错误响应。
+func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body, messages []byte, okParsed bool) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
 	if err != nil {
 		// 保**哨兵指针**（不新造 formatError）：errBodies 的预编码表按指针命中，
@@ -320,7 +318,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		return
 	}
 	// gemini 客户端面（零值判别：只有该入口传非零 fp）：model 来自 URL、
-	// stream 来自路由后缀，**不跑 scanKeys**（无亲和/会话标识，见 gemini.go）。
+	// stream 来自路由后缀，只查重（无亲和/会话标识，见 gemini.go）。
 	if fp.Model != "" || fp.Stream != nil {
 		reqModel, stream, body, okParsed = p.readGeminiFormatBody(body, fp, w)
 		return
@@ -337,10 +335,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 	} else {
 		// SDK v1.x 参数里没有 Stream 字段（流式由 NewStreaming 在请求选项层注入
 		// "stream": true），故从原始请求体探测 stream 标志决定走流式还是非流式。
-		// model 一并在此提取（不解析完整 params）；service_tier（
-		// 计费）同次提取。GC 削减：json.Valid 单遍校验（零分配）保留 400 语义 +
-		// scanKeys 单遍顶层提取三键（spec 2026-08-16-single-pass-parse-design：
-		// 每 JSON 请求 4 遍全文档扫描 → 2 遍——gjson.ParseBytes 方案经证伪弃用）。
+		// json.Valid 校验后，在查重的同一遍提取 stream、model、service_tier 和身份键。
 		// 值判定与现状 gjson Type 校验语义精确等价：stream 非 bool/null、model/
 		// service_tier 非 string/null → 400（显式 null 与缺失等同零值语义，与
 		// encoding/json 一致；字符串形态经 decodeUnicodeEscapes 取值）。400 响应
@@ -355,15 +350,16 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		// allowed、改写因首值已达标而短路、上游却执行 other，模型白名单与计价被
 		// 绕过。放在这里而不是各 caller：这是唯一的 JSON 入口，流式/非流式、原生/
 		// 转换、codex 与图片 JSON 一次覆盖（multipart 分支在 if 外，形态无此问题）。
-		if k := duplicateTopLevelKey(body, sensitiveBodyKeys); k != "" {
-			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: duplicate "+k+" key")
+		var vals [6][]byte
+		var dup string
+		dup, messages = scanRequestFields(body, sensitiveBodyKeys, &vals, format == domain.FormatOpenAIChat)
+		if dup != "" {
+			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: duplicate "+dup+" key")
 			return
 		}
-		var vals [6][]byte
-		scanKeys(body, requestAffinityKeys, vals[:])
 		streamRaw, modelRaw, tierRaw := vals[0], vals[1], vals[2]
-		// 粘性键与对话标识（spec §5.1）：头用规范形键直接查 map，体复用 scanKeys
-		// 已取的原始值切片；协议转换车道同样用这里算好的原始头体。零新增分配。
+		// 粘性键与对话标识：头用规范形键直接查 map，体复用已取的原始值切片。
+		// 协议转换车道同样用这里算好的原始头体。零新增分配。
 		ch := readConvHeaders(r.Header)
 		affinityHash, hasAffinity := affinityIdentity(ch, vals[3], vals[4], vals[5])
 		rm.AffinityHash = affinityHash
@@ -413,7 +409,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 			}
 		}
 	}
-	return reqModel, stream, body, true
+	return reqModel, stream, body, messages, true
 }
 
 // 同一构造期政策位决定是否推迟亲和溢出和是否需要解析绑定。
