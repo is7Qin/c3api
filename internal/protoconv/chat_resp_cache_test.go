@@ -5,6 +5,7 @@
 package protoconv
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -24,6 +25,8 @@ func TestChatCacheFields(t *testing.T) {
 		{"both", both, both},
 		{"only key", key, key},
 		{"only retention", retention, retention},
+		{"first before tail", `{"stream":true,"prompt_cache_retention":"24h","prompt_cache_key":"ab"}`, `{"prompt_cache_key":"ab","prompt_cache_retention":"24h","stream":true}`},
+		{"invalid before tail", `{"prompt_cache_key":"","prompt_cache_retention":"bad","stream":true}`, `{"stream":true}`},
 		{"opaque", `{"prompt_cache_key":" \tA\"\\b "}`, `{"prompt_cache_key":" \tA\"\\b "}`},
 		{"whitespace", `{"prompt_cache_key":" "}`, `{"prompt_cache_key":" "}`},
 		{"long", long, long},
@@ -92,6 +95,29 @@ func TestChatCacheFields(t *testing.T) {
 	}
 }
 
+// 只改变输入尾部空白，使缓冲刚好容纳整个输出，或只缺最后一个右花括号。
+func TestChatCacheTailBoundary(t *testing.T) {
+	const fields = `,"prompt_cache_key":"x","prompt_cache_retention":"24h"`
+	const msg = `{"role":"user","content":"a"}`
+	const item = `{"content":[{"text":"a","type":"input_text"}],"role":"user","type":"message"}`
+	const src = `{"messages":[` + msg + `,` + msg + `,` + msg + `]` + fields + `,"tools":[{"type":"function","function":{"name":"f"}}]}`
+	const want = `{"input":[` + item + `,` + item + `,` + item + `]` + fields + `,"tools":[{"name":"f","type":"function"}]}`
+	for _, tc := range []struct {
+		pad    int
+		allocs float64
+	}{{10, 1}, {9, 2}} {
+		body := []byte(src + strings.Repeat(" ", tc.pad))
+		var err error
+		allocs := testing.AllocsPerRun(100, func() {
+			benchSink, err = ConvertRequest(body, domain.ProtocolConvertChatToResp)
+		})
+		require.NoError(t, err)
+		require.Equal(t, want, string(benchSink))
+		require.Equal(t, len(want), cap(benchSink), "pad=%d", tc.pad)
+		require.Equal(t, tc.allocs, allocs, "pad=%d", tc.pad)
+	}
+}
+
 // ConvertRequest 返回后调用方可立即复用输入缓冲，包括工具配对和丢弃计数路径。
 func TestChatCacheOutputOwnsBytes(t *testing.T) {
 	const src = `{"model":"m","prompt_cache_key":"key","prompt_cache_retention":"24h",
@@ -136,8 +162,17 @@ func chatCacheBodies() []chatCacheCase {
 	}
 	schema := `,"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"string","description":"` + strings.Repeat("z", 4096) + `"}}}`
 	tools := `,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","description":"` + strings.Repeat("z", 4096) + `"}}}]`
+	// 标准工具扁平化后缩短，原缓冲已有空间，不能按原文大小推测扩容。
+	msgs := `[{"role":"user","content":"a"}` + strings.Repeat(`,{"role":"user","content":"a"}`, 3) + `]`
+	decls := make([]string, 20)
+	for i := range decls {
+		decls[i] = fmt.Sprintf(`{"type":"function","function":{"name":"f%d","description":"%s","parameters":{"type":"object"}}}`, i, strings.Repeat("z", 1024))
+	}
+	many := `{"model":"m","messages":` + msgs + `,"prompt_cache_key":"x","tools":[` + strings.Join(decls, ",") + `]`
 	return []chatCacheCase{
 		{"compact", compact + fields, 2},
+		{"shrinking-tools", many + `}`, 1},
+		{"shrinking-tools-schema", many + schema + `}`, 3},
 		{"retention", compact + `,"prompt_cache_retention":"24h"}`, 2},
 		{"long-key", compact + long, 2},
 		{"absent", compact + `}`, 3},
@@ -147,6 +182,8 @@ func chatCacheBodies() []chatCacheCase {
 		{"multi-long-key", multi + long, 2},
 		{"legacy-schema", legacy(64, 14600) + schema + `}`, 8},
 		{"legacy-schema-tools", legacy(128, 32000) + schema + tools + `}`, 8},
+		// 工具本身就会触发扩容，延后写 key 会再扩一次。
+		{"legacy-growing-tail", legacy(128, 12000) + tools + `}`, 6},
 		{"legacy-minimal-tools", legacy(64, 14600) + `,"tools":[` + strings.Repeat(`{"function":{}},`, 256) + `{"function":{}}]}`, 6},
 	}
 }
@@ -171,6 +208,10 @@ func TestChatCacheConversionAllocs(t *testing.T) {
 				require.Len(t, body, 142)
 				require.Len(t, out, 235)
 				require.Equal(t, 1.0, allocs, "借用输入后只分配一次输出缓冲")
+			case "shrinking-tools":
+				require.Equal(t, 22529, len(body))
+				require.Equal(t, 22458, len(out))
+				require.Equal(t, 1.0, allocs, "工具扁平化后输出已能放入原缓冲")
 			case "legacy-schema":
 				require.Equal(t, 20785, len(body))
 				require.Equal(t, 33431, len(out))

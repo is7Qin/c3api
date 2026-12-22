@@ -121,9 +121,11 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		extra += len(`,"prompt_cache_retention":`) + len(retention)
 	}
 	const slack = 64
-	out := make([]byte, 0, len(body)+slack+min(extra, 2*len(msgs.Raw)+len(tools.Raw)))
+	reserve := slack + min(extra, 2*len(msgs.Raw)+len(tools.Raw))
+	out := make([]byte, 0, len(body)+reserve)
 	out = append(out, '{')
 	first := true
+	delayCache := false
 	if msgs.Exists() && msgs.IsArray() {
 		if !first {
 			out = append(out, ',')
@@ -131,14 +133,11 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		first = false
 		out = append(out, `"input":`...)
 		out = appendChatInputItems(out, msgs)
-		// 多条 legacy function 结果可复用同一长 call_id，原数组长度低估展开量。
-		// 余下原文已含缓存参数。忽略键名、结构变化的小偏差，明显放不下时
-		// 一次留够尾部，避免先为 key、再为 schema 或工具连续扩容。
-		if rest := len(body) - len(msgs.Raw); extra != 0 && rest > cap(out)-len(out)+slack {
-			// 最小工具 {"function":{}} 补 type 后含分隔符 16→20 B，增幅最大。
-			grown := make([]byte, len(out), len(out)+rest+slack+len(tools.Raw)/4)
-			copy(grown, out)
-			out = grown
+		// legacy 工具结果可反复展开同一 call_id。消息在原缓冲内、
+		// 用完余量但仍可借用缓存字段空间时，先写尾部，避免连续扩容。
+		if extra != 0 && len(out) <= len(body)+slack {
+			used := len(out) - len(msgs.Raw) - reserve
+			delayCache = used > 0 && used <= extra
 		}
 	}
 	if maxCT.Exists() {
@@ -155,11 +154,18 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	if rawNotNull(parallel) {
 		out = appendField(out, &first, "parallel_tool_calls", parallel)
 	}
-	if cacheKey != "" {
-		out = appendField(out, &first, "prompt_cache_key", cacheKey)
+	appendCache := func(out []byte) []byte {
+		if cacheKey != "" {
+			out = appendField(out, &first, "prompt_cache_key", cacheKey)
+		}
+		if retention != "" {
+			out = appendField(out, &first, "prompt_cache_retention", retention)
+		}
+		return out
 	}
-	if retention != "" {
-		out = appendField(out, &first, "prompt_cache_retention", retention)
+	cacheAt := len(out)
+	if !delayCache {
+		out = appendCache(out)
 	}
 	// reasoning.summary 必须带 "auto"：只发 effort 时上游仅回 encrypted_content，
 	// chat 客户端看不到任何思考文本（issue 46）。
@@ -206,6 +212,20 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 	}
 	if rawNotNull(user) {
 		out = appendField(out, &first, "user", user)
+	}
+	if delayCache {
+		// 工具扁平化可增可减。按实际长度（含右花括号）决定是否扩容，
+		// 空间足够时原地右移尾部。input 已写出，缓存字段都带前导逗号。
+		tail := out[cacheAt:]
+		end := len(out) + extra
+		out = out[:cacheAt]
+		if end+1 > cap(out) {
+			grown := make([]byte, cacheAt, end+1)
+			copy(grown, out)
+			out = grown
+		}
+		copy(out[cacheAt+extra:end], tail)
+		out = appendCache(out)[:end]
 	}
 	out = append(out, '}')
 	return out, nil
