@@ -181,6 +181,9 @@ func chatCacheBodies() []chatCacheCase {
 		{"growth-boundary", `{"model":"m","messages":[` + strings.Repeat(`{"role":"user","content":""},`, 10) + `{"role":"user","content":""}],"prompt_cache_key":"x","prompt_cache_retention":"24h"}`, 3},
 		{"multi-long-key", multi + long, 2},
 		{"legacy-schema", legacy(64, 14600) + schema + `}`, 8},
+		// 输入等长，尾部空白不进入输出，两个 key 结束位置跨过扩容边界。
+		{"legacy-padded-schema", legacy(128, 18000) + schema + `}` + strings.Repeat(" ", 7000), 8},
+		{"legacy-padded-schema-control", legacy(128, 19500) + schema + `}` + strings.Repeat(" ", 5500), 8},
 		{"legacy-schema-tools", legacy(128, 32000) + schema + tools + `}`, 8},
 		// 工具本身就会触发扩容，延后写 key 会再扩一次。
 		{"legacy-growing-tail", legacy(128, 12000) + tools + `}`, 6},
@@ -215,6 +218,12 @@ func TestChatCacheConversionAllocs(t *testing.T) {
 			case "legacy-schema":
 				require.Equal(t, 20785, len(body))
 				require.Equal(t, 33431, len(out))
+			case "legacy-padded-schema":
+				require.Len(t, body, 31569)
+				require.Len(t, out, 49503)
+			case "legacy-padded-schema-control":
+				require.Len(t, body, 31569)
+				require.Len(t, out, 51003)
 			case "legacy-schema-tools":
 				require.Equal(t, 42767, len(body))
 				require.Equal(t, 67688, len(out))

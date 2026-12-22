@@ -133,12 +133,9 @@ func chatToRespRequest(body []byte) ([]byte, error) {
 		first = false
 		out = append(out, `"input":`...)
 		out = appendChatInputItems(out, msgs)
-		// legacy 工具结果可反复展开同一 call_id。消息在原缓冲内、
-		// 用完余量但仍可借用缓存字段空间时，先写尾部，避免连续扩容。
-		if extra != 0 && len(out) <= len(body)+slack {
-			used := len(out) - len(msgs.Raw) - reserve
-			delayCache = used > 0 && used <= extra
-		}
+		// legacy 工具结果可反复展开同一 call_id。消息仍能放入原缓冲、
+		// 但展开量已用完预留时，先写尾部，再按实际长度插入缓存字段。
+		delayCache = extra != 0 && len(out) <= len(body)+slack && len(out) > len(msgs.Raw)+reserve
 	}
 	if maxCT.Exists() {
 		out = appendField(out, &first, "max_output_tokens", maxCT.Raw)
