@@ -51,8 +51,8 @@ func TestSIWCWrappedLocalReject(t *testing.T) {
 //     不再含该输入项、顶层 `reasoning.effort` 取更新值（折叠必须**覆盖**顶层
 //     基线 pin，否则「中途改 effort」在生产常态载荷下静默失效）；
 //   - codex-oauth 对照臂（codex 后端面 `chatgpt.com/backend-api/codex/responses`）
-//     ⇒ 同一份 payload 的 `input[]` **逐字节保留**、顶层 `reasoning.effort` 仍是
-//     `medium`（证明这不是全局整形）。
+//     ⇒ gpt-5 只保留消息，换成支持历史更新的 gpt-6.1-sol 则保留消息和更新项；
+//     两者的顶层 `reasoning.effort` 都仍是 `medium`，不做平台面折叠。
 //
 // 载荷用**真实形态**（spec §5.7 已实测的客户端事实）：Codex CLI 的顶层
 // `reasoning.effort` 是会话基线 pin（`medium`，每个请求都带），「中途改 effort」
@@ -114,32 +114,32 @@ func TestSIWCPlatformBodyDropsConfigurationUpdate(t *testing.T) {
 	require.Equal(t, msgItem, gjson.GetBytes(siwcBody, "input.0").Raw,
 		"存活输入项逐字节保留（不是 unmarshal 后重建）：%s", siwcBody)
 
-	// —— codex-oauth 对照臂：同一 payload 走 codex 后端面，一行不整形 ——
-	// 只把凭据类型从 siwc 换成 codex-oauth（oauth 三列逐字段相同）：两臂的唯一差异
-	// 是 profile，因此「输入项是否被折叠」只能由 profile 决定。
-	//
-	// 必须是**独立实例**：条目缓存按 `credSig`（rt/PAT/上游账号）复用、**不看凭据
-	// 类型**，同一实例里两条臂签名相同 ⇒ 会命中 siwc 的 Auth，测出来的就不是
-	// codex 后端面了。
+	// codex-oauth 对照臂：先发送同一份 payload，再只换模型，验证更新项由模型能力决定。
 	oauth := siwcTestCred()
 	oauth.CredentialType = credential.TypeCodexOAuth
 	oauth.SIWC = nil
 	b := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, up.URL)), nil, RotationDeps{})
-	resp2, err := b.StreamBodyPrepared(context.Background(), mustPrepare(t, b, oauth), b.DirectEgress(),
-		[]byte(payload), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
-	require.NoError(t, err)
-	_, err = io.Copy(io.Discard, resp2.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp2.Body.Close())
+	for i, tc := range []struct{ model, wantInput string }{
+		{"gpt-5", `[` + msgItem + `]`},
+		{"gpt-6.1-sol", `[` + msgItem + `,` + updateItem + `]`},
+	} {
+		body := strings.Replace(payload, `"gpt-5"`, `"`+tc.model+`"`, 1)
+		resp, err := b.StreamBodyPrepared(context.Background(), mustPrepare(t, b, oauth), b.DirectEgress(),
+			[]byte(body), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
 
-	got = bodiesSnapshot()
-	require.Len(t, got, 2, "对照臂恰一次上游请求")
-	oauthBody := got[1]
-	require.NotEmpty(t, oauthBody, "假上游必须收到解压后的请求体")
-	require.Equal(t, `[`+msgItem+`,`+updateItem+`]`, gjson.GetBytes(oauthBody, "input").Raw,
-		"codex 后端面必须**逐字节保留**该输入项（折叠不得越界成全局整形）：%s", oauthBody)
-	require.Equal(t, "medium", gjson.GetBytes(oauthBody, "reasoning.effort").String(),
-		"codex 后端面的顶层基线 pin 不得被改写：%s", oauthBody)
+		got = bodiesSnapshot()
+		require.Len(t, got, i+2, "%s 对照臂恰一次上游请求", tc.model)
+		oauthBody := got[i+1]
+		require.NotEmpty(t, oauthBody, "假上游必须收到解压后的请求体")
+		require.Equal(t, tc.model, gjson.GetBytes(oauthBody, "model").String())
+		require.Equal(t, tc.wantInput, gjson.GetBytes(oauthBody, "input").Raw, tc.model)
+		require.Equal(t, "medium", gjson.GetBytes(oauthBody, "reasoning.effort").String(),
+			"codex 后端面的顶层基线 pin 不得被改写：%s", oauthBody)
+	}
 }
 
 // TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools 钉住**钉版这版 SDK**的平台面
@@ -155,8 +155,8 @@ func TestSIWCPlatformBodyDropsConfigurationUpdate(t *testing.T) {
 // 压缩项判定认它，但平台 API 枚举不接受（`Invalid value`）⇒ 必须删，而 `compaction`
 // / `compaction_summary` 必须留。
 //
-// 对照臂是 codex-oauth（codex 后端面）：同一份 payload 一行不整形——证明这不是
-// 全局整形，而是平台面（profile）决定的行为。
+// codex-oauth 对照臂拒绝不支持的 mcp 选择，改选已声明的 file_search 后，
+// 同一份 input 和 tools 逐字节保留，验证上述过滤只在平台面生效。
 func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	type captured struct {
 		mu     sync.Mutex
@@ -291,31 +291,37 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	require.JSONEq(t, task, converted.Get("input.0.content.0.text").Str)
 	require.Equal(t, `{"type":"function","name":"f","parameters":`+schema+`}`, converted.Get("tools.0.tools.0").Raw)
 
-	// —— codex-oauth 对照臂：原组合（含孤立旧调用与 mcp 选择）逐字节保留 ——
-	payload = `{"model":"gpt-5","stream":true,"input":` + orphanInput + `,"tools":` + toolsJSON + `,"tool_choice":{"type":"mcp"}}`
+	// codex-oauth 对照臂只替换选择器，两次请求都带原来的孤立旧调用和完整工具清单。
 	oauth := siwcTestCred()
 	oauth.CredentialType = credential.TypeCodexOAuth
 	oauth.SIWC = nil
 	b := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, up.URL)), nil, RotationDeps{})
-	resp2, err := b.StreamBodyPrepared(context.Background(), mustPrepare(t, b, oauth), b.DirectEgress(),
-		[]byte(payload), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
-	require.NoError(t, err)
-	_, err = io.Copy(io.Discard, resp2.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp2.Body.Close())
-
+	sendOAuth := func(choice string) error {
+		t.Helper()
+		body := `{"model":"gpt-5","stream":true,"input":` + orphanInput + `,"tools":` + toolsJSON + `,"tool_choice":` + choice + `}`
+		resp, err := b.StreamBodyPrepared(t.Context(), mustPrepare(t, b, oauth), b.DirectEgress(),
+			[]byte(body), codexsdk.Identity{}, domain.CodexResponsesTransportDefault)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, resp.Body.Close())
+		}
+		return err
+	}
+	before := len(got)
+	require.True(t, IsInvalidBody(sendOAuth(`{"type":"mcp"}`)), "不支持的 mcp 选择必须本地拒绝")
+	require.Len(t, bodies(), before, "拒绝 mcp 选择时不得出网")
+	const fileSearch = `{"type":"file_search"}`
+	require.NoError(t, sendOAuth(fileSearch))
 	got = bodies()
-	require.Len(t, got, 3, "对照臂恰一次上游请求")
-	oauthBody := string(got[2])
+	require.Len(t, got, before+1, "选择已声明的 file_search 只发一次上游请求")
+	oauthBody := string(got[before])
 	require.NotEmpty(t, oauthBody)
-	// 逐字节全留：闭集内的工具、闭集外的工具、被删的 input 项、悬空的 tool_choice
-	// 全部原样——过滤只发生在平台面。
 	require.Equal(t, orphanInput, gjson.Get(oauthBody, "input").Raw,
 		"codex 后端面必须逐字节保留全部 input 项（过滤不得越界成全局整形）：%s", oauthBody)
 	require.Equal(t, toolsJSON, gjson.Get(oauthBody, "tools").Raw,
 		"codex 后端面必须逐字节保留全部 tools")
-	require.Equal(t, `{"type":"mcp"}`, gjson.Get(oauthBody, "tool_choice").Raw,
-		"codex 后端面 tool_choice 原样保留")
+	require.Equal(t, fileSearch, gjson.Get(oauthBody, "tool_choice").Raw,
+		"codex 后端面必须保留已声明的 file_search 选择")
 }
 
 // 未重发工具定义时保留可支持的选择；不支持或因过滤悬空的选择必须本地拒绝，不能放宽。

@@ -677,8 +677,9 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 		require.ElementsMatch(t, []string{
 			"session_id", "thread_id", "x-codex-window-id", "x-codex-installation-id",
 			"turn_id", "root_turn_id", "x-codex-turn-metadata",
-			"guardian_credits_requested", "x-codex-ws-stream-request-start-ms",
-		}, keys, "WS 真实帧 client_metadata 键集（槽位路径无 turn-state；非 lite；无 trace；官方 0.177.3 起无 mcp_attribution）")
+			"guardian_credits_requested", "originator", "x-codex-ws-stream-request-start-ms",
+		}, keys, "WS 真实帧 client_metadata 恰为 10 键（非 lite 槽位路径无 turn-state 和 trace）")
+		require.Equal(t, codexsdk.DefaultOriginator, cm.Get("originator").String())
 		require.Equal(t, "inst-00000000000000000000000000000000", cm.Get("x-codex-installation-id").String())
 		require.Equal(t, sid, cm.Get("session_id").String(), "prompt_cache_key == session_id（持久会话）")
 		threadID := cm.Get("thread_id").String()
@@ -700,9 +701,9 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 	require.Len(t, hooks.frames, 3, "本地拒绝的中间帧不出网")
 	hooks.mu.Unlock()
 
-	// 握手面断言（伪装头）：两次升级（401 首拨 + 轮转后重拨），账号鉴权
-	// 注入（首拨旧 at / 重拨新 at——轮转生效）；网关 key 不泄漏；伪装身份
-	// session/thread/window = 运行时槽身份（UUIDv7；客户端 rogue 头被剔除）；
+	// 验证两次升级（401 首拨 + 轮转后重拨）的 SDK 握手头。
+	// 首拨使用旧 at、重拨使用新 at，网关 key 不泄漏。
+	// session/thread/window = 运行时槽身份（UUIDv7，客户端 rogue 头被剔除）。
 	// OpenAI-Beta = 网关默认（rogue 被剔除）；客户端自定义头（如
 	// X-Client-Version）自 spec §12 起一律不递。
 	hooks.mu.Lock()
@@ -723,8 +724,7 @@ func TestCodexWSMockRotateRefreshSuccess(t *testing.T) {
 	require.Empty(t, h.Get("X-Client-Version"), "codex 面不得递客户端头（spec §12）")
 	require.NotEqual(t, "Bearer ck-1", h.Get("Authorization"), "网关 key 不得直通上游")
 
-	// 帧内 client_metadata 注入（伪装身份帧级面——真实 codex 客户端语义）：
-	// installation_id 取账号 ext；session/thread/window 取运行时槽身份。
+	// SDK 在 client_metadata 中从账号 ext 取 installation_id，从运行时槽取 session/thread/window。
 	f0 := hooks.frames[0]
 	require.Contains(t, f0, `"x-codex-installation-id":"`+ext.CodexIdentity.InstallationID+`"`)
 	require.True(t, isUUIDv7(gjson.Get(f0, "client_metadata.session_id").String()), "帧内 session_id = 槽位持久会话")

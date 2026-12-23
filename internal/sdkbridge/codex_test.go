@@ -832,10 +832,10 @@ func TestCodexResponsesAggregateNonstream(t *testing.T) {
 	require.False(t, gjson.GetBytes(c.body(0), "prompt_cache_key").Exists(), "匿名删除 prompt_cache_key")
 }
 
-// TestCodexResponsesIdentityMetadata 伪装身份注入（SDK 整形 §5.3 HTTP 列）：
-// Responses 传 Identity → 上游请求体 client_metadata 恰为官方 8 键（身份四键 +
-// turn_id/root_turn_id 同一 UUIDv7 + turn 形态 turn-metadata + guardian_credits_requested；
-// 官方 0.177.3 起该键集不含 mcp_attribution）；turn 形态 turn-metadata 末位带
+// TestCodexResponsesIdentityMetadata 验证 SDK 的 HTTP 请求元数据。
+// 传入 Identity 时 client_metadata 恰为 9 键（身份四键、同一 UUIDv7 的 turn_id 和
+// root_turn_id、turn-metadata、guardian_credits_requested 以及 SDK 的 originator）。
+// turn 形态 turn-metadata 末位带
 // workspace_kind=projectless（SDK 线程没有 Codex project 归属，官方普通本地会话同值）；
 // HTTP 面不在体里写 turn-state / ws 专属键；prompt_cache_key = SessionID；客户端 input 原样。
 func TestCodexResponsesIdentityMetadata(t *testing.T) {
@@ -872,8 +872,9 @@ func TestCodexResponsesIdentityMetadata(t *testing.T) {
 	cm.ForEach(func(k, _ gjson.Result) bool { keys = append(keys, k.String()); return true })
 	require.ElementsMatch(t, []string{
 		"session_id", "thread_id", "x-codex-window-id", "x-codex-installation-id",
-		"turn_id", "root_turn_id", "x-codex-turn-metadata", "guardian_credits_requested",
-	}, keys, "HTTP client_metadata 恰为官方键集（turn-state/ws 专属键不在体里）")
+		"turn_id", "root_turn_id", "x-codex-turn-metadata", "guardian_credits_requested", "originator",
+	}, keys, "HTTP client_metadata 恰为 9 键（turn-state 和 WS 专属键不在体里）")
+	require.Equal(t, codexsdk.DefaultOriginator, cm.Get("originator").String())
 	require.Equal(t, "sess-1", gjson.GetBytes(c.body(0), "prompt_cache_key").String(), "prompt_cache_key = SessionID")
 	require.JSONEq(t, `[{"role":"user","content":"hi"}]`, gjson.GetBytes(c.body(0), "input").Raw, "客户端 input 元素原样")
 }
