@@ -266,7 +266,20 @@
   是否已有本地轮转提交，都不能证明上游收到哪个令牌。`snapshot_row_xid` 是所选快照
   ext 行的 PostgreSQL xmin（0 未知；复用旧叶时仍是旧叶的值）。只在同库、同账号、短时间内
   比较相等性：XID 可回绕，同一事务多次写可共用，非凭据编辑也能改变它。不同不证明令牌不同，
-  相同也不证明 SDK 鉴权或连接新鲜。
+  相同也不证明 SDK 鉴权或连接新鲜。即使两个实例的 `dial_vs_snapshot` 都是 `same`，
+  相等的非零 xmin 也只能佐证，不能单独证明跨实例 AT 相同。禁止用 xmin 排序或推定轮转时刻。
+- 只有普通 Codex OAuth 的直连升级 403 能提供七个 `dial_*` 新字段的实际值。其它场景均为
+  `unknown`。SDK 以最后一次物理握手为准（包括 401 后重拨），能核实的边界止于 Go 请求。
+  `dial_vs_sdk` 比较握手 AT 与拒绝时的 SDK 缓存。`dial_vs_snapshot` 比较原租约冻结的 AT，
+  旧租约可能正由更新的条目服务。`dial_vs_local_commit` 比较来源条目在桥接层比对时已发布的
+  同 K 本地提交，空槽不回退到初始 AT。三项只比较 AT 字节，取 `same|different|unknown`。
+  缓存与签发值不符或比对前已重新发布时，后两项未知。`different` 本身不能判断令牌过期。
+  CAS 可能在升级被拒后、比对前才发布。比对在租约释放前完成，只传递 SDK 枚举；限频与 WARN
+  仍在收尾后执行，`entry_current` 和 `entry_rotation_committed` 可反映更晚的状态。
+- `dial_auth_hint` 与 `dial_error_hint` 由 SDK 对响应头做有限分类。`absent` 表示缺少该头，
+  `unknown` 表示无法判断。`dial_challenge` 仅记录挑战标记，`neither` 不能排除中间层。
+  `dial_length` 为 `zero|positive|unknown`，声明长度未知或与保留字节数不符时为 `unknown`。
+  空体和缺失标记都不能解释拒绝原因，任何提示均不参与重试、判死或计费。
 - `body_shape` = `empty|json|html|other|oversize`，只看 SDK 提供的字节（空白也算空，
   不证明线上无体）；超过 8192 字节不解析，JSON 深度上限 32。`declared_family` =
   `credential|endpoint|capacity|not_included|request|server|unknown`，仅按已知 JSON 字符串

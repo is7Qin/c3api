@@ -207,6 +207,7 @@ type codex403Failure struct {
 	rowXID    int64
 	entry     sdkbridge.ResponsesEntrypoint
 	transport domain.CodexResponsesTransport
+	facts     sdkbridge.Dial403Facts
 }
 
 func (e *codex403Failure) Error() string { return e.err.Error() }
@@ -267,7 +268,8 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		code, rb := statusOf(err), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
-			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel), entry: sdkbridge.RESTNonstream, transport: transport}
+			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
+				entry: sdkbridge.RESTNonstream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
 		return code, rb, false, err
 	}
@@ -365,7 +367,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
 		if code == http.StatusForbidden {
-			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel), entry: sdkbridge.RESTStream, transport: transport}
+			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
+				entry: sdkbridge.RESTStream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
 		return code, rb, false, err
 	}

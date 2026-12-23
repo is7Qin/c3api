@@ -26,8 +26,30 @@ const (
 	WSDial        ResponsesEntrypoint = "ws_dial"
 )
 
+// Dial403Facts 只保留 SDK 的枚举值，不持有请求、凭据或条目。
+type Dial403Facts struct {
+	evidence codexsdk.Dial403Evidence
+}
+
+// Dial403Facts 在租约释放前一次比对。提交槽取此刻来源条目上的发布值，
+// 不以构造时的 AT 补空，也不跟随后续 Prepare 抬升的身份代际。
+func (p Prepared) Dial403Facts(err error, cred *domain.AccountCredential) Dial403Facts {
+	de, ok := errors.AsType[*codexsdk.DialError](err)
+	if !ok || de == nil || de.StatusCode != http.StatusForbidden || p.entry == nil {
+		return Dial403Facts{}
+	}
+	var snapshot, committed string
+	if cred != nil && p.srcRev > 0 && cred.IdentityRevision == p.srcRev && p.entry.sameOAuth(cred) {
+		snapshot = cred.OAuthToken
+		if rotation := p.entry.rotation.Load(); rotation != nil && rotation.revision == p.srcRev {
+			committed = rotation.accessToken
+		}
+	}
+	return Dial403Facts{evidence: de.ForbiddenEvidence(p.entry.auth, snapshot, committed)}
+}
+
 // ObserveResponses403 只采样本次 SDK 调用返回的拒绝；不参与归因、重试或凭据决策。
-func (a *Codex) ObserveResponses403(p Prepared, err error, reqID string, rowXID int64, entry ResponsesEntrypoint, transport domain.CodexResponsesTransport) {
+func (a *Codex) ObserveResponses403(p Prepared, err error, reqID string, rowXID int64, entry ResponsesEntrypoint, transport domain.CodexResponsesTransport, facts Dial403Facts) {
 	if p.entry == nil || (entry != RESTStream && entry != RESTNonstream && entry != WSDial) {
 		return
 	}
@@ -56,7 +78,14 @@ func (a *Codex) ObserveResponses403(p Prepared, err error, reqID string, rowXID 
 		logx.Bool("entry_current", a.clients.isCurrent(e)), logx.Bool("entry_rotation_committed", e.rotation.Load() != nil),
 		logx.String("entrypoint", string(entry)), logx.String("selected_transport", transport.Name()),
 		logx.String("stage", stage), logx.String("dial_refreshed", refreshed),
-		logx.String("body_shape", shape), logx.String("declared_family", family))
+		logx.String("body_shape", shape), logx.String("declared_family", family),
+		logx.String("dial_vs_sdk", facts.evidence.VsSDK.String()),
+		logx.String("dial_vs_snapshot", facts.evidence.VsSnapshot.String()),
+		logx.String("dial_vs_local_commit", facts.evidence.VsLocalCommit.String()),
+		logx.String("dial_auth_hint", facts.evidence.AuthHint.String()),
+		logx.String("dial_error_hint", facts.evidence.ErrorHint.String()),
+		logx.String("dial_challenge", facts.evidence.Challenge.String()),
+		logx.String("dial_length", facts.evidence.Length.String()))
 }
 
 func codex403Body(raw []byte) (shape, family string) {

@@ -46,7 +46,56 @@ func (f *rejectWarnFixture) codex403Records(t *testing.T) []map[string]any {
 	return evidence
 }
 
+func TestCodex403EvidenceOAuthLanes(t *testing.T) {
+	refresh := newCodexWSRefreshMock(t)
+	const oauth = credential.TypeCodexOAuth
+	testCodex403Lanes(t, oauth)
+	t.Run("event", func(t *testing.T) { testCodex403Event(t, oauth, false) })
+	t.Run("after delivery", func(t *testing.T) { testCodex403Event(t, oauth, true) })
+	t.Run("cancel", func(t *testing.T) { testCodex403CallerCanceled(t, oauth) })
+	t.Run("fatal then ordinary", func(t *testing.T) { testCodex403PerAttempt(t, oauth) })
+	require.Zero(t, refresh.callsN())
+}
+
+func codex403Account(typ credential.Type, id int64) *domain.AccountExt {
+	if typ == credential.TypeCodexOAuth {
+		return codexOAuthExt(id, fmt.Sprintf("private-at-%d", id), "private-rt")
+	}
+	return codexPATExt(id, fmt.Sprintf("private-pat-%d", id))
+}
+
+func requireUnknownDial403(t *testing.T, rec map[string]any) {
+	t.Helper()
+	for _, field := range []string{"dial_vs_sdk", "dial_vs_snapshot", "dial_vs_local_commit", "dial_auth_hint", "dial_error_hint", "dial_challenge", "dial_length"} {
+		require.Equal(t, "unknown", rec[field], field)
+	}
+}
+
+func TestCodex403EvidenceSIWC(t *testing.T) {
+	fx := codex403Fixture(t)
+	up, wire := newCodexHTTPUpstream(t, codexHTTPStep{status: 403})
+	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+	t.Cleanup(func() { testEgressRoundTripper = nil })
+	p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+		map[int64]*domain.AccountExt{10: siwcGuardExt(10, "private-at", "private-rt")},
+		up.URL, nil, nil, &captureLogStore{}, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
+	srv := httptest.NewServer(AIRouter(p))
+	defer srv.Close()
+	r := postResponses(t, srv, `{"model":"gpt-4o","input":"hi"}`)
+	defer r.Body.Close()
+	require.Equal(t, http.StatusBadGateway, r.StatusCode)
+	require.Equal(t, 1, wire.callsN())
+	records := fx.codex403Records(t)
+	require.Len(t, records, 1)
+	require.Equal(t, "ws_upgrade", records[0]["stage"])
+	requireUnknownDial403(t, records[0])
+}
+
 func TestCodex403EvidenceLanes(t *testing.T) {
+	testCodex403Lanes(t, credential.TypeCodexPAT)
+}
+
+func testCodex403Lanes(t *testing.T, typ credential.Type) {
 	const rejection = `{"error":{"message":"upstream rejected request","type":"upstream_error"}}`
 	const body403 = `{"error":{"code":"model_not_found"}}`
 	for _, tc := range []struct {
@@ -81,9 +130,9 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 			t.Cleanup(func() { testCodexWarnGate = nil })
 			up, mock := newCodexHTTPUpstream(t, codexHTTPStep{status: 403, body: tc.body})
 			logs := &captureLogStore{}
-			ext := codexPATExt(10, "private-pat")
+			ext := codex403Account(typ, 10)
 			ext.SnapshotRowXID = 704
-			p, failures := newTestCodexRespProxy(t, credential.TypeCodexPAT,
+			p, failures := newTestCodexRespProxy(t, typ,
 				map[int64]*domain.AccountExt{10: ext}, up.URL, nil, nil, logs, withCodexResponsesTransport(tc.template),
 				func(tpl *domain.Template, acc *domain.Account, _ *scheduler.Config) {
 					acc.IdentityRevision, acc.FailureEpoch = 5, 9
@@ -110,7 +159,7 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 				defer c.CloseNow()
 				require.NoError(t, c.Write(context.Background(), websocket.MessageText,
 					[]byte(`{"type":"response.create","model":"gpt-4o","input":"private-input"}`)))
-				require.JSONEq(t, `{"type":"error","error":{"message":"upstream rejected request"}}`, string(readResponsesWSFrame(t, c)))
+				require.Equal(t, `{"error":{"message":"upstream rejected request"},"type":"error"}`, string(readResponsesWSFrame(t, c)))
 				// 错误帧已读、关闭握手未完成：此时取消不能抹掉拨号时已具备的资格。
 				cancel()
 				readResponsesWSClose(t, c, websocket.StatusNormalClosure)
@@ -125,7 +174,7 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 				p.auth.Upsert("ck-1", key)
 				r := postChatConv(t, p, fmt.Sprintf(`{"model":"gpt-4o","messages":[{"role":"user","content":"private-input"}],"stream":%t}`, stream), headers)
 				require.Equal(t, http.StatusBadGateway, r.Code)
-				require.JSONEq(t, rejection, r.Body.String())
+				require.Equal(t, rejection+"\n", r.Body.String())
 				require.Empty(t, r.Header().Get(headerUpstreamTransport))
 			default:
 				r := postResponsesWithHeaders(t, srv, fmt.Sprintf(`{"model":"gpt-4o","input":"private-input","stream":%t}`, stream), headers)
@@ -133,7 +182,7 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 				b, err := io.ReadAll(r.Body)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusBadGateway, r.StatusCode)
-				require.JSONEq(t, rejection, string(b))
+				require.Equal(t, rejection+"\n", string(b))
 				require.Equal(t, tc.selected, r.Header.Get(headerUpstreamTransport))
 			}
 			calls := mock.callsN()
@@ -195,6 +244,27 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 			require.Equal(t, shape, rec["body_shape"])
 			require.Equal(t, family, rec["declared_family"])
 			require.True(t, afterTerminal.Load(), "403 gate ran before attempt record or WS terminal handling")
+			require.Zero(t, row.Cost)
+			if tc.entry == "ws_dial" {
+				require.Empty(t, attempts.snapshot(), "native WS handles the refusal before returning to the loop")
+			} else {
+				attempt := attempts.snapshot()
+				require.Len(t, attempt, 1)
+				require.Equal(t, row.RequestID, attempt[0].RequestID)
+				require.Equal(t, 403, attempt[0].StatusCode)
+			}
+			if typ == credential.TypeCodexOAuth && tc.stage == "ws_upgrade" {
+				require.True(t, mock.auth(0) == "Bearer private-at-10")
+				require.Equal(t, "same", rec["dial_vs_sdk"])
+				require.Equal(t, "same", rec["dial_vs_snapshot"])
+				require.Equal(t, "unknown", rec["dial_vs_local_commit"])
+				require.Equal(t, "absent", rec["dial_auth_hint"])
+				require.Equal(t, "absent", rec["dial_error_hint"])
+				require.Equal(t, "neither", rec["dial_challenge"])
+				require.Equal(t, "zero", rec["dial_length"])
+			} else {
+				requireUnknownDial403(t, rec)
+			}
 		})
 	}
 }
@@ -202,9 +272,34 @@ func TestCodex403EvidenceLanes(t *testing.T) {
 const codex403Frame = `{"type":"error","status":403,"error":{"message":"denied"}}`
 
 func TestCodex403EvidenceUpgradedErrorFrame(t *testing.T) {
+	testCodex403Event(t, credential.TypeCodexPAT, false)
+}
+
+func TestCodex403EvidenceAfterDelivery(t *testing.T) {
+	testCodex403Event(t, credential.TypeCodexPAT, true)
+}
+
+func testCodex403Event(t *testing.T, typ credential.Type, delivered bool) {
 	fx := codex403Fixture(t)
-	up, mock := newCodexWSScriptUpstream(t, codex403Frame)
-	_, failures, srv := wsFatalProxy(t, up.URL, &captureLogStore{})
+	frames := []string{codex403Frame}
+	if delivered {
+		frames = []string{t6RespCreated, codexWSContentDeltaFrame, codex403Frame}
+	}
+	up, mock := newCodexWSScriptUpstream(t, frames...)
+	p, failures := newTestCodexRespProxy(t, typ, map[int64]*domain.AccountExt{10: codex403Account(typ, 10)},
+		up.URL, nil, nil, &captureLogStore{}, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
+	pinWSRoute(p, 10)
+	srv := httptest.NewServer(AIRouter(p))
+	defer srv.Close()
+	if delivered {
+		resp, body := postStreamResponses(t, srv)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Contains(t, string(body), `"delta":"hi"`)
+		require.Equal(t, 1, mock.upgradesN())
+		require.Zero(t, recorderCalls(failures))
+		require.Empty(t, fx.codex403Records(t))
+		return
+	}
 	resp := postResponses(t, srv, `{"model":"gpt-4o","input":"hi","stream":false}`)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusBadGateway, resp.StatusCode)
@@ -217,22 +312,14 @@ func TestCodex403EvidenceUpgradedErrorFrame(t *testing.T) {
 	require.Equal(t, "ws", records[0]["selected_transport"])
 	require.Equal(t, "sdk_http_error", records[0]["stage"])
 	require.Equal(t, "unknown", records[0]["dial_refreshed"])
-}
-
-func TestCodex403EvidenceAfterDelivery(t *testing.T) {
-	fx := codex403Fixture(t)
-	up, mock := newCodexWSScriptUpstream(t, t6RespCreated, codexWSContentDeltaFrame, codex403Frame)
-	logs := &captureLogStore{}
-	_, failures, srv := wsFatalProxy(t, up.URL, logs)
-	resp, body := postStreamResponses(t, srv)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Contains(t, string(body), `"delta":"hi"`)
-	require.Equal(t, 1, mock.upgradesN())
-	require.Zero(t, recorderCalls(failures))
-	require.Empty(t, fx.codex403Records(t))
+	requireUnknownDial403(t, records[0])
 }
 
 func TestCodex403EvidenceCallerCanceled(t *testing.T) {
+	testCodex403CallerCanceled(t, credential.TypeCodexPAT)
+}
+
+func testCodex403CallerCanceled(t *testing.T, typ credential.Type) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			fx := codex403Fixture(t)
@@ -246,8 +333,12 @@ func TestCodex403EvidenceCallerCanceled(t *testing.T) {
 			})
 			t.Cleanup(func() { testEgressRoundTripper = nil })
 			logs := &captureLogStore{}
-			p, _ := newTestCodexRespProxy(t, credential.TypeCodexPAT,
-				map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, "", nil, nil, logs)
+			transport := domain.CodexResponsesTransportHTTP
+			if typ == credential.TypeCodexOAuth {
+				transport = domain.CodexResponsesTransportWS
+			}
+			p, _ := newTestCodexRespProxy(t, typ, map[int64]*domain.AccountExt{10: codex403Account(typ, 10)},
+				"", nil, nil, logs, withCodexResponsesTransport(transport))
 			body := fmt.Sprintf(`{"model":"gpt-4o","input":"hi","stream":%t}`, stream)
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(body))
 			req.Header.Set("Authorization", "Bearer ck-1")
@@ -314,12 +405,20 @@ func TestCodex403EvidenceHandoff(t *testing.T) {
 }
 
 func TestCodex403EvidencePerAttempt(t *testing.T) {
+	testCodex403PerAttempt(t, credential.TypeCodexPAT)
+}
+
+func testCodex403PerAttempt(t *testing.T, typ credential.Type) {
 	fx := codex403Fixture(t)
 	// 第一跳有真实 403，但属 SDK 判死，只有第二跳的普通 403 能出样。
 	up, mock := newCodexHTTPUpstream(t, codexHTTPStep{status: 403, body: codexWSIneligible403Frame}, codexHTTPStep{status: 403})
-	exts := map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10"), 11: codexPATExt(11, "pat-11")}
+	exts := map[int64]*domain.AccountExt{10: codex403Account(typ, 10), 11: codex403Account(typ, 11)}
 	exts[10].SnapshotRowXID, exts[11].SnapshotRowXID = 704, 705
-	p, failures := newTestCodexRespProxy(t, credential.TypeCodexPAT, exts, up.URL, nil, nil, &captureLogStore{})
+	transport := domain.CodexResponsesTransportHTTP
+	if typ == credential.TypeCodexOAuth {
+		transport = domain.CodexResponsesTransportWS
+	}
+	p, failures := newTestCodexRespProxy(t, typ, exts, up.URL, nil, nil, &captureLogStore{}, withCodexResponsesTransport(transport))
 	attempts := &captureAttemptSink{}
 	p.SetAttemptLogs(attempts)
 	srv := httptest.NewServer(AIRouter(p))
@@ -340,4 +439,9 @@ func TestCodex403EvidencePerAttempt(t *testing.T) {
 	require.Equal(t, float64(rows[1].AccountID), records[0]["account_id"])
 	require.Equal(t, float64(exts[rows[1].AccountID].SnapshotRowXID), records[0]["snapshot_row_xid"])
 	require.Equal(t, "empty", records[0]["body_shape"])
+	if typ == credential.TypeCodexOAuth {
+		require.True(t, mock.auth(1) == fmt.Sprintf("Bearer private-at-%d", rows[1].AccountID))
+		require.Equal(t, "same", records[0]["dial_vs_snapshot"])
+		require.Equal(t, "zero", records[0]["dial_length"])
+	}
 }

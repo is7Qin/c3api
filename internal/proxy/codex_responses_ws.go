@@ -74,19 +74,20 @@ var errCodexExtMissing = errors.New("codex account missing account_ext snapshot 
 // 刚换上的新凭据 Auth。
 //
 // 错误经适配层翻译（DialError → 信封 + Refreshed；裸 fatal → 统一回调上报）。
-func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte) (*sdkbridge.Stream, sdkbridge.Prepared, error) {
+func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte) (*sdkbridge.Stream, sdkbridge.Prepared, sdkbridge.Dial403Facts, error) {
+	var facts sdkbridge.Dial403Facts
 	if p.codex == nil {
-		return nil, sdkbridge.Prepared{}, errCodexWSNotIntegrated
+		return nil, sdkbridge.Prepared{}, facts, errCodexWSNotIntegrated
 	}
 	if sel.Ext == nil {
-		return nil, sdkbridge.Prepared{}, errCodexExtMissing
+		return nil, sdkbridge.Prepared{}, facts, errCodexExtMissing
 	}
 	cred := sel.HandleOrDetached().Credential()
 	// 只取条目句柄，不经 codexRequestPrep（§5.3）：WS 的身份与首帧绑定，下面按
 	// frame 组装。
 	prep, err := p.codex.Prepare(&cred)
 	if err != nil {
-		return nil, sdkbridge.Prepared{}, err
+		return nil, sdkbridge.Prepared{}, facts, err
 	}
 	// 会话路径：身份由会话簿逐帧合成（Dial 的 id 必须为零值，且不与 WithFirstFrame
 	// 同设）；槽位路径：按首帧判定 Turn.First。两条路径的握手 routing-hint 与
@@ -106,7 +107,11 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte) (
 	ctx, cancel := context.WithTimeout(r.Context(), wsDialTimeout)
 	defer cancel()
 	stream, err := p.codex.DialCall(ctx, prep, sel.Egress, call)
-	return stream, prep, err
+	// DialCall 将升级拒绝直接包装成信封。只在原租约仍有效时冻结 403 比对结果。
+	if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status == http.StatusForbidden {
+		facts = prep.Dial403Facts(err, &cred)
+	}
+	return stream, prep, facts, err
 }
 
 // handleCodexDialError codex WS 拨号失败分类与收尾（返回

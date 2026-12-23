@@ -269,7 +269,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// 首帧按**当次** sel 改写模型（故障转移换号时映射可能不同）；同一份字节
 		// 既给拨号（握手头与 Turn.First 的依据）又给 relay 写出——二者必须逐字节相同。
 		frame := prepareWSFirstFrame(st, sel, reqModel, false)
-		up, prep, dialErr := p.dialCodexWS(r, sel, frame)
+		up, prep, facts, dialErr := p.dialCodexWS(r, sel, frame)
 		if dialErr == nil {
 			// frameHook：每帧判死嗅探（唯一跨边界点——读帧成功后、usage
 			// 嗅探与 client.Write 前调用，即 relayWS 的 frameHook 调用序）；
@@ -323,7 +323,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		if stop, code, msg, callErr := p.handleCodexDialError(r, reqID, groupID, start, sel, reqModel, st.client, dialErr); stop {
 			// 501/本地拒绝/4xx 已收尾（错误帧与记录已落），请求终止不再转移
 			if eligible {
-				p.codex.ObserveResponses403(prep, dialErr, reqID, rowXID, sdkbridge.WSDial, domain.CodexResponsesTransportWS)
+				p.codex.ObserveResponses403(prep, dialErr, reqID, rowXID, sdkbridge.WSDial, domain.CodexResponsesTransportWS, facts)
 			}
 			return 0, nil, nil, true, nil
 		} else {

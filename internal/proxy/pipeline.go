@@ -437,7 +437,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		p.recordFailedDispatch(callCtx, failure, reqID, format, callErr, lastErrMsg, latency, upstreamKeyOf(sel))
 		if terminate {
 			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
-				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport)
+				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport, evidence.facts)
 			}
 			return
 		}
