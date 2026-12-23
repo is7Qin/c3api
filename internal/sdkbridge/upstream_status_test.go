@@ -14,7 +14,7 @@ import (
 )
 
 // upstreamInputCodes 输入内容族码集（spec-inband-input-error-kind §11）：
-// 上游 codex-api 的「输入内容类」6 码，全部映射 400。
+// SDK 的输入内容族 12 码（含 6 个音频输入码），全部映射 400。
 //
 // 这张表只用于**断言**，不是生产码表——生产码表只有一份，在 SDK 的
 // `upstreamInputStatusCodes`（`UpstreamStatusForCode`）。用例专门写了第二处字面量，
@@ -27,6 +27,12 @@ var upstreamInputCodes = []string{
 	"cyber_policy",
 	"bio_policy",
 	"misalignment_policy_violation",
+	"audio_too_large",
+	"audio_too_short",
+	"invalid_audio",
+	"invalid_audio_data",
+	"invalid_audio_format",
+	"missing_audio_sample_rate",
 }
 
 // upstreamQuotaCodes 配额/限流族码集（spec-siwc-quota-error-semantics D2）：8 码，
@@ -68,10 +74,10 @@ func TestResponsesWSReadMarker(t *testing.T) {
 	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
 }
 
-// TestUpstreamCodeStatus 唯一转发入口的取值面：输入内容族 6 码 ⇒ 400；配额/限流族
+// TestUpstreamCodeStatus 唯一转发入口的取值面：输入内容族 12 码 ⇒ 400；配额/限流族
 // 8 码 ⇒ 429；过载族、不在表的拼写与未知码 ⇒ ok=false（调用方必须退回 BASE 口径）。
 func TestUpstreamCodeStatus(t *testing.T) {
-	t.Run("输入内容族 6 码 ⇒ 400", func(t *testing.T) {
+	t.Run("输入内容族 12 码 ⇒ 400", func(t *testing.T) {
 		for _, code := range upstreamInputCodes {
 			status, ok := UpstreamCodeStatus(code)
 			require.True(t, ok, "码 %q 必须命中码表", code)

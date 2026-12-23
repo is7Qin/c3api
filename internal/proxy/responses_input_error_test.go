@@ -269,10 +269,19 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			payload := &sserelay.PayloadError{Code: strings.ToUpper(code), Message: prefix + strings.Repeat("界", 501)}
 			raw := payload.RawJSON()
 			require.False(t, gjson.Get(raw, "error.code").Exists())
-			got := responsesInputError(fmt.Errorf("relay: %w", payload), []byte(raw), 400, false)
+			cause := fmt.Errorf("relay: %w", payload)
+			got := responsesInputError(cause, []byte(raw), 400, false)
 			want := prefix + strings.Repeat("界", 500-len(prefix))
 			require.Equal(t, clientStreamError{code: code, message: want}, got)
 			requireInputErrorFrames(t, string(buildErrorFrame(domain.FormatOpenAIResponses, got, true)), code, want)
+
+			w := httptest.NewRecorder()
+			st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
+			status := upstreamStatusOf(cause)
+			(&httpSink{}).writeUpstreamRejection(w, st, status, []byte(raw), status, cause)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Contains(t, w.Header().Get("Content-Type"), "application/json")
+			require.JSONEq(t, fmt.Sprintf(`{"error":{"type":"invalid_request_error","code":%q,"message":%q}}`, code, want), w.Body.String())
 		})
 	}
 	for _, tc := range []struct {

@@ -740,8 +740,8 @@
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - **in-band 错误码 ⇒ 码表状态（两族：输入内容族 4xx / 配额族 429）**（spec
     `inband-input-error-kind` + `siwc-quota-error-semantics`）：上游在流内投递的载荷带
-    **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（6 码，如
-    `context_length_exceeded`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
+    **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（12 码，含
+    6 个音频输入码，如 `invalid_audio_format`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
     不冷却；**配额/限流族**（8 码，如 `subscription_sharing_usage_limit_exceeded` /
     `usage_limit_reached` / `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支
     Classify + MarkResult 后继续 failover，与 5xx 在"换不换号"上等价），变的是**状态与
@@ -773,11 +773,11 @@
     `code`）与 `Type`（`error.type`）；归类入口是 `sdkbridge.UpstreamStatusFrom(code, typ)`
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
     `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error` 之类
-	静默升格成 429）。`PayloadError.RawJSON()` 仍只含 type/message，不带 code。只有直连
-	Responses 流式 HTTP 的客户端重建面可展示输入族码（见下）；不改变规则/日志原文。
-	③ 归因与出口共用同一判据：`classifyStreamFailure` 序 1 **码优先于 status**
-	（命中 ⇒ `failureFromStatus(码表状态)`；未命中 ⇒ 维持 `{0,5xx,5xx}` 并**直接
-	返回，绝不回落 `statusOf`**——未知即"上游坏了"，保留换号），序 2–5 也走
+    静默升格成 429）。`PayloadError.RawJSON()` 仍只含 type/message，不带 code。只有直连
+    Responses 流式 HTTP 的客户端重建面可展示输入族码（见下）；不改变规则/日志原文。
+    ③ 归因与出口共用同一判据：**SSE** 的 `classifyStreamFailure` 序 1 向 `classifyPayloadFailure`
+    传入状态 0（原生 WS 才传顶层状态）。命中 SDK 码表 ⇒ `failureFromStatus(码表状态)`；未命中
+    ⇒ SSE 维持 `{0,5xx,5xx}`，**绝不回落 `statusOf`**。序 2–5 也走
     `failureFromStatus`（状态→档的唯一映射，别新增第二套 switch）；8 处未提交出口
     （`caller_anthropic` / `caller_chat` / `caller_converted` / `caller_gemini` /
     `caller_images` / `caller_images_stream` / `caller_responses` /
