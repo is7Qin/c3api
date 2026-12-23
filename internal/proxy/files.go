@@ -19,6 +19,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/continuation"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 var (
@@ -54,7 +55,9 @@ func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
 	}
 	defer p.inflight.Add(-1)
 	defer rm.releaseGate()
-	if e := p.serveFiles(w, r, rm, reqID); e != nil && e != errAdmissionCancelled && r.Context().Err() == nil {
+	var rejected scheduler.RejectionSet
+	if e := p.serveFiles(w, r, rm, reqID, &rejected); e != nil && e != errAdmissionCancelled && r.Context().Err() == nil {
+		p.admission.busyRejection(e, rejected)
 		if e.status == http.StatusBadRequest {
 			writeInvalidRequestError(w, rm.format, e.status, e.msg)
 		} else {
@@ -63,7 +66,7 @@ func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string) *formatError {
+func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, rejected *scheduler.RejectionSet) *formatError {
 	if fileHeaderOverride(r.Header) {
 		return errFileHeaders
 	}
@@ -120,6 +123,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 
 	d := p.admitFileResource(r, rm, reqID, rec)
 	if d.local != nil {
+		*rejected = d.rejected
 		return d.local
 	}
 	defer d.release()

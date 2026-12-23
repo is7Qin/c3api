@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/supplier"
 )
 
 // Exercise real HTTP handlers through dispatch, replacing only the network.
@@ -110,6 +111,179 @@ func (f *admissionFixture) dispatched(t *testing.T, w *httptest.ResponseRecorder
 	ri, ok := f.sched.Runtime(account)
 	require.True(t, ok)
 	require.Zero(t, ri.Concurrency)
+}
+
+func requireNoAccount(t *testing.T, p *Proxy, reason string) {
+	t.Helper()
+	got := map[string]int64{}
+	for k, v := range NewAdmissionStats(p).Stats().(map[string]int64) {
+		if strings.HasPrefix(k, "no_account_") && v != 0 {
+			got[k] = v
+		}
+	}
+	if reason == "" {
+		require.Empty(t, got)
+	} else {
+		require.Equal(t, map[string]int64{"no_account_" + reason + "_total": 1}, got)
+	}
+}
+
+func TestNoAccountReasons(t *testing.T) {
+	const chat, resp = domain.FormatOpenAIChat, domain.FormatOpenAIResponses
+	for _, tc := range []struct {
+		name, want string
+		ids        []int64
+	}{
+		{"empty plan", "empty", nil}, {"missing leaf", "stale", []int64{99}},
+		{"both disabled", "health", []int64{1, 3}}, {"owner mismatch", "supplier", []int64{2}},
+		{"different gates", "mixed", []int64{1, 2}}, {"different lanes", "mixed", []int64{1}},
+		{"later candidate wins", "", []int64{1, 2, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdmissionRoute(t, chat, chat, chat, chat, resp)
+			f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(chat), "gpt-4o"), &scheduler.RouteDecision{Primary: compiledCandidates(tc.ids)})
+			f.sched.FailAccount(1)
+			f.sched.FailAccount(3)
+			snap := supplier.NewSupplierSnapshot(time.Minute)
+			snap.Store(map[int64]int64{2: 100, 5: 100}, map[int64]int{100: 10000}, time.Unix(0, 0))
+			f.sched.SetSupplierAdmission(snap)
+			wantScans := 1
+			if tc.name == "different lanes" {
+				f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+				wantScans = 2
+			}
+			scans := 0
+			f.sched.SetInstancesProvider(gateOnN(func() { scans++ }))
+			w := chatOnce(f.Proxy, "ck-1")
+			require.Equal(t, wantScans, scans)
+			if tc.want == "" {
+				require.Equal(t, 200, w.Code, w.Body.String())
+				require.EqualValues(t, 4, f.calls[0].AccountID)
+			} else {
+				require.Equal(t, 429, w.Code, w.Body.String())
+				require.Contains(t, w.Body.String(), "no available account")
+				require.Empty(t, f.calls)
+			}
+			requireNoAccount(t, f.Proxy, tc.want)
+		})
+	}
+	t.Run("no scan evidence", func(t *testing.T) {
+		f := newAdmissionRoute(t, chat)
+		r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+		in := f.firstRoute(r, rm, "no-plan", "gpt-4o", 0)
+		for _, tc := range []struct {
+			err    error
+			status int
+			want   string
+		}{{api.ErrFormatUnavailable, 404, ""}, {api.ErrPlanNotReady, 503, ""}, {api.ErrAttemptsExhausted, 429, "mixed"}} {
+			w := httptest.NewRecorder()
+			f.rejectFirst(w, &in, &firstDispatch{err: tc.err}, time.Now())
+			require.Equal(t, tc.status, w.Code)
+			requireNoAccount(t, f.Proxy, tc.want)
+		}
+	})
+	t.Run("fresh scan after wake", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAdmissionRoute(t, chat)
+			a, _ := f.hold(t, chat)
+			w := httptest.NewRecorder()
+			go f.HandleChat(w, chatReq("ck-1"))
+			f.parked(t)
+			requireNoAccount(t, f.Proxy, "")
+			f.sched.FailAccount(1)
+			a.Handle.Release()
+			synctest.Wait()
+			require.Equal(t, 429, w.Code)
+			requireNoAccount(t, f.Proxy, "health")
+		})
+	})
+	t.Run("countTokens", func(t *testing.T) {
+		f := newAdmissionRoute(t, domain.FormatGemini)
+		f.sched.FailAccount(1)
+		w := postMedia(f.Proxy, "/v1beta/models/gpt-4o:countTokens", `{}`)
+		require.Equal(t, 429, w.Code, w.Body.String())
+		requireNoAccount(t, f.Proxy, "health")
+	})
+	t.Run("upgraded WS", func(t *testing.T) {
+		f, hooks := newAdmissionWS(t, 1)
+		f.sched.FailAccount(1)
+		c, done := f.openWS(t, admissionWSFirst)
+		require.Contains(t, string(readResponsesWSFrame(t, c)), "no available account")
+		_ = c.CloseNow()
+		f.wsRejection(t, hooks, done, 429)
+		requireNoAccount(t, f.Proxy, "health")
+	})
+	t.Run("files", func(t *testing.T) {
+		f := fileRoute(t, resp)
+		_, f.cont, _ = contFixture(t)
+		f.waiting = nil
+		f.hold(t, resp)
+		w := filesDo(f.Proxy, filesUpload(t, "file=audio.wav", "purpose=user_data"))
+		require.Equal(t, 429, w.Code, w.Body.String())
+		requireNoAccount(t, f.Proxy, "busy")
+	})
+	t.Run("queue timeout with disabled sibling", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAdmissionRoute(t, chat, chat)
+			f.hold(t, chat)
+			f.sched.FailAccount(2)
+			w := chatOnce(f.Proxy, "ck-1")
+			require.Equal(t, 429, w.Code)
+			require.EqualValues(t, 1, f.admission.timeout.Load())
+			requireNoAccount(t, f.Proxy, "mixed")
+		})
+	})
+	t.Run("WS queue full with disabled sibling", func(t *testing.T) {
+		f, hooks := newAdmissionWS(t, 2)
+		f.hold(t, domain.FormatOpenAIResponsesWS)
+		f.sched.FailAccount(2)
+		ticket := f.waiting.Begin(1, 1, 1, 1, 0)
+		require.NotNil(t, ticket)
+		defer ticket.Close()
+		c, done := f.openWS(t, admissionWSFirst)
+		require.Contains(t, string(readResponsesWSFrame(t, c)), "no available account")
+		_ = c.CloseNow()
+		ticket.Close()
+		f.wsRejection(t, hooks, done, 429)
+		require.EqualValues(t, 1, f.admission.full.Load())
+		requireNoAccount(t, f.Proxy, "mixed")
+	})
+	t.Run("files template with disabled sibling", func(t *testing.T) {
+		f := fileRoute(t, resp, resp)
+		f.accounts[1].Template, f.accounts[1].TemplateID = f.accounts[0].Template, 1
+		f.reload(t)
+		_, f.cont, _ = contFixture(t)
+		f.waiting = nil
+		f.sched.FailAccount(2)
+		upload := func() int {
+			return filesDo(f.Proxy, filesUpload(t, "file=audio.wav", "purpose=user_data")).Code
+		}
+		f.cfg.FilesTemplateID = 99
+		require.Equal(t, 503, upload())
+		requireNoAccount(t, f.Proxy, "")
+		f.cfg.FilesTemplateID = 1
+		f.hold(t, resp)
+		require.Equal(t, 429, upload())
+		requireNoAccount(t, f.Proxy, "mixed")
+	})
+	t.Run("upstream 429 with busy tail", func(t *testing.T) {
+		f := newAdmissionRoute(t, chat, chat)
+		f.hold(t, chat)
+		publishAdmissionAffinity(f.Proxy, chat, 2, 1) // the busy sibling is checked only on failover
+		f.status, f.cfg.FailoverAttempts = 429, 2
+		w := chatOnce(f.Proxy, "ck-1")
+		require.Len(t, f.calls, 1)
+		require.EqualValues(t, 2, f.calls[0].AccountID)
+		require.Equal(t, 429, w.Code, w.Body.String())
+		requireNoAccount(t, f.Proxy, "")
+	})
+	for _, userLimit := range []int{1, 2} {
+		p := admissionGateProxy(t, userLimit, 1)
+		p.waiting = nil
+		holdAdmissionGate(t, p, "ck-1")
+		require.Equal(t, 429, chatOnce(p, "ck-1").Code)
+		requireNoAccount(t, p, "")
+	}
 }
 
 func TestAdmissionRouteWakeEitherAccount(t *testing.T) {
@@ -249,6 +423,9 @@ func TestAdmissionRouteRejection(t *testing.T) {
 				if want == 429 {
 					require.Equal(t, "1", w.Header().Get("Retry-After"))
 					require.Contains(t, w.Body.String(), "no available account")
+					requireNoAccount(t, f.Proxy, "busy")
+				} else {
+					requireNoAccount(t, f.Proxy, "")
 				}
 				if how == "timeout" {
 					require.EqualValues(t, 1, f.admission.timeout.Load())
@@ -397,6 +574,7 @@ func TestAdmissionRouteBusyMissingFallback(t *testing.T) {
 			require.Equal(t, 429, w.Code, w.Body.String())
 			require.Equal(t, "1", w.Header().Get("Retry-After"))
 			require.Empty(t, f.calls)
+			requireNoAccount(t, f.Proxy, "busy")
 		})
 	}
 }
@@ -465,6 +643,7 @@ func TestAdmissionRouteConvertedFallback(t *testing.T) {
 					require.Zero(t, f.admission.account.Load())
 				}
 				f.dispatched(t, w, tc.winner)
+				requireNoAccount(t, f.Proxy, "")
 			})
 		})
 	}
@@ -539,7 +718,8 @@ func TestAdmissionRouteConversionStillInBudget(t *testing.T) {
 	for _, scenario := range []string{"late success", "cancel plus error", "shutdown plus error"} {
 		t.Run(scenario, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newAdmissionRoute(t, domain.FormatOpenAIResponses)
+				f := newAdmissionRoute(t, domain.FormatOpenAIResponses, domain.FormatOpenAIChat)
+				f.sched.FailAccount(2) // a losing direct lane is discarded once the converted lane wins
 				f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
 				publishAdmissionAffinity(f.Proxy, domain.FormatOpenAIResponses, 1)
 				a, _ := f.hold(t, domain.FormatOpenAIResponses)
@@ -580,6 +760,7 @@ func TestAdmissionRouteConversionStillInBudget(t *testing.T) {
 				default:
 					require.Equal(t, want, w.Code)
 					require.EqualValues(t, 1, f.admission.timeout.Load())
+					requireNoAccount(t, f.Proxy, "busy")
 				}
 				_, rows := drainSurface(t, f.Proxy, &captureLogStore{}, &f.logs)
 				require.Len(t, rows, 1)
@@ -710,6 +891,7 @@ func TestAdmissionRouteSpecialFormats(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer ck-1")
 		AIRouter(f.Proxy).ServeHTTP(w, r)
 		require.Equal(t, 404, w.Code, w.Body.String())
+		requireNoAccount(t, f.Proxy, "")
 		require.EqualValues(t, before+1, GeminiCountTokensUnsupported())
 		require.Zero(t, f.admission.account.Load())
 	})

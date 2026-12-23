@@ -157,7 +157,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		return nil, Attempt{}, ErrNoAvailable
 	}
 	if v == nil || v.static == nil {
-		return nil, Attempt{}, ErrAttemptsExhausted
+		return nil, Attempt{}, RejectStale
 	}
 	if plan.reservationStarted && plan.identity.RoutingGeneration != v.generation && !plan.cachedStaticVerdict(v) {
 		return nil, Attempt{}, ErrAttemptsExhausted
@@ -171,6 +171,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
+	var rejected RejectionSet
 	var visited, excluded, incompatible int
 	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
@@ -181,14 +182,17 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		}
 		visited++
 		if c.Leaf == nil || c.Static == nil {
+			rejected |= RejectStale
 			return c, false
 		}
 		a := byID[c.AccountID]
 		if a == nil {
+			rejected |= RejectStale
 			return c, false
 		}
 		av := a.static.Load()
 		if av == nil {
+			rejected |= RejectStale
 			return c, false
 		}
 		// 计划判据取视图**发布时**按账号预计算的 planKey（与 baseURL/fingerprint
@@ -196,10 +200,8 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		// 摘要（排序拷贝 + 多次 sha256），现算会给热路径加十余次分配。缺席
 		// （账号不在视图/静态面缺失）⇒ 拒绝，与旧指针比较的缺席语义等价。
 		fact, ok := facts[c.AccountID]
-		if !ok || fact.planKey != c.PlanKey {
-			return c, false
-		}
-		if av.tpl == nil {
+		if !ok || fact.planKey != c.PlanKey || av.tpl == nil {
+			rejected |= RejectStale
 			return c, false
 		}
 		// Only current leaves can prove exclusion. Outside candidates offer
@@ -215,9 +217,11 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		}
 		// 空地址等原因可使指纹缺失，影响预留但不影响静态能力。
 		if c.Fingerprint == "" {
+			rejected |= rejectUnknown
 			return c, false
 		}
 		if s.latch != nil && s.latch.IsLatched(av.acc.ID, c.Fingerprint, av.acc.IdentityRevision) {
+			rejected |= RejectHealth
 			return c, false
 		}
 		// 默认桶的模型映射和质量键按请求生成；排除不兼容候选后再投影，
@@ -228,10 +232,12 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		// c.Fingerprint 在放行后恒等于当前身份指纹——放行前提是
 		// planKeyOf(当前) == c.PlanKey，而指纹的每个入参都落在 planKey 内。
 		if s.health != nil && s.health.EffectiveState(av.acc.ID, q, c.Fingerprint, c.IdentityRevision) != StateReady {
+			rejected |= RejectHealth
 			return c, false
 		}
 		st := a.statePtr()
 		if st.status == domain.StatusDisabled {
+			rejected |= RejectHealth
 			return c, false
 		}
 		// 供给准入门（spec 2026-10-09 §4.6，I1）：带供应商归属的账号在财务
@@ -240,6 +246,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 		// 放行时捕获**同一视图**的归属/分成/代数，随 Selection 携带。
 		admittedFin, admitted := s.admitSupplier(av.acc.ID, av.acc.SupplierUserID)
 		if !admitted {
+			rejected |= RejectSupplier
 			return c, false
 		}
 		limit := int64(av.acc.MaxConcurrency)
@@ -250,6 +257,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 			cur := a.runtime.concurrency.Load()
 			full := cur >= share && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1))
 			if full || tries == 2 {
+				rejected |= RejectBusy
 				if first != nil {
 					first.noteMiss(plan, a.runtime, av.acc.ID, int(limit), full)
 				}
@@ -259,6 +267,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 				break
 			}
 			if first == nil {
+				rejected |= RejectBusy
 				return c, false
 			}
 		}
@@ -281,6 +290,9 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 			}
 			return nil, Attempt{}, api.ErrTransportUnsupported
 		}
+		if rejected != 0 {
+			return nil, Attempt{}, rejected
+		}
 		return nil, Attempt{}, err
 	}
 	mapped := candidate.MappedModel
@@ -291,11 +303,11 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	}
 	cur, ok := v.static.byID[candidate.AccountID]
 	if !ok || cur == nil {
-		return nil, Attempt{}, ErrAttemptsExhausted
+		return nil, Attempt{}, RejectStale
 	}
 	curAv := cur.static.Load()
 	if curAv == nil || curAv.tpl == nil {
-		return nil, Attempt{}, ErrAttemptsExhausted
+		return nil, Attempt{}, RejectStale
 	}
 	// 凭据通道在**装配点算一次**（一次 map 查表）：Selection 的续接政策位与
 	// claimCodexSession 的分支共用同一个值，热路径不重复查表。

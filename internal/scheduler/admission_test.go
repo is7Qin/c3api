@@ -23,13 +23,14 @@ func admissionTicket(t *testing.T) *admission.Ticket {
 
 func TestAdmissionCapacityOnly(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		limit int
-		busy  bool
+		name   string
+		limit  int
+		busy   bool
+		reason RejectionSet
 	}{
-		{"full", 1, true}, {"cluster", 4, true}, {"zero", 0, false},
-		{"disabled", 1, false}, {"latched", 1, false}, {"OPEN", 1, false},
-		{"supplier", 1, false}, {"stale", 1, false},
+		{"full", 1, true, RejectBusy}, {"cluster", 4, true, RejectBusy}, {"zero", 0, false, RejectBusy},
+		{"disabled", 1, false, RejectHealth}, {"latched", 1, false, RejectHealth}, {"OPEN", 1, false, RejectHealth},
+		{"supplier", 1, false, RejectSupplier}, {"stale", 1, false, RejectStale},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := acc(1, tpl(1, domain.FormatOpenAIChat, nil), tc.limit)
@@ -71,6 +72,8 @@ func TestAdmissionCapacityOnly(t *testing.T) {
 				require.Zero(t, attempt)
 				_, ok := plan.CurrentAttempt()
 				require.False(t, ok)
+				require.ErrorIs(t, err, tc.reason)
+				require.EqualError(t, err, ErrAttemptsExhausted.Error())
 				require.Equal(t, tc.busy, first.Busy)
 				require.False(t, first.PreferredBusy, "Prefer without affinity cannot stop spill")
 				if watch != nil {

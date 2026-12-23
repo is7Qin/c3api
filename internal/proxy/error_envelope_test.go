@@ -234,7 +234,7 @@ func TestSelectErrorGeminiPatchEnvelopes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			p.handleSelectError(rec, tc.err, domain.FormatGemini)
+			p.handleSelectError(rec, tc.err, domain.FormatGemini, 0)
 			require.Equal(t, tc.code, rec.Code)
 			require.Equal(t, tc.word, gjson.Get(rec.Body.String(), "error.status").String())
 			require.Equal(t, "1", rec.Header().Get("Retry-After"))
@@ -242,7 +242,7 @@ func TestSelectErrorGeminiPatchEnvelopes(t *testing.T) {
 	}
 	// 非 gemini 仍走今天的哨兵写出（含预编码快路径）。
 	rec := httptest.NewRecorder()
-	p.handleSelectError(rec, api.ErrNoAvailable, domain.FormatOpenAIChat)
+	p.handleSelectError(rec, api.ErrNoAvailable, domain.FormatOpenAIChat, 0)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Equal(t, `{"error":{"message":"no available account","type":"gateway_error"}}`+"\n", rec.Body.String())
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 var (
@@ -27,6 +28,34 @@ type admissionCounters struct {
 	user, key, account                     atomic.Int64
 	admitted, timeout, full, cancelled     atomic.Int64
 	durationUS, affinityHit, affinitySpill atomic.Int64
+
+	noAccountEmpty, noAccountStale, noAccountHealth  atomic.Int64
+	noAccountSupplier, noAccountBusy, noAccountMixed atomic.Int64
+}
+
+// One counter per terminal no-account response, never per candidate or wait.
+func (c *admissionCounters) noAccount(rejected scheduler.RejectionSet) {
+	switch rejected {
+	case scheduler.RejectEmpty:
+		c.noAccountEmpty.Add(1)
+	case scheduler.RejectStale:
+		c.noAccountStale.Add(1)
+	case scheduler.RejectHealth:
+		c.noAccountHealth.Add(1)
+	case scheduler.RejectSupplier:
+		c.noAccountSupplier.Add(1)
+	case scheduler.RejectBusy:
+		c.noAccountBusy.Add(1)
+	default: // multiple gates or no conclusive evidence
+		c.noAccountMixed.Add(1)
+	}
+}
+
+// Queue denial adds capacity evidence even if a provisional lease won the scan.
+func (c *admissionCounters) busyRejection(e *formatError, rejected scheduler.RejectionSet) {
+	if e == errTooMany {
+		c.noAccount(rejected | scheduler.RejectBusy)
+	}
 }
 
 // AdmissionStats 只读本进程的队列和计数器，不启动 worker。
@@ -54,6 +83,12 @@ func (s *AdmissionStats) Stats() any {
 		"user_wait_total":                  c.user.Load(),
 		"key_wait_total":                   c.key.Load(),
 		"account_wait_total":               c.account.Load(),
+		"no_account_empty_total":           c.noAccountEmpty.Load(),
+		"no_account_stale_total":           c.noAccountStale.Load(),
+		"no_account_health_total":          c.noAccountHealth.Load(),
+		"no_account_supplier_total":        c.noAccountSupplier.Load(),
+		"no_account_busy_total":            c.noAccountBusy.Load(),
+		"no_account_mixed_total":           c.noAccountMixed.Load(),
 	}
 }
 

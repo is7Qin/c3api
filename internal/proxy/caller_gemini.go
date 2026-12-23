@@ -450,7 +450,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 			p.geminiCountTokensFailClosed(w)
 			return
 		}
-		p.handleSelectError(w, err, domain.FormatGemini)
+		p.handleSelectError(w, err, domain.FormatGemini, d.rejected)
 		return
 	}
 	// 租约释放走既有 leaseGuard（datapath 门禁的句柄/Release 计数因此不变——骨架

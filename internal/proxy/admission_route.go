@@ -71,6 +71,7 @@ type firstDispatch struct {
 	err        error // selection errors retain the original protocol/capability handling
 	local      *formatError
 	wait       *admissionWait // remains live through conversion, binding and final handoff
+	rejected   scheduler.RejectionSet
 }
 
 func (d *firstDispatch) dropLease() {
@@ -194,6 +195,7 @@ func (p *Proxy) acquireFirst(in *firstRoute, d *firstDispatch) {
 // beats a general wait; a preferred-only miss deliberately stops before spill.
 func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *admission.Ticket, grant *admission.Signal) scheduler.FirstReservation {
 	first := scheduler.FirstReservation{Watch: watch, Grant: grant, Pin: in.pin}
+	d.rejected = 0 // combine direct and fallback, never earlier passes or a discarded lease
 	ref := in.ref
 	var directErr error
 	var directBusy bool
@@ -221,11 +223,14 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			}
 		}
 		if d.err == nil {
+			d.rejected = 0 // A later handoff timeout is not a failure of the losing lane.
 			if d.wait != nil {
 				d.wait.preferred = first.Preferred
 			}
 			return first
 		}
+		rejected, _ := errors.AsType[scheduler.RejectionSet](d.err)
+		d.rejected |= rejected
 		staticMiss := errors.Is(d.err, api.ErrFormatUnavailable) || errors.Is(d.err, api.ErrNoAvailable)
 		if in.pin == nil && !staticMiss && !errors.Is(d.err, api.ErrAttemptsExhausted) {
 			first.Busy = false
@@ -457,9 +462,7 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 	e := d.local
 	switch e {
 	case nil:
-		if w != nil {
-			p.handleSelectError(w, d.err, rm.format)
-		}
+		p.handleSelectError(w, d.err, rm.format, d.rejected)
 		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
 	case errFileNotFound, errFileStale, errFileUnavailable:
 		if w != nil {
@@ -479,6 +482,7 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 		}
 		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, id, model, "", rm.format, e.status, domain.Err4xx, 0, usageTuple{}, start, e.msg)
 	default:
+		p.admission.busyRejection(e, d.rejected)
 		p.rejectAdmission(w, r, rm, reqID, model, start, e)
 	}
 }

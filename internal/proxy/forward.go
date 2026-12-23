@@ -1132,9 +1132,16 @@ func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int
 // handleSelectError 选号失败写出（format 是**客户端**协议：gemini 走 google
 // 信封、其余四格式原样 writeErr）。哨兵必须原样透传——`writeErr` 对
 // `errBodies` 的 pointer-keyed 预编码表查表，新建指针必 miss。
-func (p *Proxy) handleSelectError(w http.ResponseWriter, err error, format domain.RequestFormat) {
+func (p *Proxy) handleSelectError(w http.ResponseWriter, err error, format domain.RequestFormat, rejected scheduler.RejectionSet) {
+	noAccount := errors.Is(err, api.ErrNoAvailable) || errors.Is(err, api.ErrAttemptsExhausted)
+	if noAccount {
+		p.admission.noAccount(rejected)
+	}
+	if w == nil { // WS writes its own event after recording the rejection.
+		return
+	}
 	switch {
-	case errors.Is(err, api.ErrNoAvailable), errors.Is(err, api.ErrAttemptsExhausted):
+	case noAccount:
 		w.Header().Set("Retry-After", "1")
 		writeGatewayTypeError(w, format, errTooMany)
 	case errors.Is(err, api.ErrPlanNotReady):

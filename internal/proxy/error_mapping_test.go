@@ -34,7 +34,7 @@ func TestHandleSelectErrorAttemptsExhaustedRESTSearchWS(t *testing.T) {
 	for _, err := range []error{api.ErrAttemptsExhausted, api.ErrNoAvailable} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses, 0)
 		require.Equal(t, http.StatusTooManyRequests, rec.Code)
 		require.Equal(t, "1", rec.Header().Get("Retry-After"))
 		require.Contains(t, rec.Body.String(), "no available account")
@@ -43,14 +43,14 @@ func TestHandleSelectErrorAttemptsExhaustedRESTSearchWS(t *testing.T) {
 	for _, err := range []error{api.ErrGroupNotFound} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses, 0)
 		require.Equal(t, http.StatusNotFound, rec.Code)
 		require.Contains(t, rec.Body.String(), "group not found")
 	}
 	for _, err := range []error{api.ErrPlanNotReady} {
 		rec := httptest.NewRecorder()
 		p := &Proxy{}
-		p.handleSelectError(rec, err, domain.FormatOpenAIResponses)
+		p.handleSelectError(rec, err, domain.FormatOpenAIResponses, 0)
 		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 		require.Equal(t, "1", rec.Header().Get("Retry-After"))
 		require.Contains(t, rec.Body.String(), "routing plan not ready")

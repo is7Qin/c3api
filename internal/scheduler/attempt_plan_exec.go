@@ -544,7 +544,7 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 // a pointer to a per-candidate scratch copy.
 func (p *selectSession) reserve(first *FirstReservation, reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
 	if p.total == 0 {
-		return Attempt{}, CompiledCandidate{}, ErrNoAvailable
+		return Attempt{}, CompiledCandidate{}, RejectEmpty
 	}
 	if p.ordinal >= p.execution.MaxAttempts {
 		return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted

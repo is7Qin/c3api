@@ -63,13 +63,15 @@ func TestAdmissionStats(t *testing.T) {
 		"admission_wait_admitted_total": 5, "admission_wait_timeout_total": 6,
 		"admission_queue_full_total": 7, "admission_wait_cancelled_total": 8,
 		"admission_wait_duration_ms_total": 9, "affinity_wait_hit_total": 10, "affinity_spill_total": 11,
+		"no_account_empty_total": 0, "no_account_stale_total": 0, "no_account_health_total": 0,
+		"no_account_supplier_total": 0, "no_account_busy_total": 0, "no_account_mixed_total": 0,
 	}, read(s))
 	ticket.Close()
 	after := read(s)
 	require.Zero(t, after["admission_waiting"])
 	require.Zero(t, after["admission_wait_bytes"])
 	disabled := read(NewAdmissionStats(&Proxy{}))
-	require.Len(t, disabled, 12)
+	require.Len(t, disabled, len(after))
 	for _, v := range disabled {
 		require.Zero(t, v)
 	}

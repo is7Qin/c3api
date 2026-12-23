@@ -17,6 +17,8 @@ it('admission counters have distinct localized labels, not raw fallback keys', (
     'admission_wait_timeout_total', 'admission_queue_full_total', 'admission_wait_cancelled_total',
     'admission_wait_duration_ms_total', 'affinity_wait_hit_total', 'affinity_spill_total',
     'user_wait_total', 'key_wait_total', 'account_wait_total',
+    'no_account_empty_total', 'no_account_stale_total', 'no_account_health_total',
+    'no_account_supplier_total', 'no_account_busy_total', 'no_account_mixed_total',
   ] as const
   for (const { ops } of [en, zh]) {
     assert.ok(ops.workers.admission?.trim())

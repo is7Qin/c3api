@@ -6,6 +6,28 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 )
 
+// RejectionSet wraps a failed reservation with the distinct gate reasons seen
+// in that scan. It never authorizes waiting; only FirstReservation does.
+type RejectionSet uint8
+
+const (
+	RejectEmpty RejectionSet = 1 << iota
+	RejectStale
+	RejectHealth
+	RejectSupplier
+	RejectBusy
+	rejectUnknown
+)
+
+func (r RejectionSet) Error() string { return r.Unwrap().Error() }
+
+func (r RejectionSet) Unwrap() error {
+	if r == RejectEmpty {
+		return ErrNoAvailable
+	}
+	return ErrAttemptsExhausted
+}
+
 // AdmissionPin constrains the first lease to one resolved identity.
 type AdmissionPin struct {
 	AccountID        int64
