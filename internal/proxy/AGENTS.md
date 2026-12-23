@@ -271,7 +271,7 @@
   **后**尝试账号。所有 REST 转发、Images、Gemini（含 countTokens）、独立 search 和 Responses WS
   共用此路径。只为确实满载的资源等待，不为资格、能力、健康、价格或上游错误排队。已有可用直连或
   允许的转换优先于普通排队；显式会话的首选缓存域可在跨域前等一次短宽限，不独占身份槽。发现面、
-  管理面、重试和已建立 WS 的后续轮次不排队。服务端 `max_inflight` 仍直接拒绝；等待者占在途名额。
+  管理面、普通重试和已建立 WS 的后续轮次不排队。Codex Responses 退避只借用队列容量，见下节。服务端 `max_inflight` 仍直接拒绝；等待者占在途名额。
 - `scanFirst` 每次按实际车道构造 `scheduler.Eligibility`。只有转换到 Responses 的车道（Chat、
   Messages、Gemini）要求 `TransportConvertedResponses`，直连不要求；重钉沿用转换，唤醒重扫
   直连不继承转换要求。首次非空直连耗尽（`ErrAttemptsExhausted`）不能被缺失/静态不合格的
@@ -312,6 +312,12 @@
   按微秒累加后换算为毫秒；`admission_wait_timeout_total`、`admission_queue_full_total`、`admission_wait_cancelled_total`
   分别记录超时、拒排（含放弃宽限）与取消；`affinity_wait_hit_total`、`affinity_spill_total` 只计实际延迟过
   且最终交接的亲和选择，以最后选中的账号和车道为准，不计被丢弃的临时租约。
+
+## Codex Responses 退避
+
+- 只有 `sdkbridge` 读取 SDK 的 Responses 提交事实和最早重试时间。升级或预热被明确拒绝且 SDK 能证明业务轮尚未发出，才允许考虑同号。打开响应体后的读错和 SSE 载荷只可否决重放，原始 HTTP 流返回的历史错误不能贡献等待提示。已建立的原生 WS 只走既有中继。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
+- `failoverLoopWithPlan` 先记录、归还租约，按 `CanRetry` 和 `failover_attempts` 决定是否继续。已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，沿用原调度策略。只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`。缺省同号等待 5 秒，所有退避加 0 至 1 秒抖动，合计上限 10 秒，每个请求只等一次。默认 `seed-429` 仍会冷却，禁止同号。
+- `BeginDelay` 占等待人数、缓冲容量和用户、Key、账号名额，保留已有用户和 Key 执行许可，不订阅并发释放。唤醒后用 `refreshGate` 重验，重用原计划和每跳价格预检。退避和后续派发共用失败派发开始时的预算，WS 预算只覆盖拨号。WS 停泊期间沿用唯一的 `wsAdmissionRead`，出现后继帧头即放弃重派，观察到断连或停机按 499 或 503 收尾。真实同号派发在 flow 中记 `retry`，跨号记 `failover`，放弃等待或预留不产生 attempt。
 
 ## 关键不变量
 

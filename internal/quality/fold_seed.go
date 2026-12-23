@@ -31,8 +31,8 @@ type foldSeed struct {
 
 // makeFact maps one seed onto its packed fact. The string tables are the
 // single source for every path (request walk and consumer seam alike); an
-// empty transition derives init/failover from the ordinal (request walk —
-// terminal facts mirror the old ordinal-1-initial rule), while an explicit
+// empty transition derives initial, retry or failover from the ordinal and
+// the previous dispatch's account (request walk), while an explicit
 // transition maps directly (consumer rows carry retry/flow/plan). Anything
 // outside the codebooks is a programming error.
 func makeFact(seed foldSeed, bucket int64) (attemptFact, error) {
@@ -57,6 +57,8 @@ func makeFact(seed foldSeed, bucket int64) (attemptFact, error) {
 	if seed.transition == "" {
 		if seed.ordinal == 1 {
 			transition = foldTransitionInit
+		} else if seed.hasPrev && seed.prevAccount == seed.accountID {
+			transition = foldTransitionRetry
 		} else {
 			transition = foldTransitionFailover
 		}

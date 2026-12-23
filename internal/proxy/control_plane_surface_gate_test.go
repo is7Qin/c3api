@@ -24,7 +24,7 @@ import (
 
 // 数据面 → 控制面调用面门禁（spec 2026-11-23 P2.5）。
 //
-// 边界：数据面（internal/proxy 生产代码）只许经 7 个基线方法触碰控制面
+// 边界：数据面（internal/proxy 生产代码）只许经 8 个基线方法触碰控制面
 // （*scheduler.Scheduler），或对 p.sched 做 nil 判空。一旦出现别名、方法值、返回、
 // 传参、读内部字段，边界就只是"大家记得别这么写"的约定——本门禁把它变成红。
 //
@@ -53,7 +53,7 @@ const (
 	extBoundaryDoc = "`Ext` 指向快照内对象；除 nil 判空外一律不许触碰（写、读字段、别名、传参都算）"
 )
 
-// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 7 个方法
+// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 8 个方法
 // 可以直接调用，且每条都带上放行理由（理由是评审的依据，不是注释装饰）。
 //
 // 纪律：删除方法必须同提交收紧 rowsMax；新增方法（含 P3 的 Select 合并）**不得自动
@@ -63,7 +63,9 @@ var allowedSchedMethods = map[string]string{
 	"NewAttemptPlan": "预留计划构造的唯一入口（数据面不自行组计划）",
 	"ReserveAttempt": "未启用等待及实际重试的占槽与租约入口",
 	"ReserveFirst":   "首次派发的占槽与容量事实，和重试共用预留实现",
-	"MarkResult":     "上报尝试结果（健康/规则事件）",
+	// 唯一调用点 failover_plan.go 的 reserveRetry，沿用占槽门和原计划预算。
+	"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
+	"MarkResult":      "上报尝试结果（健康/规则事件）",
 	// 与 MarkResult 同一条回流（后者是 floor=0 的薄包装），唯一差别是把**相对冷却
 	// 下限**从数据面带进规则事件。调用清单恰 2 处：`pipeline.go` 的未提交 429 与
 	// `pipeline_observer.go` 的已提交面——配额耗尽族的 10m 下限只能在那里算（判据是
@@ -77,7 +79,7 @@ var allowedSchedMethods = map[string]string{
 
 // rowsMax 是允许集的行数上限，与 len(allowedSchedMethods) 精确相等：只删行时忘了
 // 改小它，测试红；想加行必须先把 rowsMax 抬高，diff 里看得见。
-const rowsMax = 7
+const rowsMax = 8
 
 // controlPlaneScan 是一次控制面访问面扫描的完整结果。Violations 非空即失败；其余
 // 计数是 tripwire 的锚点（扫描面静默缩小 / 符号改名会让计数掉到 0，而不是"0 违规"）。
@@ -226,7 +228,7 @@ func (sc *controlPlaneScan) violate(fset *token.FileSet, pos token.Pos, doc, for
 
 // ---------- 断言 ----------
 
-// TestControlPlaneSurfaceAllowedSetIsExact 钉住允许集：7 条、每条理由逐字符串相等。
+// TestControlPlaneSurfaceAllowedSetIsExact 钉住允许集：8 条、每条理由逐字符串相等。
 //
 // 双向：多一条红（新增方法不得自动放行），少一条也红（删方法必须同提交收紧 rowsMax
 // 并在评审里说明），理由被清空/改写同样红——理由是放行依据，不是注释装饰。
@@ -235,6 +237,7 @@ func TestControlPlaneSurfaceAllowedSetIsExact(t *testing.T) {
 		"NewAttemptPlan":              "预留计划构造的唯一入口（数据面不自行组计划）",
 		"ReserveAttempt":              "未启用等待及实际重试的占槽与租约入口",
 		"ReserveFirst":                "首次派发的占槽与容量事实，和重试共用预留实现",
+		"ReservePrevious":             "仅复核并重新预留原计划上一真实候选",
 		"MarkResult":                  "上报尝试结果（健康/规则事件）",
 		"MarkResultWithCooldownFloor": "上报尝试结果 + 相对冷却下限（与 MarkResult 同一条回流）",
 		"Classify":                    "读规则引擎的处置建议（只读）",
@@ -258,9 +261,10 @@ func TestControlPlaneSurfaceRepo(t *testing.T) {
 	require.Empty(t, scan.Violations,
 		"数据面→控制面调用面违例（共 %d 条）：\n%s",
 		len(scan.Violations), strings.Join(scan.Violations, "\n"))
-	// 锚点：今天 16 处 .sched = 14 处允许调用（新增一次 ReserveFirst）+ 2 处 nil 判空（newPlan 共用）；4 处 .Ext 全是 nil 判空。
+	// 锚点：今天 17 处 .sched = 15 处允许调用（新增一次 ReservePrevious）+ 2 处 nil 判空（newPlan 共用）；4 处 .Ext 全是 nil 判空。
 	// 调用点增删必须同提交更新锚点——否则"门禁扫了个寂寞"永远不会有症状。
-	require.Equal(t, 16, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
+	require.Equal(t, 1, scan.SchedCalls["ReservePrevious"])
+	require.Equal(t, 17, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
 	require.Equal(t, 2, scan.SchedNil, "实仓 `p.sched` nil 判空基线漂移")
 	require.Equal(t, 4, scan.ExtRefs, "实仓 `.Ext` 引用基线漂移：确认扫描面没有缩小")
 	require.Equal(t, 4, scan.ExtNil, "实仓 `.Ext` 只许 nil 判空：今天 4 处全在此列")
@@ -314,6 +318,7 @@ func TestControlPlaneSurfaceSelfTests(t *testing.T) {
 		p.sched.NewAttemptPlan(identity, route)
 		p.sched.ReserveAttempt(plan)
 		p.sched.ReserveFirst(plan, first)
+		p.sched.ReservePrevious(plan)
 		p.sched.MarkResult(id, kind, nil, status, msg, model)
 		p.sched.MarkResultWithCooldownFloor(id, kind, nil, status, msg, model, floor)
 		p.sched.Classify(event)
@@ -322,6 +327,7 @@ func TestControlPlaneSurfaceSelfTests(t *testing.T) {
 				"NewAttemptPlan":              1,
 				"ReserveAttempt":              1,
 				"ReserveFirst":                1,
+				"ReservePrevious":             1,
 				"MarkResult":                  1,
 				"MarkResultWithCooldownFloor": 1,
 				"Classify":                    1,

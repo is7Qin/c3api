@@ -1,0 +1,510 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package proxy
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/iotest"
+	"testing/synctest"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/sdkbridge"
+	"github.com/is7qin/c3api/internal/usage"
+)
+
+const (
+	retryTurn    = `{"type":"error","status":429,"error":{"code":"turn_rate_limit_exceeded","type":"rate_limit_error","message":"busy"}}`
+	retryRequest = `{"model":"gpt-4o","input":"fixture","stream":true}`
+	retryDelta   = `{"type":"response.output_text.delta","delta":"hello"}`
+)
+
+// Run real dispatch and SDK paths, with separate, synchronously drained stores.
+type retryFixture struct {
+	admissionFixture
+	errs   captureLogStore
+	health recordingHealthSink
+}
+
+func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool) *retryFixture {
+	t.Helper()
+	require.NotNil(t, rt)
+	f := &retryFixture{}
+	tpl := &domain.Template{ID: 1, Name: "codex", CredentialType: credential.TypeCodexOAuth, CodexResponsesTransport: transport,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS}, Models: []string{"gpt-4o"}}
+	var ids []int64
+	for i := range n {
+		id := int64(i + 1)
+		ids = append(ids, id)
+		f.accounts = append(f.accounts, &domain.Account{ID: id, TemplateID: 1, Template: tpl, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 1,
+			Ext: codexWSExt(id, fmt.Sprintf("test-%d", id), fmt.Sprintf("fixture-%d", id))})
+	}
+	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
+	if !seed {
+		_, err := store.CreateRule(t.Context(), domain.Rule{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}})
+		require.NoError(t, err)
+	}
+	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
+	require.NoError(t, re.Reload(t.Context()))
+	pool := testEgressPool(rt)
+	s := scheduler.New(scheduler.Config{SyncInterval: time.Hour, Egress: pool}, noopLoader{accs: map[int64][]*domain.Account{10: f.accounts}}, re, nil, nil, nil, nil)
+	auth := NewAuth(noopKeyLoader{keys: map[string]domain.KeyMeta{"ck-1": activeKey(1, 1, 10)}}, noopUserLoader{}, nil, nil, true)
+	require.NoError(t, auth.Reload(t.Context()))
+	cfg := Config{MaxBodySize: 1 << 20, FailoverAttempts: 3, UpstreamTimeout: 15 * time.Second, UpstreamStreamTimeout: 20 * time.Second, UsageCapture: true, ConcurrencyWaitTimeout: time.Second, MaxWaiting: 4}
+	rec := usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, &f.logs, nil)
+	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, &f.errs, nil)
+	codex := sdkbridge.NewCodex(sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &fakeFailureStore{}, Failer: s}), pool, nil, sdkbridge.RotationDeps{})
+	f.Proxy = New(cfg, s, rec, nil, auth, nil, nil, errlog, Deps{Codex: codex})
+	f.reload(t)
+	pinWSRoute(f.Proxy, ids...)
+	f.key("ck-1", 1)
+	f.SetAttemptLogs(&f.attempts)
+	return f
+}
+
+func (f *retryFixture) serve(r *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	AIRouter(f.Proxy).ServeHTTP(w, r)
+	return w
+}
+
+func (f *retryFixture) drain(t *testing.T, attempts, status int) *domain.UsageLog {
+	t.Helper()
+	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+	require.Len(t, f.attempts.snapshot(), attempts)
+	require.Zero(t, f.Inflight())
+	require.Zero(t, f.auth.InFlightUsers()[1])
+	require.Zero(t, f.auth.gate.store.Load().keys[1].Load())
+	if f.waiting != nil {
+		n, b := f.waiting.Depth()
+		require.Zero(t, n)
+		require.Zero(t, b)
+	}
+	for _, a := range f.accounts {
+		ri, ok := f.sched.Runtime(a.ID)
+		require.True(t, ok)
+		require.Zero(t, ri.Concurrency)
+	}
+	requireNoAccount(t, f.Proxy, "")
+	if status == 200 {
+		require.Empty(t, es)
+		require.Len(t, us, 1)
+		require.Equal(t, domain.ErrNone, us[0].ErrorType)
+		return us[0]
+	}
+	require.Empty(t, us)
+	require.Len(t, es, 1)
+	require.Equal(t, status, es[0].StatusCode)
+	require.Zero(t, es[0].Cost)
+	return es[0]
+}
+
+func retryRefusal(r *http.Request, hint string) *http.Response {
+	h := http.Header{}
+	if hint != "" {
+		h.Set("Retry-After", hint)
+	}
+	return &http.Response{Request: r, StatusCode: 429, Header: h, Body: io.NopCloser(strings.NewReader(retryTurn)), ContentLength: int64(len(retryTurn))}
+}
+
+func TestCodexRetryTurn(t *testing.T) {
+	for _, phase := range []string{"upgrade", "prewarm", "create", "delta", "post", "converted", "sse"} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stream=%t", phase, stream), func(t *testing.T) {
+				transport := domain.CodexResponsesTransportWS
+				var calls atomic.Int32
+				var up *httptest.Server
+				var ws *codexWSUpstream
+				delayed := strings.Replace(retryTurn, `"message"`, `"headers":{"retry-after":13},"message"`, 1)
+				switch phase {
+				case "prewarm":
+					up, ws = newCodexWSUpstream(t, nil, 0)
+					ws.prewarmScript = []string{delayed}
+				case "create":
+					up, ws = newCodexWSScriptUpstream(t, delayed)
+				case "delta":
+					up, ws = newCodexWSScriptUpstream(t, retryDelta, delayed)
+				default:
+					if phase != "upgrade" {
+						transport = domain.CodexResponsesTransportHTTP
+					}
+					up = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						calls.Add(1)
+						if phase == "sse" {
+							w.Header().Set("Content-Type", "text/event-stream")
+							fmt.Fprintf(w, "event: error\ndata: %s\n\n", retryTurn)
+							return
+						}
+						w.Header().Set("Retry-After", "13")
+						w.WriteHeader(429)
+						_, _ = io.WriteString(w, retryTurn)
+					}))
+					t.Cleanup(up.Close)
+				}
+				f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), transport, 2, true)
+				r := contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","input":"hi","stream":%t}`, stream))
+				if phase == "converted" {
+					f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+					r = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream)))
+					r.Header.Set("Authorization", "Bearer ck-1")
+				}
+				w := f.serve(r)
+				if ws != nil {
+					require.Equal(t, 1, ws.upgradesN())
+					if phase == "prewarm" {
+						require.Empty(t, ws.framesSnapshot())
+					} else {
+						require.Len(t, ws.framesSnapshot(), 1)
+					}
+				} else {
+					require.EqualValues(t, 1, calls.Load())
+				}
+				if stream && phase == "delta" {
+					require.Equal(t, 200, w.Code)
+					require.Contains(t, w.Body.String(), "hello")
+					require.Empty(t, w.Header().Get("Retry-After"))
+					require.Empty(t, f.attempts.snapshot())
+					_, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					require.Len(t, es, 1)
+					return
+				}
+				if phase == "sse" {
+					// SSE fields only veto replay. The status mapping and network rule stay intact.
+					require.Equal(t, 502, w.Code)
+					require.Equal(t, domain.ErrNetwork, f.drain(t, 1, 0).ErrorType)
+					return
+				}
+				require.Equal(t, 429, w.Code, w.Body.String())
+				require.Equal(t, "13", w.Header().Get("Retry-After"))
+				f.drain(t, 1, 429)
+			})
+		}
+	}
+}
+
+// The same 2s hint gates the turn refusal in TestCodexRetryDeadline. On an
+// ordinary 429 it only affects the final response, never retry eligibility.
+func TestCodexRetryOrdinary429(t *testing.T) {
+	const body = `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","type":"rate_limit_error","message":"busy"}}`
+	for _, tc := range []struct {
+		name       string
+		candidates int
+		seed       bool
+		firstTurn  bool
+		wantHint   string
+		wantEvents int
+	}{
+		{"no repeat without penalty", 1, false, false, "2", 0},
+		{"ordinary failover with cooldown", 2, true, false, "7", 2},
+		{"ordinary 429 after an unhinted turn refusal", 3, true, true, "7", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if tc.firstTurn && calls == 1 {
+						return retryRefusal(r, ""), nil
+					}
+					hint := "2"
+					if calls > 1 {
+						hint = time.Now().Add(7 * time.Second).UTC().Format(http.TimeFormat)
+					}
+					return &http.Response{Request: r, StatusCode: 429, Header: http.Header{"Retry-After": {hint}},
+						Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body))}, nil
+				}), domain.CodexResponsesTransportWS, tc.candidates, tc.seed)
+				start := time.Now()
+				w := f.serve(contResponsesReq(retryRequest))
+				require.Zero(t, time.Since(start))
+				require.Equal(t, tc.candidates, calls)
+				require.Equal(t, 429, w.Code)
+				require.Equal(t, tc.wantHint, w.Header().Get("Retry-After"))
+				require.EqualValues(t, tc.wantEvents, f.sched.RuleEventsSubmitted())
+				row := f.drain(t, tc.candidates, 429)
+				require.EqualValues(t, tc.candidates, row.AccountID)
+			})
+		})
+	}
+}
+
+// A transport deadline alone is a network failure. Only expiry of the gateway
+// budget should select the timeout rule, including while opening a retry.
+func TestCodexRetryStreamOpenBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		stall    bool
+	}{
+		{"initial upgrade", 1, true},
+		{"upgrade after delay", 2, true},
+		{"transport deadline after delay", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				var cause error
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 && tc.attempts == 2 {
+						return retryRefusal(r, "1"), nil
+					}
+					if tc.stall {
+						<-r.Context().Done()
+					}
+					cause = context.Cause(r.Context())
+					return nil, context.DeadlineExceeded
+				}), domain.CodexResponsesTransportWS, tc.attempts, true)
+				f.cfg.UpstreamStreamTimeout = 4 * time.Second
+				req := contResponsesReq(retryRequest)
+				start := time.Now()
+				w := f.serve(req)
+				require.NoError(t, req.Context().Err())
+				require.Equal(t, http.StatusBadGateway, w.Code)
+				require.Equal(t, tc.attempts, calls)
+				want, kind := domain.ErrNetwork, rule.KindNetwork
+				if tc.stall {
+					require.ErrorIs(t, cause, errGatewayUpstreamTimeout)
+					require.Equal(t, f.cfg.UpstreamStreamTimeout, time.Since(start))
+					want, kind = domain.ErrTimeout, rule.KindTimeout
+				} else {
+					require.NoError(t, cause)
+					require.Less(t, time.Since(start), f.cfg.UpstreamStreamTimeout)
+				}
+				row := f.drain(t, tc.attempts, 0)
+				require.Equal(t, want, row.ErrorType)
+				require.Equal(t, string(want), f.attempts.snapshot()[tc.attempts-1].ErrorType)
+				f.sched.FlushRules()
+				events := f.health.eventsFor(row.AccountID)
+				require.Len(t, events, 1)
+				require.Equal(t, kind, events[0].kind)
+			})
+		})
+	}
+}
+
+// A real, earlier upgrade refusal is also a perfectly legal RoundTripper or
+// Body.Read error. Neither its pre-submit proof nor its deadline belongs here.
+func TestCodexRetryTurnStaleAdvice(t *testing.T) {
+	for _, phase := range []string{"post", "read", "aggregate", "delivered"} {
+		t.Run(phase, func(t *testing.T) {
+			var prior error
+			var sends int
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet {
+					return retryRefusal(r, "13"), nil
+				}
+				sends++
+				_ = r.Body.Close()
+				failure := fmt.Errorf("test transport: %w", prior)
+				if phase == "post" {
+					return nil, failure
+				}
+				reader := iotest.ErrReader(failure)
+				if phase != "read" {
+					reader = io.MultiReader(strings.NewReader("event: response.output_text.delta\ndata: "+retryDelta+"\n\n"), reader)
+				}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader), ContentLength: -1}, nil
+			})
+			f := newRetryFixture(t, rt, domain.CodexResponsesTransportHTTP, 2, true)
+			sel, _ := f.hold(t, domain.FormatOpenAIResponses)
+			cred := sel.HandleOrDetached().Credential()
+			prep, call, err := f.codexRequestPrep(t.Context(), sel, &cred, []byte(retryRequest))
+			require.NoError(t, err)
+			_, prior = f.codex.StreamBodyCall(t.Context(), prep, sel.Egress, call, domain.CodexResponsesTransportWS)
+			sel.HandleOrDetached().Release()
+			require.Equal(t, 429, statusOf(prior))
+			body := retryRequest
+			if phase == "aggregate" {
+				body = strings.Replace(body, "true", "false", 1)
+			}
+			w := f.serve(contResponsesReq(body))
+			require.Equal(t, 1, sends)
+			require.NotEqual(t, "13", w.Header().Get("Retry-After"))
+			if phase == "delivered" {
+				require.Contains(t, w.Body.String(), "hello")
+			}
+		})
+	}
+}
+
+func TestCodexRetryAudit(t *testing.T) {
+	for _, seed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("seed=%t", seed), func(t *testing.T) {
+			up, ws := newCodexWSScriptUpstream(t, responsesWSCompletedFrame)
+			ws.prewarmScript = []string{strings.Replace(retryTurn, `"message"`, `"headers":{"Retry-After":1},"message"`, 1)}
+			ws.prewarmScriptLimit = 1
+			n, transition := 1, "retry"
+			if seed {
+				n, transition = 2, "failover"
+			}
+			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, n, seed)
+			q, flow := wireObserverHarness(t, f.Proxy)
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 200, w.Code, w.Body.String())
+			require.Len(t, ws.prewarmsSnapshot(), 2)
+			require.Len(t, ws.framesSnapshot(), 1)
+			row := f.drain(t, 1, 200)
+			require.EqualValues(t, n, row.AccountID)
+			require.EqualValues(t, 11, row.TotalTokens)
+			failed := f.attempts.snapshot()[0]
+			require.Equal(t, row.RequestID, failed.RequestID)
+			require.EqualValues(t, 1, failed.Ordinal)
+			require.Equal(t, 429, failed.StatusCode)
+			require.Equal(t, "upstream_responded", *failed.CommitState)
+			out := flow.snapshot()
+			require.Len(t, out, 2)
+			require.NotEqual(t, out[0].ID, out[1].ID)
+			require.NotNil(t, out[1].PreviousAttemptID)
+			require.Equal(t, out[0].ID, *out[1].PreviousAttemptID)
+			require.False(t, out[0].Terminal)
+			require.Equal(t, ResultSuccess, out[1].Result)
+			rows := collectFlowRows(q)
+			require.Len(t, rows, 2)
+			require.Equal(t, "initial", rows[0].TransitionReason)
+			require.Equal(t, transition, rows[1].TransitionReason)
+			require.EqualValues(t, 2, rows[1].Ordinal)
+			require.EqualValues(t, 1, *rows[1].PreviousAccountID)
+			require.Equal(t, "429", rows[1].PreviousOutcome)
+			require.Zero(t, q.GlobalInflight())
+		})
+	}
+}
+
+// Account-fatal classification exits before the ordinary 429 health decision.
+// Exhaustion must still apply the response rule to that status.
+func TestCodexRetryFatal429(t *testing.T) {
+	f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		const body = `{"error":{"code":"deactivated_workspace","message":"fixture"}}`
+		return &http.Response{Request: r, StatusCode: 429, Header: http.Header{}, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}, nil
+	}), domain.CodexResponsesTransportHTTP, 1, true)
+	w := f.serve(contResponsesReq(retryRequest))
+	require.Equal(t, 429, w.Code)
+	require.Contains(t, w.Body.String(), "rate limited")
+	require.Len(t, f.attempts.snapshot(), 1)
+	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+	require.Empty(t, us)
+	require.Len(t, es, 2) // existing account-fatal and exhaustion entries
+}
+
+func TestCodexRetryFallbackHint(t *testing.T) {
+	ws, script := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+	local := newProxyOfficialRewriteTransportWithAssert(t, ws.URL)
+	posts := 0
+	f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost {
+			posts++
+			_ = r.Body.Close()
+			return retryRefusal(r, "13"), nil
+		}
+		return local.RoundTrip(r)
+	}), domain.CodexResponsesTransportWS, 2, true)
+	w := f.serve(contResponsesReq(retryRequest))
+	require.Equal(t, 429, w.Code, w.Body.String())
+	require.Equal(t, "13", w.Header().Get("Retry-After"))
+	require.Len(t, script.framesSnapshot(), 1)
+	require.Equal(t, 1, posts)
+	f.drain(t, 1, 429)
+}
+
+type retryWSDeadline struct {
+	wsRelayTransport
+	writes []time.Time
+}
+
+func (tr *retryWSDeadline) Write(ctx context.Context, typ websocket.MessageType, b []byte) error {
+	d, _ := ctx.Deadline()
+	tr.writes = append(tr.writes, d)
+	return tr.wsRelayTransport.Write(ctx, typ, b)
+}
+
+func TestCodexRetryWSDialOnly(t *testing.T) {
+	up, ws := newCodexWSScriptUpstream(t, responsesWSCompletedFrame)
+	local := newProxyOfficialRewriteTransportWithAssert(t, up.URL)
+	var deadlines []time.Time
+	f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		d, _ := r.Context().Deadline()
+		deadlines = append(deadlines, d)
+		if len(deadlines) == 1 {
+			return retryRefusal(r, "1"), nil
+		}
+		return local.RoundTrip(r)
+	}), domain.CodexResponsesTransportWS, 1, false)
+	var relay retryWSDeadline
+	f.codexWSTransportWrap = func(tr wsRelayTransport) wsRelayTransport { relay.wsRelayTransport = tr; return &relay }
+	client, done := f.openWS(t, wsRoundCreate)
+	require.Contains(t, string(readResponsesWSFrame(t, client)), "response.completed")
+	_ = client.Close(websocket.StatusNormalClosure, "")
+	waitAdmissionWSDone(t, done)
+	require.Len(t, deadlines, 2)
+	require.False(t, deadlines[0].IsZero())
+	require.False(t, deadlines[1].IsZero())
+	require.False(t, deadlines[1].After(deadlines[0]))
+	require.Equal(t, []time.Time{{}}, relay.writes, "the dial timeout must end at upgrade")
+	require.Len(t, ws.framesSnapshot(), 1)
+	f.drain(t, 1, 200)
+}
+
+func TestCodexRetryWSLifecycle(t *testing.T) {
+	for _, action := range []string{"close", "stop", "next", "next then close"} {
+		t.Run(action, func(t *testing.T) {
+			var calls atomic.Int32
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return retryRefusal(r, "7"), nil
+			}), domain.CodexResponsesTransportWS, 2, true)
+			client, done := f.openWS(t, wsRoundCreate)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			require.Eventually(t, func() bool {
+				n, b := f.waiting.Depth()
+				f.wsConns.mu.Lock()
+				defer f.wsConns.mu.Unlock()
+				for _, parked := range f.wsConns.conns {
+					if parked != nil {
+						return n == 1 && b >= len(wsRoundCreate)
+					}
+				}
+				return false
+			}, 2*time.Second, time.Millisecond)
+			status := 499
+			switch action {
+			case "close":
+				_ = client.CloseNow()
+			case "stop":
+				f.StopAdmission()
+				f.CloseAllWS(ctx)
+				_, msg, err := client.Read(ctx)
+				require.NoError(t, err)
+				require.Contains(t, string(msg), errAdmissionStopped.msg)
+				status = 503
+			default:
+				require.NoError(t, client.Write(ctx, websocket.MessageBinary, []byte(wsRoundCreate)))
+				if action == "next then close" {
+					// The subsequent close is behind a successfully read data header.
+					_ = client.Close(websocket.StatusNormalClosure, "")
+				} else {
+					_, msg, err := client.Read(ctx)
+					require.NoError(t, err)
+					require.Contains(t, string(msg), `"error"`)
+				}
+				status = 429
+			}
+			waitAdmissionWSDone(t, done)
+			require.EqualValues(t, 1, calls.Load())
+			f.drain(t, 1, status)
+		})
+	}
+}

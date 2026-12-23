@@ -74,7 +74,7 @@ var errCodexExtMissing = errors.New("codex account missing account_ext snapshot 
 // 刚换上的新凭据 Auth。
 //
 // 错误经适配层翻译（DialError → 信封 + Refreshed；裸 fatal → 统一回调上报）。
-func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte) (*sdkbridge.Stream, sdkbridge.Prepared, sdkbridge.Dial403Facts, error) {
+func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, retryDeadline *time.Time) (*sdkbridge.Stream, sdkbridge.Prepared, sdkbridge.Dial403Facts, error) {
 	var facts sdkbridge.Dial403Facts
 	if p.codex == nil {
 		return nil, sdkbridge.Prepared{}, facts, errCodexWSNotIntegrated
@@ -104,7 +104,7 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte) (
 	// 拨号超时上限同款（黑洞上游不回 101）：超时 → SDK dialStatus(nil)=0 →
 	// DialError{StatusCode:0} → handleCodexDialError 既有 default 分支连接级
 	// 转移（零新分支；wrapped ctx 取消不向上传播，不落 499）。
-	ctx, cancel := context.WithTimeout(r.Context(), wsDialTimeout)
+	ctx, cancel := wsDialContext(r.Context(), retryDeadline)
 	defer cancel()
 	stream, err := p.codex.DialCall(ctx, prep, sel.Egress, call)
 	// DialCall 将升级拒绝直接包装成信封。只在原租约仍有效时冻结 403 比对结果。
@@ -153,7 +153,7 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 	msg := dialErr.Error()
 	switch {
 	case code == http.StatusTooManyRequests:
-		return false, code, domain.TruncateErrMsg(msg), nil
+		return false, code, domain.TruncateErrMsg(msg), dialErr
 	case code >= 400 && code < 500:
 		// 4xx 确定性拒绝不转移，走规则引擎仅 CustomMessage 生效
 		em := domain.TruncateErrMsg(msg)

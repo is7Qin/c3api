@@ -7,6 +7,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/protoconv"
 	"github.com/is7qin/c3api/internal/rule"
@@ -271,7 +273,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTNonstream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, err
+		return code, rb, false, withCodexAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
@@ -366,11 +368,12 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
+		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTStream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, err
+		return code, rb, false, withCodexAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
 	}
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {
@@ -503,6 +506,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if transport == domain.CodexResponsesTransportWS {
 			err = sdkbridge.MarkWSReadError(resp.Body, err)
 		}
+		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
+		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
+		if payload, ok := errors.AsType[*sserelay.PayloadError](err); ok && sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
+			advice.Forbidden = true
+		}
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
 		switch exit {
@@ -526,7 +534,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 恒空（pipeline.go:355-358 从 body 取 message），"网关侧看不到为什么"的
 			// 原始症状会以"看到 429 但不知道原因"的形式残留。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			return upstreamStatusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
+			return upstreamStatusOf(err), upstreamBody(err), false, withCodexAdvice(markGatewayBudget(ctx, err), advice)
 		}
 		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 		// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
@@ -537,7 +545,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
 			exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
 			carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-			return 0, nil, false, preDeliveryFailure{err: markGatewayBudget(ctx, err), committed: out.Committed()}
+			return 0, nil, false, preDeliveryFailure{err: withCodexAdvice(markGatewayBudget(ctx, err), advice), committed: out.Committed()}
 		}
 		// 已提交 / 写失败：终态归因只在这里算一次（§3 序 0b–0c + 1–5）。
 		f := streamFailureOf(ctx, exit, err)

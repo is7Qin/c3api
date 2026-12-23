@@ -109,8 +109,9 @@ const (
 	// 各接收一处 *api.Selection（98 → 101），不新增句柄调用或租约释放。
 	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
 	// files_admission.go、files.go 和 files_upload.go 复用 firstDispatch 和现有租约释放点。
-	datapathScanFiles     = 72
-	datapathContractSites = 101
+	// retry_delay.go 只借用请求、计划和等待额度，租约释放仍在 dispatch 骨架。
+	datapathScanFiles     = 73
+	datapathContractSites = 102
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47
 	datapathContractFloor = 84 // V0 下限

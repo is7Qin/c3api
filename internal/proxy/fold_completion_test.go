@@ -227,18 +227,26 @@ func TestFoldCompletion_ClientCancelVerbatim(t *testing.T) {
 // TestFoldCompletion_SettleConservesPreviousOutcomeLinkage pins the real
 // recorded transition: the second edge carries the first edge's outcome.
 func TestFoldCompletion_SettleConservesPreviousOutcomeLinkage(t *testing.T) {
-	rec, f := foldCompletionRecorder(t)
-	prevAcct := int64(9)
-	f.arm(foldCompletionAttempt(1, nil))
-	f.append(foldCompletionOutcome("429", false))
-	f.arm(foldCompletionAttempt(2, &prevAcct))
-	f.append(foldCompletionOutcome("success", true))
-	f.settle(false)
+	for _, tc := range []struct {
+		account    int64
+		transition string
+	}{{9, "retry"}, {10, "failover"}} {
+		rec, f := foldCompletionRecorder(t)
+		first := foldCompletionAttempt(1, nil)
+		second := foldCompletionAttempt(2, &first.AccountID)
+		second.AccountID = tc.account
+		f.arm(first)
+		f.append(foldCompletionOutcome("429", false))
+		f.arm(second)
+		f.append(foldCompletionOutcome("success", true))
+		f.settle(false)
 
-	rows := collectFlowRows(rec)
-	require.Len(t, rows, 2)
-	require.Equal(t, "failover", rows[1].TransitionReason)
-	require.Equal(t, "429", rows[1].PreviousOutcome)
-	require.NotNil(t, rows[1].PreviousAccountID)
-	require.Equal(t, prevAcct, *rows[1].PreviousAccountID)
+		rows := collectFlowRows(rec)
+		require.Len(t, rows, 2)
+		require.Equal(t, tc.transition, rows[1].TransitionReason)
+		require.Equal(t, "429", rows[1].PreviousOutcome)
+		require.NotNil(t, rows[1].PreviousAccountID)
+		require.Equal(t, first.AccountID, *rows[1].PreviousAccountID)
+		require.NoError(t, rec.Close())
+	}
 }

@@ -269,7 +269,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// 首帧按**当次** sel 改写模型（故障转移换号时映射可能不同）；同一份字节
 		// 既给拨号（握手头与 Turn.First 的依据）又给 relay 写出——二者必须逐字节相同。
 		frame := prepareWSFirstFrame(st, sel, reqModel, false)
-		up, prep, facts, dialErr := p.dialCodexWS(r, sel, frame)
+		up, prep, facts, dialErr := p.dialCodexWS(r, sel, frame, st.retryDeadline)
 		if dialErr == nil {
 			// frameHook：每帧判死嗅探（唯一跨边界点——读帧成功后、usage
 			// 嗅探与 client.Write 前调用，即 relayWS 的 frameHook 调用序）；
@@ -331,7 +331,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			// 统一处理（观测归 observeDispatchFailure）。callErr 必须带上：
 			// 账号级终止的判据就是它（sdkbridge.IsFatal），吞掉会让账号死亡退化成
 			// 一次普通连接失败。
-			return code, []byte(msg), nil, false, callErr
+			return code, []byte(msg), nil, false, withCodexAdvice(callErr, sdkbridge.ResponsesRetryAdvice(callErr))
 		}
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
@@ -351,7 +351,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		}
 		defer prepared.Close()
 		frame := prepareWSFirstFrame(st, sel, reqModel, true)
-		dialCtx, cancel := context.WithTimeout(r.Context(), wsDialTimeout)
+		dialCtx, cancel := wsDialContext(r.Context(), st.retryDeadline)
 		up, dialErr := prepared.DialFrame(dialCtx, frame)
 		cancel()
 		if dialErr != nil {
@@ -381,7 +381,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	// （code=0 → failoverLoop 既有分类），不落 499；客户端中途取消随
 	// r.Context() 同时取消 → 499 语义不变。每 attempt 一次（与 aiclient
 	// UpstreamTimeout wrap 同级），非每帧。
-	ctx, cancel := context.WithTimeout(r.Context(), wsDialTimeout)
+	ctx, cancel := wsDialContext(r.Context(), st.retryDeadline)
 	// 握手装饰（spec §7.2，P4）：全局层 → 格式层 openai-responses-ws 的头应用在
 	// aiclient 写完网关 Authorization / Responses-Websockets **之后**（wsHeaderDecorator
 	// 是 aiclient 的末步回调），Host 落 DialOptions.Host，{api_key} 用当次 attempt

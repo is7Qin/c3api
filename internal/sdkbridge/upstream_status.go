@@ -7,9 +7,55 @@ package sdkbridge
 import (
 	"errors"
 	"io"
+	"time"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 )
+
+// RetryAdvice carries only the SDK's frozen submission and delay facts.
+// No observation is the zero value. Only Unsent proves the turn was not sent.
+type RetryAdvice struct {
+	Unsent, Forbidden, InvalidHint bool
+	NotBefore                      time.Time
+}
+
+func ResponsesRetryAdvice(err error) RetryAdvice {
+	a := codexsdk.ResponsesRetryAdvice(err)
+	return RetryAdvice{Unsent: a.Replay == codexsdk.ReplayUnsent, Forbidden: a.Replay == codexsdk.ReplayForbidden,
+		InvalidHint: a.InvalidHint, NotBefore: a.NotBefore}
+}
+
+// ResponsesReadAdvice cannot grant replay. Only the SDK's WS view (including
+// its lazy HTTP fallback) isolates foreign read errors from the current hint.
+// Raw HTTP bodies may return a wrapped error from an entirely different call.
+func ResponsesReadAdvice(body io.ReadCloser, err error) RetryAdvice {
+	a := ResponsesRetryAdvice(err)
+	if _, managed := body.(interface{ HTTPFallback() bool }); !managed || a.Unsent {
+		return RetryAdvice{Forbidden: a.Unsent || a.Forbidden}
+	}
+	return a
+}
+
+// ResponsesPayloadVeto is for SSE errors decoded outside the SDK.
+func ResponsesPayloadVeto(code, typ string) bool {
+	return codexsdk.IsResponsesTurnLimit(code, typ)
+}
+
+// Retain the original error chain (including outer SDK vetoes) while keeping
+// the same envelope text as the matched HTTP or dial error.
+type envelopeCause struct {
+	error
+	cause error
+}
+
+func (e envelopeCause) Unwrap() error { return e.cause }
+
+func sdkCause(matched, original error) error {
+	if matched == original {
+		return original
+	}
+	return envelopeCause{matched, original}
+}
 
 // 上游错误码（输入族 + 配额族）→ HTTP 等价状态的**唯一转发入口**
 // （spec-inband-input-error-kind §4/§5.2、spec-siwc-quota-error-semantics D1/D2）。

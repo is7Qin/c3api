@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
@@ -103,4 +104,41 @@ func (p *Proxy) shouldRetryWithPlan(ctx context.Context, o AttemptOutcome, hard 
 // selection (session-local projection).
 func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection, api.Attempt, error) {
 	return validatedReservation(p.sched.ReserveAttempt(plan))
+}
+
+// The loop has already released the previous lease and checked CanRetry and
+// the dispatch budget. Only an unsent turn's positive hint gates all further
+// reservations. Other 429 hints affect the final HTTP response only.
+// A nil selection with no local rejection keeps the last upstream failure.
+func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *attemptState, model string, started time.Time, a sdkbridge.RetryAdvice, limit limitDecision) (next *api.Selection, attempt api.Attempt, local *formatError) {
+	if a.Forbidden || a.Unsent && (!limit.classified || a.InvalidHint || st.turnRetryUsed) {
+		return nil, api.Attempt{}, nil
+	}
+	var earliest time.Time
+	if a.Unsent {
+		if e := p.admissionInterrupted(r.Context(), nil); e != nil {
+			return nil, api.Attempt{}, e
+		}
+		st.turnRetryUsed = true
+		if a.NotBefore.After(time.Now()) {
+			earliest = a.NotBefore
+		}
+	}
+	var err error
+	if earliest.IsZero() {
+		next, attempt, err = p.selectNextWithPlan(plan)
+		if err == nil || !a.Unsent || limit.punish || !errors.Is(err, api.ErrAttemptsExhausted) {
+			return next, attempt, nil
+		}
+	}
+	if ok, local := p.waitRetry(r, st, model, scheduler.PreviousTarget(plan), started, earliest); !ok {
+		return nil, api.Attempt{}, local
+	}
+	if !earliest.IsZero() {
+		next, attempt, err = p.selectNextWithPlan(plan)
+	}
+	if !limit.punish && errors.Is(err, api.ErrAttemptsExhausted) {
+		next, attempt, _ = validatedReservation(p.sched.ReservePrevious(plan))
+	}
+	return next, attempt, nil
 }

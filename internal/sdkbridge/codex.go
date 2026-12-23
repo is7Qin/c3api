@@ -1238,7 +1238,7 @@ func (a *Codex) DialPrepared(ctx context.Context, p Prepared, eg *egress.Client,
 // （fatal → 统一回调 + 原样；RefreshError/网络 → 原样 → 网关 failover 分类）。
 func (a *Codex) translateDialError(e *codexEntry, p Prepared, err error) error {
 	if de, ok := errors.AsType[*codexsdk.DialError](err); ok {
-		env := NewEnvelopeError(de.StatusCode, "", de)
+		env := NewEnvelopeError(de.StatusCode, "", sdkCause(de, err))
 		env.Refreshed = de.Refreshed
 		return env
 	}
@@ -1613,7 +1613,7 @@ func (a *Codex) translateError(e *codexEntry, srcRev, failureEpoch int64, err er
 		return err
 	}
 	if he, ok := errors.AsType[*codexsdk.HTTPError](err); ok {
-		return NewEnvelopeError(he.StatusCode, string(he.Raw), he)
+		return NewEnvelopeError(he.StatusCode, string(he.Raw), sdkCause(he, err))
 	}
 	return err
 }

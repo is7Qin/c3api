@@ -286,12 +286,12 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 			}
 		}
 	}
+	// 续接和派发后的退避都按实际保留容量计。改写后只有 convBody 还会独立持有原体。
+	in.size = cap(route.body)
+	if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
+		in.size += cap(body)
+	}
 	if contPrevID != "" {
-		// 改写后，原始体仅在 convBody 仍引用它时独立存活。
-		in.size = cap(route.body)
-		if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
-			in.size += cap(body)
-		}
 		p.admitContinuation(&in, &d)
 	}
 	if !p.promoteFirst(&in, &d) {
@@ -304,7 +304,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// route.format 绑定路由，协议转换命中即目标路由）；记录仍按客户端
 	// format（buildLog 参数不变）。差异状态按值传入 attemptState（零分配
 	// ——attempt/sink 为 New 构造单例）。
-	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, hardContinuation: d.binding != nil || len(in.files) != 0}
+	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, retained: in.size, hardContinuation: d.binding != nil || len(in.files) != 0}
 	// 交付事实只在 Responses 流式请求上分配（spec sse-predelivery-failover §4）：
 	// 只有两条 Responses 流式车道（codex HTTP 直连 / 原生透传）会开前置交接，
 	// 其余格式/WS 保持 nil（既有零分配形态不变）。
