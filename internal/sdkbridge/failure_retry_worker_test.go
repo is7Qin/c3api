@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -72,50 +73,38 @@ func TestFailureRetryWorkerCloseWithoutStartSafe(t *testing.T) {
 	require.NoError(t, w.Close(context.Background()))
 }
 
-// TestFailureRetryWorkerCloseJoinsBackoffGoroutine（blocker：managed lifecycle
-// 的完整语义 = Close 返回 ⇒ 无存活 retry goroutine）：backoff 重投 goroutine
-// 曾以裸 `go` 起、Close 只 join 主循环——脱管窗口 + 违反 worker 监督契约。
-// 重投体对取消即时响应，时间差不可靠，故用 join 组本身做确定性判据：
-// (1) 真实 requeueWithBackoff 必须在 join 组内登记（现实现裸 go 不登记，
-// Wait 立即可过——有界 watchdog 反向断言）；
-// (2) join 组未排空时 Close 必须阻塞至预算耗尽返回 ctx.Err()（现实现无视
-// join 组秒回 nil）。
+// TestFailureRetryWorkerCloseJoinsBackoffGoroutine 验证真实重投登记在 join 组，
+// 且 Close 成功返回前必须等组排空，而不只是等主循环结束。
 func TestFailureRetryWorkerCloseJoinsBackoffGoroutine(t *testing.T) {
-	ResetFailureRetryForTest()
-	defer ResetFailureRetryForTest()
+	synctest.Test(t, func(t *testing.T) {
+		w := newRetryWorker(nil)
+		require.NoError(t, w.Start(t.Context()))
+		defer w.shutdownRetry()
 
-	w := NewFailureRetryWorker(nil)
-	require.NoError(t, w.Start(context.Background()))
+		w.requeueWithBackoff(failureRetryTask{accountID: 1, fingerprint: "fp", identityRevision: 1,
+			source: domain.FailureSourceSDK})
+		waited := make(chan struct{})
+		go func() { w.wg.Wait(); close(waited) }()
+		synctest.Wait() // 等待者已运行，虚拟时间尚未推进到退避到期。
+		select {
+		case <-waited:
+			require.FailNow(t, "requeueWithBackoff must track its goroutine in the join group")
+		default:
+		}
 
-	// 前序测试会改写全局 backoff 旋钮且不还原——本测试自钉双值（backoff 必须
-	// 大于 watchdog 探测窗，max 不得把 backoff 截回去）。
-	oldBackoff, oldMax := w.backoff, w.maxBackoff
-	w.backoff = 300 * time.Millisecond
-	w.maxBackoff = 5 * time.Second
-	t.Cleanup(func() { w.backoff, w.maxBackoff = oldBackoff, oldMax })
-
-	w.requeueWithBackoff(failureRetryTask{accountID: 1, fingerprint: "fp", identityRevision: 1,
-		source: domain.FailureSourceSDK})
-	waited := make(chan struct{})
-	go func() { w.wg.Wait(); close(waited) }()
-	select {
-	case <-waited:
-		require.FailNow(t, "requeueWithBackoff must track its goroutine in the join group")
-	case <-time.After(100 * time.Millisecond):
-	}
-
-	// 模拟一条尚未结束的在途重投（与真实 goroutine 同一 join 组）。
-	var once sync.Once
-	release := func() { once.Do(w.wg.Done) }
-	defer release()
-	w.wg.Add(1)
-	closeCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	require.ErrorIs(t, w.Close(closeCtx), context.DeadlineExceeded,
-		"Close must join in-flight backoff requeue goroutines before returning")
-	release()
-	require.NoError(t, w.Close(context.Background()),
-		"Close must complete once the join group drains")
+		// 真实重投会响应取消；额外占住同一组，直到 Close 耗尽预算。
+		closeCtx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		w.wg.Add(1)
+		err := w.Close(closeCtx)
+		w.wg.Done()
+		<-waited
+		require.ErrorIs(t, err, context.DeadlineExceeded,
+			"Close must join in-flight backoff requeue goroutines before returning")
+		require.ErrorIs(t, closeCtx.Err(), context.DeadlineExceeded)
+		require.NoError(t, w.Close(t.Context()),
+			"Close must complete once the join group drains")
+	})
 }
 
 // sourceRecordingStore 记录**每次** FailAccountCAS 收到的 `failure_source`：
@@ -221,10 +210,6 @@ func TestFailureRetryFreezesFailureSource(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ResetFailureRetryForTest()
 			defer ResetFailureRetryForTest()
-			oldBackoff, oldMax := defaultRetryWorker.backoff, defaultRetryWorker.maxBackoff
-			defaultRetryWorker.backoff = 10 * time.Millisecond
-			defaultRetryWorker.maxBackoff = 20 * time.Millisecond
-			defer func() { defaultRetryWorker.backoff, defaultRetryWorker.maxBackoff = oldBackoff, oldMax }()
 
 			acct := newCodexAccountForRetry(7, 3)
 			store := newSourceRecordingStore(t, acct)
@@ -232,7 +217,10 @@ func TestFailureRetryFreezesFailureSource(t *testing.T) {
 
 			err := HandleFailure(context.Background(), deps, failEvent(7, 3, tc.cause))
 			require.Error(t, err, "瞬时失败返回错误让调用方记日志，同时入队重试")
-			require.Equal(t, []string{tc.expect}, store.recordedSources(), "主链 CAS 的来源来自错误类别的投影")
+			// 首次重试入队后即可执行，返回时只能断言主链已写过第一个来源。
+			atReturn := store.recordedSources()
+			require.NotEmpty(t, atReturn, "主链必须尝试 CAS")
+			require.Equal(t, tc.expect, atReturn[0], "主链 CAS 的来源来自错误类别的投影")
 
 			select {
 			case <-store.retried:
