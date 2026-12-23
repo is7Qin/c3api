@@ -353,6 +353,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		frame := prepareWSFirstFrame(st, sel, reqModel, true)
 		dialCtx, cancel := wsDialContext(r.Context(), st.retryDeadline)
 		up, dialErr := prepared.DialFrame(dialCtx, frame)
+		dialErr = markGatewayBudget(dialCtx, dialErr)
 		cancel()
 		if dialErr != nil {
 			if isBPSLocalReject(dialErr) {
@@ -387,6 +388,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	// 是 aiclient 的末步回调），Host 落 DialOptions.Host，{api_key} 用当次 attempt
 	// 原始 cred 展开。无配置返回 nil（快路径）；failover 每 attempt 重算。
 	up, resp, dialErr := p.clients.ResponsesWSDial(ctx, sel.TemplateID, sel.BaseURL, targetPath(sel, pathKeyResponsesWS, defaultPathResponsesWS), cred, aiclient.RelayHeaders(r.Header), sel.Egress.HTTP(), wsHeaderDecorator(sel, patchKeyResponsesWS, cred))
+	dialErr = markGatewayBudget(ctx, dialErr)
 	cancel()
 	if dialErr == nil {
 		// 首帧模型改写、stripTier 删除与强制档位注入都在调用方预处理

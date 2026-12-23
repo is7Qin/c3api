@@ -32,17 +32,25 @@ func wsDialContext(ctx context.Context, deadline *time.Time) (context.Context, c
 	if deadline == nil {
 		return context.WithTimeout(ctx, wsDialTimeout)
 	}
-	return context.WithDeadline(ctx, *deadline)
+	return context.WithDeadlineCause(ctx, *deadline, errGatewayUpstreamTimeout)
 }
 
-// retryReady runs after the delay and just before dispatch. A pending data
-// header hides any following close, so abandon the retry with the original
-// upstream failure. A visible read failure takes the ordinary 499 exit.
-func (p *Proxy) retryReady(ctx context.Context, deadline time.Time) (bool, *formatError) {
-	if e := p.admissionInterrupted(ctx, nil); e != nil {
+// Check interruptions before reserving and again after the price precheck.
+// Admission's peer channel signals read failure only. A queued data header
+// belongs to the relay on immediate failover, but ends a delayed retry.
+func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time) (bool, *formatError) {
+	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+	var peer <-chan struct{}
+	if rm != nil && rm.wait != nil {
+		peer = rm.wait.peer
+	}
+	if e := p.admissionInterrupted(ctx, peer); e != nil {
 		return false, e
 	}
-	if pending := pendingWSRead(ctx); pending != nil {
+	if deadline == nil {
+		return true, nil
+	}
+	if pending := rm.pendingWS(); pending != nil {
 		select {
 		case <-pending.done:
 			if pending.err != nil {
@@ -52,7 +60,7 @@ func (p *Proxy) retryReady(ctx context.Context, deadline time.Time) (bool, *form
 		default:
 		}
 	}
-	return time.Now().Before(deadline), nil
+	return time.Now().Before(*deadline), nil
 }
 
 // Wait exactly once, outside the account lease, with the original user and
@@ -111,7 +119,7 @@ func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, targe
 	case <-next:
 	case <-timer.C:
 	}
-	if ok, e := p.retryReady(ctx, deadline); !ok {
+	if ok, e := p.retryReady(ctx, &deadline); !ok {
 		return false, e
 	}
 	if _, e := p.refreshGate(r, rm, &model); e != nil {

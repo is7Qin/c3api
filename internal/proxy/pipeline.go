@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -401,8 +402,8 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// once — by the caller (handled=true terminal) or by the loop here
 		// (handled=false classification). openDispatch tracks the unfinished one
 		// for the deferred owner cleanup.
-		if deadline := st.retryDeadline; deadline != nil {
-			if ok, local := p.retryReady(r.Context(), *deadline); !ok {
+		if st.turnRetryUsed {
+			if ok, local := p.retryReady(r.Context(), st.retryDeadline); !ok {
 				sel.HandleOrDetached().Release()
 				if local != nil {
 					p.rejectRetry(w, r, st, reqID, reqModel, start, local)
@@ -410,6 +411,8 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 				}
 				break
 			}
+		}
+		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
 				if p.wsConns != nil {
 					p.wsConns.promote(st.client)
@@ -444,6 +447,11 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		evidence, _ := callErr.(*codex403Failure)
 		if evidence != nil {
 			callErr = evidence.err
+		}
+		// The loop owns the shared HTTP budget across providers, including
+		// preparation and stream opens that return only the transport error.
+		if cancelRetry != nil && code == 0 && !errors.Is(callErr, errGatewayUpstreamTimeout) {
+			callErr = markGatewayBudget(dispatchCtx, callErr)
 		}
 		// 通用上游拒绝观测（spec siwc-platform-input-normalization §3.2.2 / V7）：
 		// 落点唯一，三条硬约束——在 `if handled { return }` 之后（终态不观测）、在

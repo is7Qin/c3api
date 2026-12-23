@@ -116,12 +116,16 @@ func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *a
 	}
 	var earliest time.Time
 	if a.Unsent {
-		if e := p.admissionInterrupted(r.Context(), nil); e != nil {
-			return nil, api.Attempt{}, e
-		}
 		st.turnRetryUsed = true
 		if a.NotBefore.After(time.Now()) {
 			earliest = a.NotBefore
+		}
+	}
+	// An expired shared budget leaves the last dispatch authoritative. Do not
+	// reserve a candidate whose price check could replace that failure.
+	if st.turnRetryUsed {
+		if ok, e := p.retryReady(r.Context(), st.retryDeadline); !ok {
+			return nil, api.Attempt{}, e
 		}
 	}
 	var err error

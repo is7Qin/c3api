@@ -23,6 +23,7 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/usage"
+	"github.com/is7qin/c3api/pkg/aiclient"
 )
 
 const (
@@ -239,40 +240,64 @@ func TestCodexRetryOrdinary429(t *testing.T) {
 	}
 }
 
+func (f *retryFixture) staticSecond(t *testing.T, rt http.RoundTripper) {
+	t.Helper()
+	tpl := &domain.Template{ID: 2, Name: "static", BaseURL: "http://127.0.0.1:1", CredentialType: credential.TypeAPIKey,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS}, Models: []string{"gpt-4o"}}
+	f.accounts[1] = contAcc(2, tpl, "fixture", tpl.BaseURL)
+	f.reload(t)
+	pinWSRoute(f.Proxy, 1, 2)
+	f.clients = aiclient.NewFactory(&http.Client{Transport: rt}, aiclient.Config{UpstreamTimeout: f.cfg.UpstreamTimeout, UpstreamStreamTimeout: f.cfg.UpstreamStreamTimeout})
+}
+
 // A transport deadline alone is a network failure. Only expiry of the gateway
 // budget should select the timeout rule, including while opening a retry.
 func TestCodexRetryStreamOpenBudget(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		attempts int
-		stall    bool
+		name          string
+		attempts      int
+		stall, static bool
 	}{
-		{"initial upgrade", 1, true},
-		{"upgrade after delay", 2, true},
-		{"transport deadline after delay", 2, false},
+		{"initial upgrade", 1, true, false},
+		{"upgrade after delay", 2, true, false},
+		{"transport deadline after delay", 2, false, false},
+		{"static POST after delay", 2, true, true},
+		{"static transport deadline after delay", 2, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := 0
 				var cause error
-				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				var method string
+				rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
 					calls++
 					if calls == 1 && tc.attempts == 2 {
 						return retryRefusal(r, "1"), nil
+					}
+					method = r.Method
+					if r.Body != nil {
+						_ = r.Body.Close()
 					}
 					if tc.stall {
 						<-r.Context().Done()
 					}
 					cause = context.Cause(r.Context())
 					return nil, context.DeadlineExceeded
-				}), domain.CodexResponsesTransportWS, tc.attempts, true)
+				})
+				f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, tc.attempts, true)
 				f.cfg.UpstreamStreamTimeout = 4 * time.Second
+				if tc.static {
+					f.staticSecond(t, rt)
+				}
 				req := contResponsesReq(retryRequest)
 				start := time.Now()
 				w := f.serve(req)
 				require.NoError(t, req.Context().Err())
 				require.Equal(t, http.StatusBadGateway, w.Code)
 				require.Equal(t, tc.attempts, calls)
+				if tc.static {
+					require.Equal(t, http.MethodPost, method)
+				}
 				want, kind := domain.ErrNetwork, rule.KindNetwork
 				if tc.stall {
 					require.ErrorIs(t, cause, errGatewayUpstreamTimeout)
@@ -417,6 +442,120 @@ func TestCodexRetryFallbackHint(t *testing.T) {
 	require.Len(t, script.framesSnapshot(), 1)
 	require.Equal(t, 1, posts)
 	f.drain(t, 1, 429)
+}
+
+// Exercise the real dialers with only the remaining budget. Neither a live
+// transport timeout nor a gateway expiry may cancel the ingress context.
+func TestCodexRetryWSDialBudget(t *testing.T) {
+	for _, static := range []bool{false, true} {
+		for _, stall := range []bool{false, true} {
+			t.Run(fmt.Sprintf("static=%t/stall=%t", static, stall), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var cause error
+					var dialDeadline time.Time
+					rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						dialDeadline, _ = r.Context().Deadline()
+						if stall {
+							<-r.Context().Done()
+						}
+						cause = context.Cause(r.Context())
+						return nil, context.DeadlineExceeded
+					})
+					f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, 2, true)
+					if static {
+						f.staticSecond(t, rt)
+					}
+					f.hold(t, domain.FormatOpenAIResponsesWS)
+					sel, _ := f.hold(t, domain.FormatOpenAIResponsesWS)
+					require.EqualValues(t, 2, sel.AccountID)
+					r := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+					deadline := time.Now().Add(2 * time.Second)
+					st := attemptState{first: []byte(wsRoundCreate), firstTyp: websocket.MessageText, retryDeadline: &deadline, turnRetryUsed: true}
+					code, _, _, handled, err := f.wsAttempt.call(r.Context(), nil, r, "test", 10, time.Now(), sel, "gpt-4o", nil, st)
+					require.Error(t, err)
+					require.False(t, handled)
+					require.Zero(t, code)
+					require.NoError(t, r.Context().Err())
+					require.Equal(t, deadline, dialDeadline)
+					et, kind := zeroStatusFailureClass(err)
+					if stall {
+						require.Equal(t, domain.ErrTimeout, et)
+						require.Equal(t, rule.KindTimeout, kind)
+						require.ErrorIs(t, cause, errGatewayUpstreamTimeout)
+					} else {
+						require.Equal(t, domain.ErrNetwork, et)
+						require.Equal(t, rule.KindNetwork, kind)
+						require.NoError(t, cause)
+					}
+				})
+			})
+		}
+	}
+}
+
+// Admission's single Reader may finish during the first dial. A failed read
+// stops migration, while an already queued message belongs to the relay.
+func TestCodexRetryImmediateWSReader(t *testing.T) {
+	for _, successor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("successor=%t", successor), func(t *testing.T) {
+			up, ws := newCodexWSUpstream(t, nil, 2)
+			local := newProxyOfficialRewriteTransportWithAssert(t, up.URL)
+			ready := make(chan *wsAdmissionRead, 1)
+			var calls atomic.Int32
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) == 1 {
+					pending := pendingWSRead(r.Context())
+					ready <- pending
+					if pending != nil {
+						select {
+						case <-pending.done:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					}
+					return retryRefusal(r, ""), nil
+				}
+				return local.RoundTrip(r)
+			}), domain.CodexResponsesTransportWS, 2, true)
+			f.cfg.ConcurrencyWaitTimeout = 5 * time.Second
+			first, _ := f.hold(t, domain.FormatOpenAIResponsesWS)
+			second, _ := f.hold(t, domain.FormatOpenAIResponsesWS)
+			client, done := f.openWS(t, wsRoundCreate)
+			require.Eventually(t, func() bool { return f.admission.account.Load() == 1 }, 2*time.Second, time.Millisecond)
+			first.Handle.Release()
+			var pending *wsAdmissionRead
+			select {
+			case pending = <-ready:
+				require.NotNil(t, pending)
+			case <-time.After(3 * time.Second):
+				t.Fatal("first dial did not start")
+			}
+			second.Handle.Release()
+			if !successor {
+				_ = client.CloseNow()
+				waitAdmissionWSDone(t, pending.done)
+				require.Error(t, pending.err)
+				waitAdmissionWSDone(t, done)
+				require.EqualValues(t, 1, calls.Load())
+				require.Empty(t, ws.framesSnapshot())
+				f.drain(t, 1, 499)
+				return
+			}
+			next := strings.Replace(wsRoundCreate, `"hi"`, `"successor"`, 1)
+			require.NoError(t, client.Write(t.Context(), websocket.MessageText, []byte(next)))
+			waitAdmissionWSDone(t, pending.done)
+			require.NoError(t, pending.err)
+			frames := wsReadFrames(t, client, 6)
+			require.Contains(t, frames[5], "response.completed")
+			_ = client.Close(websocket.StatusNormalClosure, "")
+			waitAdmissionWSDone(t, done)
+			require.EqualValues(t, 2, calls.Load())
+			sent := ws.framesSnapshot()
+			require.Len(t, sent, 2)
+			require.Contains(t, sent[0], `"hi"`)
+			require.Contains(t, sent[1], `"successor"`)
+		})
+	}
 }
 
 type retryWSDeadline struct {

@@ -236,6 +236,86 @@ func TestCodexRetryReadmission(t *testing.T) {
 	}
 }
 
+// A third price miss is relevant only if the second call left time for a
+// reservation. An expired dispatch owns the final error and attempt ordinal.
+func TestCodexRetryBudgetBeforePrice(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, expire := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/expire=%t", stream, expire), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					calls := 0
+					f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						calls++
+						if calls == 1 {
+							return retryRefusal(r, "1"), nil
+						}
+						if expire {
+							<-r.Context().Done()
+						}
+						return nil, context.DeadlineExceeded
+					}), domain.CodexResponsesTransportWS, 3, true)
+					f.cfg.UpstreamTimeout, f.cfg.UpstreamStreamTimeout = 4*time.Second, 4*time.Second
+					prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}, failFrom: 3}
+					f.bill = &BillingHooks{Resolver: prices}
+					w := f.serve(contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","input":"fixture","stream":%t}`, stream)))
+					require.Equal(t, 2, calls)
+					if expire {
+						require.Equal(t, 2, prices.call)
+						require.Equal(t, 502, w.Code)
+						row := f.drain(t, 2, 0)
+						require.Equal(t, domain.ErrTimeout, row.ErrorType)
+						require.EqualValues(t, 2, *row.AttemptOrdinal)
+					} else {
+						require.Equal(t, 3, prices.call)
+						require.Equal(t, 402, w.Code)
+						require.Nil(t, f.drain(t, 2, 402).AttemptOrdinal)
+					}
+				})
+			})
+		}
+	}
+}
+
+type retryPriceInterrupt struct {
+	*fakePriceLookup
+	stop func()
+}
+
+func (p retryPriceInterrupt) PrecheckPricesForGroup(group int64, model, tier string, at time.Time, format domain.RequestFormat) domain.PriceStatus {
+	status := p.fakePriceLookup.PrecheckPricesForGroup(group, model, tier, at, format)
+	if p.call == 2 {
+		p.stop()
+	}
+	return status
+}
+
+func TestCodexRetryInterruptedDuringPrecheck(t *testing.T) {
+	for _, status := range []int{499, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			calls := 0
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				calls++
+				return retryRefusal(r, ""), nil
+			}), domain.CodexResponsesTransportWS, 2, true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			prices := retryPriceInterrupt{&fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}}, cancel}
+			if status == 503 {
+				prices.stop = f.StopAdmission
+			}
+			f.bill = &BillingHooks{Resolver: prices, Balances: reloadBalances(t, map[int64]int64{1: 10})}
+			w := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+			require.Equal(t, 1, calls)
+			require.Equal(t, 2, prices.call)
+			require.Nil(t, f.drain(t, 1, status).AttemptOrdinal)
+			require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			if status == 503 {
+				require.Equal(t, status, w.Code)
+			}
+		})
+	}
+}
+
 type retryInterrupt struct {
 	*captureAttemptSink
 	stop func()

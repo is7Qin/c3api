@@ -111,7 +111,7 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, r
 	if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status == http.StatusForbidden {
 		facts = prep.Dial403Facts(err, &cred)
 	}
-	return stream, prep, facts, err
+	return stream, prep, facts, markGatewayBudget(ctx, err)
 }
 
 // handleCodexDialError codex WS 拨号失败分类与收尾（返回
