@@ -99,11 +99,12 @@ describe('complete 的 status 分派', () => {
 })
 
 describe('失败面只按状态码映射固定文案', () => {
-  it('400/502/503 三档分开，其余通用', () => {
+  it('400/409/502/503 分开，其余通用', () => {
     assert.equal(siwcErrorKey(400), 'accounts.siwc.errorInvalidCallback')
+    assert.equal(siwcErrorKey(409), 'accounts.login.errorConflict')
     assert.equal(siwcErrorKey(502), 'accounts.siwc.errorUpstream')
     assert.equal(siwcErrorKey(503), 'accounts.siwc.errorUnavailable')
-    for (const s of [401, 403, 404, 409, 500, 504, undefined, null, 0]) {
+    for (const s of [401, 403, 404, 500, 504, undefined, null, 0]) {
       assert.equal(siwcErrorKey(s), 'accounts.siwc.errorGeneric', `status=${JSON.stringify(s)}`)
     }
   })
@@ -196,6 +197,15 @@ describe('一轮登录的状态迁移', () => {
     // pending 保留，text 不清（用户改一行即可重试）。
     assert.deepEqual(s.pending, pending)
     assert.equal(s.callback, 'http://127.0.0.1:1455/auth/callback?bad=1')
+  })
+
+  it('落库冲突（409）结束本轮并清掉已消费的授权，包括再授权轮', () => {
+    const started = siwcStarted({ authorizeUrl: 'https://auth.example/round1', pending })
+    const reauth = siwcCompleted(started, { status: 'reauth_required', authorize_url: 'https://auth.example/round2' })
+    for (const round of [started, reauth]) {
+      const failed = siwcFailed({ ...round, phase: 'completing', callback: 'http://127.0.0.1:1455/auth/callback?x=1' }, 409)
+      assert.deepEqual(failed, { ...initialSiwcState(), phase: 'error', errorKey: 'accounts.login.errorConflict' })
+    }
   })
 
   it('没有 pending 的失败（发起阶段就挂）⇒ error 终态', () => {

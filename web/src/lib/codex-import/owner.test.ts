@@ -31,6 +31,17 @@ test('login freezes the owner with the template, clears it on exit and never sen
   assert.ok(!login.split('await api.startCodexDeviceLogin(')[1].split('\n')[0].includes('ownerFields'))
 })
 
+test('terminal errors release the owner and offer a fresh device or SIWC sign-in', () => {
+  const login = dialog('login')
+  const pickers = login.split('const showPickers =')[1].split('useEffect(')[0]
+  assert.doesNotMatch(pickers, /'error'/)
+  assert.match(pickers, /siwc\.phase === 'await'/)
+  assert.match(pickers, /phase === 'code'/)
+  assert.ok(/siwc\.phase === 'error'\) && \([\s\S]*?onClick=\{restartSiwc\}/.test(login))
+  assert.ok(/phase === 'expired' \|\| phase === 'denied' \|\| phase === 'error'\) && \([\s\S]*?onClick=\{reset\}/.test(login))
+  assert.ok(/const restartSiwc = [^}]*setSiwc\(initialSiwcState\(\)\)[^}]*setTarget\(null\)/.test(login))
+})
+
 test('both dialogs gate the owner picker and request on the same scope and feature', () => {
   for (const name of ['import', 'login']) {
     const view = dialog(name)

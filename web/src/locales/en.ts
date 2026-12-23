@@ -708,6 +708,7 @@ export default {
       "completeAction": "I've authorized",
       "checking": "Checking authorization…",
       "unknownError": "Sign-in failed — start it again",
+      "errorConflict": "A conflict prevented the account from being saved. Check the account list, then start sign-in again.",
       "expired": "The device code expired — start the sign-in again",
       "denied": "You denied the authorization — start the sign-in again",
       "done": "Signed in — the account has been added to the pool",

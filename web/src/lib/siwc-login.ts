@@ -66,12 +66,10 @@ export function siwcResultAction(status?: string | null): SIWCResultAction {
   return 'unexpected'
 }
 
-/**
- * 失败面的 i18n key 字面量并集：状态里只允许存这四个之一（`t()` 的类型化键域因此
- * 仍然成立——存服务端响应体文本在类型层就进不来）。
- */
+/** 失败面只存固定的 i18n key，不接受服务端响应体文本。 */
 export type SIWCErrorKey =
   | 'accounts.siwc.errorInvalidCallback'
+  | 'accounts.login.errorConflict'
   | 'accounts.siwc.errorUpstream'
   | 'accounts.siwc.errorUnavailable'
   | 'accounts.siwc.errorGeneric'
@@ -80,12 +78,13 @@ export type SIWCErrorKey =
  * 失败面 → i18n key。**只看 HTTP 状态码**，从不展示服务端响应体原文
  * （spec §6 凭据边界：错误体可能带上游细节）。
  *
- * 三档必须分开：400 = 回调链接非法（服务端**没有消费授权码**，改对链接可重试）；
+ * 400 = 回调链接非法（改对链接可重试）；409 = 授权已消费但落库冲突（需重新登录）；
  * 502 = 上游拒绝（可能已消费，重试会走服务端的 reauth 分支）；503 = 本部署未装配
  * SIWC 登录（不是用户输入的问题，重试无用）。
  */
 export function siwcErrorKey(status?: number | null): SIWCErrorKey {
   if (status === 400) return 'accounts.siwc.errorInvalidCallback'
+  if (status === 409) return 'accounts.login.errorConflict'
   if (status === 502) return 'accounts.siwc.errorUpstream'
   if (status === 503) return 'accounts.siwc.errorUnavailable'
   return 'accounts.siwc.errorGeneric'
@@ -118,9 +117,7 @@ export type SIWCResultLike = {
  * - `idle` 未发起；`starting` 发起请求中；
  * - `await` 等待用户粘贴回调链接（`reauth=true` 表示这是「换码被拒后的再授权」轮）；
  * - `completing` 换码请求中；
- * - `done` / `denied` 终态；`error` 起步失败（没有 pending 可继续）。
- *
- * 换码失败**不新增阶段**：回到 `await` 并带 `errorKey`（pending 仍有效，见 `siwcFailed`）。
+ * - `done` / `denied` / `error` 终态；可重试的失败回到 `await` 并带 `errorKey`。
  */
 export type SIWCPhase = 'idle' | 'starting' | 'await' | 'completing' | 'done' | 'denied' | 'error'
 
@@ -207,14 +204,13 @@ export function siwcCompleted(prev: SIWCLoginState, res: SIWCResultLike): SIWCLo
 /**
  * 失败 → 下一状态（只记 i18n key，从不展示服务端响应体）。
  *
- * 有 `pending` 就回到 `await`：400 的情形下服务端**没有消费授权码**（spec §5.1
- * 「其余形状错误 → 400（不换码）」），用户改对链接即可重试；502 重试会自然落到
- * 服务端的 reauth 分支。没有 `pending`（发起阶段就失败）才进 `error` 终态。
+ * 409 后不能重交本轮回调。其余失败有 pending 就保留现场：400 可改链接，502 可走再授权。
  */
 export function siwcFailed(prev: SIWCLoginState, status?: number | null): SIWCLoginState {
+  const state = status === 409 ? initialSiwcState() : prev
   return {
-    ...prev,
-    phase: prev.pending ? 'await' : 'error',
+    ...state,
+    phase: state.pending ? 'await' : 'error',
     callbackProblem: '',
     errorKey: siwcErrorKey(status),
   }

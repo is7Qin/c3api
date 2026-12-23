@@ -708,6 +708,7 @@ export default {
       "completeAction": "我已完成授权",
       "checking": "正在确认授权…",
       "unknownError": "登录失败，请重新发起",
+      "errorConflict": "账号保存冲突。请核对账号列表后重新发起登录。",
       "expired": "设备码已过期，请重新发起登录",
       "denied": "你拒绝了授权，请重新发起登录",
       "done": "登录成功，账号已写入号池",

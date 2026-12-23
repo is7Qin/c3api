@@ -217,8 +217,16 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
       setChallenge(null)
       setPhase(res.status)
     } catch (e) {
-      // 网络/上游故障：一次性码通常仍有效，保留现场让用户重试一次。
       if (gen !== genRef.current) return
+      // 账号写入冲突发生在授权已经消费之后，不能再提交同一设备码。
+      if (e instanceof ApiError && e.status === 409) {
+        setDeadline(null)
+        setChallenge(null)
+        setPhase('error')
+        setError(t('accounts.login.errorConflict'))
+        return
+      }
+      // 网络/上游故障：一次性码通常仍有效，保留现场让用户重试一次。
       setPhase('code')
       setError((e as Error)?.message ?? '')
     } finally {
@@ -272,7 +280,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
   }
 
   // —— SIWC 第二段：完成（把粘贴回来的回调链接交给服务端换码） ——
-  // 失败只显示按状态码映射的固定文案（400 回调非法 / 502 上游 / 503 未启用），
+  // 失败只显示 siwcFailed 按状态码映射的固定文案，
   // 绝不展示服务端响应体原文（spec §6 凭据边界）。换码被拒（reauth_required）不是
   // 错误：用服务端返回的第二轮授权页再开一次，pending/模板/分组/代理原样保留。
   const completeSiwc = async () => {
