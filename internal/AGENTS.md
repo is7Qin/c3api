@@ -123,7 +123,7 @@ chi(internal/server/server.go)
 
 ## NOTIFY 失效流
 
-`c3api_invalidate` 单通道；Change 九字段(users/templates/clients/multipliers/keys/settings/rules/groups[]/src)。发布端 >6KB 降级(丢 Groups 置 Templates=true)；Src=hostname-pid-6B随机数 防容器 pid 撞车自吞。cmd/server/dispatcher.go 做 Change→Debouncer 映射；**settings 例外走同步 ReloadSettings**（预算要读到新 N）。计费扣费路径永不发 NOTIFY。
+`c3api_invalidate` 单通道；`Change` 的变更位可组合。发布端 >6KB 降级（丢 Groups 置 Templates=true，保留 `supplier_view` 等其它位）；Src=hostname-pid-6B随机数 防容器 pid 撞车自吞。cmd/server/dispatcher.go 做 Change→Debouncer 映射；**settings 例外走同步 ReloadSettings**（预算要读到新 N）。计费扣费路径永不发 NOTIFY。
 
 ## 数据不变量（动 repository/billing/usage 前必读）
 

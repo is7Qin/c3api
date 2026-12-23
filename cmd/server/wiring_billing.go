@@ -223,22 +223,6 @@ func newBillingFace(d billingDeps) *billingFace {
 		f.tempReclaim = billing.NewTempReclaimWorker(billing.TempReclaimConfig{}, repos, log)
 		initCancel()
 	}
-	inv := invalidate.New(invalidate.Config{
-		Window:   invalidate.DefaultWindow, // 200ms（生效延迟语义见 invalidate 包注释）
-		Sched:    sched,
-		Clients:  clients,
-		Auth:     auth,
-		Balances: f.invBalances, // billing.enabled=false → nil 接口（flush 跳过余额路径）
-		Rules:    ruleEngine,    // 规则 CRUD → 全实例规则表重载（ruleEngine 先于 invalidate 构造）
-		Log:      log,
-	})
-	f.inv = inv
-	// ruleReload 独立于 invalidate：规则 CRUD 后全量重载（重载会重置窗口计数，
-	// 不能随模板/账号/分组等任意资源变更触发）。
-	// svc 一次性装配（定价时区/原始行 horizon/验证码存储/预警清理/
-	// recover→PROBING 全部构造参数；路由编译触发 CompileNotify 同步
-	// 构造注入（sched 先于 svc 存在，func 值无 import 环）——空时区配置 = nil
-	// → 进程本地，语义不变；验证码 Redis 必选 ⇒ 无 nil 分支，误接线 New 内 panic）。
 	// 供应商持久面 + 财务视图装载器（spec 2026-10-09 §4.3/§4.6/§6.4）：持久面
 	// **无条件**构造（enabled=false 时管理面余额/结算单列表仍须可用——余额与结算单
 	// 永久保留，§2.7）；财务视图装载器仅在 enabled=true 构造，并经 Service.Deps
@@ -285,6 +269,25 @@ func newBillingFace(d billingDeps) *billingFace {
 			return supplierSnap.Obs(now)
 		})
 	}
+	// 本地写面与远端去抖器共用一个装载器、一个串行入口。关闭态必须是真 nil 接口。
+	viewReload := supplierViewReloader(f.supplierViewLoader)
+	inv := invalidate.New(invalidate.Config{
+		Window:       invalidate.DefaultWindow, // 200ms（生效延迟语义见 invalidate 包注释）
+		Sched:        sched,
+		Clients:      clients,
+		Auth:         auth,
+		Balances:     f.invBalances, // billing.enabled=false → nil 接口（flush 跳过余额路径）
+		Rules:        ruleEngine,    // 规则 CRUD → 全实例规则表重载（ruleEngine 先于 invalidate 构造）
+		SupplierView: viewReload,
+		Log:          log,
+	})
+	f.inv = inv
+	// ruleReload 独立于 invalidate：规则 CRUD 后全量重载（重载会重置窗口计数，
+	// 不能随模板/账号/分组等任意资源变更触发）。
+	// svc 一次性装配（定价时区/原始行 horizon/验证码存储/预警清理/
+	// recover→PROBING 全部构造参数；路由编译触发 CompileNotify 同步
+	// 构造注入（sched 先于 svc 存在，func 值无 import 环）——空时区配置 = nil
+	// → 进程本地，语义不变；验证码 Redis 必选 ⇒ 无 nil 分支，误接线 New 内 panic）。
 	// 支付协议注册表（spec 支付网关 v2 §4，N53–N55）：清单**只增不减**——下线协议
 	// 也必须保留实现与公私钥才能对历史订单 sync、给迟到回调验签（账户 enabled=false
 	// 只影响可售性），故这里无条件构造。协议实现**无状态**：凭据在
@@ -346,7 +349,7 @@ func newBillingFace(d billingDeps) *billingFace {
 		RawProber:          accountProber,
 		ModelLister:        accountProber,
 		BPSProbe:           bpsProbe,
-		SupplierViewReload: supplierViewReloader(f.supplierViewLoader),
+		SupplierViewReload: viewReload,
 		// AX5：钱包写后触发一次资金域重载（service 不 import billing，接口注入）。
 		// billing 关闭时 f.billBalances=nil ⇒ orgFundReloader 返回真 nil 接口。
 		OrgFundReload: orgFundReloader(f.billBalances),

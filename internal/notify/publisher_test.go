@@ -13,6 +13,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChangeSupplierView(t *testing.T) {
+	ch, err := Unmarshal([]byte(`{"v":1,"supplier_view":true,"future":42}`))
+	require.NoError(t, err)
+	require.False(t, ch.IsEmpty(), "ownership may change without any groups")
+	require.JSONEq(t, `{"v":1,"supplier_view":true}`, string(Marshal(ch)))
+	ch.Groups, ch.Clients, ch.Src = []int64{5}, true, "a"
+	require.JSONEq(t, `{"v":1,"supplier_view":true,"groups":[5],"clients":true,"src":"a"}`, string(Marshal(ch)))
+	ch.Groups = make([]int64, maxPayloadBytes)
+	require.JSONEq(t, `{"v":1,"supplier_view":true,"templates":true,"clients":true,"src":"a"}`, string(Marshal(ch)))
+	old, err := Unmarshal([]byte(`{"v":1,"src":"b"}`))
+	require.NoError(t, err)
+	require.True(t, old.IsEmpty())
+	require.JSONEq(t, `{"v":1,"src":"b"}`, string(Marshal(old)))
+}
+
 // TestPublisherPublish 发布调用 pg_notify，载荷 = Marshal(Change)（Publisher
 // 自动填 src）。
 func TestPublisherPublish(t *testing.T) {

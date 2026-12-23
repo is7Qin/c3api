@@ -17,6 +17,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
@@ -60,6 +61,107 @@ func seedCodexImportTemplates(t *testing.T, repos *repository.Repository) (oauth
 	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "codex-import-g", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
 	return ot.ID, pt.ID, g.ID
+}
+
+type publicationGroupsUnavailable struct{ *repository.Repository }
+
+func (s publicationGroupsUnavailable) GetAccountGroups(context.Context, int64) ([]int64, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestAccountPublicationPG(t *testing.T) {
+	t.Run("group write failure rolls back ordinary creation", func(t *testing.T) {
+		ctx := t.Context()
+		pool := pgtest.OpenPool(t, pgtest.Clone(t))
+		_, repos := codexImportOnPool(t, pool)
+		tpl, _, gid := seedCodexImportTemplates(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "rollback@example.com")
+		_, err := pool.Exec(ctx, `ALTER TABLE account_groups ADD CONSTRAINT reject_group CHECK (false) NOT VALID`)
+		require.NoError(t, err)
+		inv, pub, reload := &invRecorder{}, &notifyRecorder{}, &fakeSupplierViewReloader{}
+		svc := New(Deps{Store: repos, Invalidate: inv, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+		_, err = svc.CreateAccount(ctx, repository.AccountPatch{Name: new("no-orphan"), TemplateID: &tpl,
+			SupplierUserID: &owner.ID, GroupIDs: &[]int64{gid}})
+		require.Error(t, err)
+		require.Zero(t, inv.total())
+		require.Zero(t, reload.calls)
+		require.Empty(t, pub.changes)
+		var accounts int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE name = 'no-orphan'`).Scan(&accounts))
+		require.Zero(t, accounts, "failed group write left an orphan account")
+	})
+
+	t.Run("only committed owned rows dirty the batch", func(t *testing.T) {
+		_, repos := newCodexImportPG(t)
+		tpl, _, gid := seedCodexImportTemplates(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "batch@example.com")
+		ctx := domain.WithAccountScope(t.Context(), domain.SupplierAccountScope(owner.ID))
+		inv, pub, reload := &invRecorder{}, &notifyRecorder{}, &fakeSupplierViewReloader{}
+		svc := New(Deps{Store: repos, Invalidate: inv, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+		rows := []domain.CodexOAuthImportItem{
+			{CodexEmail: "one@example.com", CodexAccountID: "1", CodexOAuthToken: "test", CodexOAuthRefreshToken: "fixture"},
+			{CodexEmail: "two@example.com", CodexAccountID: "2", CodexOAuthToken: "test", CodexOAuthRefreshToken: "fixture"},
+			{},
+		}
+		res, err := svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, new(int64(999999)), domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Len(t, res.Failed, 3)
+		require.Zero(t, reload.calls, "all writes rolled back")
+		require.Zero(t, inv.total())
+		require.Empty(t, pub.changes)
+		res, err = svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, &gid, domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Equal(t, 2, res.Imported)
+		require.Len(t, res.Failed, 1)
+		require.Equal(t, 1, inv.total())
+		require.Equal(t, 1, reload.calls)
+		require.Len(t, pub.changes, 1)
+		require.NotEmpty(t, pub.changes[0].Groups)
+		require.True(t, pub.changes[0].SupplierView)
+		res, err = svc.ImportCodexOAuthAccounts(ctx, rows[:2], &tpl, nil, domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Equal(t, 2, res.Updated)
+		require.Equal(t, 1, reload.calls, "active credential reimport is routing only")
+		require.Len(t, pub.changes, 2)
+		require.False(t, pub.changes[1].SupplierView)
+	})
+
+	t.Run("owned restoration without owner or group result", func(t *testing.T) {
+		seed, repos := newCodexImportPG(t)
+		tpl, _, gid := seedCodexImportTemplates(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "restore@example.com")
+		ctx := t.Context()
+		rows := []domain.CodexOAuthImportItem{{CodexEmail: "restore-account@example.com", CodexAccountID: "3",
+			CodexOAuthToken: "test", CodexOAuthRefreshToken: "fixture"}}
+		res, err := seed.ImportCodexOAuthAccounts(domain.WithAccountScope(ctx, domain.SupplierAccountScope(owner.ID)), rows, &tpl, &gid, domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Imported)
+		ext, err := repos.FindAccountExtByCodexKey(ctx, rows[0].CodexEmail, rows[0].CodexAccountID, credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		require.NoError(t, repos.DeleteAccount(ctx, ext.AccountID))
+		pub, reload := &notifyRecorder{}, &fakeSupplierViewReloader{}
+		// 首读后推进 C：CAS 输家不能发出恢复事实。
+		stale := &reimportStore{Repository: repos, afterRead: func(a *domain.Account) {
+			_, err := repos.UpdateAccountsBatch(ctx, []int64{a.ID}, repository.AccountPatch{Name: new("concurrent")})
+			require.NoError(t, err)
+		}}
+		svc := New(Deps{Store: stale, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+		res, err = svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, nil, domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Len(t, res.Failed, 1)
+		require.Empty(t, pub.changes)
+		require.Zero(t, reload.calls)
+		svc = New(Deps{Store: publicationGroupsUnavailable{repos}, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+		res, err = svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, nil, domain.CodexImportConfig{})
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Updated)
+		acc, err := repos.GetAccount(ctx, ext.AccountID)
+		require.NoError(t, err)
+		require.Nil(t, acc.DeletedAt)
+		require.Equal(t, owner.ID, acc.SupplierUserID)
+		require.Equal(t, 1, reload.calls)
+		require.Equal(t, []notify.Change{{SupplierView: true}}, pub.changes)
+	})
 }
 
 // TestImportCodexAccountsPG 幂等矩阵（真实 PG）：新建 → imported（身份生成 +

@@ -1055,9 +1055,7 @@ func New(deps Deps) *Service {
 // 后调用。失败忽略——NOTIFY 是事件提示，丢一条由 60s 周期兜底收敛（Publisher
 // 内部已 Warn），不回滚业务。pub 为 nil（过渡：main 未装配）→ no-op；
 // main 装配后必非 nil。
-// 空 Change：notify.Change.IsEmpty()（9 变更位全 false 且 Groups
-// 空）→ 判空跳过不 Publish（no-op）。创建无分组 / 补丁无分组变更的空载荷在此
-// 统一覆盖（与 inv.Accounts 的空分组集 no-op 同语义）。
+// 空 Change 由 IsEmpty 统一跳过；账号无分组也可能有独立的归属变更。
 // 发布脱离请求 ctx：请求 ctx 取消（客户端断开）不吞 NOTIFY——
 // context.WithoutCancel 剥离取消/超时信号仅继承值；NOTIFY 是连接写无悬挂
 // 风险，发布必须到最后一个字节。
@@ -1071,21 +1069,14 @@ func (s *Service) publish(ctx context.Context, ch notify.Change) {
 	_ = s.pub.Publish(context.WithoutCancel(ctx), ch)
 }
 
-// supplierViewReloadTimeout 归属/启用写后财务视图本地 Reload 的有界超时。
-const supplierViewReloadTimeout = 3 * time.Second
-
-// reloadSupplierView 账号**归属/启用**写成功后触发财务视图换代（spec 2026-10-09
-// §4.6.3 发布屏障）：先让旧归属从视图消失、新归属尽早入选，否则调度快照已换代
-// 而财务视图仍陈旧，发布窗口内可能把流量记到旧 uid。脱离请求 ctx（WithoutCancel）
-// 避免客户端断开吞掉换代；有界超时避免写面被慢装载拖住。未装配（关闭态/测试）⇒
-// best-effort no-op（ticker 兜底收敛）。
-func (s *Service) reloadSupplierView(ctx context.Context) {
-	if s.supplierViewReload == nil {
-		return
+// publishAccountChange 仅在提交后调用。先尝试装载财务视图，失败仍标记路由并广播。
+// 启停不改变财务查询的行集，只保留原有的本地启停发布屏障，不向所有副本扩散。
+func (s *Service) publishAccountChange(ctx context.Context, ch notify.Change, enabledWrite bool) {
+	if (ch.SupplierView || enabledWrite) && s.supplierViewReload != nil {
+		s.supplierViewReload.Reload(context.WithoutCancel(ctx)) // 主动期限由装载器统一执行。
 	}
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), supplierViewReloadTimeout)
-	defer cancel()
-	s.supplierViewReload.Reload(rctx)
+	s.inv.Accounts(ch.Groups, ch.Clients)
+	s.publish(ctx, ch)
 }
 
 // validateBaseURL 校验 base_url：可解析、有 scheme/host，且路径不以 /v1

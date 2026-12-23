@@ -45,7 +45,7 @@ import (
 )
 
 // Kind 是需要"全量重载"的脏位；纯组级定向不占位（走 State.Groups）。
-type Kind uint8
+type Kind uint16
 
 const (
 	// KindUsers 用户 CRUD（含创建）/余额变更：auth + 余额快照全量 Reload。
@@ -71,6 +71,8 @@ const (
 	// KindManagementKeys 管理 key（mk-）CRUD/状态变更（多实例缺口）→ auth
 	// 快照全量 Reload（跨实例收敛；本实例写面已增量 Upsert/Delete）。
 	KindManagementKeys
+	// KindSupplierView 账号归属视图；同批调度重载前先装载一次，不被模板全量覆盖。
+	KindSupplierView
 )
 
 // State 一次到点执行的合并脏集合（同窗口多实体变更并集）。
@@ -122,15 +124,21 @@ type RulesReloader interface {
 	ReloadRules(ctx context.Context) error
 }
 
+// SupplierViewReloader 供应商视图装载器。Reload 自带有界预算，失败保留旧视图并告警。
+type SupplierViewReloader interface {
+	Reload(context.Context) bool
+}
+
 // Config 装配参数（main 接线）。
 type Config struct {
-	Window   time.Duration    // 去抖窗口（0 → DefaultWindow）
-	Sched    SchedReloader    // 必填
-	Clients  ClientsReloader  // 必填
-	Auth     AuthReloader     // 必填
-	Balances BalancesReloader // billing.enabled=false → nil
-	Rules    RulesReloader    // 可选（nil → rules 分支跳过）
-	Log      *logx.Logger     // 可空（nil = 不记日志）
+	Window       time.Duration        // 去抖窗口（0 → DefaultWindow）
+	Sched        SchedReloader        // 必填
+	Clients      ClientsReloader      // 必填
+	Auth         AuthReloader         // 必填
+	Balances     BalancesReloader     // billing.enabled=false → nil
+	Rules        RulesReloader        // 可选（nil → rules 分支跳过）
+	SupplierView SupplierViewReloader // supplier.enabled=false → nil
+	Log          *logx.Logger         // 可空（nil = 不记日志）
 }
 
 // Debouncer 去抖器（核心）：
@@ -256,14 +264,24 @@ func (d *Debouncer) ManagementKeys() { d.mark(KindManagementKeys, nil, 0) }
 // 生效 origin / upstream_key）→ clients 失效（连接缓存键内含这些事实）。
 // gids 空且 keyChanged=false（纯配置类变更）→ 无任何快照受影响，直接 no-op（不入脏）。
 func (d *Debouncer) Accounts(gids []int64, keyChanged bool) {
-	if len(gids) == 0 && !keyChanged {
-		return
-	}
+	d.Routing(gids, keyChanged, false, false)
+}
+
+// Routing 一条通知的归属与路由必须在同一次 CAS 入队，否则 flush 可能只摘到路由。
+func (d *Debouncer) Routing(gids []int64, clients, templates, supplierView bool) {
 	var k Kind
-	if keyChanged {
-		k = KindClients
+	if templates {
+		k |= KindTemplates | KindClients
+		gids = nil // 全量已含组级，归属仍独立。
+	} else if clients {
+		k |= KindClients
 	}
-	d.mark(k, gids, 0)
+	if supplierView {
+		k |= KindSupplierView
+	}
+	if k != 0 || len(gids) != 0 {
+		d.mark(k, gids, 0)
+	}
 }
 
 // Rotation 标记本机凭据换代；组归属在 flush 时由调度器解析，不触发连接工厂失效。
@@ -347,6 +365,9 @@ func (d *Debouncer) reloadAll(st *State) {
 		if st.Kinds&KindUsers != 0 && d.cfg.Balances != nil {
 			_ = d.cfg.Balances.Reload(context.Background()) // fail-safe：内部 Warn + 保留旧快照
 		}
+	}
+	if st.Kinds&KindSupplierView != 0 && d.cfg.SupplierView != nil {
+		d.cfg.SupplierView.Reload(context.Background()) // 失败不能拦住禁用或删除。
 	}
 	if st.Kinds&KindTemplates != 0 {
 		d.cfg.Sched.InvalidateAll()

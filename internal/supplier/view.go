@@ -6,7 +6,6 @@ package supplier
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,7 +37,7 @@ type ViewLoader struct {
 	sink  ViewSink
 	log   *logx.Logger
 
-	mu          sync.Mutex // LoadOnce 串行化（ticker 与外部 Reload 不并发装载）
+	loading     chan struct{} // 一次装载独占到发布结束；等待者可按各自的 ctx 退出
 	started     atomic.Bool
 	lastWarnMs  atomic.Int64
 	loadAttempt atomic.Int64
@@ -50,7 +49,7 @@ type ViewLoader struct {
 
 // NewViewLoader 构造视图装载器。
 func NewViewLoader(cfg ViewConfig, store ViewStore, sink ViewSink, log *logx.Logger) *ViewLoader {
-	return &ViewLoader{cfg: cfg, store: store, sink: sink, log: log}
+	return &ViewLoader{cfg: cfg, store: store, sink: sink, log: log, loading: make(chan struct{}, 1)}
 }
 
 // Name worker.Worker 契约。
@@ -85,17 +84,30 @@ func (l *ViewLoader) loop(ctx context.Context) {
 // Close 停止 ticker（无内部资源；loop 随 ctx 退出）。
 func (l *ViewLoader) Close(ctx context.Context) error { return nil }
 
-// Reload 外部触发的本地有界 Reload（accounts 写面失效路径 / 远端分派接入点）。
-func (l *ViewLoader) Reload(ctx context.Context) bool { return l.LoadOnce(ctx) }
+// Reload 账号写面与远端去抖共用同一主动预算，包括等待其它装载完成的时间。
+func (l *ViewLoader) Reload(ctx context.Context) bool { return l.load(ctx, 3*time.Second) }
 
-// LoadOnce 单次装载：attempt 累计 +1；成功 ⇒ Store 一次并 success 累计 +1；
-// 失败 ⇒ 保留旧视图 + 限频 Warn（否则「功能开了但从未装载成功」表现为收益永远为
-// 零而无人察觉，§4.4）。attempt/success 均为单调累计计数（供 ops 面观测）。
-func (l *ViewLoader) LoadOnce(ctx context.Context) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+// LoadOnce 首刷、重连及每个周期各自沿用首刷的独立预算。
+func (l *ViewLoader) LoadOnce(ctx context.Context) bool { return l.load(ctx, 15*time.Second) }
+
+func (l *ViewLoader) load(ctx context.Context, budget time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	l.loadAttempt.Add(1)
+	select {
+	case l.loading <- struct{}{}:
+		defer func() { <-l.loading }()
+	case <-ctx.Done():
+	}
+	// 两个分支可能同时就绪。即使拿到了串行权，也不能带着已取消的 ctx 入库。
+	if err := ctx.Err(); err != nil {
+		l.warnRateLimited("supplier view load cancelled", logx.Error(err))
+		return false
+	}
 	owner, share, err := l.store.LoadSupplierView(ctx)
+	if err == nil {
+		err = ctx.Err() // 查询成功也可能已超期，不发布迟到的结果。
+	}
 	if err != nil {
 		l.warnRateLimited("supplier view load failed", logx.Error(err))
 		return false
@@ -143,8 +155,9 @@ func (l *ViewLoader) warnRateLimited(msg string, fields ...logx.Field) {
 	if last != 0 && now-last < interval.Milliseconds() {
 		return
 	}
-	l.lastWarnMs.Store(now)
-	l.log.Warn(msg, fields...)
+	if l.lastWarnMs.CompareAndSwap(last, now) {
+		l.log.Warn(msg, fields...)
+	}
 }
 
 // ViewStore 的 canonical 定义在 internal/supplierport（见该包文档）。

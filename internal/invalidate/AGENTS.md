@@ -4,8 +4,8 @@
 
 ## 职责
 
-`invalidate.go` 的 `Debouncer` / `New` / `Kind` / `State` / `Config` + 五个 reloader 窄接口
-（`AuthReloader` / `BalancesReloader` / `ClientsReloader` / `SchedReloader` / `RulesReloader`）；
+`invalidate.go` 的 `Debouncer` / `New` / `Kind` / `State` / `Config` + reloader 窄接口
+（`AuthReloader` / `BalancesReloader` / `ClientsReloader` / `SchedReloader` / `RulesReloader` / `SupplierViewReloader`）；
 `stats.go` 的 `DebouncerStats`。
 
 ## 不变量
@@ -25,7 +25,8 @@
   `Auth.Reload` 重装 owner 读面的 membership 快照（`auth.MembershipSnapshot`）；只发
   Multipliers 时该快照不重载，被撤权者要等 auth-sync 兜底周期（60s）才失去读面——
   端到端窗口以 auth reload 实际周期为准，别写成固定毫秒数（复验 F5 / N2）。
-- **本包不 import 业务包**：五个 reloader 都是窄接口，由 `main` 注入。
+- **`Routing` 同批标记**：一条通知的 SupplierView、Groups、Clients、Templates 只做一次 CAS。`KindSupplierView` 不被模板全量吞掉；每批在路由前至多一次有界 Reload，失败继续路由，关闭态跳过。轮转和单纯分组变更不触发财务查询。
+- **本包不 import 业务包**：reloader 都是窄接口，由 `main` 注入。
 
 ## 验证
 

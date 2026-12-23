@@ -17,6 +17,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type viewReloadFunc func(context.Context) bool
+
+func (f viewReloadFunc) Reload(ctx context.Context) bool { return f(ctx) }
+
+func TestDebouncerSupplierView(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		sched, clients := &recSched{}, &recClients{}
+		loads := 0
+		d := New(Config{Sched: sched, Clients: clients, SupplierView: viewReloadFunc(func(ctx context.Context) bool {
+			require.NoError(t, ctx.Err())
+			require.Zero(t, sched.batchCalls()+sched.fullCalls(), "finance must precede routing")
+			loads++
+			return false // 失败仍须处理禁用/删除与 clients。
+		})})
+		d.Routing(nil, false, false, true)
+		require.Equal(t, "supplier_view", d.Stats().(DebouncerStats).DirtyKinds)
+		d.Routing([]int64{1}, true, false, true)
+		d.Routing([]int64{2}, false, full, true)
+		d.Rotation(9)
+		require.Zero(t, loads, "listener must only mark")
+		d.flush()
+		require.Equal(t, 1, loads)
+		require.Equal(t, 1, clients.calls())
+		if full {
+			require.Equal(t, 1, sched.fullCalls())
+			require.Zero(t, sched.batchCalls())
+		} else {
+			require.ElementsMatch(t, []int64{1, 2}, sched.groupCalls())
+			require.Equal(t, []int64{9}, sched.accounts)
+		}
+		d.Accounts([]int64{1}, false)
+		d.Rotation(10)
+		d.flush()
+		require.Equal(t, 1, loads, "rotation and groups do not dirty supplier finance")
+	}
+}
+
 // --- fake 重载目标（记录各自被调用的重载方式；后沿测试可阻塞） ---
 
 type recSched struct {

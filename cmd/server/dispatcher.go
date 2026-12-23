@@ -17,7 +17,7 @@ import (
 // schedGroupPub 把 notify.Publisher 适配为 scheduler.GroupChangePublisher
 // （scheduler 不 import notify——发布面接口化（与 service.Publisher 同模式），
 // 装配侧粘合）。账号状态回写成功后发组级 NOTIFY（Change.Groups），接收端
-// Dispatcher.Apply → Accounts(gids, false) → 组级定向重载。
+// dispatcher.Apply → Routing → 组级定向重载（不失效客户端或财务视图）。
 type schedGroupPub struct{ p *notify.Publisher }
 
 func (a schedGroupPub) PublishGroups(ctx context.Context, gids []int64) {
@@ -61,11 +61,8 @@ type dispatcher struct {
 // Apply 处理一条 NOTIFY 变更：按映射表转去抖器 Mark（设计文档 §2.2/§2.3）。
 // 映射表：
 //   - Users → Users()：auth + 余额快照全量
-//   - Templates → Templates()：sched 全量 + clients 失效
-//   - Groups（±Clients）→ Accounts(gids, keyChanged)：sched 组级定向；账号
-//     身份类字段变更带 Clients → 同批 clients 失效
-//   - Clients（独立）→ Clients()：仅客户端工厂失效（服务端恒与 Templates/
-//     Groups 并排，防御性兜底）
+//   - SupplierView / Groups / Templates / Clients → Routing() 同批标记；先刷新归属，
+//     再做组级或模板全量调度重载和客户端失效。任一位可独立出现。
 //   - Multipliers → Multipliers()：余额倍率快照定向刷新
 //   - Keys → Keys()：auth 快照全量（key CRUD 缺口）
 //   - Settings → 同步 ReloadSettings（快照先刷新——时序，去抖 Mark 由
@@ -82,17 +79,7 @@ func (d *dispatcher) Apply(ctx context.Context, ch notify.Change) {
 	if ch.Users {
 		d.inv.Users()
 	}
-	if ch.Templates {
-		d.inv.Templates()
-	}
-	switch {
-	case ch.Clients && len(ch.Groups) > 0:
-		d.inv.Accounts(ch.Groups, true) // 账号 upstream_key 变更：组级重载 + clients 失效（一次 mark 合并）
-	case ch.Clients:
-		d.inv.Clients()
-	case len(ch.Groups) > 0:
-		d.inv.Accounts(ch.Groups, false)
-	}
+	d.inv.Routing(ch.Groups, ch.Clients, ch.Templates, ch.SupplierView)
 	if ch.Multipliers {
 		d.inv.Multipliers()
 	}

@@ -37,7 +37,7 @@ func (d *Debouncer) Stats() any {
 
 // kindsNames 脏位名逗号拼接（观测可读性；Kinds 为 bitmask）。
 func kindsNames(k Kind) string {
-	names := make([]string, 0, 8)
+	names := make([]string, 0, 9)
 	for _, b := range []struct {
 		bit  Kind
 		name string
@@ -50,6 +50,7 @@ func kindsNames(k Kind) string {
 		{KindRules, "rules"},
 		{KindSettings, "settings"},
 		{KindManagementKeys, "management_keys"},
+		{KindSupplierView, "supplier_view"},
 	} {
 		if k&b.bit != 0 {
 			names = append(names, b.name)

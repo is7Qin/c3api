@@ -10,13 +10,86 @@ package service
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/supplier"
 )
+
+type blockedViewStore chan struct{}
+
+func (s blockedViewStore) LoadSupplierView(ctx context.Context) (map[int64]int64, map[int64]int, error) {
+	s <- struct{}{}
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+
+func TestSupplierViewReloadFailureStillPublishes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newFakeStore()
+		acc := seedLifecycleAccount(t, fs)
+		fs.accGroups[acc.ID] = []int64{7}
+		inv, pub := &invRecorder{}, &pubRecorder{}
+		queries := make(blockedViewStore, 1)
+		loader := supplier.NewViewLoader(supplier.ViewConfig{}, queries, supplier.NewSupplierSnapshot(time.Minute), nil)
+		first, release := context.WithCancel(t.Context())
+		defer release()
+		go loader.LoadOnce(first)
+		<-queries // 周期读占用串行入口，写后刷新只能排队。
+		svc := &Service{store: fs, inv: inv, pub: pub, supplierViewReload: loader}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, err := svc.PatchAccount(ctx, acc.ID, repository.AccountPatch{SupplierUserID: new(int64(42)), UpstreamKey: new("new")}, nil)
+			done <- err
+		}()
+		synctest.Wait()
+		require.Zero(t, inv.total(), "finance must run before route invalidation")
+		require.Zero(t, pub.total())
+		require.NoError(t, <-done)
+		require.Equal(t, 3*time.Second, time.Since(start))
+		require.Empty(t, queries, "timed-out waiter issued a second query")
+		require.Equal(t, supplier.ViewLoadStats{Attempts: 2}, loader.Stats())
+		require.Equal(t, []int64{7}, inv.last().gids)
+		require.True(t, inv.last().key)
+		require.Equal(t, 1, pub.total())
+		require.False(t, pub.cancelled)
+		require.Equal(t, &notify.Change{Groups: []int64{7}, Clients: true, SupplierView: true}, pub.last())
+	})
+}
+
+func TestSupplierViewUnrelatedWrites(t *testing.T) {
+	fs := newFakeStore()
+	tpl := staticProbeTemplate()
+	acc := probeAccountFor(tpl)
+	acc.SupplierUserID = 42
+	fs.tpls[tpl.ID], fs.accs[acc.ID], fs.groups[7] = tpl, acc, &domain.Group{ID: 7}
+	pub, reload := &notifyRecorder{}, &fakeSupplierViewReloader{}
+	svc := New(Deps{Store: fs, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, Prober: &fakeAccountProber{}, EmailCodeStore: testEmailCodes})
+	_, err := svc.ProbeAccount(t.Context(), acc.ID, AccountProbeRequest{Model: "m1", Format: domain.FormatOpenAIChat})
+	require.NoError(t, err)
+	require.Empty(t, pub.changes)
+	for _, p := range []repository.AccountPatch{{GroupIDs: &[]int64{7}}, {SupplierUserID: new(int64(42))}, {UpstreamKey: new("replacement")}} {
+		_, err := svc.PatchAccount(t.Context(), acc.ID, p, nil)
+		require.NoError(t, err)
+	}
+	require.Zero(t, reload.calls)
+	_, err = svc.UpdateAccountsBatch(t.Context(), []int64{acc.ID}, repository.AccountPatch{Enabled: new(false)})
+	require.NoError(t, err)
+	require.Equal(t, 1, reload.calls, "retain the local enable/disable barrier")
+	require.Len(t, pub.changes, 4)
+	for _, ch := range pub.changes {
+		require.False(t, ch.SupplierView)
+	}
+}
 
 // fakeSupplierViewReloader 计数 Reload 调用（模拟 *supplier.ViewLoader）。
 type fakeSupplierViewReloader struct{ calls int }

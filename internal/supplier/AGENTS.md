@@ -21,6 +21,7 @@
 - **聚合必须守恒**：`AddChecked` 检查溢出；`floor(cost × share_bp / 10000)` 的收益快照语义见
   `domain.UsageLog` 的 `SupplierEarnMillis` 字段注释。
 - **归属随选中固定**（非收尾重查）：转属/删除不改在途请求归属。
+- `ViewLoader` 的主动 `Reload`（本地写后/远端去抖，3s）和 `LoadOnce`（首刷/重连/周期，每次 15s）共用一个可取消的串行入口。等待也计预算与 attempts；取消不再入库，查询返回后超期不发布，失败保留旧视图并限频告警。
 
 ## 与 `internal/supplierport` 的分工
 

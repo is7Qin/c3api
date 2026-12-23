@@ -358,13 +358,11 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		// 且 retention 的容量处置回调在运行期读的是同一个字段。
 		px.SetSupplierSnapshot(in.supplierSnap)
 		sched.SetSupplierAdmission(in.supplierSnap)
-		initCtx, initCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		// 财务视图首刷在构造期同步执行（尽量落在监听端口之前；失败不阻塞启动，
 		// 进入 NotReady ⇒ 带归属账号不入调度，ticker 兜底重试）。
-		if !supplierViewLoader.LoadOnce(initCtx) {
+		if !supplierViewLoader.LoadOnce(ctx) {
 			log.Warn("supplier view initial load failed; accounts with supplier ownership are not scheduled until a reload succeeds (NotReady)")
 		}
-		initCancel()
 		creditW := supplier.NewCredit(supplier.CreditConfig{
 			Interval:      200 * time.Millisecond,
 			BatchLimit:    500,

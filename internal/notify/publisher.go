@@ -71,6 +71,8 @@ type Change struct {
 	// ManagementKeys 管理 key（mk-）CRUD/状态变更 → auth 快照全量 Reload
 	// （跨实例收敛；本实例写面已增量 Upsert/Delete）。
 	ManagementKeys bool `json:"management_keys,omitempty"`
+	// SupplierView 账号归属视图失效，独立于分组（包括无组和载荷降级）。
+	SupplierView bool `json:"supplier_view,omitempty"`
 	// Groups 组级定向（账号变更的受影响组 id）。
 	Groups []int64 `json:"groups,omitempty"`
 	// Src 发布实例 ID：接收端跳过自播（省一次重复 reload）。Publisher 自动
@@ -78,13 +80,10 @@ type Change struct {
 	Src string `json:"src,omitempty"`
 }
 
-// IsEmpty 空载荷判定：9 个变更位全 false 且 Groups 为空。V/Src 不参与判定——
-// V 恒存在（json 无 omitempty），Src 由 Publisher 发布时自动填充，调用方
-// 构造时均为空。service.publish 用此前置跳过无意义 NOTIFY（
-// 创建无分组 / 补丁无分组变更的空载荷在此统一覆盖）。
+// IsEmpty 所有变更位为 false 且 Groups 为空。V/Src 不参与判定。
 func (c Change) IsEmpty() bool {
 	return !c.Users && !c.Templates && !c.Clients && !c.Multipliers &&
-		!c.Keys && !c.Settings && !c.Rules && !c.Pricing && !c.ManagementKeys && len(c.Groups) == 0
+		!c.Keys && !c.Settings && !c.Rules && !c.Pricing && !c.ManagementKeys && !c.SupplierView && len(c.Groups) == 0
 }
 
 // Marshal 序列化 Change（含载荷守卫）：估算 marshal 后长度 > maxPayloadBytes

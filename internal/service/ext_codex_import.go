@@ -330,11 +330,12 @@ func scopeSupplierUID(ctx context.Context) int64 {
 // codexImportOutcome 单行导入结果（**提交点事实**：账号 id/名称取自本次写事务，
 // 调用方无需再回读账号表）。Err 非 nil = 行级失败，文案即既有 failed[] 的 error。
 type codexImportOutcome struct {
-	Index       int
-	AccountID   int64
-	AccountName string
-	Imported    bool
-	Err         error
+	Index               int
+	AccountID           int64
+	AccountName         string
+	Imported            bool
+	supplierViewChanged bool // 带归属的新行或成功恢复的软删行
+	Err                 error
 }
 
 // conflictErr 行级写入冲突：Error() 保持既有文案（批量 failed[] 契约不变），
@@ -352,7 +353,7 @@ func (e conflictErr) Unwrap() error { return ErrConflict }
 // 入口之后则必然漏。
 func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow, tplID int64, groupID *int64, credType credential.Type, cfg domain.CodexImportConfig) []codexImportOutcome {
 	outcomes := make([]codexImportOutcome, 0, len(rows))
-	var gids []int64
+	var change notify.Change
 	for _, row := range rows {
 		out, err := s.importCodexRow(ctx, row, tplID, groupID, credType, cfg)
 		out.Index = row.index
@@ -362,9 +363,11 @@ func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow
 			continue
 		}
 		outcomes = append(outcomes, out)
+		// 已提交的归属变更不依赖组查询成功，也不依赖调用者是否来自供应商面。
+		change.SupplierView = change.SupplierView || out.supplierViewChanged
 		if out.Imported {
 			if groupID != nil {
-				gids = append(gids, *groupID)
+				change.Groups = append(change.Groups, *groupID)
 			}
 			continue
 		}
@@ -373,15 +376,10 @@ func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow
 			s.log.Warn("codex import: account groups query failed", logx.Int64("account_id", out.AccountID), logx.Error(gErr))
 			continue
 		}
-		gids = append(gids, gs...)
+		change.Groups = append(change.Groups, gs...)
 	}
-	if len(gids) > 0 {
-		s.inv.Accounts(gids, false)
-		s.publish(ctx, notify.Change{Groups: gids})
-	}
-	// 供应商面新建/更新归属本人的账号 ⇒ 财务视图换代（发布屏障与写核心同源）。
-	if sc := domain.AccountScopeFrom(ctx); sc.Set {
-		s.reloadSupplierView(ctx)
+	if !change.IsEmpty() {
+		s.publishAccountChange(ctx, change, false)
 	}
 	return outcomes
 }
@@ -406,7 +404,8 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		if err := s.updateCodexCredentials(ctx, acc, row, credType); err != nil {
 			return codexImportOutcome{}, err
 		}
-		return codexImportOutcome{AccountID: cur.AccountID, AccountName: acc.Name}, nil
+		return codexImportOutcome{AccountID: cur.AccountID, AccountName: acc.Name,
+			supplierViewChanged: acc.DeletedAt != nil && acc.SupplierUserID > 0}, nil
 	}
 	// 不存在 → imported：单行事务。直调 tx 版 repo 原始方法——不调
 	// service.CreateAccount（invalidate/publish 副作用面在事务回滚时已发）；
@@ -452,7 +451,8 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		// → 行级 failed（后到者失败，无孤儿）
 		return codexImportOutcome{}, importKeyConflictErr(err)
 	}
-	return codexImportOutcome{AccountID: created.ID, AccountName: created.Name, Imported: true}, nil
+	return codexImportOutcome{AccountID: created.ID, AccountName: created.Name, Imported: true,
+		supplierViewChanged: created.SupplierUserID > 0}, nil
 }
 
 // accountExt 统一新建与重导的凭据列及登录资料。安装位只在新建时另填。

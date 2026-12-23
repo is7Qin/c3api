@@ -121,36 +121,26 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 		v := *p.ProxyID
 		a.ProxyID = &v
 	}
-	// 归属（§2.5 行层作用域的锚点）：
-	//   - 供应商面：服务端**钉死** JWT 本人（请求体出现该字段已由 handler 判 400，
-	//     故这里的 patch 值不可能来自供应商面请求体）。
-	//   - 管理面：投影**已验证的 patch owner**（`supplier_user_id` 是管理面把账号
-	//     分配给供应商的入口；前端创建表单就在发该字段）。值域校验（供应商面可达
-	//     + active）由仓储在**同一写事务内**锁 users 行后执行（ownership.go），
-	//     与禁用路径串行化——管理面单建因此与批量转属同纪律。
-	if scope.Set {
-		a.SupplierUserID = scope.OwnerUID
-	} else if p.SupplierUserID != nil && *p.SupplierUserID > 0 {
-		a.SupplierUserID = *p.SupplierUserID
+	// 与代理校验共用归属值。仓储在写事务内锁定 users 行并校验 owner 资格。
+	a.SupplierUserID = targetSupplier
+	gids := groupsOfPatch(p)
+	var created *domain.Account
+	if len(gids) == 0 {
+		created, err = s.store.CreateAccount(ctx, a)
+	} else {
+		err = s.store.WithTx(ctx, func(tx repository.TxStore) error {
+			var err error
+			created, err = tx.CreateAccount(ctx, a)
+			if err != nil {
+				return err
+			}
+			return tx.SetAccountGroups(ctx, created.ID, gids)
+		})
 	}
-	created, err := s.store.CreateAccount(ctx, a)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
-	if p.GroupIDs != nil {
-		// 创建才有 id；替换语义（含空数组 = 清空，对新建账号即无分组）。
-		if err := mapRepoErr(s.store.SetAccountGroups(ctx, created.ID, *p.GroupIDs)); err != nil {
-			return nil, err
-		}
-	}
-	// 组级定向：新账号进其分组快照（无分组账号不入任何快照 → 空集 no-op）。
-	s.inv.Accounts(groupsOfPatch(p), false)
-	s.publish(ctx, notify.Change{Groups: groupsOfPatch(p)})
-	// 新账号带供应商归属 ⇒ 财务视图换代（§4.6.3）：否则调度快照已含它、财务
-	// 视图未含，供给准入门会一直拒绝该账号入选（可用性缺口）。
-	if created.SupplierUserID > 0 {
-		s.reloadSupplierView(ctx)
-	}
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, SupplierView: created.SupplierUserID > 0}, false)
 	return created, nil
 }
 
@@ -293,25 +283,17 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 	if gErr != nil {
 		s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(gErr))
 	}
-	identityChanged := identityChangedIn(results)
-	s.inv.Accounts(gids, identityChanged)
-	s.publish(ctx, notify.Change{Groups: gids, Clients: identityChanged})
-	// 归属/启用变更 ⇒ 财务视图换代（§4.6.3 发布屏障）。
-	if p.SupplierUserID != nil || p.Enabled != nil {
-		s.reloadSupplierView(ctx)
-	}
+	s.publishAccountChange(ctx, accountPatchChange(gids, results), p.Enabled != nil)
 	return s.accountOrErr(ctx, id)
 }
 
-// identityChangedIn 汇总一次写入中是否有账号真的换了路由目标身份（身份类字段
-// 按值变更）。判据只来自 repository 回显的变更集，本层不重写字段清单。
-func identityChangedIn(results []repository.AccountWriteResult) bool {
+// accountPatchChange 只用事务回显的实际变更，幂等重写不失效客户端或归属视图。
+func accountPatchChange(gids []int64, results []repository.AccountWriteResult) notify.Change {
+	var fields domain.FieldSet
 	for _, res := range results {
-		if res.ChangedFields.IdentityChanged() {
-			return true
-		}
+		fields |= res.ChangedFields
 	}
-	return false
+	return notify.Change{Groups: gids, Clients: fields.IdentityChanged(), SupplierView: fields.Has(domain.FieldSupplierUserID)}
 }
 
 // GetAccountGroups 账号的分组 id 列表（编辑回显）。账号缺 id → 404。
@@ -341,8 +323,7 @@ func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
 	if err := mapRepoErr(s.store.DeleteAccount(ctx, id)); err != nil {
 		return err // 404 缺 id（与批量语义对齐）
 	}
-	s.inv.Accounts(gids, false)
-	s.publish(ctx, notify.Change{Groups: gids})
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, SupplierView: true}, false)
 	return nil
 }
 
@@ -363,8 +344,7 @@ func (s *Service) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
 	if err := mapRepoErr(s.store.DeleteAccountsBatch(ctx, ids)); err != nil {
 		return err
 	}
-	s.inv.Accounts(gids, false)
-	s.publish(ctx, notify.Change{Groups: gids})
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, SupplierView: true}, false)
 	return nil
 }
 
@@ -427,13 +407,7 @@ func (s *Service) UpdateAccountsBatch(ctx context.Context, ids []int64, p inputm
 	}
 	// clients 失效判据来自 repository 回显的**真实变更集**：只有身份类字段真的
 	// 变了才失效（幂等重写不再白白断连）。
-	identityChanged := identityChangedIn(results)
-	s.inv.Accounts(gids, identityChanged)
-	s.publish(ctx, notify.Change{Groups: gids, Clients: identityChanged})
-	// 归属/启用变更 ⇒ 财务视图换代（§4.6.3 发布屏障）。
-	if p.SupplierUserID != nil || p.Enabled != nil {
-		s.reloadSupplierView(ctx)
-	}
+	s.publishAccountChange(ctx, accountPatchChange(gids, results), p.Enabled != nil)
 	return results, nil
 }
 

@@ -21,6 +21,7 @@
   只有进程级生命周期能保证"最后一步释放"。
 - 探测装配：`accountprobe.New(clients, egressPool, accountprobe.Options{PatchWarn: proxy.PatchWarnFunc(log)})` 只传执行依赖（aiclient Factory + 出口池）与一个**可选观测 seam**；准入（4+16）与 30s 总期限在 `internal/service`，不在本层创建 prober 超时/信号量。`PatchWarn` 是 request_patch body sjson 残余失败的唯一观测注入点：`proxy.PatchWarnFunc(log)` 与 HTTP/WS 面同一份固定文案 + 同一张 `template_id+format` 1min 限频表，probe 包因此仍不 import logx、不写日志；`cmd/server/probe_wiring_test.go` 钉住该装配（整包 `accountprobe.New(` 恰 1 次），改写法须同步。
 - 依赖显式顺序构造；禁止事后 `Set*` 回填（构造环结构性消除）。
+- billing 阶段先构造供应商视图装载器，经 `supplierViewReloader` 消除 typed-nil 后同时注入去抖器和 service。`dispatcher.Apply` 对供应商与路由变更只调 `Routing` 标记，不在 listener 上逐条查库。
 - worker 注册序 = 反序排空序；改顺序前读注释。槽位会话续期 worker（`slotSessions`）
   紧跟 `accConcSync` 登记（同为"周期 Redis 动作"段）：注册更晚 ⇒ 停机更早，续期是幂等
   周期动作、无排空义务。它**不可缺席**（store 未装配时 worker 自身 `Start` 空转），
@@ -70,7 +71,7 @@ go test ./cmd/server/ -run 'TestDispatcherAppliesRotationGroups|TestTwoCodexInst
   repos.AccountExts.GetOwnedAccountCredential` 和 `Log: log`。`Store` nil 不回写，组端口
   任一 nil 不广播，`Log` nil 静默。回写 2s、组查询与发布共用独立 1s，均为协作式预算。
   本地只标记账号，**不等待组装载**；远端仍走 `Change{Groups}` → `dispatcher.Apply`
-  → `Accounts(gids,false)`，两路由同一 `Debouncer` 交给 `InvalidateTargets`。
+  → `Routing`（仅组），两路由同一 `Debouncer` 交给 `InvalidateTargets`。
   `TestRotationMarkWiring` 钉两处投影；`TestTwoCodexInstancesConvergeAfterRotation`
   在 A 组装载阻塞时验证 SDK 返回、一次广播和 B 的真实新租约，放行后验证 A 的新租约；
   `TestDispatcherAppliesRotationGroups` 验证接收端不传账号、不重置客户端。
