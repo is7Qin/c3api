@@ -110,6 +110,21 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 	var code, message string
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		code, message = pe.Code, pe.Message
+	} else if code = sdkbridge.HTTPErrorCode(cause); code != "" {
+		// 首帧守卫已选定码；只在同层取文案，不能因 response.failed 改选另一个码。
+		if len(body) == 0 {
+			body = upstreamBody(cause)
+		}
+		if gjson.ValidBytes(body) {
+			raw := gjson.ParseBytes(body)
+			for _, path := range [...]string{"error", "detail", "response.error"} {
+				source := raw.Get(path)
+				if source.Get("code").Str == code || (path != "detail" && source.Get("type").Str == code) {
+					message = source.Get("message").Str
+					break
+				}
+			}
+		}
 	} else {
 		// 普通 HTTP 400 未提交时原样透传。已提交只取标准 error.code：前跳
 		// 提交时 body 来自 sink，当跳心跳提交时须有 SDK 的惰性回退标记。

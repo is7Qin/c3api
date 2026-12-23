@@ -347,14 +347,42 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 }
 
 func TestResponsesInputErrorSIWCGuard(t *testing.T) {
-	up, mock := newCodexRawSSESequenceUpstream(t, sseData("response.created", t6RespCreated)+sseData("response.failed", inputFailed))
-	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
-	t.Cleanup(func() { testEgressRoundTripper = nil })
-	p, _ := newTestCodexRespProxy(t, credential.TypeSIWC, map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at", "rt")},
-		up.URL, nil, nil, &captureLogStore{})
-	resp, body := postPreDelivery(t, p, siwcGuardPayload)
-	require.Equal(t, 1, mock.callsN())
-	requireInputErrorHTTP(t, resp, body)
+	for _, tc := range []struct{ name, failed string }{
+		{"nested", inputFailed},
+		{"top", `{"type":"response.failed","error":{"code":"Context_Length_Exceeded","message":"input too long","param":"private"}}`},
+		{"conflict", `{"type":"response.failed","error":{"code":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"bio_policy","message":"ignored"}}}`},
+		{"same code", `{"type":"response.failed","error":{"code":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"context_length_exceeded","message":"ignored"}}}`},
+		{"top message only", `{"type":"response.failed","error":{"message":"ignored"},"response":{"error":{"code":"context_length_exceeded","message":"input too long"}}}`},
+		{"guard type", `{"type":"response.failed","error":{"type":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"bio_policy","message":"ignored"}}}`},
+		{"guard detail", `{"type":"response.failed","detail":{"code":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"bio_policy","message":"ignored"}}}`},
+	} {
+		for _, face := range []string{"HTTP", "SSE"} {
+			t.Run(tc.name+"/"+face, func(t *testing.T) {
+				failed := sseData("response.created", t6RespCreated) + sseData("response.failed", tc.failed)
+				scripts := []string{failed}
+				if face == "SSE" {
+					scripts = []string{preDeliveryPreludeScript, failed} // 前跳心跳已提交。
+				}
+				up, mock := newCodexRawSSESequenceUpstream(t, scripts...)
+				testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+				t.Cleanup(func() { testEgressRoundTripper = nil })
+				p, _ := newTestCodexRespProxy(t, credential.TypeSIWC, map[int64]*domain.AccountExt{
+					10: siwcGuardExt(10, "at-10", "rt-10"), 11: siwcGuardExt(11, "at-11", "rt-11"),
+				}, up.URL, nil, nil, &captureLogStore{})
+				resp, body := postPreDelivery(t, p, siwcGuardPayload)
+				require.Equal(t, len(scripts), mock.callsN())
+				if face == "HTTP" {
+					requireInputErrorHTTP(t, resp, body)
+					return
+				}
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+				require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+				require.Contains(t, body, ": keepalive")
+				require.Equal(t, []string{"error", "response.failed"}, sseTopLevelTypes(body))
+				requireInputErrorFrames(t, body, "context_length_exceeded", "input too long")
+			})
+		}
+	}
 }
 
 func TestResponsesInputErrorRulePrecedence(t *testing.T) {
