@@ -211,6 +211,99 @@ func TestSignalTransferBudget(t *testing.T) {
 	requireDrained(t, q, a.Signal, b.Signal)
 }
 
+func TestBeginDelay(t *testing.T) {
+	b := Target{ID: 2, Limit: 1}
+	t.Run("shared positions", func(t *testing.T) {
+		a := Target{ID: 1, Limit: 1}
+		q := New(3)
+		delay := q.BeginDelay(1, 1, 1, 1, 64<<20, a)
+		require.NotNil(t, delay)
+		require.Nil(t, q.Begin(1, 2, 1, 1, 0), "user full")
+		require.Nil(t, q.Begin(2, 1, 1, 1, 0), "key full")
+		require.Nil(t, q.Begin(2, 2, 1, 1, 1), "bytes full")
+		require.Nil(t, q.BeginDelay(2, 2, 1, 1, 0, a), "account full")
+		wait := q.Begin(2, 2, 1, 1, 0)
+		require.NotNil(t, wait, "refusal must not charge a position")
+		a.Signal = new(Signal)
+		wait.Watch(a)
+		require.False(t, wait.Armed(), "normal waits share account positions with delays")
+		wait.Close()
+		require.Zero(t, delay.Close())
+		require.Zero(t, delay.Close())
+		requireDrained(t, q, a.Signal)
+
+		wait = q.Begin(2, 2, 1, 1, 32<<20)
+		wait.Watch(a)
+		require.True(t, wait.Armed())
+		require.Nil(t, q.BeginDelay(2, 3, 1, 1, 0, b), "user full")
+		require.Nil(t, q.BeginDelay(3, 2, 1, 1, 0, b), "key full")
+		require.Nil(t, q.BeginDelay(3, 3, 1, 1, 0, a), "account full")
+		for _, n := range []int{-1, 32<<20 + 1, math.MaxInt} {
+			require.Nil(t, q.BeginDelay(3, 3, 1, 1, n, b))
+		}
+		delay = q.BeginDelay(3, 3, 1, 1, 32<<20, b)
+		require.NotNil(t, delay)
+		waiting, bytes := q.Depth()
+		require.Equal(t, 2, waiting)
+		require.Equal(t, 64<<20, bytes)
+		wait.Close()
+		delay.Close()
+		requireDrained(t, q, a.Signal)
+	})
+	t.Run("limits and stop", func(t *testing.T) {
+		a := Target{ID: 1, Limit: 1}
+		q := New(1)
+		for _, invalid := range []Target{{}, {ID: 1}, {ID: 1, Limit: -1}, {Limit: 1}, {ID: -1, Limit: 1}} {
+			require.Nil(t, q.BeginDelay(1, 1, 0, 0, 1, invalid))
+		}
+		require.Nil(t, q.BeginDelay(1, 1, -1, 0, 1, a))
+		require.Nil(t, q.BeginDelay(1, 1, 0, -1, 1, a))
+		delay := q.BeginDelay(1, 1, 0, 0, 1, a)
+		require.NotNil(t, delay)
+		require.Nil(t, q.Begin(2, 2, 0, 0, 0))
+		require.Nil(t, q.BeginDelay(2, 2, 0, 0, 0, b))
+		q.Stop()
+		require.True(t, signaled(q.Done()))
+		require.Zero(t, delay.Close())
+		require.Nil(t, q.BeginDelay(1, 1, 0, 0, 1, a))
+		requireDrained(t, q)
+	})
+	t.Run("full account", func(t *testing.T) {
+		q := New(2)
+		a := Target{ID: 1, Limit: 2}
+		owner := q.BeginDelay(1, 1, 0, 0, 0, a)
+		require.NotNil(t, owner)
+		require.Zero(t, testing.AllocsPerRun(100, func() {
+			if q.BeginDelay(2, 2, 0, 0, 0, a) != nil {
+				t.Fatal("full account granted a delay")
+			}
+		}))
+		owner.Close()
+		requireDrained(t, q)
+	})
+	t.Run("no grant or handoff", func(t *testing.T) {
+		q := New(4)
+		account := Target{ID: 1, Limit: 5, Signal: new(Signal)}
+		delay := q.BeginDelay(1, 1, 0, 0, 0, account)
+		require.NotNil(t, delay)
+		delay.Watch(account)
+		require.Nil(t, delay.Ready())
+		require.Nil(t, delay.watches)
+		require.Zero(t, q.watching)
+		first, next := q.Begin(2, 2, 0, 0, 0), q.Begin(3, 3, 0, 0, 0)
+		first.Watch(account)
+		next.Watch(account)
+		require.True(t, first.Armed() && next.Armed())
+		account.Signal.Released()
+		require.True(t, signaled(first.Ready()))
+		require.Zero(t, delay.Close())
+		require.False(t, signaled(next.Ready()))
+		first.Close().Signal.Notify()
+		require.Same(t, account.Signal, settleTicket(next).Signal)
+		requireDrained(t, q, account.Signal)
+	})
+}
+
 func TestQueueLimits(t *testing.T) {
 	q := New(2)
 	a := q.Begin(1, 1, 1, 1, 32<<20)

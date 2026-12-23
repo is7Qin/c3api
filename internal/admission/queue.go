@@ -161,6 +161,19 @@ func positions(limit, ceiling int) int {
 // Begin charges process and tenant limits before any target collection. Even
 // unarmed tickets must be closed. A refusal returns nil without charging.
 func (q *Queue) Begin(userID, keyID int64, userLimit, keyLimit, bytes int) *Ticket {
+	return q.begin(userID, keyID, userLimit, keyLimit, bytes, nil)
+}
+
+// BeginDelay charges the same positions as a wait on this account. The owner
+// waits on its own timer, cancellation or Done and must Close on every exit.
+func (q *Queue) BeginDelay(userID, keyID int64, userLimit, keyLimit, bytes int, account Target) *Ticket {
+	if account.ID <= 0 || account.Limit <= 0 {
+		return nil
+	}
+	return q.begin(userID, keyID, userLimit, keyLimit, bytes, &account)
+}
+
+func (q *Queue) begin(userID, keyID int64, userLimit, keyLimit, bytes int, delay *Target) *Ticket {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.stopped() || q.waiting >= q.maxWaiting || bytes < 0 || bytes > maxBytes-q.bytes ||
@@ -168,12 +181,30 @@ func (q *Queue) Begin(userID, keyID int64, userLimit, keyLimit, bytes int) *Tick
 		q.users[userID] >= positions(userLimit, 16) || q.keys[keyID] >= positions(keyLimit, 8) {
 		return nil
 	}
+	if delay != nil && !q.chargeAccount(*delay) {
+		return nil
+	}
 	q.waiting++
 	q.bytes += bytes
 	q.users[userID]++
 	q.keys[keyID]++
-	return &Ticket{q: q, userID: userID, keyID: keyID, bytes: bytes,
-		ready: make(chan struct{}), watches: make(map[*Signal]*watch)}
+	t := &Ticket{q: q, userID: userID, keyID: keyID, bytes: bytes}
+	if delay == nil {
+		t.ready = make(chan struct{})
+		t.watches = make(map[*Signal]*watch)
+	} else {
+		t.position = &Target{ID: delay.ID, Limit: delay.Limit}
+	}
+	return t
+}
+
+// Caller holds q.mu and supplies a positive account limit.
+func (q *Queue) chargeAccount(account Target) bool {
+	if q.accounts[account.ID] >= positions(account.Limit, 16) {
+		return false
+	}
+	q.accounts[account.ID]++
+	return true
 }
 
 // Ticket has one owner for registration and Close. Only the winner is shared
@@ -196,7 +227,7 @@ type Ticket struct {
 // account position. Overflow invalidates the entire registration, not just its tail.
 func (t *Ticket) Watch(target Target) {
 	q, s := t.q, target.Signal
-	if q == nil || t.refused {
+	if t.watches == nil || t.refused {
 		return
 	}
 	seen := t.watches[s]
@@ -224,13 +255,8 @@ func (t *Ticket) Watch(target Target) {
 	}
 	q.watching++
 	w := &watch{target: target, ticket: t}
-	if t.position == nil {
-		if target.Limit == 0 {
-			t.position = &w.target
-		} else if q.accounts[target.ID] < positions(target.Limit, 16) {
-			q.accounts[target.ID]++
-			t.position = &w.target
-		}
+	if t.position == nil && (target.Limit == 0 || q.chargeAccount(target)) {
+		t.position = &w.target
 	}
 	q.mu.Unlock()
 	t.watches[s] = w

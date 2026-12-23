@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -94,6 +95,212 @@ func TestSchedulerNewAttemptPlanReservesExactCompiledRoute(t *testing.T) {
 	require.Equal(t, uint8(1), plan.attemptedCnt)
 	sel.Handle.Release()
 	sel.Handle.Release()
+}
+
+func TestReservePrevious(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	s := newTestScheduler(t, []*domain.Account{oauthAcc(1, 1), oauthAcc(2, 1), oauthAcc(3, 1)})
+	route := RouteRefFor(10, string(resp), "m")
+	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1, 2), Degraded: ccDegraded(3)})
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "repeat"}, route, Execution{MaxAttempts: 3}, Eligibility{})
+	require.NoError(t, err)
+	one, _, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	one.Handle.Release()
+	two, prev, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	two.Handle.Release()
+	require.EqualValues(t, 2, prev.AccountID)
+	concSetCur(s, 3, 1)
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	concSetCur(s, 3, 0)
+	before := plan
+	sel, got, err := s.ReservePrevious(&plan)
+	require.NoError(t, err)
+	defer sel.Handle.Release()
+	require.NotSame(t, two, sel)
+	require.Equal(t, prev.AccountID, sel.AccountID)
+	require.Equal(t, prev.CandidateFingerprint, sel.CandidateFingerprint)
+	require.NoError(t, got.Validate())
+	require.Equal(t, "repeat:3", got.AttemptID)
+	require.EqualValues(t, 3, got.Ordinal)
+	require.Equal(t, new("repeat:2"), got.PreviousAttemptID)
+	require.Equal(t, new(int64(2)), got.PreviousAccountID)
+	require.Equal(t, new("repeat:1"), prev.PreviousAttemptID)
+	require.Equal(t, before.tried, plan.tried)
+	require.Equal(t, before.triedCnt, plan.triedCnt)
+	require.Equal(t, before.walkSeg, plan.walkSeg)
+	require.Equal(t, before.walkPos, plan.walkPos)
+	current, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, got, current)
+	two.Handle.Release()
+	ri, _ := s.Runtime(2)
+	require.EqualValues(t, 1, ri.Concurrency)
+	sel.Handle.Release()
+	_, _, err = s.ReservePrevious(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted, "the repeat consumed the last attempt")
+	ri, _ = s.Runtime(2)
+	require.Zero(t, ri.Concurrency)
+}
+
+func TestReservePreviousTarget(t *testing.T) {
+	s, plan := geminiDefaultPlan(t, 3, 2)
+	require.Zero(t, PreviousTarget(&plan))
+	first, _, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	first.Handle.Release()
+	_, _, err = s.ReserveAttempt(&plan)
+	require.ErrorIs(t, err, ErrAttemptsExhausted)
+	target := PreviousTarget(&plan)
+	require.Equal(t, admission.Target{ID: 2, Limit: 1}, target)
+	q := admission.New(1)
+	ticket := q.BeginDelay(1, 2, 1, 1, 42, target)
+	require.NotNil(t, ticket)
+	require.Zero(t, ticket.Close())
+	plan.AbandonLastAttempt()
+	require.Zero(t, PreviousTarget(&plan))
+}
+
+func TestReservePreviousGates(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, gate := range []string{"fresh", "abandoned", "budget", "disabled", "latched", "unhealthy", "supplier", "busy", "cluster", "stale locator", "decision"} {
+		t.Run(gate, func(t *testing.T) {
+			a := oauthAcc(1, 4)
+			s, route := newConversationSched(t, a, oauthAcc(2, 1))
+			exec := Execution{MaxAttempts: 2}
+			if gate == "budget" {
+				exec.MaxAttempts = 1
+			}
+			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "gates"}, route, exec, Eligibility{})
+			require.NoError(t, err)
+			if gate != "fresh" {
+				sel, _, err := s.ReserveAttempt(&plan)
+				require.NoError(t, err)
+				sel.Handle.Release()
+			}
+			switch gate {
+			case "abandoned":
+				plan.AbandonLastAttempt()
+			case "disabled":
+				s.FailAccount(1)
+			case "latched":
+				require.True(t, s.TryLatch(1, plan.route.Primary[0].Fingerprint, a.IdentityRevision))
+			case "unhealthy":
+				s.health = NewRuntimeHealth(nil, "self", nil, nil)
+				hk := compilerHealthKeyFor(a, resp, "m")
+				s.health.view.Store(fixtureHealthView(0, map[HealthKey]healthEntry{hk: {Key: hk, State: StateOPEN}}))
+			case "supplier":
+				s.SetSupplierAdmission(&fakeSupplierAdmission{reject: map[int64]bool{1: true}})
+			case "busy":
+				concSetCur(s, 1, 4)
+			case "cluster":
+				s.SetInstancesProvider(fixedN(2))
+				concSetCur(s, 1, 2)
+				s.concView.Store(&clusterView{accounts: map[int64]concSnap{1: {total: 4, selfLast: 2, at: time.Now()}}})
+			case "stale locator":
+				plan.lastPos = 1
+			case "decision":
+				s.PublishDecisionForTest(route, &RouteDecision{Primary: ccPrimary(1, 2)})
+			}
+			prev, had := plan.CurrentAttempt()
+			s.reserveHook = func() { t.Fatal("a rejected repeat must not lease any account") }
+			sel, got, err := s.ReservePrevious(&plan)
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			switch gate {
+			case "disabled", "latched", "unhealthy":
+				require.ErrorIs(t, err, RejectHealth)
+			case "supplier":
+				require.ErrorIs(t, err, RejectSupplier)
+			case "busy", "cluster":
+				require.ErrorIs(t, err, RejectBusy)
+			}
+			require.Nil(t, sel)
+			require.Zero(t, got)
+			current, ok := plan.CurrentAttempt()
+			require.Equal(t, had, ok)
+			require.Equal(t, prev, current)
+		})
+	}
+}
+
+func TestReservePreviousRevalidatesRoute(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, change := range []string{"sibling only", "identity revision", "owner", "group", "capability", "limit", "candidate removed", "route removed", "exact replaces default"} {
+		t.Run(change, func(t *testing.T) {
+			a, other := oauthAcc(1, 4), oauthAcc(2, 2)
+			if change == "exact replaces default" {
+				a.Template.Models, other.Template.Models = nil, nil
+			}
+			m := newMemLoader(map[int64][]*domain.Account{10: {a, other}, 20: {a}})
+			s := newSched(t, m)
+			route := RouteRefFor(10, string(resp), "m")
+			ref := route
+			if change == "exact replaces default" {
+				ref.Model = ""
+			}
+			publishAttemptDecision(s, ref, &RouteDecision{Primary: ccPrimary(1, 2)})
+			plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "reload"}, route, Execution{MaxAttempts: 2}, Eligibility{Required: domain.MediaTransport(credential.MediaVideo)})
+			require.NoError(t, err)
+			sel, prev, err := s.ReserveAttempt(&plan)
+			require.NoError(t, err)
+			sel.Handle.Release()
+			require.EqualValues(t, 1, prev.AccountID)
+
+			// A different account changing its static facts can open the plan's generation fence.
+			next, sibling := *a, *other
+			sibling.MaxConcurrency++
+			switch change {
+			case "identity revision":
+				next.IdentityRevision++
+			case "owner":
+				next.SupplierUserID = 100
+			case "capability":
+				next = *siwcAcc(1, 4)
+			case "limit":
+				next.MaxConcurrency++
+			case "exact replaces default":
+				sibling.Template = oauthAcc(2, 3).Template
+			}
+			m.mu.Lock()
+			m.byGroup[10], m.byGroup[20] = []*domain.Account{&next, &sibling}, []*domain.Account{&next}
+			if change == "group" {
+				m.byGroup[10] = []*domain.Account{&sibling}
+			}
+			m.mu.Unlock()
+			require.NoError(t, s.InvalidateAllSync())
+			s.compileOnce()
+			switch change {
+			case "candidate removed":
+				s.PublishDecisionForTest(route, &RouteDecision{Primary: ccPrimary(2)})
+			case "route removed":
+				s.PublishDecisionForTest(route, nil)
+			}
+			require.True(t, plan.hasStaticChange(s.View()))
+			_, present := s.View().Account(1)
+			require.True(t, present)
+			_, _, err = s.ReserveAttempt(&plan)
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			require.Equal(t, admission.Target{ID: 1, Limit: 4}, PreviousTarget(&plan), "delay uses the original reservation even after reload")
+			sel, got, err := s.ReservePrevious(&plan)
+			if change == "sibling only" {
+				require.NoError(t, err)
+				sel.Handle.Release()
+				require.Equal(t, prev.AccountID, got.AccountID)
+				require.Equal(t, prev.RoutingGeneration, got.RoutingGeneration)
+				return
+			}
+			require.ErrorIs(t, err, ErrAttemptsExhausted)
+			require.Nil(t, sel)
+			require.Zero(t, got)
+			current, ok := plan.CurrentAttempt()
+			require.True(t, ok)
+			require.Equal(t, prev, current)
+			ri, _ := s.Runtime(1)
+			require.Zero(t, ri.Concurrency)
+		})
+	}
 }
 
 func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {

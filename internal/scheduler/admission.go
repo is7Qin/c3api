@@ -65,7 +65,7 @@ func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*S
 		return nil, Attempt{}, ErrAttemptsExhausted
 	}
 	v := s.view.Load()
-	sel, attempt, err := s.reserveOnView(plan, v, first)
+	sel, attempt, err := s.reserveOnView(plan, v, &reservationScan{first: first})
 	if first != nil && err == nil {
 		if first.Grant != nil || first.Watch != nil {
 			first.Reserved = &v.static.byID[sel.AccountID].runtime.availability
@@ -77,6 +77,16 @@ func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*S
 		first.Preferred = plan.affinitySet && plan.affinPhase == 0
 	}
 	return sel, attempt, err
+}
+
+// PreviousTarget projects the last reservation's frozen account limit for
+// BeginDelay. An absent or abandoned reservation has no chargeable target.
+func PreviousTarget(plan *AttemptPlan) admission.Target {
+	c, ok := plan.previousCandidate()
+	if !ok {
+		return admission.Target{}
+	}
+	return admission.Target{ID: c.AccountID, Limit: c.PlanKey.maxConcurrency}
 }
 
 // CanonicalClass is the matched route's class, including default-bucket fallback.

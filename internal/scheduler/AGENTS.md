@@ -20,8 +20,9 @@
   `CanonicalClass()` 取实际命中的桶，`BindingOnly()` 仅在
   冷路径检查三条车道是否都必须查绑定（未知凭据仍 fail-closed）。
 - 快扫不传 `Watch`；冷扫由 proxy 传已占等待名额的 `admission.Ticket`，订阅后须建新计划复查，
-  任何出口均由调用方关闭票据。失败扫描不消耗 ordinal，不回卷 `tried`。成功后真实重试只走
-  `ReserveAttempt`。`sharedRuntime.availability` 随并发计数跨重载共享；幂等 Release 必须
+  任何出口均由调用方关闭票据。失败扫描不消耗 ordinal，不回卷 `tried`。成功后普通重试用
+  `ReserveAttempt` 继续遍历，`ReservePrevious` 仅对上次成功预留的候选按当前视图复核并重新占槽，
+  两者共用原计划的尝试预算。`sharedRuntime.availability` 随并发计数跨重载共享；幂等 Release 必须
   **先还会话、再减并发、最后 Released**，无等待者只读一个原子指针。
 - `account-conc-sync` 同步上轮成功上报的正值账号：归零或消失后在原 pipeline 补一次 0，失败冻结旧视图、下轮重试。成功发布后用前后两轮的 ID 并集定位资源，按当前静态叶的并发上限、实例数、新视图和本地在途数限量唤醒（含首轮、同值轮及归零条目消失）。N=1 和条目缺失时恢复完整本地上限。已发出但尚未重试的提示（含释放提示）也占一份通知预算。`FirstReservation.Grant` 在命中或确认仍满时清空，由调用方结清该提示；未使用则由调用方转交。视图自然过期不唤醒，故同步故障时等待者仍可能超时。
 - `Selection`（`selection.go`）提供选中账号的只读视图。`Handle` 指向私有 `*selection`，

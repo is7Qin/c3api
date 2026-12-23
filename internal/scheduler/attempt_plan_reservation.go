@@ -18,31 +18,59 @@ import (
 // computes hex.
 func (s *Scheduler) NewAttemptPlan(identity AttemptPlanIdentity, route RouteRef, execution Execution, eligibility Eligibility) (AttemptPlan, error) {
 	v := s.view.Load()
+	decision, err := v.planRoute(route)
+	if err != nil {
+		return AttemptPlan{}, err
+	}
 	identity.RequestedModel = route.Model
+	identity.RouteClassID = decision.RouteClassID
+	identity.RoutingGeneration = v.generation
+	return newSelectSession(identity, decision, execution, eligibility)
+}
+
+func (v *RoutingView) planRoute(route RouteRef) (*RouteDecision, error) {
 	if v == nil || v.static == nil {
-		return AttemptPlan{}, ErrGroupNotFound
+		return nil, ErrGroupNotFound
 	}
 	if _, ok := v.static.groups[route.GroupID]; !ok {
-		return AttemptPlan{}, ErrGroupNotFound
+		return nil, ErrGroupNotFound
 	}
 	if v.decision == nil {
 		// Static faces are warm but the compile lane has not published any
 		// decision yet: compile lag, not an unroutable request.
-		return AttemptPlan{}, ErrPlanNotReady
+		return nil, ErrPlanNotReady
 	}
 	decision, ok := v.decision.routes[normRouteRef(route)]
 	if !ok && route.Model != "" {
 		decision, ok = v.decision.routes[RouteRefForOp(route.GroupID, route.Format, "", domain.OperationTag(route.OperationTag))]
 	}
 	if !ok || decision == nil {
-		return AttemptPlan{}, ErrFormatUnavailable
+		return nil, ErrFormatUnavailable
 	}
 	if _, ok := parseRequestFormat(route.Format); !ok || route.OperationTag == "" {
-		return AttemptPlan{}, ErrFormatUnavailable
+		return nil, ErrFormatUnavailable
 	}
-	identity.RouteClassID = decision.RouteClassID
-	identity.RoutingGeneration = v.generation
-	return newSelectSession(identity, decision, execution, eligibility)
+	return decision, nil
+}
+
+// A sibling's static change can open the generation fence. Resolve the original
+// request again, including exact-over-default precedence, before trusting the
+// old locator. A current global account alone does not prove route membership.
+func (p *selectSession) previousStillRouted(v *RoutingView) bool {
+	if p.attemptedCnt == 0 || v.static.routeIndex == nil {
+		return false
+	}
+	ref, ok := v.static.routeIndex.rcRoutes[p.identity.RouteClassID]
+	if !ok {
+		return false
+	}
+	ref.Model = p.identity.RequestedModel
+	d, err := v.planRoute(ref)
+	if err != nil || d.RouteClassID != p.identity.RouteClassID {
+		return false
+	}
+	id := p.attempted[p.attemptedCnt-1]
+	return containsCandidateID(d.Primary, id) || containsCandidateID(d.Explore.Ordered, id) || containsCandidateID(d.Degraded, id)
 }
 
 // planAllCandidatesNativeContinuation 报告计划的候选车道里的候选是否**全部**原生
@@ -141,6 +169,12 @@ func (s *Scheduler) ReserveAttempt(plan *AttemptPlan) (*Selection, Attempt, erro
 	return s.reserveOnView(plan, s.view.Load(), nil)
 }
 
+// ReservePrevious tries only the last successfully reserved candidate. The
+// caller owns release of the previous lease and the decision to retry.
+func (s *Scheduler) ReservePrevious(plan *AttemptPlan) (*Selection, Attempt, error) {
+	return s.reserveOnView(plan, s.view.Load(), &reservationScan{previous: true})
+}
+
 // reserveOnView runs the reservation gates against one already-loaded view.
 // A decision-generation mismatch is tolerated only before the plan has ever
 // successfully reserved (reservationStarted): the initial reservation lands
@@ -152,15 +186,20 @@ func (s *Scheduler) ReserveAttempt(plan *AttemptPlan) (*Selection, Attempt, erro
 //
 // the generation fence consults the session-cached static verdict
 // (single fence-site entry) instead of scanning per attempt.
-func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *FirstReservation) (*Selection, Attempt, error) {
+func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reservationScan) (*Selection, Attempt, error) {
 	if plan == nil || plan.route == nil {
 		return nil, Attempt{}, ErrNoAvailable
 	}
 	if v == nil || v.static == nil {
 		return nil, Attempt{}, RejectStale
 	}
-	if plan.reservationStarted && plan.identity.RoutingGeneration != v.generation && !plan.cachedStaticVerdict(v) {
-		return nil, Attempt{}, ErrAttemptsExhausted
+	if plan.reservationStarted && plan.identity.RoutingGeneration != v.generation {
+		if !plan.cachedStaticVerdict(v) {
+			return nil, Attempt{}, ErrAttemptsExhausted
+		}
+		if scan != nil && scan.previous && !plan.previousStillRouted(v) {
+			return nil, Attempt{}, RejectStale
+		}
 	}
 	instances := s.instancesN()
 	cluster := s.concView.Load()
@@ -173,7 +212,11 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, first *Firs
 	var admittedFinance domain.SupplierFinance
 	var rejected RejectionSet
 	var visited, excluded, incompatible int
-	attempt, candidate, err := plan.reserve(first, func(c CompiledCandidate) (CompiledCandidate, bool) {
+	var first *FirstReservation
+	if scan != nil {
+		first = scan.first
+	}
+	attempt, candidate, err := plan.reserve(scan, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
 			pin := first.Pin
 			if c.AccountID != pin.AccountID || c.IdentityRevision != pin.IdentityRevision || c.Fingerprint != pin.Fingerprint {

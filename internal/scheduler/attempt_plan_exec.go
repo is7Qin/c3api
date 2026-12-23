@@ -459,13 +459,9 @@ func (p selectSession) CurrentAttempt() (Attempt, bool) {
 	if p.attemptedCnt == 0 {
 		return Attempt{}, false
 	}
-	if !p.lastValid {
-		// Abandoned without a newer reserve: the scan stands advanced but no
-		// attempt is current (matches the cleared-currentAttempt quirk).
-		return Attempt{}, true
-	}
-	c, ok := p.candidateAt(p.lastSeg, p.lastPos)
+	c, ok := p.previousCandidate()
 	if !ok {
+		// An abandoned reserve can leave history without a current attempt.
 		return Attempt{}, true
 	}
 	c = p.projectCandidate(c)
@@ -539,23 +535,51 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 	}
 }
 
+// previousCandidate reads the last successful locator, independent of how many
+// candidates the ordinary walk has rejected since then.
+func (p *selectSession) previousCandidate() (CompiledCandidate, bool) {
+	if p == nil || p.route == nil || !p.lastValid || p.attemptedCnt == 0 {
+		return CompiledCandidate{}, false
+	}
+	c, ok := p.candidateAt(p.lastSeg, p.lastPos)
+	return c, ok && c.AccountID == p.attempted[p.attemptedCnt-1]
+}
+
+// A nil scan is ordinary failover. First admission may stop before spill, while
+// a repeat visits one position without advancing the walk or touching tried.
+type reservationScan struct {
+	first    *FirstReservation
+	previous bool
+}
+
 // reserve settles only the projected candidate returned by a successful gate.
 // Pass it by value: the callback must not mutate the published route or retain
 // a pointer to a per-candidate scratch copy.
-func (p *selectSession) reserve(first *FirstReservation, reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
+func (p *selectSession) reserve(scan *reservationScan, reserve func(CompiledCandidate) (CompiledCandidate, bool)) (Attempt, CompiledCandidate, error) {
 	if p.total == 0 {
 		return Attempt{}, CompiledCandidate{}, RejectEmpty
 	}
 	if p.ordinal >= p.execution.MaxAttempts {
 		return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 	}
+	previous := scan != nil && scan.previous
 	for {
-		c, seg, pos, ok := p.next(first != nil && first.PreferredBusy)
+		var c CompiledCandidate
+		var ok bool
+		seg, pos := p.lastSeg, p.lastPos
+		if previous {
+			c, ok = p.previousCandidate()
+		} else {
+			c, seg, pos, ok = p.next(scan != nil && scan.first != nil && scan.first.PreferredBusy)
+		}
 		if !ok {
 			return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 		}
 		c, ok = reserve(c)
 		if !ok {
+			if previous {
+				return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
+			}
 			continue
 		}
 		ordinal := p.ordinal + 1
