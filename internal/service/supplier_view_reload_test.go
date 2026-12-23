@@ -30,12 +30,29 @@ func (s blockedViewStore) LoadSupplierView(ctx context.Context) (map[int64]int64
 	return nil, nil, ctx.Err()
 }
 
+type blockedAccountPublisher struct {
+	pubRecorder
+	started time.Time
+	err     error
+}
+
+func (p *blockedAccountPublisher) Publish(ctx context.Context, ch notify.Change) error {
+	p.started = time.Now()
+	_ = p.pubRecorder.Publish(ctx, ch)
+	select {
+	case <-ctx.Done():
+		p.err = ctx.Err()
+	case <-time.After(2 * time.Second): // 虚拟时钟看门狗，未设期限时不能挂死用例。
+	}
+	return p.err
+}
+
 func TestSupplierViewReloadFailureStillPublishes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeStore()
 		acc := seedLifecycleAccount(t, fs)
 		fs.accGroups[acc.ID] = []int64{7}
-		inv, pub := &invRecorder{}, &pubRecorder{}
+		inv, pub := &invRecorder{}, &blockedAccountPublisher{}
 		queries := make(blockedViewStore, 1)
 		loader := supplier.NewViewLoader(supplier.ViewConfig{}, queries, supplier.NewSupplierSnapshot(time.Minute), nil)
 		first, release := context.WithCancel(t.Context())
@@ -55,7 +72,9 @@ func TestSupplierViewReloadFailureStillPublishes(t *testing.T) {
 		require.Zero(t, inv.total(), "finance must run before route invalidation")
 		require.Zero(t, pub.total())
 		require.NoError(t, <-done)
-		require.Equal(t, 3*time.Second, time.Since(start))
+		require.Equal(t, 3*time.Second, pub.started.Sub(start))
+		require.ErrorIs(t, pub.err, context.DeadlineExceeded, "blocked publisher must see its own deadline")
+		require.Equal(t, time.Second, time.Since(pub.started), "notification budget starts after finance times out")
 		require.Empty(t, queries, "timed-out waiter issued a second query")
 		require.Equal(t, supplier.ViewLoadStats{Attempts: 2}, loader.Stats())
 		require.Equal(t, []int64{7}, inv.last().gids)

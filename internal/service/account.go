@@ -124,19 +124,16 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 	// 与代理校验共用归属值。仓储在写事务内锁定 users 行并校验 owner 资格。
 	a.SupplierUserID = targetSupplier
 	gids := groupsOfPatch(p)
+	// 无组也要包住 CreateAccount 的写后代理展开：回显失败必须连同账号一起回滚。
 	var created *domain.Account
-	if len(gids) == 0 {
-		created, err = s.store.CreateAccount(ctx, a)
-	} else {
-		err = s.store.WithTx(ctx, func(tx repository.TxStore) error {
-			var err error
-			created, err = tx.CreateAccount(ctx, a)
-			if err != nil {
-				return err
-			}
-			return tx.SetAccountGroups(ctx, created.ID, gids)
-		})
-	}
+	err = s.store.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		created, err = tx.CreateAccount(ctx, a)
+		if err != nil || len(gids) == 0 {
+			return err
+		}
+		return tx.SetAccountGroups(ctx, created.ID, gids)
+	})
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}

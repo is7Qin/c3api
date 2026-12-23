@@ -1051,14 +1051,8 @@ func New(deps Deps) *Service {
 	return s
 }
 
-// publish 发布一条 NOTIFY 变更：与现有 inv.* 调用点并排，DB 写成功
-// 后调用。失败忽略——NOTIFY 是事件提示，丢一条由 60s 周期兜底收敛（Publisher
-// 内部已 Warn），不回滚业务。pub 为 nil（过渡：main 未装配）→ no-op；
-// main 装配后必非 nil。
-// 空 Change 由 IsEmpty 统一跳过；账号无分组也可能有独立的归属变更。
-// 发布脱离请求 ctx：请求 ctx 取消（客户端断开）不吞 NOTIFY——
-// context.WithoutCancel 剥离取消/超时信号仅继承值；NOTIFY 是连接写无悬挂
-// 风险，发布必须到最后一个字节。
+// publish 在提交后尽力广播，失败由 Publisher 告警，不回滚业务。与凭据轮转的组广播
+// 同样给 1s 独立预算，覆盖连接池等待与 pg_notify；不继承请求取消或本地重载的期限。
 func (s *Service) publish(ctx context.Context, ch notify.Change) {
 	if s.pub == nil {
 		return
@@ -1066,7 +1060,9 @@ func (s *Service) publish(ctx context.Context, ch notify.Change) {
 	if ch.IsEmpty() {
 		return // 空 Change：无任何变更语义
 	}
-	_ = s.pub.Publish(context.WithoutCancel(ctx), ch)
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = s.pub.Publish(pctx, ch)
 }
 
 // publishAccountChange 仅在提交后调用。先尝试装载财务视图，失败仍标记路由并广播。

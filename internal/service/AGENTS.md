@@ -229,8 +229,8 @@
 - 探测只读：不落库、不计费、不改账号状态、不进调度/规则/失败统计。
 - 固定文案只引用 `domain.ProbeError*`，不在 service 重复字面量。
 - `Prober == nil` 是装配错误（500），不降级为 503。
-- 写库后的 publish/reload 副作用必须 `context.WithoutCancel`；不得跑在请求 ctx 上。
-- 有组 `CreateAccount` 必须经一次 `WithTx` 同时写账号和组。账号写面在提交后经 `publishAccountChange` 先尝试本地财务 Reload，再标记路由和广播。带归属新建、真实归属变更、删除/批删、带归属软删恢复置 `SupplierView`；单纯启停只保留本地屏障。导入/登录按提交成功行合并一次，恢复用 CAS 成功的原 owner 和原 `DeletedAt`，组查询失败不吞归属位。
+- 写库后的 publish/reload 副作用必须 `context.WithoutCancel`；不得跑在请求 ctx 上。`publish` 在脱离请求取消后另起 1s 广播期限，包含连接池等待，不复用重载预算。
+- `CreateAccount` 必须经一次 `WithTx` 覆盖账号、写后代理展开及可选分组，无组也不能提前提交。账号写面在提交后经 `publishAccountChange` 先尝试本地财务 Reload，再标记路由和广播。带归属新建、真实归属变更、删除/批删、带归属软删恢复置 `SupplierView`；单纯启停只保留本地屏障。导入/登录按提交成功行合并一次，恢复用 CAS 成功的原 owner 和原 `DeletedAt`，组查询失败不吞归属位。
 - 禁止新增 `Set*` 事后回填；构造环结构性消除。
 - **组资格失效契约（spec group-entitlement）**：组资格（`KeyMeta.GroupEntitled`）由
   repository 的 `LoadKeys` 在**装载期**算好，所以所有**改变判据输入**的写路径都必须让

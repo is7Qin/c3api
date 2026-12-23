@@ -7,6 +7,7 @@ package service
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"entgo.io/ent/dialect"
@@ -70,6 +71,49 @@ func (s publicationGroupsUnavailable) GetAccountGroups(context.Context, int64) (
 }
 
 func TestAccountPublicationPG(t *testing.T) {
+	t.Run("ungrouped proxy expansion cancellation rolls back creation", func(t *testing.T) {
+		pool := pgtest.OpenPool(t, pgtest.Clone(t))
+		seed, repos := codexImportOnPool(t, pool)
+		tpl, _, _ := seedCodexImportTemplates(t, repos)
+		owner := seedSupplierUserSvc(t, repos, "ungrouped@example.com")
+		proxyID := seedBindingProxy(t, seed, "bound")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		// 仅取消 INSERT 后回显代理的查询，不影响建号前的绑定资格检查。
+		db := stdlib.OpenDBFromPool(pool)
+		t.Cleanup(func() { _ = db.Close() })
+		inserted := false
+		drv := dialect.Debug(entsql.OpenDB(dialect.Postgres, db), func(args ...any) {
+			stmt, _ := args[0].(string)
+			if strings.Contains(stmt, `INSERT INTO "accounts"`) {
+				inserted = true
+			}
+			if inserted && strings.Contains(stmt, `FROM "proxies"`) {
+				cancel()
+			}
+		})
+		store, err := repository.NewWithoutMigrate(t.Context(), drv, pool)
+		require.NoError(t, err)
+		inv, pub, reload := &invRecorder{}, &notifyRecorder{}, &fakeSupplierViewReloader{}
+		svc := New(Deps{Store: store, Invalidate: inv, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+		patch := repository.AccountPatch{Name: new("ungrouped"), TemplateID: &tpl, SupplierUserID: &owner.ID, ProxyID: &proxyID}
+		_, err = svc.CreateAccount(ctx, patch)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, inv.total())
+		require.Zero(t, reload.calls)
+		require.Empty(t, pub.changes)
+		var accounts int
+		require.NoError(t, pool.QueryRow(t.Context(), `SELECT count(*) FROM accounts WHERE name = 'ungrouped'`).Scan(&accounts))
+		require.Zero(t, accounts, "failed proxy expansion left a committed, unpublished account")
+		created, err := svc.CreateAccount(t.Context(), patch)
+		require.NoError(t, err)
+		require.NotNil(t, created.Proxy)
+		require.Equal(t, proxyID, created.Proxy.ID)
+		require.Equal(t, owner.ID, created.SupplierUserID)
+		require.Equal(t, 1, reload.calls)
+		require.Equal(t, []notify.Change{{SupplierView: true}}, pub.changes)
+	})
+
 	t.Run("group write failure rolls back ordinary creation", func(t *testing.T) {
 		ctx := t.Context()
 		pool := pgtest.OpenPool(t, pgtest.Clone(t))
