@@ -7,8 +7,13 @@ package proxy
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -87,6 +92,73 @@ func terminalCloseOut(ctx context.Context, err error, terminalSeen, writeFailed 
 		!errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled)
 }
 
+// clientStreamError 只用于客户端写出。code 为空时沿用各协议既有错误形状。
+type clientStreamError struct{ message, code string }
+
+func (e clientStreamError) inputEnvelope() map[string]any {
+	return map[string]any{"error": map[string]string{
+		"type": "invalid_request_error", "code": e.code, "message": e.message,
+	}}
+}
+
+// responsesInputError 只投影已归因的直连 Responses 输入拒绝，不改规则/日志所用的 body。
+// PayloadError.RawJSON 没有码；SDK 折算的 WS 错误或首帧守卫则保留事件 JSON。
+func responsesInputError(cause error, body []byte, status int, committed bool) clientStreamError {
+	if status != http.StatusBadRequest {
+		return clientStreamError{}
+	}
+	var code, message string
+	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
+		code, message = pe.Code, pe.Message
+	} else {
+		// 普通 HTTP 400 未提交时原样透传。已提交只取标准 error.code：前跳
+		// 提交时 body 来自 sink，当跳心跳提交时须有 SDK 的惰性回退标记。
+		event, fallback := sdkbridge.ResponsesErrorSource(cause)
+		if !event && !committed {
+			return clientStreamError{}
+		}
+		if len(body) == 0 && (event || fallback) {
+			body = upstreamBody(cause)
+		}
+		if !gjson.ValidBytes(body) {
+			return clientStreamError{}
+		}
+		raw := gjson.ParseBytes(body)
+		source := raw.Get("error")
+		if event {
+			switch raw.Get("type").Str {
+			case "response.failed":
+				source = raw.Get("response.error")
+			case "error":
+				// 缺失和 null 都是 gjson.Null；非字符串或未知的内层码不得被覆盖。
+				if inner := source.Get("code"); inner.Type == gjson.Null || (inner.Type == gjson.String && inner.Str == "") {
+					source = raw
+				}
+			}
+		}
+		code, message = source.Get("code").Str, source.Get("message").Str
+	}
+	if mapped, ok := sdkbridge.UpstreamStatusFrom(code, ""); !ok || mapped != http.StatusBadRequest {
+		return clientStreamError{}
+	}
+	if strings.TrimSpace(message) == "" {
+		message = ""
+	}
+	return clientStreamError{message: domain.TruncateErrMsg(message), code: strings.ToLower(code)}
+}
+
+func writeResponsesStreamError(out *sserelay.Output, err error, status int, terminalSeen bool) {
+	e := responsesInputError(err, nil, status, true)
+	if e.code == "" {
+		e.message = streamErrMessage(err)
+	}
+	e.writeFrame(out, domain.FormatOpenAIResponses, terminalSeen)
+}
+
+func (e clientStreamError) writeFrame(out *sserelay.Output, format domain.RequestFormat, terminalSeen bool) {
+	_ = out.WriteError(buildErrorFrame(format, e, !terminalSeen))
+}
+
 // writeClientStreamError 写客户端协议 SSE error 帧（已提交且写侧可用时）；
 // WriteFailed 由 Output.WriteError 内部短路（不补写）。format 为客户端协议
 // （Chat/Responses/Images = OpenAI 形态；Anthropic = type:error 信封）。
@@ -99,5 +171,5 @@ func writeClientStreamError(out *sserelay.Output, format domain.RequestFormat, e
 	// gemini 客户端**不在这里**：它的错误帧必须经 `geminiFrameWriter` 编码
 	// （JSON 数组模式还要在本步闭合 `]`，编码状态在转换车道的 gw 实例里）⇒
 	// 唯一写出点是 `geminiWriteStreamError`，由 caller_converted 调用点分派。
-	_ = out.WriteError(buildErrorFrame(format, streamErrMessage(err), !clientTerminalSeen))
+	clientStreamError{message: streamErrMessage(err)}.writeFrame(out, format, clientTerminalSeen)
 }

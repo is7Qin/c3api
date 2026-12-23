@@ -259,8 +259,9 @@ type upstreamAttempt interface {
 // 「4xx 命中规则自定义文案」与「耗尽时最后一跳的错误文本」——这两处今天的写出
 // 逐字节相同，分成两个方法只会给每个 sink 增加一份无差别的实现。
 type pipelineSink interface {
-	writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) // 4xx 确定性拒绝透传（http 原文；ws 错误帧 emOr 语义）
-	writePrecheckRejected(w http.ResponseWriter, st attemptState)                         // 缺价 402 本地拒绝（骨架 precheck 失败收尾；http writeErr / ws 错误帧）
+	// 4xx 确定性拒绝；status 是规则输出，upstream/cause 是当跳原归因。
+	writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error)
+	writePrecheckRejected(w http.ResponseWriter, st attemptState) // 缺价 402 本地拒绝（骨架 precheck 失败收尾；http writeErr / ws 错误帧）
 	// writeUpstreamMessage 上游/规则文案（status 保留上游码：http upstream_error
 	// 形状 / ws 错误帧；gemini 走 google 信封）。
 	writeUpstreamMessage(w http.ResponseWriter, st attemptState, status int, msg string)
@@ -650,7 +651,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		if msg, isCustom := rule.UnifiedMessage(then, string(respBody)); isCustom {
 			sink.writeUpstreamMessage(w, st, status, msg)
 		} else {
-			sink.writeUpstreamRejection(w, st, status, respBody)
+			sink.writeUpstreamRejection(w, st, status, respBody, code, callErr)
 		}
 		if punish {
 			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
@@ -758,17 +759,30 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 // 已提交 wire（`st.deliveredCommitted()`，只有 Responses 流式请求可能为真）时五个
 // 方法一律**不** WriteHeader、不写 JSON，改为写**一组** Responses 错误帧
 // （`event: error` + `event: response.failed`，spec sse-predelivery-failover
-// §5.4）：状态码在那时早已发出，再写 JSON 会与 SSE 字节混写。未提交/非 Responses
-// 流式的行为逐字不变。
+// §5.4）：状态码在那时早已发出，再写 JSON 会与 SSE 字节混写。直连 Responses 的
+// 已知输入拒绝按提交态重建；其余维持原错误面。
 type httpSink struct{}
 
-func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, code int, body []byte) {
-	if st.deliveredCommitted() {
-		writeCommittedStreamError(w, st.format, emOr(upstreamErrMsg(body), "upstream rejected request"))
+func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error) {
+	committed := st.deliveredCommitted()
+	var e clientStreamError
+	if status == http.StatusBadRequest && st.stream && st.format == domain.FormatOpenAIResponses && st.routeFormat == st.format {
+		e = responsesInputError(cause, body, upstream, committed)
+	}
+	if e.code != "" {
+		if committed {
+			e.writeCommitted(w, st.format)
+		} else {
+			writeJSON(w, status, e.inputEnvelope())
+		}
+		return
+	}
+	if committed {
+		writeCommittedStreamError(w, st.format, upstreamErrMsg(body))
 		return
 	}
 	// 4xx 原文透传的唯一 HTTP 落点（gemini 分支改 google 信封、不透 chat 原文）。
-	writePassthrough(w, st.format, code, body, "")
+	writePassthrough(w, st.format, status, body, "")
 }
 
 func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState) {
@@ -820,7 +834,7 @@ func (st attemptState) writeWSError(msg string) {
 	wsWriteError(st.client, msg, st.wsQueued)
 }
 
-func (s *wsSink) writeUpstreamRejection(_ http.ResponseWriter, st attemptState, code int, body []byte) {
+func (s *wsSink) writeUpstreamRejection(_ http.ResponseWriter, st attemptState, _ int, body []byte, _ int, _ error) {
 	st.writeWSError(emOr(string(body), "upstream rejected request"))
 }
 

@@ -234,7 +234,7 @@
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
-  `writeCommittedStreamError`；见下面「前置交接」条）。
+  `clientStreamError.writeCommitted`；见下面「前置交接」条）。
 - `caller.go`：`handleFormat`（四种 REST 格式共享入口）→ `handleFormatWith`（+ `formatParams`，
   唯一编排）→ `readAndParseFormatBody`（含 gemini 的 URL 模型与动作读取）→ 选号 →
   `admitContinuation` → `promoteFirst` → failover 循环；`caller_*.go` 一格式一 `UpstreamCaller`。
@@ -773,10 +773,11 @@
     `code`）与 `Type`（`error.type`）；归类入口是 `sdkbridge.UpstreamStatusFrom(code, typ)`
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
     `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error` 之类
-    静默升格成 429）。字段只服务网关侧归类，**不进** `RawJSON`/客户端错误体（§6）。
-    ③ 归因与出口共用同一判据：**SSE** 的 `classifyStreamFailure` 序 1 向 `classifyPayloadFailure`
-    传入状态 0（原生 WS 才传顶层状态）。命中 SDK 码表 ⇒ `failureFromStatus(码表状态)`；未命中
-    ⇒ SSE 维持 `{0,5xx,5xx}`，**绝不回落 `statusOf`**。序 2–5 也走
+	静默升格成 429）。`PayloadError.RawJSON()` 仍只含 type/message，不带 code。只有直连
+	Responses 流式 HTTP 的客户端重建面可展示输入族码（见下）；不改变规则/日志原文。
+	③ 归因与出口共用同一判据：`classifyStreamFailure` 序 1 **码优先于 status**
+	（命中 ⇒ `failureFromStatus(码表状态)`；未命中 ⇒ 维持 `{0,5xx,5xx}` 并**直接
+	返回，绝不回落 `statusOf`**——未知即"上游坏了"，保留换号），序 2–5 也走
     `failureFromStatus`（状态→档的唯一映射，别新增第二套 switch）；8 处未提交出口
     （`caller_anthropic` / `caller_chat` / `caller_converted` / `caller_gemini` /
     `caller_images` / `caller_images_stream` / `caller_responses` /
@@ -785,14 +786,21 @@
     `upstreamStatusOf`），
     **body 口径**（F2 修正）：两条 Responses 流式车道（`caller_responses` 与
     `codex_responses_http`）的未提交出口都透传 `PayloadError.RawJSON`
-    （`upstreamBody(err)`；原生车道 `streamExitUncommitted` 与 codex 同契约）；
-    其余 6 处未提交出口仍是既有信封/既有 body。原生车道已知码未提交面的副作用
-    （spec §14 F2，已登记）：4xx 客户端 body 与 codex 对齐为上游 `RawJSON`
-    （`{"error":{"type":"error","message":…}}`，不再是固定信封
-    `upstream rejected request`）；4xx 行 `err_logs.error_message` 由裸 message 变
+    （`upstreamBody(err)`；原生车道 `streamExitUncommitted` 与 codex 同契约）给规则与日志；
+    其余 6 处未提交出口仍是既有信封/既有 body。4xx 行 `err_logs.error_message` 仍用
     整段 RawJSON（`pipeline.go` 4xx 分支取 `string(respBody)`；`error_message_contains`
-    是子串匹配，仍命中）；429 行 `error_message` 由 NULL 变含上游 message
-    （pipeline 429 分支无 `callErr` 兜底）。
+    是子串匹配）；429 行 `error_message` 含上游 message（pipeline 429 分支无 `callErr` 兜底）。
+    **客户端只在直连 Responses 流式错误写出时投影**（`responsesInputError`）：归因 400
+    且 `sdkbridge.UpstreamStatusFrom(code, "")` 确认输入族时才带小写规范码。未提交与
+    前跳已提交的 sink 还要求规则输出 400 且无自定义文案；当跳已提交直接用 `f.Status`，
+    不二次分类。重建 HTTP 400 信封为 `error.{type:invalid_request_error,code,message}`，
+    已提交则 `event: error`（顶层 `type:error` + 同一 `error`）与唯一 `response.failed`
+    携带相同 code/message。只有载荷、首帧守卫或 SDK 明确标记的 WS 读错是事件；
+    `sdkbridge.MarkWSReadError` 用本次 Body 的 `HTTPFallback()` 区分首 text 前 1009
+    回退（不查线程粘性）。标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
+    `error.code` 和同层 `error.message`，不从 `type` 猜来源。判死及其他读错不投影，
+    正常交付的 `response.failed` 不拦截。
+    转换、其他协议、其他错误仍用各自既有形状。见 `TestResponsesInputError*`。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
     ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、
     `TestInbandInputCodeCommittedPath`（**已提交面 = 线上唯一观测形态**：spec §3 的 13 条
@@ -836,8 +844,8 @@
       writeFailed（含 committed 后的预算到期 = `ctx.Err() != nil`）维持既有终态。
       **仅前导帧/未提交的已知码载荷**（`upstreamStatusOf(err) != 0`）不进入交接分支，
       落既有 `streamExitUncommitted` 面（spec §14 用户裁决）：
-      - 输入内容族 4xx（如 `context_length_exceeded`）⇒ HTTP 400 JSON，body 为上游
-        `RawJSON` 原文透传（原生车道由 F2 对齐），不换号、不冷却；err 行
+      - 输入内容族 4xx（如 `context_length_exceeded`）⇒ HTTP 400 JSON，按上面的客户端投影
+        重建 `invalid_request_error`，不换号、不冷却；err 行
         `4xx/400/commit NULL`；
       - 配额/限流族 429（如 `rate_limit_exceeded`）⇒ HTTP 429 JSON（`seed-429` 归一文案
         `rate limited`、`upstream_error` 信封；上游 message 只进 `err_logs.error_message`），
@@ -866,11 +874,12 @@
       的 4xx 分支与 `writeFailoverExhausted` **跳过** `applyPassthroughHeader`；`httpSink` 的
       五个写出方法（`writeUpstreamRejection`/`writePrecheckRejected`/`writeUpstreamMessage`/
       `writeExhaustedBody`/`writeExhaustedGeneric`）**不 WriteHeader、不写 JSON**，改为一组
-      `buildErrorFrame(st.format, msg, true)`（`event: error` + `event: response.failed`，
+      `buildErrorFrame(st.format, e, true)`（`event: error` + `event: response.failed`，
       帧构造仍只有 `buildErrorFrame` 一处）直接 `w.Write(frame)` +
-      `sserelay.FlushWriter(w)`（`writeCommittedStreamError` 唯一出口；**不经 `Output`** ——
-      车道已 `defer Release`）。文案取材：`msg` > `upstreamErrMsg(body)` > 该路径既有固定
-      文案（402 用 `errNoPrice.msg`），经 `domain.TruncateErrMsg` 截断；**不注入上游原始 JSON**。
+      `sserelay.FlushWriter(w)`（`clientStreamError.writeCommitted` 唯一出口；**不经 `Output`** ——
+      车道已 `defer Release`）。已知输入拒绝用上述投影；普通文案取 `msg` >
+      `upstreamErrMsg(body)` > 该路径既有固定文案（402 用 `errNoPrice.msg`），经
+      `domain.TruncateErrMsg` 截断；**不注入上游原始 JSON**。
       **车道侧既有错误帧判据仍是自身 `out.Committed()`**，与 `delivery.committed` 不合并。
     - **车道本地拒绝面**（§5.4 / B1）：两条 Responses 车道的**本地拒绝**在已提交 wire 时
       同样只写一组 SSE 错误帧、不再 `WriteHeader`/写 JSON——BPS 未装配、`Prepare` 失败

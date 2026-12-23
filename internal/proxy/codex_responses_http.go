@@ -497,6 +497,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
+		if transport == domain.CodexResponsesTransportWS {
+			err = sdkbridge.MarkWSReadError(resp.Body, err)
+		}
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
 		switch exit {
@@ -545,7 +548,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			return 0, nil, true, nil
 		}
 		if out.Committed() {
-			writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
+			if plan.logFormat == domain.FormatOpenAIResponses { // 上游恒为 Responses，客户端同协议才是直连。
+				writeResponsesStreamError(out, err, f.Status, clientTerminalSeen)
+			} else {
+				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
+			}
 		}
 		o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 		o.Result = ResultFailed

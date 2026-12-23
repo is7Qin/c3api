@@ -82,20 +82,15 @@ func unwrapPreDelivery(callErr error, st attemptState) error {
 	return cf.err
 }
 
-// writeCommittedStreamError 已提交 wire 的唯一客户端错误面（spec §5.4）：只写
-// **一组**客户端协议错误帧，不写 HTTP 状态、不写 JSON。
-//
-//   - 帧构造仍只有 buildErrorFrame 一处（Responses 且 appendTerminal ⇒
-//     `event: error` + `event: response.failed`），不新增第二套；
-//   - 直接写 w（此时 Output 已被车道的 defer Release 归还），flush 走
-//     sserelay.FlushWriter 的唯一探测链；
-//   - 只写文案（经既有截断），不注入上游原始 JSON；空文案回退与 wsSink 的 emOr
-//     同款固定文案（该路径 HTTP 面的「upstream rejected request」）。
+// writeCommittedStreamError 处理普通文案。已知输入拒绝允许空文案，直接传结构化值。
 func writeCommittedStreamError(w http.ResponseWriter, format domain.RequestFormat, msg string) {
-	if msg == "" {
-		msg = "upstream rejected request"
-	}
-	// 文案截断沿用域内唯一实现（与 err_logs/规则事件同一条 500 字上界）。
-	_, _ = w.Write(buildErrorFrame(format, domain.TruncateErrMsg(msg), true))
+	msg = emOr(msg, "upstream rejected request")
+	clientStreamError{message: domain.TruncateErrMsg(msg)}.writeCommitted(w, format)
+}
+
+// writeCommitted 已提交 wire 的唯一 sink 错误面：车道已归还 Output，故直接写一组
+// 客户端协议错误帧并 flush，不写 HTTP 状态或原始上游 JSON。
+func (e clientStreamError) writeCommitted(w http.ResponseWriter, format domain.RequestFormat) {
+	_, _ = w.Write(buildErrorFrame(format, e, true))
 	_ = sserelay.FlushWriter(w)
 }

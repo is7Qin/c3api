@@ -17,7 +17,7 @@ import (
 // StatusCode 字段"返 0）。`Code` 不是状态码而是上游声明的**错误码**——网关侧要不要
 // 把它换算成状态，只由 `internal/proxy` 经 `internal/sdkbridge` 查 SDK 的唯一码表决定
 // （spec-inband-input-error-kind §5.1/§5.2）：本包不持有任何码集、也不合成状态。
-// 因此 `Code` 对客户端**不可见**（`RawJSON` 仍只含 type/message）。
+// `RawJSON` 仍只含 type/message；是否向客户端展示规范 code 由网关在写出边界决定。
 //
 // 生命周期：由 AsPayloadError 在帧旁路判定时构造（命中即返回，每个命中帧一次），
 // 随后作为 Relay 的返回错误向上传播；`Type`/`Message`/`Code` 是解析结果的字符串
@@ -44,9 +44,8 @@ func (e *PayloadError) Error() string {
 // streamErrMessage → buildErrorFrame）。没有它，已提交路径的客户端只会看到
 // "upstream connection error"，比修复前（至少能看到上游原文）更差。
 //
-// 只合成 type/message：上游的 param/code 等字段按 spec §6-2 舍弃（`Code` 只服务
-// 网关侧归类，**不进客户端错误体**——spec-inband-input-error-kind §6）。json.Marshal
-// 生成（逃逸一次），空字段省略。
+// 只合成 type/message：上游的 param/code 等字段不进通用错误体。网关需要 code 时
+// 直接取 PayloadError.Code，不从这里反解。json.Marshal 生成，空字段省略。
 func (e *PayloadError) RawJSON() string {
 	var out struct {
 		Error struct {

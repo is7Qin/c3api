@@ -373,7 +373,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 // 「上游错误体原样透传」契约。
 type geminiCountTokensSink struct{ httpSink }
 
-func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte) {
+func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte, _ int, _ error) {
 	// 原样透传的唯一实现：不重新序列化、不改写状态码（`applyPassthroughHeader`
 	// 可能已按规则补 Retry-After——那是骨架的既有语义，与其它格式一致）。
 	w.Header().Set("Content-Type", "application/json")

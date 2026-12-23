@@ -80,19 +80,20 @@ func TestChatStreamErrorFrameConsumedByOpenAISDK(t *testing.T) {
 // TestResponsesErrorFrameConsumedByOpenAISDK 同一 OpenAI 形态错误帧也被 Responses
 // SDK 解码器识别为失败（Chat/Responses 共享 ssestream 判据）。
 func TestResponsesErrorFrameConsumedByOpenAISDK(t *testing.T) {
-	body := `data: {"type":"response.output_text.delta","delta":"hi"}` + "\n\n" +
-		string(buildErrorFrame(domain.FormatOpenAIResponses, "upstream connection error", true))
-
-	n, err := decodeOpenAISSE[responses.ResponseStreamEventUnion](body)
-	require.Error(t, err, "Responses SDK 必须把错误帧识别为失败")
-	require.Equal(t, 1, n)
+	for _, e := range []clientStreamError{{message: "upstream connection error"}, {code: "context_length_exceeded", message: "too long"}} {
+		body := `data: {"type":"response.output_text.delta","delta":"hi"}` + "\n\n" +
+			string(buildErrorFrame(domain.FormatOpenAIResponses, e, true))
+		n, err := decodeOpenAISSE[responses.ResponseStreamEventUnion](body)
+		require.Error(t, err, "Responses SDK 必须把错误帧识别为失败")
+		require.Equal(t, 1, n)
+	}
 }
 
 // TestResponsesFailedFrameDecodedByOpenAISDK spec-responses-terminal-truth §4-14：
 // D2 追加的第二帧必须能被 openai-go 的**严格**解码器解出——字段缺失/类型不符会
 // 让客户端在「流失败」之上再炸一次解码错误，用户看到的就不是真原因了。
 func TestResponsesFailedFrameDecodedByOpenAISDK(t *testing.T) {
-	frame := buildErrorFrame(domain.FormatOpenAIResponses, "boom", true)
+	frame := buildErrorFrame(domain.FormatOpenAIResponses, clientStreamError{message: "boom"}, true)
 	idx := bytes.Index(frame, []byte("event: response.failed"))
 	require.Greater(t, idx, 0, "Responses 错误帧必须带 response.failed 终态帧")
 
@@ -149,7 +150,8 @@ func TestBuildErrorFrameProtocolPayload(t *testing.T) {
 	// single 解析「单帧」形态：帧头恒 event: error、载荷按协议。
 	single := func(format domain.RequestFormat) map[string]json.RawMessage {
 		t.Helper()
-		frame := buildErrorFrame(format, "boom", true)
+		frame := buildErrorFrame(format, clientStreamError{message: "boom", code: "invalid_prompt"}, true)
+		require.NotContains(t, string(frame), "invalid_prompt", "非 Responses 帧不可携带输入码")
 		require.True(t, bytes.HasPrefix(frame, []byte("event: error\ndata: ")), "帧头恒 event: error")
 		require.True(t, bytes.HasSuffix(frame, []byte("\n\n")), "帧尾恒空行")
 		require.Equal(t, 1, bytes.Count(frame, []byte("event: ")), "%s：不得出现第二条终态帧", format)
@@ -179,7 +181,7 @@ func TestBuildErrorFrameProtocolPayload(t *testing.T) {
 	require.Equal(t, "boom", inner["message"])
 
 	// Responses：两帧、顺序固定（error 在前）。
-	frame := buildErrorFrame(domain.FormatOpenAIResponses, "boom", true)
+	frame := buildErrorFrame(domain.FormatOpenAIResponses, clientStreamError{message: "boom"}, true)
 	frames := strings.Split(strings.TrimSuffix(string(frame), "\n\n"), "\n\n")
 	require.Len(t, frames, 2, "Responses = error 帧 + response.failed 帧")
 	require.True(t, strings.HasPrefix(frames[0], "event: error\ndata: "), "error 帧在前")
@@ -212,7 +214,7 @@ func TestBuildErrorFrameProtocolPayload(t *testing.T) {
 	require.Equal(t, "boom", failed.Response.Error.Message, "两条帧携带同一 message")
 
 	// 已见客户端终态时**不追加**（否则一条流两个终态）：只留 error 帧。
-	noTerminal := buildErrorFrame(domain.FormatOpenAIResponses, "boom", false)
+	noTerminal := buildErrorFrame(domain.FormatOpenAIResponses, clientStreamError{message: "boom"}, false)
 	require.Equal(t, 1, bytes.Count(noTerminal, []byte("event: ")), "已见终态 ⇒ 只写 error 帧")
 	require.NotContains(t, string(noTerminal), "response.failed")
 }

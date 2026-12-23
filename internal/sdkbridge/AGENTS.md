@@ -225,7 +225,7 @@
   之类静默升格成 429）。`UpstreamCodeStatus(code)` 保留为 `typ` 空载的旧名（薄包装，
   签名与语义零变化）。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
   档位的第二套映射——码表只有 SDK 里的一份，现在是**两族**
-  （`upstreamInputStatusCodes`：6 个输入内容类码 ⇒ 400；
+  （`upstreamInputStatusCodes`：12 个输入内容类码（含 6 个音频输入码）⇒ 400；
   `upstreamQuotaStatusCodes`：**8** 个配额/限流族码 ⇒ 429，内含**耗尽族 4 码**），网关只
   消费结论。
   `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本），唯一消费者是
