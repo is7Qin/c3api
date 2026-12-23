@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/oapi-codegen/nullable"
+
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/inputmodel"
@@ -26,7 +28,7 @@ func (h *AdminAPI) PostAccounts(w http.ResponseWriter, r *http.Request) {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	p, err := accountPatchFromBody(r.Context(), &in)
+	p, err := accountConfigFromBody(r.Context(), &in)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -218,7 +220,26 @@ func (h *AdminAPI) PostAccountsIdRecover(w http.ResponseWriter, r *http.Request,
 	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc))
 }
 
-// accountPatchFromBody 生成类型补丁 → repo 补丁：唯一的**线格式投影**
+// 创建/导入/登录时 null 与缺席同义，但供应商面必须先判原始键是否在场（含 null）。
+func creationSupplierUserID(ctx context.Context, field nullable.Nullable[int64]) (*int64, error) {
+	if field.IsSpecified() && domain.AccountScopeFrom(ctx).Set {
+		return nil, errors.New("supplier_user_id is not writable on the supplier surface")
+	}
+	if field.IsNull() {
+		return nil, nil
+	}
+	return nullableInt64(field, "supplier_user_id")
+}
+
+func accountPatchFromBody(ctx context.Context, f *AccountConfigPatch) (inputmodel.AccountPatch, error) {
+	p, err := accountConfigFromBody(ctx, f)
+	if err == nil && f.SupplierUserId.IsNull() {
+		p.SupplierUserID = new(int64) // 只有补丁用 &0 表示显式解绑。
+	}
+	return p, err
+}
+
+// accountConfigFromBody 生成类型补丁 → repo 补丁：唯一的**线格式投影**
 // （tri-state → 内部编码），只做类型转换不做语义判定（字段 bounds/域名语法/
 // group 元素规则的唯一权威是 service.validateAccountPatch）。
 //
@@ -229,14 +250,13 @@ func (h *AdminAPI) PostAccountsIdRecover(w http.ResponseWriter, r *http.Request,
 //   - 可空标量（base_url/cache_domain）：缺席 → nil（不变）；显式 null → &""
 //     （repo 层"清空"编码：落 NULL）；"" → 400；非空 → &v。
 //   - group_ids：原样透传（nil = 不变，[] = 清空，列表 = 替换）。
-func accountPatchFromBody(ctx context.Context, f *AccountConfigPatch) (inputmodel.AccountPatch, error) {
+func accountConfigFromBody(ctx context.Context, f *AccountConfigPatch) (inputmodel.AccountPatch, error) {
 	var p inputmodel.AccountPatch
-	// 归属（§2.5 唯一字段级例外）：供应商面请求体出现该字段（含显式 null）⇒ 400；
-	// 供应商面归属恒为 JWT 本人（service 钉死），不可经请求体改写。管理面经此字段
-	// 「把账号分配给供应商」。
-	if f.SupplierUserId.IsSpecified() && domain.AccountScopeFrom(ctx).Set {
-		return p, errors.New("supplier_user_id is not writable on the supplier surface")
+	owner, err := creationSupplierUserID(ctx, f.SupplierUserId)
+	if err != nil {
+		return p, err
 	}
+	p.SupplierUserID = owner
 	if v, err := requiredScalar(f.Name, "name"); err != nil {
 		return p, err
 	} else {
@@ -283,11 +303,6 @@ func accountPatchFromBody(ctx context.Context, f *AccountConfigPatch) (inputmode
 		p.CacheDomain = v
 	}
 	p.GroupIDs = f.GroupIds
-	if v, err := nullableInt64(f.SupplierUserId, "supplier_user_id"); err != nil {
-		return p, err
-	} else {
-		p.SupplierUserID = v
-	}
 	// 出口代理绑定（spec-proxy-pool §3.6 / §6.2 第 6 条）：投影与 supplier_user_id
 	// **同一份** nullableInt64（三态语义不另立一套）；但与归属不同，这一字段在供应商面
 	// **可写**——供应商绑自己的代理是合法写。越界不由 handler 判：绑定谓词只有一处

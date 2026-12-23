@@ -1020,6 +1020,7 @@ export default {
     "owner": {
       "label": "Owning supplier (search by email)",
       "placeholder": "Search supplier by email",
+      "creationHint": "New accounts only. Leave blank for platform ownership. If you select a different owner for an existing account, its credentials won’t be updated.",
       "hint": "Search an active supplier/platform_admin by email; empty keeps platform-owned / leaves ownership unchanged.",
       "clear": "Clear ownership (back to platform-owned)"
     },

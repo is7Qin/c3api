@@ -61,7 +61,7 @@ func validateOwnershipTarget(ctx context.Context, driver dialect.Driver, uid int
 		}
 		return err
 	}
-	if !domain.CanAccessSupplierSurface(role) || status != domain.UserStatusActive {
+	if !domain.CanOwnSupplierAccount(role, status) {
 		return fmt.Errorf("%w: supplier_user_id %d must be an active supplier-surface user (role=%s status=%s)", ErrInvalidInput, uid, role, status)
 	}
 	return nil

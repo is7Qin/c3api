@@ -21,7 +21,10 @@ import { ProxyPicker } from '@/components/proxy-picker'
 import { importSequential } from '@/lib/codex-import/chunk'
 import type { CredentialKind, NormalizedRow } from '@/lib/codex-import/normalize'
 import type { components } from '@/lib/api/schema'
-import { useScopedApi } from '@/lib/api/scope'
+import { useAccountSurface, useScopedApi } from '@/lib/api/scope'
+import { useFeatures } from '@/lib/use-features'
+import { creationOwnerFields } from '@/lib/codex-import/owner'
+import { CreationOwnerPicker } from '@/components/supplier/supplier-picker'
 import { CatalogSelect } from '@/components/account-choices'
 import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
 import { nameChoice } from '@/lib/account-choices'
@@ -50,6 +53,8 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
   const [cfgMultiplier, setCfgMultiplier] = useState('')
   // 出口代理（同上：body 级、只作用于本次新建账号）。哨兵值 = 直连（不发 proxy_id）。
   const [cfgProxy, setCfgProxy] = useState(PROXY_DIRECT_VALUE)
+  const [ownerId, setOwnerId] = useState('')
+  const ownerFields = creationOwnerFields(useAccountSurface().kind, useFeatures().supplier, ownerId)
   const [parseState, setParseState] = useState<{ rows: NormalizedRow[]; parseError?: string }>({ rows: [] })
   const [isPending, setIsPending] = useState(false)
   const [progress, setProgress] = useState<[number, number] | null>(null)
@@ -65,6 +70,7 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
   const invalidCount = parseState.rows.length - validRows.length
 
   useEffect(() => {
+    setOwnerId('')
     if (!open) return
     setStep(1); setKind('codex-oauth'); setSource('cpa'); setTab('text'); setRawText(''); setFileName(''); setTemplateId(''); setGroupId(''); setParseState({ rows: [] }); setResult(null); setProgress(null); setCfgEnabled('default'); setCfgDomain(''); setCfgMultiplier(''); setCfgProxy(PROXY_DIRECT_VALUE)
   }, [open])
@@ -163,7 +169,7 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
     // 直连（默认）不发键：服务端缺省即不绑定。
     const proxy = parseProxySelectValue(cfgProxy)
     if (proxy.kind === 'bind') cfg.proxy_id = proxy.id
-    return cfg
+    return { ...cfg, ...ownerFields }
   }
   const canNext = step === 1 ? true : step === 2 ? !!source : step === 3 ? validRows.length > 0 && !!templateId && configError() === null : false
   const doImport = async () => {
@@ -335,6 +341,7 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
                     <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
                   </div>
                 </div>
+                {ownerFields && <CreationOwnerPicker id="import-owner" value={ownerId} onChange={setOwnerId} disabled={isPending} />}
                 {configError() && <p className="text-xs text-destructive">{configError()}</p>}
               </div>
               {parseState.parseError && <Alert variant="destructive"><AlertDescription className="text-sm">{parseState.parseError === 'adapterComingSoon' ? t('accounts.import.source.comingSoon') : parseState.parseError}</AlertDescription></Alert>}

@@ -16,7 +16,7 @@ import (
 // —— SIWC（Sign in with ChatGPT）登录：两个无状态端点 ——
 //
 // 管理面与供应商面共用这两个实现（supplier 面的 wrapper 解析一次参数后**类型化
-// 直调**，字段层零差异化）。协议/校验/落库全在 service + sdkbridge；本文件只做
+// 直调**，归属字段仅管理面可传）。协议/校验/落库全在 service + sdkbridge；本文件只做
 // 「严格解码 → 调 service → 投影 wire 值」，不复制任何判据。
 //
 // 凭据边界（spec §6）：`callback_url`（含一次性 code）与 `pending.verifier` 只搬运，
@@ -58,7 +58,12 @@ func (h *AdminAPI) PostAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Req
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	res, err := h.svc.StartSIWCLogin(r.Context(), in.TemplateId, in.GroupId, in.ProxyId)
+	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.SupplierUserId)
+	if err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := h.svc.StartSIWCLogin(r.Context(), in.TemplateId, in.GroupId, &cfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return
@@ -83,8 +88,13 @@ func (h *AdminAPI) PostAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
+	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.SupplierUserId)
+	if err != nil {
+		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	res, err := h.svc.CompleteSIWCLogin(r.Context(), siwcPendingFromWire(in.Pending), in.CallbackUrl,
-		in.TemplateId, in.GroupId, in.ProxyId)
+		in.TemplateId, in.GroupId, &cfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

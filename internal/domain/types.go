@@ -97,6 +97,11 @@ func CanAccessSupplierSurface(r Role) bool {
 	return slices.Contains(SupplierSurfaceRoles(), r)
 }
 
+// CanOwnSupplierAccount 登录预检和写入事务内的锁后复核共用同一份资格判据。
+func CanOwnSupplierAccount(role Role, status UserStatus) bool {
+	return CanAccessSupplierSurface(role) && status == UserStatusActive
+}
+
 // UserStatus 用户状态。canonical 定义在 internal/statusenum（Ent schema 与领域层
 // 都必须能引用，而 schema 不能依赖本包——见该包的包文档）。别名而非新类型：
 // 全部既有调用点与 Valid() 方法保持不变。
@@ -477,7 +482,7 @@ type AccountExt struct {
 
 // CodexImportConfig 导入面 body 级账号配置（作用于本次**新建**账号——已存在
 // 行的凭据更新不改配置，与 max_concurrency 同款"仅创建生效"语义）。
-// 四字段皆可选：nil = 取创建默认（enabled=true / 账号私有域 / ×1 / 直连出口）。
+// 字段皆可选：nil = 取创建默认（启用 / 账号私有域 / ×1 / 直连 / 调用方默认归属）。
 //
 // ProxyID **不是三态**（与 accountPatch 的 proxy_id 不同）：导入/登录是创建语义，
 // 没有「解绑」可表达。约定同创建面——nil 或 0 = 直连（不落列），>0 = 绑定，
@@ -487,6 +492,7 @@ type CodexImportConfig struct {
 	CacheDomain              *string
 	UpstreamCostMultiplierBp *int // 万分数（10000 = ×1）
 	ProxyID                  *int64
+	SupplierUserID           *int64 // 管理面显式目标；重导时只校验匹配，不转属
 }
 
 // CodexOAuthImportItem 批量导入 codex-oauth 单行（组合幂等键

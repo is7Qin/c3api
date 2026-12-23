@@ -67,11 +67,79 @@ func doImportScoped(t *testing.T, h *AdminAPI, uid int64, path, body string) *ht
 	return rec
 }
 
-// TestCodexImportSupplierUserIDPresence A14②⑥（spec I4 回归）：两种导入体在
-// **供应商面**出现 supplier_user_id ⇒ 400，**含显式 null**（生成类型是普通
-// `*int64`，`!= nil` 判据会让 null 漏过——本用例钉住「键存在性」判据）；
-// 「0」与「本人 uid」同为出现，也 400。管理面不受该判据约束（该字段在那里保留
-// 但由其自身写面分配归属）。
+// One owner contract for ordinary creation, both imports and all login requests.
+func TestCodexCreationOwner(t *testing.T) {
+	const device = `"device_auth_id":"auth","user_code":"user"`
+	for _, ep := range []struct{ name, path, fields string }{
+		{"create", "", `"template_id":1,"name":"new"`},
+		{"oauth", "/batch-import-codex-oauth", `"template_id":1,"items":[{"codex_email":"a@example.com","codex_account_id":"a","codex_oauth_token":"at","codex_oauth_refresh_token":"rt"}]`},
+		{"pat", "/batch-import-codex-pat", `"template_id":2,"items":[{"codex_email":"a@example.com","codex_account_id":"a","codex_pat_key":"key"}]`},
+		{"device", "/codex-device-login/complete", `"template_id":1,` + device},
+		{"bps", "/codex-device-login/complete", `"template_id":3,"provider":"bps",` + device},
+		{"siwc-start", "/codex-siwc-login", `"template_id":4`},
+		{"siwc-complete", "/codex-siwc-login/complete", `"template_id":4,"pending":{"state":"s","verifier":"v"},"callback_url":"http://localhost/callback"`},
+	} {
+		for _, tc := range []struct {
+			name, extra string
+			scoped      bool
+			status      int
+			owner       int64
+		}{
+			{"admin-missing", ``, false, 200, 0},
+			{"admin-null", `,"supplier_user_id":null`, false, 200, 0},
+			{"admin-owner", `,"supplier_user_id":77`, false, 200, 77},
+			{"admin-zero", `,"supplier_user_id":0`, false, 400, 0},
+			{"admin-negative", `,"supplier_user_id":-1`, false, 400, 0},
+			{"private-match", `,"supplier_user_id":77,"proxy_id":5`, false, 200, 77},
+			{"private-mismatch", `,"supplier_user_id":88,"proxy_id":5`, false, 404, 0},
+			{"admin-platform-proxy", `,"supplier_user_id":77,"proxy_id":6`, false, 200, 77},
+			{"supplier-missing", ``, true, 200, 77},
+			{"supplier-null", `,"supplier_user_id":null`, true, 400, 0},
+			{"supplier-self", `,"supplier_user_id":77`, true, 400, 0},
+			{"supplier-other", `,"supplier_user_id":88`, true, 400, 0},
+			{"supplier-platform-proxy", `,"proxy_id":6`, true, 404, 0},
+		} {
+			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
+				_, store, _, _ := codexImportTestAPI(t)
+				store.tpls[3] = &domain.Template{ID: 3, CredentialType: credential.TypeBPS}
+				store.tpls[4] = &domain.Template{ID: 4, CredentialType: credential.TypeSIWC}
+				store.users[77] = &domain.User{ID: 77, Role: domain.RoleSupplier, Status: domain.UserStatusActive}
+				store.users[88] = &domain.User{ID: 88, Role: domain.RolePlatformAdmin, Status: domain.UserStatusActive}
+				store.proxies[5] = &fakeProxyRow{p: domain.Proxy{OwnerUID: new(int64(77))}}
+				store.proxies[6] = &fakeProxyRow{}
+				dev := &handlerCodexLoginProvider{status: domain.CodexLoginAuthorized, tokens: &domain.CodexLoginTokens{
+					Email: "device@example.com", AccountID: "acct", AccessToken: "at", RefreshToken: "rt"}}
+				siwc := &handlerSIWCProvider{pending: domain.SIWCPending{State: "s", Verifier: "v"}, status: domain.SIWCLoginAuthorized,
+					cred: &domain.SIWCCredential{ClientID: "app", DeviceID: "device", AccessToken: "at", RefreshToken: "rt", Subject: "sub", Email: "siwc@example.com"}}
+				h := New(service.New(service.Deps{Store: store, EmailCodeStore: store, Invalidate: service.NopInvalidator{},
+					CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc}))
+				path, body := "/api/admin/accounts"+ep.path, "{"+ep.fields+tc.extra+"}"
+				var rec *httptest.ResponseRecorder
+				if tc.scoped {
+					rec = doImportScoped(t, h, 77, path, body)
+				} else {
+					rec = doImport(t, h, http.MethodPost, path, body)
+				}
+				require.Equal(t, tc.status, rec.Code, "%s", rec.Body)
+				if tc.status != 200 {
+					require.Zero(t, dev.pollHits+siwc.startHits+siwc.completeHits, "reject before consuming login")
+					require.Empty(t, store.accs)
+				} else if ep.name == "siwc-start" {
+					require.Equal(t, 1, siwc.startHits)
+					require.NotContains(t, rec.Body.String(), "supplier_user_id")
+					require.Empty(t, store.accs)
+				} else {
+					require.Len(t, store.accs, 1)
+					for _, acc := range store.accs {
+						require.Equal(t, tc.owner, acc.SupplierUserID)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestCodexImportSupplierUserIDPresence 供应商面出现 supplier_user_id 即拒绝，含显式 null。
 func TestCodexImportSupplierUserIDPresence(t *testing.T) {
 	endpoints := []struct {
 		name string
@@ -97,6 +165,7 @@ func TestCodexImportSupplierUserIDPresence(t *testing.T) {
 				item := `{"codex_email":"p@example.com","codex_account_id":"p-1","codex_oauth_token":"at","codex_oauth_refresh_token":"rt"}`
 				if ep.name == "pat" {
 					item = `{"codex_email":"p@example.com","codex_account_id":"p-1","codex_pat_key":"pat"}`
+					tplID = 2
 				}
 				rec := doImportScoped(t, h, 77, ep.path,
 					`{"items":[`+item+`],"template_id":`+itoa(tplID)+`,"supplier_user_id":`+p.value+`}`)
@@ -130,9 +199,7 @@ func TestCodexImportSupplierUserIDPresence(t *testing.T) {
 		})
 	}
 
-	// 管理面：同一字段出现**不**触发 400（该判据只在供应商面生效；归属由管理面
-	// 自己的写面分配）。
-	t.Run("admin surface ignores presence", func(t *testing.T) {
+	t.Run("admin surface accepts explicit null", func(t *testing.T) {
 		h, _, tplID, _ := codexImportTestAPI(t)
 		rec := doImport(t, h, http.MethodPost, "/api/admin/accounts/batch-import-codex-oauth", `{
 			"items": [{"codex_email":"adm@example.com","codex_account_id":"adm-1",

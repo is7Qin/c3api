@@ -13,7 +13,10 @@ import { copyText } from '@/components/key-box'
 import { PROXY_DIRECT_VALUE, parseProxySelectValue } from '@/lib/account-proxy'
 import { ProxyPicker } from '@/components/proxy-picker'
 import { ApiError } from '@/lib/api/client'
-import { useScopedApi } from '@/lib/api/scope'
+import { useAccountSurface, useScopedApi } from '@/lib/api/scope'
+import { useFeatures } from '@/lib/use-features'
+import { creationOwnerFields } from '@/lib/codex-import/owner'
+import { CreationOwnerPicker } from '@/components/supplier/supplier-picker'
 import type { components } from '@/lib/api/schema'
 import { deviceLoginProvider, type DeviceLoginProvider } from '@/lib/device-login'
 import {
@@ -86,6 +89,8 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
   const [groupId, setGroupId] = useState('')
   // 出口代理：哨兵值 = 直连（complete 体不带 proxy_id）
   const [proxyId, setProxyId] = useState(PROXY_DIRECT_VALUE)
+  const [ownerId, setOwnerId] = useState('')
+  const ownerFields = creationOwnerFields(useAccountSurface().kind, useFeatures().supplier, ownerId)
   const [challenge, setChallenge] = useState<Challenge | null>(null)
   const [phase, setPhase] = useState<Phase>('idle')
   const [error, setError] = useState('')
@@ -105,6 +110,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
     setTemplateId('')
     setGroupId('')
     setProxyId(PROXY_DIRECT_VALUE)
+    setOwnerId('')
     setTarget(null)
     setChallenge(null)
     setPhase('idle')
@@ -189,6 +195,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
         template_id: target.templateId,
         group_id: groupId ? Number(groupId) : null,
         proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...ownerFields,
         provider: target.provider,
       })
       if (res.status === 'authorized') {
@@ -246,6 +253,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
         template_id: selectedTarget.templateId,
         group_id: groupId ? Number(groupId) : null,
         proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...ownerFields,
       })
       if (gen !== genRef.current) return
       if (!res.authorize_url || !res.pending) {
@@ -286,6 +294,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
         callback_url: check.url,
         group_id: groupId ? Number(groupId) : null,
         proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...ownerFields,
       })
       if (siwcResultAction(res.status) === 'authorized') {
         // 已落库就是事实：即使弹窗已关闭/重置也刷新列表（迟到响应不改写状态）。
@@ -320,6 +329,10 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
   const showPickers = siwcMode
     ? siwc.phase === 'idle' || siwc.phase === 'starting' || siwc.phase === 'await' || siwc.phase === 'completing'
     : phase === 'idle' || phase === 'starting' || phase === 'code' || phase === 'checking'
+  // 归属与模板一同冻结，保留到终态（包括设备码 pending 和 SIWC 再授权）。
+  useEffect(() => {
+    if (!showPickers) setOwnerId('')
+  }, [showPickers])
   const groupWindow = useGroupWindow(open && showPickers, groupId)
   // 分组/代理只在请求在途时禁用：它们只影响 complete 时的落库，授权期间随时可改。
   const pickersBusy = siwcMode
@@ -367,6 +380,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
                 disabled={pickersBusy}
               />
             </div>
+            {ownerFields && <CreationOwnerPicker id="login-owner" value={ownerId} onChange={setOwnerId} disabled={!templateEditable} />}
             {/* 出口代理：与 group 同层（都只影响 complete 时的落库）；默认直连 = 不绑定。 */}
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>

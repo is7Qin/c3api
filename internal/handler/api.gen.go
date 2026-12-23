@@ -770,7 +770,7 @@ type Account struct {
 	// ProxyName 绑定的代理名（与 proxy_id 同生共死：对调用方不可见 ⇒ null。供应商面只回显 owner_uid = 本人的条目；平台代理即使被管理员绑到该供应商账号上也不回显）
 	ProxyName *string `json:"proxy_name"`
 
-	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；只读回显，写面 PATCH /accounts/{id} 的 supplier_user_id）
+	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
 	SupplierUserId *int64 `json:"supplier_user_id"`
 }
 
@@ -1053,7 +1053,7 @@ type AccountView struct {
 	// ProxyName 绑定的代理名（与 proxy_id 同生共死：对调用方不可见 ⇒ null。供应商面只回显 owner_uid = 本人的条目；平台代理即使被管理员绑到该供应商账号上也不回显）
 	ProxyName *string `json:"proxy_name"`
 
-	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；只读回显，写面 PATCH /accounts/{id} 的 supplier_user_id）
+	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
 	SupplierUserId *int64 `json:"supplier_user_id"`
 }
 
@@ -1266,12 +1266,18 @@ type BatchUpdateTemplatesBody struct {
 	Ids    []int64       `json:"ids"`
 }
 
+// CodexCreationOwner defines model for CodexCreationOwner.
+type CodexCreationOwner struct {
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
+}
+
 // CodexCredits 充值余额（金额字符串，如 "12.50"；上游空串 → null，非空串占位）
 type CodexCredits struct {
 	Balance *string `json:"balance"`
 }
 
-// CodexDeviceLoginCompleteBody 手动完成设备码登录；发起阶段不产生服务端会话。
+// CodexDeviceLoginCompleteBody defines model for CodexDeviceLoginCompleteBody.
 type CodexDeviceLoginCompleteBody struct {
 	// DeviceAuthId 发起响应原样回传
 	DeviceAuthId string `json:"device_auth_id"`
@@ -1284,6 +1290,9 @@ type CodexDeviceLoginCompleteBody struct {
 
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
 	TemplateId int64 `json:"template_id"`
@@ -1340,7 +1349,7 @@ type CodexIdentity struct {
 	InstallationId *string `json:"installation_id,omitempty"`
 }
 
-// CodexOAuthImportBody 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+// CodexOAuthImportBody defines model for CodexOAuthImportBody.
 type CodexOAuthImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
@@ -1355,8 +1364,8 @@ type CodexOAuthImportBody struct {
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// SupplierUserId 保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）
-	SupplierUserId *int64 `json:"supplier_user_id"`
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
 	TemplateId int64 `json:"template_id"`
@@ -1386,7 +1395,7 @@ type CodexOAuthImportItem struct {
 	MaxConcurrency *int `json:"max_concurrency,omitempty"`
 }
 
-// CodexPATImportBody 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+// CodexPATImportBody defines model for CodexPATImportBody.
 type CodexPATImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
@@ -1401,8 +1410,8 @@ type CodexPATImportBody struct {
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// SupplierUserId 保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）
-	SupplierUserId *int64 `json:"supplier_user_id"`
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
 	TemplateId int64 `json:"template_id"`
@@ -3432,7 +3441,7 @@ type RulePatch struct {
 	When *map[string]interface{} `json:"when,omitempty"`
 }
 
-// SIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
+// SIWCLoginCompleteBody defines model for SIWCLoginCompleteBody.
 type SIWCLoginCompleteBody struct {
 	// CallbackUrl 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）
 	CallbackUrl string `json:"callback_url"`
@@ -3447,6 +3456,9 @@ type SIWCLoginCompleteBody struct {
 
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
 	TemplateId int64 `json:"template_id"`
@@ -3513,13 +3525,16 @@ type SIWCLoginResult struct {
 // SIWCLoginResultStatus 完成调用才有：authorized 已落库 / reauth_required 需第二轮授权 / denied 用户拒绝
 type SIWCLoginResultStatus string
 
-// SIWCLoginStart 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
+// SIWCLoginStart defines model for SIWCLoginStart.
 type SIWCLoginStart struct {
 	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
 	GroupId *int64 `json:"group_id"`
 
 	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
 	TemplateId int64 `json:"template_id"`
@@ -4175,6 +4190,103 @@ type SupplierBalanceList struct {
 type SupplierBalancePatchBody struct {
 	FreezeHours nullable.Nullable[int] `json:"freeze_hours,omitempty"`
 	ShareBp     nullable.Nullable[int] `json:"share_bp,omitempty"`
+}
+
+// SupplierCodexDeviceLoginCompleteBody 手动完成设备码登录；发起阶段不产生服务端会话。
+type SupplierCodexDeviceLoginCompleteBody struct {
+	// DeviceAuthId 发起响应原样回传
+	DeviceAuthId string `json:"device_auth_id"`
+
+	// GroupId 可选：新建账号归组（不存在 → 404，且不消费上游授权码）
+	GroupId *int64 `json:"group_id"`
+
+	// Provider 登录上游；省略 = codex。
+	Provider *DeviceLoginProvider `json:"provider,omitempty"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
+	TemplateId int64 `json:"template_id"`
+
+	// UserCode 发起响应原样回传
+	UserCode string `json:"user_code"`
+}
+
+// SupplierCodexOAuthImportBody 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+type SupplierCodexOAuthImportBody struct {
+	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
+	CacheDomain *string `json:"cache_domain,omitempty"`
+
+	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// GroupId 可选：新建账号归组（缺省不归组；不存在 → 行级 failed——FK 违反归行级不整批 400）
+	GroupId *int64                 `json:"group_id"`
+	Items   []CodexOAuthImportItem `json:"items"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
+	TemplateId int64 `json:"template_id"`
+
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
+	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
+}
+
+// SupplierCodexPATImportBody 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+type SupplierCodexPATImportBody struct {
+	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
+	CacheDomain *string `json:"cache_domain,omitempty"`
+
+	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	Enabled *bool `json:"enabled,omitempty"`
+
+	// GroupId 可选：新建账号归组（不存在 → 行级 failed）
+	GroupId *int64               `json:"group_id"`
+	Items   []CodexPATImportItem `json:"items"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
+	TemplateId int64 `json:"template_id"`
+
+	// UpstreamCostMultiplier 可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））
+	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
+}
+
+// SupplierSIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
+type SupplierSIWCLoginCompleteBody struct {
+	// CallbackUrl 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）
+	CallbackUrl string `json:"callback_url"`
+
+	// GroupId 可选：新建账号归组（不存在 → 404，且不消费授权码）
+	GroupId *int64 `json:"group_id"`
+
+	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+	// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
+	// 不贴工单、不进错误文案。
+	Pending SIWCLoginPending `json:"pending"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
+	TemplateId int64 `json:"template_id"`
+}
+
+// SupplierSIWCLoginStart 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
+type SupplierSIWCLoginStart struct {
+	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
+	GroupId *int64 `json:"group_id"`
+
+	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
+	TemplateId int64 `json:"template_id"`
 }
 
 // SupplierSettlement defines model for SupplierSettlement.

@@ -576,7 +576,6 @@ func TestImportCodexConfigOnCreate(t *testing.T) {
 	})
 
 	// 供应商面：私池代理只能承载其主的账号（成功），平台代理一律 404（不泄露存在性）。
-	// 这两条把 `scopeSupplierUID(ctx)` 钉死——把它换成常量 0 就会双向失败。
 	t.Run("supplier scope binds its own private proxy only", func(t *testing.T) {
 		const uid = int64(41)
 		sctx := supplierScopeCtx(uid)
@@ -710,11 +709,15 @@ func TestImportCodexConfigOnCreate(t *testing.T) {
 			{UpstreamCostMultiplierBp: new(-1)},
 			{UpstreamCostMultiplierBp: new(100001)},
 			{ProxyID: new(int64(-1))},
+			{SupplierUserID: new(int64(-1))},
+			{SupplierUserID: new(int64(0))},
 		} {
 			_, err := svc.ImportCodexOAuthAccounts(ctx, item, &tplID, nil, cfg)
 			require.ErrorIs(t, err, ErrInvalidInput)
 		}
-		_, err := svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{
+		_, err := svc.ImportCodexOAuthAccounts(supplierScopeCtx(77), item, &tplID, nil, domain.CodexImportConfig{SupplierUserID: new(int64(88))})
+		require.ErrorIs(t, err, ErrInvalidInput)
+		_, err = svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{
 			{CodexEmail: "bad@example.com", CodexAccountID: "bad-1", CodexPATKey: "pk"},
 		}, &tplID, nil, domain.CodexImportConfig{CacheDomain: new("Bad_Domain")})
 		require.ErrorIs(t, err, ErrInvalidInput)

@@ -35,6 +35,10 @@ type handlerCodexLoginProvider struct {
 	pollHits int
 }
 
+func (f *handlerCodexLoginProvider) GenerateProfile() ([]byte, error) {
+	return []byte(`{"schema_version":1}`), nil
+}
+
 func (f *handlerCodexLoginProvider) StartDeviceFlow(context.Context) (*domain.CodexDeviceCode, error) {
 	if f.startErr != nil {
 		return nil, f.startErr

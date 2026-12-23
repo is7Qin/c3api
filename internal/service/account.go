@@ -18,6 +18,24 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
+// resolveCreationOwner 代理绑定与落库共用这个归属；不改变调用者的权限作用域。
+// 供应商面只能用 JWT 本人，管理面缺席为平台自有。目标资格由创建事务锁定 users 行复核。
+func (s *Service) resolveCreationOwner(ctx context.Context, requested, proxyID *int64) (int64, error) {
+	var owner int64
+	if scope := domain.AccountScopeFrom(ctx); scope.Set {
+		if requested != nil || scope.OwnerUID <= 0 {
+			return 0, ErrInvalidInput
+		}
+		owner = scope.OwnerUID
+	} else if requested != nil {
+		if *requested <= 0 {
+			return 0, ErrInvalidInput
+		}
+		owner = *requested
+	}
+	return owner, s.resolveBindableProxy(ctx, proxyID, owner)
+}
+
 // CreateAccount 账号创建：与 PATCH 共用同一三态字段模型（inputmodel.AccountPatch），
 // 创建侧额外要求 Name 与 TemplateID 必须显式提供。写时默认：Enabled=true、
 // UpstreamCostMultiplierBp=10000（×1）、CacheDomain/BaseURL=nil、无分组、
@@ -73,18 +91,8 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 			return nil, err // 组缺 id → 404
 		}
 	}
-	// 出口代理绑定（spec-proxy-pool §3.6 唯一绑定谓词）：目标账号的**归属**先算出来
-	// （下方落值处复用它——同一事实只能有一个表达式）：供应商面恒本人，管理面看
-	// 补丁的 supplier_user_id（未提供 = 平台账号 0）。私池代理只能承载其主的流量，
-	// 平台代理只有管理员能分配；越界一律 404。
-	scope := domain.AccountScopeFrom(ctx)
-	targetSupplier := int64(0)
-	if scope.Set {
-		targetSupplier = scope.OwnerUID
-	} else if p.SupplierUserID != nil && *p.SupplierUserID > 0 {
-		targetSupplier = *p.SupplierUserID
-	}
-	if err := s.resolveBindableProxy(ctx, p.ProxyID, targetSupplier); err != nil {
+	targetSupplier, err := s.resolveCreationOwner(ctx, p.SupplierUserID, p.ProxyID)
+	if err != nil {
 		return nil, err
 	}
 	// 倍率：补丁未提供 → 显式落创建默认 ×1（10000）；提供 → 精确落值（含 0 = 免费）。

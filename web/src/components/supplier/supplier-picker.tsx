@@ -15,6 +15,7 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import { useTranslation } from 'react-i18next'
 import { api } from '@/App'
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from '@/components/ui/combobox'
+import { Label } from '@/components/ui/label'
 import { useDebounced } from '@/lib/use-debounced'
 
 type SupplierPickerProps = {
@@ -27,6 +28,17 @@ type SupplierPickerProps = {
   disabled?: boolean
   /** true → Status!=='active' 的候选渲染为不可选 + 徽标（账号归属用） */
   disableInactive?: boolean
+}
+
+export function CreationOwnerPicker(props: Pick<SupplierPickerProps, 'id' | 'value' | 'onChange' | 'disabled'>) {
+  const { t } = useTranslation()
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={props.id}>{t('accounts.owner.label')}</Label>
+      <SupplierPicker {...props} placeholder={t('accounts.owner.placeholder')} disableInactive />
+      <p className="text-xs text-muted-foreground">{t('accounts.owner.creationHint')}</p>
+    </div>
+  )
 }
 
 export function SupplierPicker({ id, value, onChange, placeholder, disabled = false, disableInactive = false }: SupplierPickerProps) {

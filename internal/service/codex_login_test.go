@@ -171,7 +171,7 @@ func TestCompleteCodexOAuthDeviceLoginValidationBeforePoll(t *testing.T) {
 	// 出口代理：与 group 同序（**轮询之前**）。不可绑 → 404 且码未消费——否则用户
 	// 拿着合法的设备码被一个写错的 proxy_id 烧掉，只能重新登录。
 	missingProxy := int64(4242)
-	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, &missingProxy)
+	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, &domain.CodexImportConfig{ProxyID: &missingProxy})
 	require.ErrorIs(t, err, ErrNotFound)
 	require.Equal(t, 0, provider.pollHits, "代理不可绑不得消费上游授权码")
 	require.Empty(t, store.accs)
@@ -220,7 +220,7 @@ func TestCompleteCodexOAuthDeviceLoginImports(t *testing.T) {
 	proxyID, err := svc.CreateProxy(ctx, validProxyInput())
 	require.NoError(t, err)
 
-	res, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, &gid, &proxyID)
+	res, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, &gid, &domain.CodexImportConfig{ProxyID: &proxyID})
 	require.NoError(t, err)
 	require.Equal(t, domain.CodexLoginAuthorized, res.Status)
 	require.True(t, res.Imported)

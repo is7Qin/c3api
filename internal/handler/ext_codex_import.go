@@ -6,9 +6,10 @@ package handler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/oapi-codegen/nullable"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -23,11 +24,6 @@ import (
 // 结构错误（items 空/超 100、template_id 缺）→ 400；行级失败归 failed（HTTP 恒
 // 200——行级语义，全部失败也 200）。
 func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *http.Request) {
-	raw, err := httpface.DecodeRaw(r)
-	if err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
 	var in CodexOAuthImportBody
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -37,10 +33,8 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 		httpface.WriteErr(w, http.StatusBadRequest, "items must contain 1-100 entries")
 		return
 	}
-	// 归属（§2.5）：供应商面导入体出现该字段（**含显式 null**）⇒ 400；归属恒为
-	// JWT 本人。普通指针把 null 与缺席都归零值，故判据取**原始键存在性**（不是
-	// `!= nil`——那会让 `"supplier_user_id": null` 漏过）。
-	if err := rejectSupplierUserIDOnSupplierSurface(r.Context(), raw, "supplier_user_id is not writable on the supplier surface"); err != nil {
+	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.SupplierUserId)
+	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -62,11 +56,6 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 			MaxConcurrency:         it.MaxConcurrency,
 		}
 	}
-	codexCfg, err := codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId)
-	if err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
 	res, err := h.svc.ImportCodexOAuthAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexCfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -78,11 +67,6 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 // PostAccountsBatchImportCodexPat 批量导入 codex-pat 凭据（ServerInterface；
 // 结构校验与响应组装同 oauth 端点）。
 func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *http.Request) {
-	raw, err := httpface.DecodeRaw(r)
-	if err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
-		return
-	}
 	var in CodexPATImportBody
 	if err := httpface.Decode(r, &in); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -92,8 +76,8 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 		httpface.WriteErr(w, http.StatusBadRequest, "items must contain 1-100 entries")
 		return
 	}
-	// 归属（§2.5）：同 oauth 端点——出现（含显式 null）⇒ 400。
-	if err := rejectSupplierUserIDOnSupplierSurface(r.Context(), raw, "supplier_user_id is not writable on the supplier surface"); err != nil {
+	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.SupplierUserId)
+	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -112,11 +96,6 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 			MaxConcurrency: it.MaxConcurrency,
 		}
 	}
-	codexCfg, err := codexImportConfigFromBody(in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId)
-	if err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
 	res, err := h.svc.ImportCodexPATAccounts(r.Context(), items, &in.TemplateId, in.GroupId, codexCfg)
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
@@ -125,33 +104,18 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 	httpface.WriteJSON(w, http.StatusOK, toAPIImportResult(res))
 }
 
-// rejectSupplierUserIDOnSupplierSurface 供应商面导入体的归属字段拒绝判据
-// （§2.5 行「导入体出现 ⇒ 400」）：**原始键存在性**判据（`has`），不是值判据
-// ——生成类型 `*int64` 无法区分「键缺席」与「键为 null」，`!= nil` 会让显式
-// null 漏过（spec I4）。管理面（无作用域）不受此判据约束：该字段在那里是
-// 「保留但无效」，归属照旧由管理面单建/批改分配。
-func rejectSupplierUserIDOnSupplierSurface(ctx context.Context, raw []byte, msg string) error {
-	if !domain.AccountScopeFrom(ctx).Set {
-		return nil
-	}
-	has, err := httpface.HasJSONKey(raw, "supplier_user_id")
-	if err != nil {
-		return errors.New("invalid json: " + err.Error())
-	}
-	if has {
-		return errors.New(msg)
-	}
-	return nil
+func codexBindingFromBody(ctx context.Context, proxyID *int64, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
+	owner, err := creationSupplierUserID(ctx, supplier)
+	return domain.CodexImportConfig{ProxyID: proxyID, SupplierUserID: owner}, err
 }
 
-// codexImportConfigFromBody body 级账号配置 → 领域配置（倍率走 normalToMult
-// 换算为 basis points；nil 透传 = 取创建默认）。语义判定（边界/域名语法/proxy_id
-// 值域）不在此处——唯一权威是 service.validateCodexImportConfig。
-//
-// 返回 error 只为「倍率正但无法用 1bp 表示」（`0 < mult < 0.0001`）：导入面有两个
-// （OAuth / PAT），两边都必须 400 而不是把 0.00004 静默当 0（= 该账号全免费）。
-func codexImportConfigFromBody(enabled *bool, cacheDomain *string, mult *float64, proxyID *int64) (domain.CodexImportConfig, error) {
-	cfg := domain.CodexImportConfig{Enabled: enabled, CacheDomain: cacheDomain, ProxyID: proxyID}
+// body 级配置先于逐行补全（PAT whoami）校验，归属与普通创建同一投影。
+func codexImportConfigFromBody(ctx context.Context, enabled *bool, cacheDomain *string, mult *float64, proxyID *int64, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
+	cfg, err := codexBindingFromBody(ctx, proxyID, supplier)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.Enabled, cfg.CacheDomain = enabled, cacheDomain
 	if mult != nil {
 		bp, err := normalToMult(*mult)
 		if err != nil {

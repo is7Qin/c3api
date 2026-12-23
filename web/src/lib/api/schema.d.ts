@@ -264,7 +264,7 @@ export interface paths {
         put?: never;
         /**
          * 完成 ChatGPT/BPS 设备码登录（单次轮询；pending 可再次调用）
-         * @description provider=codex 或 bps；模板/group 校验先于上游轮询。授权成功后，BPS profile 由服务端直接调用 bps-sdk 生成并持久化。
+         * @description provider=codex 或 bps；模板/分组/归属和代理绑定校验先于上游轮询。授权成功后，BPS profile 由服务端直接调用 bps-sdk 生成并持久化。
          */
         post: operations["PostAccountsCodexDeviceLoginComplete"];
         delete?: never;
@@ -285,7 +285,7 @@ export interface paths {
         /**
          * 发起 SIWC（Sign in with ChatGPT）登录（返回授权页 URL + 待授权状态）
          * @description 无服务端会话：响应里的 pending（含 PKCE verifier）由**浏览器**持有，用户在授权页
-         *     完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。模板/分组/代理
+         *     完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。归属不写入 pending，完成时须重新提交。模板/分组/归属和代理绑定
          *     在生成授权态**之前**校验（错配 → 400 / 越域 → 404，不产生授权态）。
          *     平台**不**在 127.0.0.1:1455 起监听：授权页跳转失败是预期行为，用户从地址栏复制
          *     回调 URL 粘贴回控制台（这是操作事实，不是缺陷）。
@@ -309,7 +309,7 @@ export interface paths {
         /**
          * 完成 SIWC 登录（单次换码；reauth_required 时按返回的 authorize_url 再走一轮）
          * @description 回调形状/state 先校验（失败 → 400，**不消费**上游授权码），再换码一次（同一 code
-         *     不重试）。模板/分组/代理同样在换码之前校验。status = authorized 时凭据已落库；
+         *     不重试）。换码前重新校验模板/分组/归属和代理绑定，归属以本次提交为准。status = authorized 时凭据已落库；
          *     reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮
          *     （pending.client_id 已换成回调签发的 oaiapp_…，与下一轮 RT 必须同源）。
          */
@@ -3254,7 +3254,7 @@ export interface paths {
         /** 账号列表（分页/筛选/排序，含运行时视图；作用域 = JWT 归属） */
         get: operations["GetSupplierAccounts"];
         put?: never;
-        /** 创建账号（归属恒为 JWT 本人；携带他人 supplier_user_id ⇒ 400） */
+        /** 创建账号（归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400） */
         post: operations["PostSupplierAccounts"];
         delete?: never;
         options?: never;
@@ -3322,7 +3322,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批） */
+        /**
+         * 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         */
         post: operations["PostSupplierAccountsBatchImportCodexOauth"];
         delete?: never;
         options?: never;
@@ -3339,7 +3342,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批） */
+        /**
+         * 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         */
         post: operations["PostSupplierAccountsBatchImportCodexPat"];
         delete?: never;
         options?: never;
@@ -3373,7 +3379,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权） */
+        /**
+         * 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         */
         post: operations["PostSupplierAccountsCodexDeviceLoginComplete"];
         delete?: never;
         options?: never;
@@ -3393,7 +3402,7 @@ export interface paths {
         /**
          * 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
          * @description 与管理面同一条实现：模板/分组/代理校验后生成授权态；供应商面归属 **恒为 JWT 本人**
-         *     （无跨用户会话可越权）。平台不起回调监听，用户复制地址栏回调 URL 回传。
+         *     （携带 supplier_user_id，包括 null，返回 400）。平台不起回调监听，用户复制地址栏回调 URL 回传。
          */
         post: operations["PostSupplierAccountsCodexSiwcLogin"];
         delete?: never;
@@ -3411,7 +3420,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code） */
+        /**
+         * 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         */
         post: operations["PostSupplierAccountsCodexSiwcLoginComplete"];
         delete?: never;
         options?: never;
@@ -4380,7 +4392,7 @@ export interface components {
             CacheDomain?: string | null;
             /**
              * Format: int64
-             * @description 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；只读回显，写面 PATCH /accounts/{id} 的 supplier_user_id）
+             * @description 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
              */
             supplier_user_id?: number | null;
             /**
@@ -4659,8 +4671,16 @@ export interface components {
             /** @description 可选；缺省 25（导入面裁决）；<1 → 归 25 */
             max_concurrency?: number;
         };
+        CodexCreationOwner: {
+            /**
+             * Format: int64
+             * @description 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+             */
+            supplier_user_id?: number | null;
+        };
+        CodexOAuthImportBody: components["schemas"]["SupplierCodexOAuthImportBody"] & components["schemas"]["CodexCreationOwner"];
         /** @description 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
-        CodexOAuthImportBody: {
+        SupplierCodexOAuthImportBody: {
             items: components["schemas"]["CodexOAuthImportItem"][];
             /**
              * Format: int64
@@ -4686,14 +4706,10 @@ export interface components {
              * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
              */
             proxy_id?: number;
-            /**
-             * Format: int64
-             * @description 保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）
-             */
-            supplier_user_id?: number | null;
         };
+        CodexPATImportBody: components["schemas"]["SupplierCodexPATImportBody"] & components["schemas"]["CodexCreationOwner"];
         /** @description 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
-        CodexPATImportBody: {
+        SupplierCodexPATImportBody: {
             items: components["schemas"]["CodexPATImportItem"][];
             /**
              * Format: int64
@@ -4719,11 +4735,6 @@ export interface components {
              * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
              */
             proxy_id?: number;
-            /**
-             * Format: int64
-             * @description 保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）
-             */
-            supplier_user_id?: number | null;
         };
         /**
          * @description 登录上游；省略 = codex。
@@ -4745,8 +4756,9 @@ export interface components {
             /** @description 设备码有效期（0 = 上游未下发） */
             expires_in_seconds: number;
         };
+        CodexDeviceLoginCompleteBody: components["schemas"]["SupplierCodexDeviceLoginCompleteBody"] & components["schemas"]["CodexCreationOwner"];
         /** @description 手动完成设备码登录；发起阶段不产生服务端会话。 */
-        CodexDeviceLoginCompleteBody: {
+        SupplierCodexDeviceLoginCompleteBody: {
             provider?: components["schemas"]["DeviceLoginProvider"];
             /** @description 发起响应原样回传 */
             device_auth_id: string;
@@ -4789,8 +4801,9 @@ export interface components {
             /** @description authorized：true = 新建账号，false = 更新既有账号凭据 */
             imported?: boolean;
         };
+        SIWCLoginStart: components["schemas"]["SupplierSIWCLoginStart"] & components["schemas"]["CodexCreationOwner"];
         /** @description 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。 */
-        SIWCLoginStart: {
+        SupplierSIWCLoginStart: {
             /**
              * Format: int64
              * @description 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
@@ -4828,8 +4841,9 @@ export interface components {
             /** @description 授权页的 agent_name_hint（第一轮生效） */
             agent_name: string;
         };
+        SIWCLoginCompleteBody: components["schemas"]["SupplierSIWCLoginCompleteBody"] & components["schemas"]["CodexCreationOwner"];
         /** @description 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。 */
-        SIWCLoginCompleteBody: {
+        SupplierSIWCLoginCompleteBody: {
             /**
              * Format: int64
              * @description 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
@@ -14972,7 +14986,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CodexOAuthImportBody"];
+                "application/json": components["schemas"]["SupplierCodexOAuthImportBody"];
             };
         };
         responses: {
@@ -14997,7 +15011,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CodexPATImportBody"];
+                "application/json": components["schemas"]["SupplierCodexPATImportBody"];
             };
         };
         responses: {
@@ -15047,7 +15061,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CodexDeviceLoginCompleteBody"];
+                "application/json": components["schemas"]["SupplierCodexDeviceLoginCompleteBody"];
             };
         };
         responses: {
@@ -15072,7 +15086,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SIWCLoginStart"];
+                "application/json": components["schemas"]["SupplierSIWCLoginStart"];
             };
         };
         responses: {
@@ -15097,7 +15111,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SIWCLoginCompleteBody"];
+                "application/json": components["schemas"]["SupplierSIWCLoginCompleteBody"];
             };
         };
         responses: {

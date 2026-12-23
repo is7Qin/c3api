@@ -70,6 +70,128 @@ func (s publicationGroupsUnavailable) GetAccountGroups(context.Context, int64) (
 	return nil, context.DeadlineExceeded
 }
 
+func TestCodexCreationOwnerPG(t *testing.T) {
+	ctx := t.Context()
+	seed, repos := newCodexImportPG(t)
+	_, tpl, gid := seedCodexImportTemplates(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "owner@example.com")
+	other := seedSupplierUserSvc(t, repos, "other@example.com")
+	private := seedPrivateProxy(t, seed, owner.ID, "owner")
+	platform := domain.CodexPATImportItem{CodexEmail: "platform@example.com", CodexAccountID: "old", CodexPATKey: "original"}
+	owned := domain.CodexPATImportItem{CodexEmail: "owned@example.com", CodexAccountID: "new", CodexPATKey: "new"}
+	res, err := seed.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{platform}, &tpl, nil, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+	lookup := func(item domain.CodexPATImportItem) (*domain.Account, *domain.AccountExt) {
+		t.Helper()
+		ext, err := repos.FindAccountExtByCodexKey(ctx, item.CodexEmail, item.CodexAccountID, credential.TypeCodexPAT)
+		require.NoError(t, err)
+		acc, err := repos.GetAccount(ctx, ext.AccountID)
+		require.NoError(t, err)
+		return acc, ext
+	}
+	original, _ := lookup(platform)
+	platform.CodexPATKey = "rejected"
+	pub, reload := &notifyRecorder{}, &fakeSupplierViewReloader{}
+	svc := New(Deps{Store: repos, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+	cfg := domain.CodexImportConfig{SupplierUserID: &owner.ID, ProxyID: &private, Enabled: new(false)}
+	res, err = svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{platform, owned}, &tpl, &gid, cfg)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+	require.Zero(t, res.Updated)
+	require.Len(t, res.Failed, 1)
+	require.Zero(t, res.Failed[0].Index)
+	require.Equal(t, []notify.Change{{SupplierView: true, Groups: []int64{gid}}}, pub.changes)
+	require.Equal(t, 1, reload.calls)
+	unchanged, ext := lookup(platform)
+	require.Equal(t, original.LifecycleRevision, unchanged.LifecycleRevision)
+	require.Zero(t, unchanged.SupplierUserID)
+	require.Equal(t, "original", *ext.CodexPATKey)
+	checkOwned := func(key string) *domain.Account {
+		t.Helper()
+		acc, ext := lookup(owned)
+		require.Equal(t, key, *ext.CodexPATKey)
+		require.Equal(t, owner.ID, acc.SupplierUserID)
+		require.Equal(t, &private, acc.ProxyID)
+		require.False(t, acc.Enabled)
+		groups, err := repos.GetAccountGroups(ctx, acc.ID)
+		require.NoError(t, err)
+		require.Equal(t, []int64{gid}, groups)
+		return acc
+	}
+	created := checkOwned("new")
+	// A supplier cannot discover or take over the same identity owned by someone else.
+	pub.changes = nil
+	owned.CodexPATKey = "foreign"
+	res, err = svc.ImportCodexPATAccounts(supplierScopeCtx(other.ID), []domain.CodexPATImportItem{owned}, &tpl, &gid, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Len(t, res.Failed, 1)
+	require.Empty(t, pub.changes)
+	require.Equal(t, created.LifecycleRevision, checkOwned("new").LifecycleRevision)
+	_, total, err := repos.ListAccounts(ctx, repository.ListQuery{Name: owned.CodexEmail})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total, "failed duplicate must not leave an orphan")
+	for _, deleted := range []bool{false, true} {
+		if deleted {
+			require.NoError(t, repos.DeleteAccount(ctx, created.ID))
+		}
+		before, ext := lookup(owned)
+		pub.changes = nil
+		owned.CodexPATKey = "wrong-owner"
+		res, err = svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{owned}, &tpl, nil, domain.CodexImportConfig{SupplierUserID: &other.ID})
+		require.NoError(t, err)
+		require.Len(t, res.Failed, 1)
+		require.Empty(t, pub.changes)
+		after, unchanged := lookup(owned)
+		require.Equal(t, before.DeletedAt, after.DeletedAt)
+		require.Equal(t, before.LifecycleRevision, after.LifecycleRevision)
+		require.Equal(t, ext.CodexPATKey, unchanged.CodexPATKey)
+		owned.CodexPATKey = "same-owner"
+		if deleted {
+			owned.CodexPATKey = "restored"
+		}
+		res, err = svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{owned}, &tpl, new(int64(999999)), domain.CodexImportConfig{SupplierUserID: &owner.ID, Enabled: new(true)})
+		require.NoError(t, err)
+		require.Equal(t, 1, res.Updated)
+		require.Nil(t, checkOwned(owned.CodexPATKey).DeletedAt)
+		require.Len(t, pub.changes, 1)
+		require.Equal(t, deleted, pub.changes[0].SupplierView)
+	}
+	owned.CodexPATKey = "no-owner-specified"
+	res, err = svc.ImportCodexPATAccounts(ctx, []domain.CodexPATImportItem{owned}, &tpl, nil, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Updated)
+	checkOwned(owned.CodexPATKey)
+}
+
+func TestCodexCreationOwnerInvalidPG(t *testing.T) {
+	ctx := t.Context()
+	_, repos := newCodexImportPG(t)
+	tpl, _, gid := seedCodexImportTemplates(t, repos)
+	rows := []domain.CodexOAuthImportItem{{CodexEmail: "row@example.com", CodexAccountID: "acct", CodexOAuthToken: "at", CodexOAuthRefreshToken: "rt"}}
+	pub, reload := &notifyRecorder{}, &fakeSupplierViewReloader{}
+	svc := New(Deps{Store: repos, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes})
+	for _, user := range []domain.User{
+		{Email: "user@example.com", Role: domain.RoleUser, Status: domain.UserStatusActive},
+		{Email: "disabled@example.com", Role: domain.RoleSupplier, Status: domain.UserStatusDisabled},
+	} {
+		user.PasswordHash = "fixture"
+		u, err := repos.CreateUser(ctx, &user)
+		require.NoError(t, err)
+		res, err := svc.ImportCodexOAuthAccounts(ctx, rows, &tpl, &gid, domain.CodexImportConfig{SupplierUserID: &u.ID})
+		require.NoError(t, err)
+		require.Len(t, res.Failed, 1)
+		require.Zero(t, res.Imported)
+	}
+	_, err := repos.FindAccountExtByCodexKey(ctx, rows[0].CodexEmail, rows[0].CodexAccountID, credential.TypeCodexOAuth)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+	_, total, err := repos.ListAccounts(ctx, repository.ListQuery{Name: rows[0].CodexEmail})
+	require.NoError(t, err)
+	require.Zero(t, total)
+	require.Empty(t, pub.changes)
+	require.Zero(t, reload.calls)
+}
+
 func TestAccountPublicationPG(t *testing.T) {
 	t.Run("ungrouped proxy expansion cancellation rolls back creation", func(t *testing.T) {
 		pool := pgtest.OpenPool(t, pgtest.Clone(t))

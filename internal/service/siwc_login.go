@@ -76,7 +76,7 @@ func (s *Service) siwcProvider() (SIWCProvider, error) {
 //
 // 校验顺序与 CompleteDeviceLogin 一致（非法模板/分组/代理 ⇒ 在**任何**上游交互
 // 之前失败），因此拿到的 authorize URL 一定对应一个可落库的配置。
-func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID, proxyID *int64) (*SIWCLoginAuthorization, error) {
+func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID *int64, binding *domain.CodexImportConfig) (*SIWCLoginAuthorization, error) {
 	p, err := s.siwcProvider()
 	if err != nil {
 		return nil, err
@@ -84,7 +84,7 @@ func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID, prox
 	if err := s.checkCodexImportTemplate(ctx, &tplID, credential.TypeSIWC); err != nil {
 		return nil, err
 	}
-	if err := s.checkSIWCLoginScope(ctx, groupID, proxyID); err != nil {
+	if _, err := s.prepareLogin(ctx, groupID, binding); err != nil {
 		return nil, err
 	}
 	pending, err := p.Start(ctx)
@@ -107,7 +107,7 @@ func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID, prox
 //
 // 顺序是契约：模板/分组/代理都在换码**之前**校验——回调 URL 里的授权码只能消费
 // 一次，非法代理若拖到落库才报，就把用户的码烧了。
-func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPending, callbackURL string, tplID int64, groupID, proxyID *int64) (*SIWCLoginCompletion, error) {
+func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPending, callbackURL string, tplID int64, groupID *int64, binding *domain.CodexImportConfig) (*SIWCLoginCompletion, error) {
 	p, err := s.siwcProvider()
 	if err != nil {
 		return nil, err
@@ -120,7 +120,8 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 	if err := s.checkCodexImportTemplate(ctx, &tplID, credential.TypeSIWC); err != nil {
 		return nil, err
 	}
-	if err := s.checkSIWCLoginScope(ctx, groupID, proxyID); err != nil {
+	cfg, err := s.prepareLogin(ctx, groupID, binding)
+	if err != nil {
 		return nil, err
 	}
 	status, cred, next, err := p.Complete(ctx, pending, callbackURL)
@@ -154,9 +155,8 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 		return nil, fmt.Errorf("%w: 登录响应凭据不完整，请重新登录", serviceerr.ErrUpstream)
 	}
 	// 落库复用设备码登录/批量导入的**同一**核心（新建/更新/软删复活/同键冲突
-	// 四态同一实现）；配置面只带代理（SIWC 登录面没有其它配置入参）。
-	outcomes := s.importCodexAccounts(ctx, []codexImportRow{row}, tplID, groupID, credential.TypeSIWC,
-		domain.CodexImportConfig{ProxyID: proxyID})
+	// 四态同一实现）。归属与代理只用本次完成请求重新校验的配置。
+	outcomes := s.importCodexAccounts(ctx, []codexImportRow{row}, tplID, groupID, credential.TypeSIWC, cfg)
 	if len(outcomes) != 1 {
 		return nil, fmt.Errorf("service: SIWC 登录落库结果缺失")
 	}
@@ -177,24 +177,6 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 		Status: status, AccountID: out.AccountID, AccountName: out.AccountName,
 		Email: cred.Email, CodexAccountID: cred.Subject, Imported: out.Imported,
 	}, nil
-}
-
-// checkSIWCLoginScope 分组存在性 + 出口代理值域/可绑（在**任何**上游交互之前）。
-//
-// 三个判据都复用既有唯一实现，不新写第二份：`checkGroupsExist`（组不存在 ⇒ 404）、
-// `validateCodexImportConfig`（`proxy_id < 0` ⇒ 400；0/缺省 = 直连）、
-// `resolveBindableProxy`（越界 ⇒ 404，绑定谓词与创建/导入同源）。
-func (s *Service) checkSIWCLoginScope(ctx context.Context, groupID, proxyID *int64) error {
-	if groupID != nil {
-		if err := s.checkGroupsExist(ctx, []int64{*groupID}); err != nil {
-			return err
-		}
-	}
-	cfg := domain.CodexImportConfig{ProxyID: proxyID}
-	if err := validateCodexImportConfig(cfg); err != nil {
-		return err
-	}
-	return s.resolveBindableProxy(ctx, cfg.ProxyID, scopeSupplierUID(ctx))
 }
 
 // siwcImportRow 把登录材料组装成共享导入行（校验唯一入口在 newSIWCOAuthRow）。

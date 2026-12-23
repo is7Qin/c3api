@@ -77,13 +77,8 @@ func importCodexBatch[T any](s *Service, ctx context.Context, items []T, rowFn f
 	if err := s.checkCodexImportTemplate(ctx, tplID, credType); err != nil {
 		return nil, err
 	}
-	if err := validateCodexImportConfig(cfg); err != nil {
-		return nil, err
-	}
-	// 出口代理绑定（仅新建行生效）：谓词与创建/补丁面是**同一实现**
-	// （resolveBindableProxy，spec-proxy-pool §3.6）。整批语义：不可绑 → 404，
-	// 且本检查先于任何写入（逐行解析与落库都在后面）⇒ 一行都不会落库。
-	if err := s.resolveBindableProxy(ctx, cfg.ProxyID, scopeSupplierUID(ctx)); err != nil {
+	cfg, err := s.prepareCodexImport(ctx, cfg)
+	if err != nil {
 		return nil, err
 	}
 	res := &domain.ImportResult{}
@@ -318,13 +313,19 @@ func codexImportProxyID(cfg domain.CodexImportConfig) *int64 {
 	return nil
 }
 
-// scopeSupplierUID 目标账号的**归属**（供应商面恒 JWT 本人；管理面 0 = 平台自有）。
-// 提取成一处表达式：绑定谓词与落库必须用同一个归属值，抄第二遍就是两条真相。
-func scopeSupplierUID(ctx context.Context) int64 {
-	if sc := domain.AccountScopeFrom(ctx); sc.Set {
-		return sc.OwnerUID
+// 整批写入或登录授权前确定归属并校验代理绑定。平台缺省保留 nil，重导时不要求原账号归属为空。
+func (s *Service) prepareCodexImport(ctx context.Context, cfg domain.CodexImportConfig) (domain.CodexImportConfig, error) {
+	if err := validateCodexImportConfig(cfg); err != nil {
+		return cfg, err
 	}
-	return 0
+	owner, err := s.resolveCreationOwner(ctx, cfg.SupplierUserID, cfg.ProxyID)
+	if err != nil {
+		return cfg, err
+	}
+	if owner > 0 {
+		cfg.SupplierUserID = &owner
+	}
+	return cfg, nil
 }
 
 // codexImportOutcome 单行导入结果（**提交点事实**：账号 id/名称取自本次写事务，
@@ -401,6 +402,10 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 		if err != nil {
 			return codexImportOutcome{}, err
 		}
+		// 非空归属是重导的前置条件，不是转属指令。并发转属会推进本次 CAS 的 C。
+		if cfg.SupplierUserID != nil && *cfg.SupplierUserID != acc.SupplierUserID {
+			return codexImportOutcome{}, conflictErr("账号归属不匹配，本行未写入")
+		}
 		if err := s.updateCodexCredentials(ctx, acc, row, credType); err != nil {
 			return codexImportOutcome{}, err
 		}
@@ -410,8 +415,6 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 	// 不存在 → imported：单行事务。直调 tx 版 repo 原始方法——不调
 	// service.CreateAccount（invalidate/publish 副作用面在事务回滚时已发）；
 	// 副作用批末一次（importCodexAccounts）。
-	// 归属（§2.5）：供应商面导入恒写 JWT 本人（作用域注入）；管理面 = 平台自有。
-	supplierUID := scopeSupplierUID(ctx)
 	var identity *domain.CodexIdentity
 	if credType != credential.TypeBPS {
 		id := NewCodexIdentity()
@@ -427,7 +430,7 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 			CacheDomain:              codexImportCacheDomain(cfg),
 			// 出口代理（同样仅新建行）：谓词已在批入口校验过（整批 404）。
 			ProxyID:        codexImportProxyID(cfg),
-			SupplierUserID: supplierUID,
+			SupplierUserID: derefInt64(cfg.SupplierUserID),
 		})
 		if err != nil {
 			return err
@@ -485,6 +488,9 @@ func (s *Service) updateCodexCredentials(ctx context.Context, acc *domain.Accoun
 // 文案**不得回显他人 id**：判据里只出现本次请求自带的 email/account_id（那是
 // 调用方自己的输入），归属与行 id 一律不出现——越域探针拿不到任何他人信息。
 func importKeyConflictErr(err error) error {
+	if errors.Is(err, repository.ErrInvalidInput) {
+		return ErrInvalidInput // 不回显归属校验中的用户角色、状态等内部信息。
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		return conflictErr("键冲突：同 (codex_email, codex_account_id) 的同组账号已存在或并发导入，本行未写入")

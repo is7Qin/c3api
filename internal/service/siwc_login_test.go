@@ -109,11 +109,11 @@ func TestSIWCLoginStartValidatesBeforeUpstream(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotFound, "分组不存在 → 404")
 
 	neg := int64(-1)
-	_, err = svc.StartSIWCLogin(ctx, 11, nil, &neg)
+	_, err = svc.StartSIWCLogin(ctx, 11, nil, &domain.CodexImportConfig{ProxyID: &neg})
 	require.ErrorIs(t, err, ErrInvalidInput, "proxy_id < 0 → 400")
 
 	gone := int64(999)
-	_, err = svc.StartSIWCLogin(ctx, 11, nil, &gone)
+	_, err = svc.StartSIWCLogin(ctx, 11, nil, &domain.CodexImportConfig{ProxyID: &gone})
 	require.ErrorIs(t, err, ErrNotFound, "代理不可见/不存在 → 404")
 
 	require.Zero(t, provider.startHits, "校验失败不得生成授权态")
@@ -182,9 +182,50 @@ func TestSIWCLoginCompleteValidatesScopeBeforeExchange(t *testing.T) {
 	_, err := svc.CompleteSIWCLogin(ctx, p, cb, 11, &bad, nil)
 	require.ErrorIs(t, err, ErrNotFound)
 	neg := int64(-1)
-	_, err = svc.CompleteSIWCLogin(ctx, p, cb, 11, nil, &neg)
+	_, err = svc.CompleteSIWCLogin(ctx, p, cb, 11, nil, &domain.CodexImportConfig{ProxyID: &neg})
 	require.ErrorIs(t, err, ErrInvalidInput)
 	require.Zero(t, provider.completeHits, "范围校验失败不得换码")
+}
+
+func TestCodexCreationOwnerEligibilityBeforeLogin(t *testing.T) {
+	ctx := t.Context()
+	_, store, provider := siwcLoginFixture(t)
+	dev := &fakeCodexLoginProvider{}
+	svc := New(Deps{Store: store, Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes, SIWCLogin: provider, CodexLogin: dev})
+	store.users[7] = &domain.User{ID: 7, Role: domain.RoleSupplier, Status: domain.UserStatusDisabled}
+	store.users[8] = &domain.User{ID: 8, Role: domain.RoleUser, Status: domain.UserStatusActive}
+	for _, uid := range []int64{7, 8, 9} { // disabled, wrong role, missing
+		cfg := &domain.CodexImportConfig{SupplierUserID: &uid}
+		_, err := svc.StartSIWCLogin(ctx, 11, nil, cfg)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		_, err = svc.CompleteSIWCLogin(ctx, provider.pending, "http://127.0.0.1:1455/auth/callback", 11, nil, cfg)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Zero(t, provider.startHits+provider.completeHits)
+		_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 12, nil, cfg)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Zero(t, dev.pollHits)
+	}
+}
+
+func TestSIWCLoginCreationOwnerRecheckedAtCompletion(t *testing.T) {
+	svc, store, provider := siwcLoginFixture(t)
+	ctx := t.Context()
+	store.users[7] = &domain.User{ID: 7, Role: domain.RoleSupplier, Status: domain.UserStatusActive}
+	store.users[8] = &domain.User{ID: 8, Role: domain.RolePlatformAdmin, Status: domain.UserStatusActive}
+	first := &domain.CodexImportConfig{SupplierUserID: new(int64(7))}
+	last := &domain.CodexImportConfig{SupplierUserID: new(int64(8))}
+	start, err := svc.StartSIWCLogin(ctx, 11, nil, first)
+	require.NoError(t, err)
+	provider.status = domain.SIWCLoginAuthorized
+	provider.cred = new(siwcCred("owner@example.com", "subject", "client"))
+	const callback = "http://127.0.0.1:1455/auth/callback?code=c&state=state-1"
+	res, err := svc.CompleteSIWCLogin(ctx, start.Pending, callback, 11, nil, last)
+	require.NoError(t, err)
+	require.Equal(t, int64(8), store.accs[res.AccountID].SupplierUserID)
+	provider.cred = new(siwcCred("owner@example.com", "subject", "changed"))
+	_, err = svc.CompleteSIWCLogin(ctx, start.Pending, callback, 11, nil, first)
+	require.ErrorIs(t, err, ErrConflict)
+	require.Equal(t, "rt-client", *store.accExts[res.AccountID].CodexOAuthRefreshToken)
 }
 
 // TestSIWCLoginCompleteStatusMapping 三种终态与四类错误的映射（spec §5.3）。

@@ -71,15 +71,45 @@ func (s *Service) StartDeviceLogin(ctx context.Context, provider domain.DeviceLo
 	}, nil
 }
 
-// CompleteDeviceLogin validates the local template/group/proxy before performing
+// 登录只接收代理和归属，不把它们塞进设备凭据或 SIWC pending。
+// 模板校验后、授权前确认分组和绑定；落库使用本次校验的同一份配置。
+func (s *Service) prepareLogin(ctx context.Context, groupID *int64, binding *domain.CodexImportConfig) (domain.CodexImportConfig, error) {
+	var cfg domain.CodexImportConfig
+	if groupID != nil {
+		if err := s.checkGroupsExist(ctx, []int64{*groupID}); err != nil {
+			return cfg, err
+		}
+	}
+	if binding != nil {
+		cfg.ProxyID = binding.ProxyID
+		cfg.SupplierUserID = binding.SupplierUserID
+	}
+	resolved, err := s.prepareCodexImport(ctx, cfg)
+	if err != nil || cfg.SupplierUserID == nil {
+		return resolved, err
+	}
+	// 显式目标在发起/换码前预检，避免烧掉一次性授权；新建事务仍锁行复核。
+	u, err := s.GetUser(ctx, *resolved.SupplierUserID)
+	if errors.Is(err, ErrNotFound) {
+		return resolved, ErrInvalidInput
+	}
+	if err != nil {
+		return resolved, err
+	}
+	if !domain.CanOwnSupplierAccount(u.Role, u.Status) {
+		return resolved, ErrInvalidInput
+	}
+	return resolved, nil
+}
+
+// CompleteDeviceLogin validates the local template/group/owner/proxy before performing
 // exactly one upstream poll. For an authorized BPS login, the provider SDK
 // generates the DeviceProfile server-side before persistence. Pending is
 // returned to the browser for a manual retry; no service-side timer, Redis
 // session, or automatic request exists.
 //
-// proxyID 与 groupID 同序：必须在 PollDeviceFlow **之前**校验——上游授权码只能
-// 消费一次，非法代理若拖到落库才报，就把用户的码烧了。
-func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.DeviceLoginProvider, authID, userCode string, tplID int64, groupID, proxyID *int64) (*domain.CodexLoginResult, error) {
+// 分组与绑定都必须在 PollDeviceFlow 之前校验，上游授权码只能消费一次。
+func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.DeviceLoginProvider, authID, userCode string, tplID int64, groupID *int64, binding *domain.CodexImportConfig) (*domain.CodexLoginResult, error) {
 	p, credType, err := s.loginProvider(provider)
 	if err != nil {
 		return nil, err
@@ -90,21 +120,8 @@ func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.Devic
 	if err := s.checkCodexImportTemplate(ctx, &tplID, credType); err != nil {
 		return nil, err
 	}
-	if groupID != nil {
-		if err := s.checkGroupsExist(ctx, []int64{*groupID}); err != nil {
-			return nil, err
-		}
-	}
-	// 出口代理：值域走与导入面**同一份**校验（`<0` → 400；0/缺省 = 直连），绑定谓词
-	// 再走与创建/导入**同一份**实现（spec-proxy-pool §3.6）。两者都是必需的：
-	// resolveBindableProxy 对 `<=0` 是 no-op，少了值域校验，登录面会静默接受
-	// `proxy_id: -1` 并建出一个直连账号（三个契约点都写的是 `<0` → 400）。
-	// 越界 → 404，且不与上游发生任何交互（码未消费，用户可重试）。
-	cfg := domain.CodexImportConfig{ProxyID: proxyID}
-	if err := validateCodexImportConfig(cfg); err != nil {
-		return nil, err
-	}
-	if err := s.resolveBindableProxy(ctx, cfg.ProxyID, scopeSupplierUID(ctx)); err != nil {
+	cfg, err := s.prepareLogin(ctx, groupID, binding)
+	if err != nil {
 		return nil, err
 	}
 	status, tokens, err := p.PollDeviceFlow(ctx, authID, userCode)

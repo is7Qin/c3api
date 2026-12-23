@@ -406,7 +406,7 @@ paths:
       operationId: PostAccountsCodexDeviceLoginComplete
       tags: [accounts]
       summary: 完成 ChatGPT/BPS 设备码登录（单次轮询；pending 可再次调用）
-      description: provider=codex 或 bps；模板/group 校验先于上游轮询。授权成功后，BPS profile 由服务端直接调用 bps-sdk 生成并持久化。
+      description: provider=codex 或 bps；模板/分组/归属和代理绑定校验先于上游轮询。授权成功后，BPS profile 由服务端直接调用 bps-sdk 生成并持久化。
       requestBody:
         required: true
         content:
@@ -427,7 +427,7 @@ paths:
       summary: 发起 SIWC（Sign in with ChatGPT）登录（返回授权页 URL + 待授权状态）
       description: |
         无服务端会话：响应里的 pending（含 PKCE verifier）由**浏览器**持有，用户在授权页
-        完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。模板/分组/代理
+        完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。归属不写入 pending，完成时须重新提交。模板/分组/归属和代理绑定
         在生成授权态**之前**校验（错配 → 400 / 越域 → 404，不产生授权态）。
         平台**不**在 127.0.0.1:1455 起监听：授权页跳转失败是预期行为，用户从地址栏复制
         回调 URL 粘贴回控制台（这是操作事实，不是缺陷）。
@@ -451,7 +451,7 @@ paths:
       summary: 完成 SIWC 登录（单次换码；reauth_required 时按返回的 authorize_url 再走一轮）
       description: |
         回调形状/state 先校验（失败 → 400，**不消费**上游授权码），再换码一次（同一 code
-        不重试）。模板/分组/代理同样在换码之前校验。status = authorized 时凭据已落库；
+        不重试）。换码前重新校验模板/分组/归属和代理绑定，归属以本次提交为准。status = authorized 时凭据已落库；
         reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮
         （pending.client_id 已换成回调签发的 oaiapp_…，与下一轮 RT 必须同源）。
       requestBody:
@@ -4287,7 +4287,7 @@ paths:
     post:
       operationId: PostSupplierAccounts
       tags: [supplier]
-      summary: 创建账号（归属恒为 JWT 本人；携带他人 supplier_user_id ⇒ 400）
+      summary: 创建账号（归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400）
       requestBody:
         required: true
         content:
@@ -4361,11 +4361,12 @@ paths:
       operationId: PostSupplierAccountsBatchImportCodexOauth
       tags: [supplier]
       summary: 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
+      description: 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/CodexOAuthImportBody' }
+            schema: { $ref: '#/components/schemas/SupplierCodexOAuthImportBody' }
       responses:
         '200':
           description: 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200）
@@ -4379,11 +4380,12 @@ paths:
       operationId: PostSupplierAccountsBatchImportCodexPat
       tags: [supplier]
       summary: 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
+      description: 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/CodexPATImportBody' }
+            schema: { $ref: '#/components/schemas/SupplierCodexPATImportBody' }
       responses:
         '200':
           description: 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200）
@@ -4414,11 +4416,12 @@ paths:
       operationId: PostSupplierAccountsCodexDeviceLoginComplete
       tags: [supplier]
       summary: 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权）
+      description: 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/CodexDeviceLoginCompleteBody' }
+            schema: { $ref: '#/components/schemas/SupplierCodexDeviceLoginCompleteBody' }
       responses:
         '200':
           description: 结果（status ∈ pending/authorized/expired/denied）
@@ -4434,12 +4437,12 @@ paths:
       summary: 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
       description: |
         与管理面同一条实现：模板/分组/代理校验后生成授权态；供应商面归属 **恒为 JWT 本人**
-        （无跨用户会话可越权）。平台不起回调监听，用户复制地址栏回调 URL 回传。
+        （携带 supplier_user_id，包括 null，返回 400）。平台不起回调监听，用户复制地址栏回调 URL 回传。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/SIWCLoginStart' }
+            schema: { $ref: '#/components/schemas/SupplierSIWCLoginStart' }
       responses:
         '200':
           description: 授权页 URL + 待授权状态
@@ -4453,11 +4456,12 @@ paths:
       operationId: PostSupplierAccountsCodexSiwcLoginComplete
       tags: [supplier]
       summary: 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
+      description: 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/SIWCLoginCompleteBody' }
+            schema: { $ref: '#/components/schemas/SupplierSIWCLoginCompleteBody' }
       responses:
         '200':
           description: 结果（status ∈ authorized/reauth_required/denied）
@@ -5695,8 +5699,7 @@ components:
         UpstreamCostMultiplier: { type: number, format: double, description: "采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）" }
         CacheDomain: { type: string, nullable: true, description: "共享缓存域（null = 账号私有域；软亲和一致性哈希的域标识；写面 PATCH /accounts/{id} 的 cache_domain 字段）" }
         # 归属（spec 2026-10-09 §2.5）：只读回显当前归属（管理面列表可展示/清空入口依赖它）；
-        # null = 平台自有；写面走 PATCH /accounts/{id} 的 supplier_user_id 字段。
-        supplier_user_id: { type: integer, format: int64, nullable: true, description: "供应商归属（null = 平台自有；非空 = 归属该 supplier uid；只读回显，写面 PATCH /accounts/{id} 的 supplier_user_id）" }
+        supplier_user_id: { type: integer, format: int64, nullable: true, description: "供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）" }
         # 出口代理绑定（spec-proxy-pool §3.6）：只读回显对**当前调用方可见**的代理；
         # 两个字段同生共死——对调用方不可见的代理，proxy_id 与 proxy_name 一律 null
         # （只把 name 置空等于承认"有个绑不上的代理"，仍是泄漏面）。
@@ -6085,7 +6088,24 @@ components:
         codex_account_id: { type: string, description: "组合幂等键②：上游账号/空间标识（必填）" }
         codex_pat_key: { type: string, description: "凭据：pat（必填非空）" }
         max_concurrency: { type: integer, description: "可选；缺省 25（导入面裁决）；<1 → 归 25" }
+    CodexCreationOwner:
+      type: object
+      properties:
+        supplier_user_id:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: "仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。"
+          x-omitempty: true
+          x-go-type: nullable.Nullable[int64]
+          x-go-type-import: { path: github.com/oapi-codegen/nullable }
+          x-go-type-skip-optional-pointer: true
     CodexOAuthImportBody:
+      allOf:
+        - $ref: '#/components/schemas/SupplierCodexOAuthImportBody'
+        - $ref: '#/components/schemas/CodexCreationOwner'
+    SupplierCodexOAuthImportBody:
       type: object
       required: [items, template_id]
       description: 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
@@ -6106,10 +6126,11 @@ components:
         # 「解绑」语义，故不是三态——缺省/0 = 直连，>0 = 绑定，<0 → 400 整批拒绝。
         # 谓词与创建面同源（spec-proxy-pool §3.6）：不可见/不可绑 → 404，整批一行不落库。
         proxy_id: { type: integer, format: int64, description: "可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）" }
-        # 归属（spec §2.5）：供应商面导入体出现该字段（含 null）⇒ 400；供应商面
-        # 归属恒写 JWT 本人。管理面（导入端点仅 /api/admin）保留字段以便 400 显式拒绝。
-        supplier_user_id: { type: integer, format: int64, nullable: true, description: "保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）" }
     CodexPATImportBody:
+      allOf:
+        - $ref: '#/components/schemas/SupplierCodexPATImportBody'
+        - $ref: '#/components/schemas/CodexCreationOwner'
+    SupplierCodexPATImportBody:
       type: object
       required: [items, template_id]
       description: 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
@@ -6128,7 +6149,6 @@ components:
         upstream_cost_multiplier: { type: number, format: double, minimum: 0, maximum: 10, description: "可选：新建账号的采购成本倍率（缺省 ×1；0–10，0 = 免费；越界 → 400 整批拒绝；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费））" }
         # 出口代理绑定（同上：仅新建行生效、非三态、谓词与创建面同源）。
         proxy_id: { type: integer, format: int64, description: "可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）" }
-        supplier_user_id: { type: integer, format: int64, nullable: true, description: "保留：供应商面出现 ⇒ 400（归属恒为 JWT 本人；导入不分配归属）" }
     DeviceLoginProvider:
       type: string
       enum: [codex, bps]
@@ -6147,6 +6167,10 @@ components:
         interval_seconds: { type: integer, description: "上游建议轮询间隔（前端在 pending 时用作重试节奏提示，缺省 5s）" }
         expires_in_seconds: { type: integer, description: "设备码有效期（0 = 上游未下发）" }
     CodexDeviceLoginCompleteBody:
+      allOf:
+        - $ref: '#/components/schemas/SupplierCodexDeviceLoginCompleteBody'
+        - $ref: '#/components/schemas/CodexCreationOwner'
+    SupplierCodexDeviceLoginCompleteBody:
       type: object
       required: [device_auth_id, user_code, template_id]
       description: 手动完成设备码登录；发起阶段不产生服务端会话。
@@ -6171,6 +6195,10 @@ components:
         codex_account_id: { type: string, nullable: true, description: "authorized：上游账号/空间标识（组合幂等键②）" }
         imported: { type: boolean, description: "authorized：true = 新建账号，false = 更新既有账号凭据" }
     SIWCLoginStart:
+      allOf:
+        - $ref: '#/components/schemas/SupplierSIWCLoginStart'
+        - $ref: '#/components/schemas/CodexCreationOwner'
+    SupplierSIWCLoginStart:
       type: object
       required: [template_id]
       description: 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
@@ -6194,6 +6222,10 @@ components:
         client_id: { type: string, description: "第一轮为空（用 SDK 的动态 client）；第二轮 = 回调签发的 oaiapp_…，必须与下一轮 refresh_token 同源替换" }
         agent_name: { type: string, description: "授权页的 agent_name_hint（第一轮生效）" }
     SIWCLoginCompleteBody:
+      allOf:
+        - $ref: '#/components/schemas/SupplierSIWCLoginCompleteBody'
+        - $ref: '#/components/schemas/CodexCreationOwner'
+    SupplierSIWCLoginCompleteBody:
       type: object
       required: [template_id, pending, callback_url]
       description: 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
