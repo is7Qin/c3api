@@ -34,8 +34,7 @@ type Dial403Facts struct {
 // Dial403Facts 在租约释放前一次比对。提交槽取此刻来源条目上的发布值，
 // 不以构造时的 AT 补空，也不跟随后续 Prepare 抬升的身份代际。
 func (p Prepared) Dial403Facts(err error, cred *domain.AccountCredential) Dial403Facts {
-	de, ok := errors.AsType[*codexsdk.DialError](err)
-	if !ok || de == nil || de.StatusCode != http.StatusForbidden || p.entry == nil {
+	if p.entry == nil {
 		return Dial403Facts{}
 	}
 	var snapshot, committed string
@@ -45,7 +44,7 @@ func (p Prepared) Dial403Facts(err error, cred *domain.AccountCredential) Dial40
 			committed = rotation.accessToken
 		}
 	}
-	return Dial403Facts{evidence: de.ForbiddenEvidence(p.entry.auth, snapshot, committed)}
+	return Dial403Facts{evidence: codexsdk.ResponsesForbiddenEvidence(err, p.entry.auth, snapshot, committed)}
 }
 
 // ObserveResponses403 只采样本次 SDK 调用返回的拒绝；不参与归因、重试或凭据决策。

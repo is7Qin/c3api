@@ -98,9 +98,10 @@ describe('complete 的 status 分派', () => {
   })
 })
 
-describe('失败面只按状态码映射固定文案', () => {
+describe('失败面按阶段和状态码映射固定文案', () => {
   it('400/409/502/503 分开，其余通用', () => {
-    assert.equal(siwcErrorKey(400), 'accounts.siwc.errorInvalidCallback')
+    assert.equal(siwcErrorKey(400, 'start'), 'accounts.siwc.errorStart')
+    assert.equal(siwcErrorKey(400, 'complete'), 'accounts.siwc.errorInvalidCallback')
     assert.equal(siwcErrorKey(409), 'accounts.login.errorConflict')
     assert.equal(siwcErrorKey(502), 'accounts.siwc.errorUpstream')
     assert.equal(siwcErrorKey(503), 'accounts.siwc.errorUnavailable')
@@ -187,6 +188,16 @@ describe('一轮登录的状态迁移', () => {
     const s = siwcCompleted(started, { status: 'weird' })
     assert.equal(s.phase, 'error')
     assert.equal(s.errorKey, 'accounts.siwc.errorGeneric')
+  })
+
+  it('发起阶段的 400 提示检查登录设置，不要求修正尚未收到的回调链接', () => {
+    const s = siwcFailed({ ...initialSiwcState(), phase: 'starting' }, 400)
+    assert.deepEqual(s, { ...initialSiwcState(), phase: 'error', errorKey: 'accounts.siwc.errorStart' })
+    for (const locale of [zh, en]) {
+      const text = locale.match(/"errorStart": "([^"]+)"/)?.[1]
+      assert.ok(text)
+      assert.doesNotMatch(text, /callback|回调/i)
+    }
   })
 
   it('有 pending 的失败回到 await（400 时服务端未消费授权码，改对链接可重试）', () => {
@@ -340,6 +351,7 @@ describe('API 客户端（两条相对路径，两个认证面共用）', () => 
 
 describe('动态 i18n key 的双语文案（extract 看不到，必须齐备）', () => {
   const dynamicKeys = [
+    'errorStart',
     'errorInvalidCallback',
     'errorUpstream',
     'errorUnavailable',

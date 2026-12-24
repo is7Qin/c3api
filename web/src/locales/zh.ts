@@ -732,6 +732,7 @@ export default {
       "done": "登录成功，账号已写入号池",
       "doneEmail": "登录成功：{{email}} 已写入号池",
       "denied": "你在授权页拒绝了本次登录",
+      "errorStart": "无法发起登录。请核对模板、账号归属、分组和代理后重试。",
       "errorInvalidCallback": "回调链接不合法（形状或 state 不匹配）。服务端未消费授权码——修正链接后可重试，或重新打开授权页复制新的回调链接。",
       "errorUpstream": "上游拒绝了本次请求。若反复出现，请确认该 ChatGPT 账号已开启「计划用量」授权后再试。",
       "errorUnavailable": "本部署未启用 SIWC 登录，请联系管理员。",

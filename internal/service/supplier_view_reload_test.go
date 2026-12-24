@@ -47,6 +47,39 @@ func (p *blockedAccountPublisher) Publish(ctx context.Context, ch notify.Change)
 	return p.err
 }
 
+func TestPublishDeadlineScope(t *testing.T) {
+	t.Run("account recovery", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fs, pub := newFakeStore(), &blockedAccountPublisher{}
+			acc := seedLifecycleAccount(t, fs)
+			fs.accGroups[acc.ID] = []int64{7}
+			svc := &Service{store: fs, inv: &invRecorder{}, pub: pub}
+			svc.invalidateAccountLifecycle(t.Context(), acc.ID)
+			require.Equal(t, &notify.Change{Groups: []int64{7}}, pub.last())
+			require.ErrorIs(t, pub.err, context.DeadlineExceeded)
+			require.Equal(t, time.Second, time.Since(pub.started))
+		})
+	})
+	for name, change := range map[string]notify.Change{
+		"rules":   {Rules: true},
+		"pricing": {Pricing: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pub := &blockedAccountPublisher{}
+				svc := &Service{pub: pub}
+				ctx, cancel := context.WithCancel(t.Context())
+				cancel()
+				svc.publish(ctx, change)
+				require.Equal(t, &change, pub.last())
+				require.False(t, pub.cancelled)
+				require.NoError(t, pub.err, "non-account notification should survive pool pressure")
+				require.Equal(t, 2*time.Second, time.Since(pub.started))
+			})
+		})
+	}
+}
+
 func TestSupplierViewReloadFailureStillPublishes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newFakeStore()

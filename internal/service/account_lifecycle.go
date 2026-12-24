@@ -70,8 +70,7 @@ func (s *Service) invalidateAccountLifecycle(ctx context.Context, id int64) {
 	if err != nil {
 		s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
 	}
-	s.inv.Accounts(gids, false)
-	s.publish(ctx, notify.Change{Groups: gids})
+	s.publishAccountChange(ctx, notify.Change{Groups: gids}, false)
 }
 
 // accountOrErr 生命周期端点统一回显：CAS 后重读（revision 已 +1，响应携带

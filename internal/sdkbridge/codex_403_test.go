@@ -119,6 +119,54 @@ func TestCodex403EvidenceFields(t *testing.T) {
 	require.Len(t, store.snapshot(), 1, "observation must not rotate credentials")
 }
 
+func TestCodex403EvidenceCallBoundary(t *testing.T) {
+	for _, entry := range []ResponsesEntrypoint{WSDial, RESTStream, RESTNonstream} {
+		t.Run(string(entry), func(t *testing.T) {
+			var prior *codexsdk.DialError
+			calls := 0
+			pool := testEgressPool(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if prior != nil {
+					return nil, fmt.Errorf("previous upgrade: %w", prior)
+				}
+				return &http.Response{Request: r, StatusCode: 403, Body: http.NoBody,
+					Header: http.Header{"X-Openai-Authorization-Error": {"missing_authorization_header"}}}, nil
+			}))
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			cred := domain.AccountCredential{AccountID: 42, IdentityRevision: 7, CredentialType: credential.TypeCodexOAuth,
+				OAuthToken: "test-at", OAuthRefreshToken: "test-rt"}
+			p := mustPrepare(t, a, &cred)
+			call := func() error {
+				var err error
+				body := []byte(`{"model":"gpt-4o","input":"test"}`)
+				switch entry {
+				case WSDial:
+					_, err = a.DialPrepared(t.Context(), p, a.DirectEgress(), codexsdk.Identity{})
+				case RESTStream:
+					_, err = a.StreamBodyPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+				case RESTNonstream:
+					_, err = a.ResponsesPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+				}
+				return err
+			}
+			direct := call()
+			require.ErrorAs(t, direct, &prior)
+			facts := p.Dial403Facts(direct, &cred)
+			require.Equal(t, "same", facts.evidence.VsSnapshot.String())
+			require.Equal(t, "missing", facts.evidence.AuthHint.String())
+			current := call()
+			require.Equal(t, 2, calls)
+			require.ErrorIs(t, current, prior)
+			var match *codexsdk.DialError
+			require.ErrorAs(t, current, &match)
+			require.Same(t, prior, match)
+			require.Equal(t, direct.Error(), current.Error())
+			require.Zero(t, p.Dial403Facts(current, &cred))
+			require.Equal(t, facts, p.Dial403Facts(direct, &cred))
+		})
+	}
+}
+
 func TestCodex403EvidenceReferences(t *testing.T) {
 	refresh := newCodexMockRefresh(t)
 	hint := base64.StdEncoding.EncodeToString([]byte(`{"error":{"code":"token_expired","message":"private-error"}}`))

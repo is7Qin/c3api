@@ -802,8 +802,9 @@
     不二次分类。重建 HTTP 400 信封为 `error.{type:invalid_request_error,code,message}`，
     已提交则 `event: error`（顶层 `type:error` + 同一 `error`）与唯一 `response.failed`
     携带相同 code/message。只有载荷、首帧守卫或 SDK 明确标记的 WS 读错是事件；
-    `sdkbridge.MarkWSReadError` 用本次 Body 的 `HTTPFallback()` 区分首 text 前 1009
-    回退（不查线程粘性）。标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
+    `sdkbridge.MarkWSReadError` 和 `ResponsesReadAdvice` 都通过 SDK 的 `ResponsesWSBody`
+    识别本次 WS 读体与首 text 前 1009 回退。原生 HTTP 读体上的同名方法无法证明来源。
+    标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
     `error.code` 和同层 `error.message`，不从 `type` 猜来源。判死及其他读错不投影，
     正常交付的 `response.failed` 不拦截。
     转换、其他协议、其他错误仍用各自既有形状。见 `TestResponsesInputError*`。

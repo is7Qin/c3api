@@ -68,6 +68,7 @@ export function siwcResultAction(status?: string | null): SIWCResultAction {
 
 /** 失败面只存固定的 i18n key，不接受服务端响应体文本。 */
 export type SIWCErrorKey =
+  | 'accounts.siwc.errorStart'
   | 'accounts.siwc.errorInvalidCallback'
   | 'accounts.login.errorConflict'
   | 'accounts.siwc.errorUpstream'
@@ -75,15 +76,12 @@ export type SIWCErrorKey =
   | 'accounts.siwc.errorGeneric'
 
 /**
- * 失败面 → i18n key。**只看 HTTP 状态码**，从不展示服务端响应体原文
- * （spec §6 凭据边界：错误体可能带上游细节）。
- *
- * 400 = 回调链接非法（改对链接可重试）；409 = 授权已消费但落库冲突（需重新登录）；
- * 502 = 上游拒绝（可能已消费，重试会走服务端的 reauth 分支）；503 = 本部署未装配
- * SIWC 登录（不是用户输入的问题，重试无用）。
+ * 按登录阶段和 HTTP 状态码选择固定文案，服务端错误体可能带上游细节。
+ * 发起阶段的 400 提示检查登录设置，已有 pending 时才提示修正回调链接。
+ * 409 需要重新登录，502 可重试，503 表示本部署未启用 SIWC。
  */
-export function siwcErrorKey(status?: number | null): SIWCErrorKey {
-  if (status === 400) return 'accounts.siwc.errorInvalidCallback'
+export function siwcErrorKey(status?: number | null, stage: 'start' | 'complete' = 'complete'): SIWCErrorKey {
+  if (status === 400) return stage === 'start' ? 'accounts.siwc.errorStart' : 'accounts.siwc.errorInvalidCallback'
   if (status === 409) return 'accounts.login.errorConflict'
   if (status === 502) return 'accounts.siwc.errorUpstream'
   if (status === 503) return 'accounts.siwc.errorUnavailable'
@@ -212,6 +210,6 @@ export function siwcFailed(prev: SIWCLoginState, status?: number | null): SIWCLo
     ...state,
     phase: state.pending ? 'await' : 'error',
     callbackProblem: '',
-    errorKey: siwcErrorKey(status),
+    errorKey: siwcErrorKey(status, prev.pending ? 'complete' : 'start'),
   }
 }

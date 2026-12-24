@@ -284,6 +284,12 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			require.JSONEq(t, fmt.Sprintf(`{"error":{"type":"invalid_request_error","code":%q,"message":%q}}`, code, want), w.Body.String())
 		})
 	}
+	// 用真实 WS 读体保留事件来源，下方各行独立检验错误字段投影。
+	up, _ := newCodexWSScriptUpstream(t, inputStatusReject)
+	f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+	body, err := f.streamFailure(t, domain.CodexResponsesTransportWS)
+	require.NotNil(t, body)
+	require.Equal(t, 400, statusOf(err))
 	for _, tc := range []struct {
 		name, raw string
 		status    int
@@ -307,7 +313,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		{"unrelated status", inputStatusReject, 403, clientStreamError{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cause := fmt.Errorf("wrapped: %w", codexReadHTTPError(http.NoBody, tc.status, tc.raw))
+			cause := fmt.Errorf("wrapped: %w", codexReadHTTPError(body, tc.status, tc.raw))
 			got := responsesInputError(cause, nil, tc.status, true)
 			require.Equal(t, tc.want, got)
 			if got.code != "" {

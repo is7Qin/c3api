@@ -138,7 +138,8 @@ func TestSupplierPublication(t *testing.T) {
 	require.NoError(t, err)
 	for _, r := range []replica{a, b} {
 		check(r, second, 3)
-		require.Equal(t, 1, r.clients.calls())
+		// 客户端失效在路由失效之后，首次选号不得等它完成。
+		waitFlush(t, func() bool { return r.clients.calls() == 1 })
 	}
 	_, err = a.svc.UpdateAccountsBatch(ctx, []int64{acc.ID}, repository.AccountPatch{SupplierUserID: new(int64(0))})
 	require.NoError(t, err)

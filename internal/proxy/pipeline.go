@@ -370,7 +370,15 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	// (local reject after reservation, panic mid-call) abandons its
 	// AttemptContext pin. Completed observations abandon as a no-op (CAS).
 	var openDispatch *dispatchObservation
-	defer func() { openDispatch.abandon() }()
+	var cancelRetry context.CancelFunc
+	defer func() {
+		// The shared HTTP deadline belongs to this request. A defer inside
+		// the loop would disable open-coded defers even on first-hop success.
+		if cancelRetry != nil {
+			cancelRetry()
+		}
+		openDispatch.abandon()
+	}()
 	// 防呆（spec：failover_attempts=0 直构绕过 validate 下限）：循环零次执行时
 	// 首次 Select 已占并发槽，耗尽路径按此标志补 Release——N>=1 恒 true，不双释放。
 	attempted := false
@@ -380,7 +388,6 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		dispatched = 1
 	}
 	dispatchCtx := r.Context()
-	var cancelRetry context.CancelFunc
 	for dispatched <= maxAttempts && dispatched > 0 {
 		attempted = true
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
@@ -418,8 +425,8 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 					p.wsConns.promote(st.client)
 				}
 			} else if cancelRetry == nil {
-				dispatchCtx, cancelRetry = context.WithDeadlineCause(r.Context(), *deadline, errGatewayUpstreamTimeout)
-				defer cancelRetry() // one deadline shared by all remaining HTTP attempts
+				retryCtx, cancel := context.WithDeadlineCause(r.Context(), *deadline, errGatewayUpstreamTimeout)
+				dispatchCtx, cancelRetry = retryCtx, cancel
 			}
 		}
 		lastSel = sel
@@ -710,10 +717,9 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 	return lastErrMsg, false, limit
 }
 
-// writeFailoverExhausted 耗尽收尾阶段（failoverLoopWithPlan 提取）：按最后一次尝试
-// 的 kind/HTTPStatus/Message 重新分类取 then → status/头透传 → buildLog +
-// recordLog → 统一写出（via rule.UnifiedMessage；WS/HTTP 分流）。字段/文案/时机
-// 逐字一致。
+// writeFailoverExhausted 按最后一次尝试收尾。普通 429 复用本跳的规则决议，
+// 其余失败在此分类。未提交且规则未覆写的 429 优先返回本跳 SDK 提示的剩余秒数，
+// 向上取整。记录错误后由 sink 分流写出。
 //
 // lastOrdinal 是最后一次实际尝试的序号（0 = 循环一次 dispatch 都没发——
 // 该情况下耗尽行的 attempt_ordinal 保持 NULL）。

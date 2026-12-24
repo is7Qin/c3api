@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -166,7 +167,7 @@ func TestReservePreviousTarget(t *testing.T) {
 func TestReservePreviousGates(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	for _, gate := range []string{"fresh", "abandoned", "budget", "disabled", "latched", "unhealthy", "supplier", "busy", "cluster", "stale locator", "decision"} {
-		t.Run(gate, func(t *testing.T) {
+		check := func(t *testing.T) {
 			a := oauthAcc(1, 4)
 			s, route := newConversationSched(t, a, oauthAcc(2, 1))
 			exec := Execution{MaxAttempts: 2}
@@ -221,7 +222,9 @@ func TestReservePreviousGates(t *testing.T) {
 			current, ok := plan.CurrentAttempt()
 			require.Equal(t, had, ok)
 			require.Equal(t, prev, current)
-		})
+		}
+		// Freeze time across setup and reservation so the cluster sample stays fresh.
+		t.Run(gate, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
 

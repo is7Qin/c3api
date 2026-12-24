@@ -11,6 +11,8 @@ import (
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // upstreamInputCodes 输入内容族码集（spec-inband-input-error-kind §11）：
@@ -62,8 +64,15 @@ func TestResponsesWSReadMarker(t *testing.T) {
 	event, fallback := ResponsesErrorSource(he)
 	require.False(t, event, "裸 HTTPError 不能证明来源")
 	require.False(t, fallback)
+	event, fallback = ResponsesErrorSource(MarkWSReadError(http.NoBody, he))
+	require.False(t, event, "裸 HTTP 流不能证明 WS 错误来源")
+	require.False(t, fallback)
+	up := newWSReuseUpstream(t, "", wsReuseStep{created: true, id: "r1"})
+	a, _ := wsReuseCodex(t, up)
+	body := wsReuseStream(t, a, wsReuseCred(), newWSReuseSess("inst").identity(), domain.CodexResponsesTransportWS).Body
+	readAndCloseBody(t, body)
 	var marked error
-	allocs := testing.AllocsPerRun(100, func() { marked = MarkWSReadError(http.NoBody, he) })
+	allocs := testing.AllocsPerRun(100, func() { marked = MarkWSReadError(body, he) })
 	require.Zero(t, allocs)
 	require.ErrorIs(t, marked, he)
 	require.Equal(t, he.Error(), marked.Error())

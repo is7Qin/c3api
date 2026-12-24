@@ -1051,18 +1051,24 @@ func New(deps Deps) *Service {
 	return s
 }
 
-// publish 在提交后尽力广播，失败由 Publisher 告警，不回滚业务。与凭据轮转的组广播
-// 同样给 1s 独立预算，覆盖连接池等待与 pg_notify；不继承请求取消或本地重载的期限。
+// publish 在提交后脱离请求取消。规则等通知没有周期重载兜底，沿用原有等待策略。
 func (s *Service) publish(ctx context.Context, ch notify.Change) {
-	if s.pub == nil {
+	s.publishWithBudget(ctx, ch, 0)
+}
+
+// publishWithBudget 仅在调用方指定预算时限制连接池等待和 pg_notify。
+// 失败由 Publisher 告警，不回滚业务。
+func (s *Service) publishWithBudget(ctx context.Context, ch notify.Change, budget time.Duration) {
+	if s.pub == nil || ch.IsEmpty() {
 		return
 	}
-	if ch.IsEmpty() {
-		return // 空 Change：无任何变更语义
+	ctx = context.WithoutCancel(ctx)
+	if budget > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
 	}
-	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-	defer cancel()
-	_ = s.pub.Publish(pctx, ch)
+	_ = s.pub.Publish(ctx, ch)
 }
 
 // publishAccountChange 仅在提交后调用。先尝试装载财务视图，失败仍标记路由并广播。
@@ -1072,7 +1078,7 @@ func (s *Service) publishAccountChange(ctx context.Context, ch notify.Change, en
 		s.supplierViewReload.Reload(context.WithoutCancel(ctx)) // 主动期限由装载器统一执行。
 	}
 	s.inv.Accounts(ch.Groups, ch.Clients)
-	s.publish(ctx, ch)
+	s.publishWithBudget(ctx, ch, time.Second)
 }
 
 // validateBaseURL 校验 base_url：可解析、有 scheme/host，且路径不以 /v1

@@ -732,6 +732,7 @@ export default {
       "done": "Signed in — the account has been added to the pool",
       "doneEmail": "Signed in as {{email}} — the account has been added to the pool",
       "denied": "You denied the sign-in on the authorization page",
+      "errorStart": "Could not start sign-in. Check the template, account owner, group, and proxy, then try again.",
       "errorInvalidCallback": "The callback link is not valid (its shape or state does not match). The server did not consume the authorization grant — fix the link and retry, or reopen the authorization page for a fresh one.",
       "errorUpstream": "The upstream rejected this request. If it keeps happening, make sure the ChatGPT account has plan-usage authorization enabled and try again.",
       "errorUnavailable": "SIWC sign-in is not enabled in this deployment. Contact your administrator.",

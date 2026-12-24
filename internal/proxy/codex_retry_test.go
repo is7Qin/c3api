@@ -81,6 +81,24 @@ func (f *retryFixture) serve(r *http.Request) *httptest.ResponseRecorder {
 	return w
 }
 
+// Capture the real SDK error and, for read failures, its originating stream.
+func (f *retryFixture) streamFailure(t *testing.T, transport domain.CodexResponsesTransport) (io.ReadCloser, error) {
+	t.Helper()
+	sel, _ := f.hold(t, domain.FormatOpenAIResponses)
+	defer sel.HandleOrDetached().Release()
+	cred := sel.HandleOrDetached().Credential()
+	prep, call, err := f.codexRequestPrep(t.Context(), sel, &cred, []byte(retryRequest))
+	require.NoError(t, err)
+	resp, err := f.codex.StreamBodyCall(t.Context(), prep, sel.Egress, call, transport)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.Error(t, err)
+	return resp.Body, err
+}
+
 func (f *retryFixture) drain(t *testing.T, attempts, status int) *domain.UsageLog {
 	t.Helper()
 	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
@@ -121,14 +139,26 @@ func retryRefusal(r *http.Request, hint string) *http.Response {
 }
 
 func TestCodexRetryTurn(t *testing.T) {
-	for _, phase := range []string{"upgrade", "prewarm", "create", "delta", "post", "converted", "sse"} {
+	checkCodexTurnDispatch(t, retryTurn, 429, 1, "upgrade", "prewarm", "create", "delta", "post", "converted", "sse")
+}
+
+func TestCodexRetrySubmittedConflict(t *testing.T) {
+	conflict := strings.Replace(retryTurn, `"status":429`, `"status":503,"status_code":429`, 1)
+	checkCodexTurnDispatch(t, conflict, 503, 1, "create", "delta", "post")
+	ordinary := strings.Replace(conflict, "turn_rate_limit_exceeded", "server_error", 1)
+	checkCodexTurnDispatch(t, ordinary, 503, 2, "ordinary")
+}
+
+func checkCodexTurnDispatch(t *testing.T, refusal string, status, wantCalls int, phases ...string) {
+	t.Helper()
+	for _, phase := range phases {
 		for _, stream := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/stream=%t", phase, stream), func(t *testing.T) {
 				transport := domain.CodexResponsesTransportWS
 				var calls atomic.Int32
 				var up *httptest.Server
 				var ws *codexWSUpstream
-				delayed := strings.Replace(retryTurn, `"message"`, `"headers":{"retry-after":13},"message"`, 1)
+				delayed := strings.Replace(refusal, `"message"`, `"headers":{"retry-after":13},"message"`, 1)
 				switch phase {
 				case "prewarm":
 					up, ws = newCodexWSUpstream(t, nil, 0)
@@ -145,12 +175,12 @@ func TestCodexRetryTurn(t *testing.T) {
 						calls.Add(1)
 						if phase == "sse" {
 							w.Header().Set("Content-Type", "text/event-stream")
-							fmt.Fprintf(w, "event: error\ndata: %s\n\n", retryTurn)
+							fmt.Fprintf(w, "event: error\ndata: %s\n\n", refusal)
 							return
 						}
 						w.Header().Set("Retry-After", "13")
-						w.WriteHeader(429)
-						_, _ = io.WriteString(w, retryTurn)
+						w.WriteHeader(status)
+						_, _ = io.WriteString(w, refusal)
 					}))
 					t.Cleanup(up.Close)
 				}
@@ -170,7 +200,7 @@ func TestCodexRetryTurn(t *testing.T) {
 						require.Len(t, ws.framesSnapshot(), 1)
 					}
 				} else {
-					require.EqualValues(t, 1, calls.Load())
+					require.EqualValues(t, wantCalls, calls.Load())
 				}
 				if stream && phase == "delta" {
 					require.Equal(t, 200, w.Code)
@@ -187,9 +217,14 @@ func TestCodexRetryTurn(t *testing.T) {
 					require.Equal(t, domain.ErrNetwork, f.drain(t, 1, 0).ErrorType)
 					return
 				}
-				require.Equal(t, 429, w.Code, w.Body.String())
-				require.Equal(t, "13", w.Header().Get("Retry-After"))
-				f.drain(t, 1, 429)
+				if status == 503 {
+					require.Equal(t, 502, w.Code)
+					require.Empty(t, w.Header().Get("Retry-After"))
+				} else {
+					require.Equal(t, 429, w.Code, w.Body.String())
+					require.Equal(t, "13", w.Header().Get("Retry-After"))
+				}
+				f.drain(t, wantCalls, status)
 			})
 		}
 	}
@@ -343,12 +378,7 @@ func TestCodexRetryTurnStaleAdvice(t *testing.T) {
 				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader), ContentLength: -1}, nil
 			})
 			f := newRetryFixture(t, rt, domain.CodexResponsesTransportHTTP, 2, true)
-			sel, _ := f.hold(t, domain.FormatOpenAIResponses)
-			cred := sel.HandleOrDetached().Credential()
-			prep, call, err := f.codexRequestPrep(t.Context(), sel, &cred, []byte(retryRequest))
-			require.NoError(t, err)
-			_, prior = f.codex.StreamBodyCall(t.Context(), prep, sel.Egress, call, domain.CodexResponsesTransportWS)
-			sel.HandleOrDetached().Release()
+			_, prior = f.streamFailure(t, domain.CodexResponsesTransportWS)
 			require.Equal(t, 429, statusOf(prior))
 			body := retryRequest
 			if phase == "aggregate" {
@@ -360,6 +390,44 @@ func TestCodexRetryTurnStaleAdvice(t *testing.T) {
 			if phase == "delivered" {
 				require.Contains(t, w.Body.String(), "hello")
 			}
+		})
+	}
+}
+
+type customRetryBody struct {
+	io.ReadCloser
+	fallback bool
+}
+
+func (b customRetryBody) HTTPFallback() bool { return b.fallback }
+
+func TestCodexRetryRawReaderHint(t *testing.T) {
+	for _, source := range []string{"plain", "custom-false", "custom-true"} {
+		t.Run(source, func(t *testing.T) {
+			var prior error
+			posts := 0
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				posts++
+				_ = r.Body.Close()
+				if prior == nil {
+					return retryRefusal(r, "13"), nil
+				}
+				body := io.NopCloser(iotest.ErrReader(prior))
+				if source != "plain" {
+					body = customRetryBody{body, source == "custom-true"}
+				}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body, ContentLength: -1}, nil
+			})
+			f := newRetryFixture(t, rt, domain.CodexResponsesTransportHTTP, 2, true)
+			_, prior = f.streamFailure(t, domain.CodexResponsesTransportHTTP)
+			advice := sdkbridge.ResponsesRetryAdvice(prior)
+			require.True(t, advice.Forbidden)
+			require.False(t, advice.NotBefore.IsZero())
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 2, posts, "one prior POST and one current POST")
+			require.Equal(t, 429, w.Code)
+			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			f.drain(t, 1, 429)
 		})
 	}
 }

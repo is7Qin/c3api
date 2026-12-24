@@ -30,7 +30,7 @@ func ResponsesRetryAdvice(err error) RetryAdvice {
 // Raw HTTP bodies may return a wrapped error from an entirely different call.
 func ResponsesReadAdvice(body io.ReadCloser, err error) RetryAdvice {
 	a := ResponsesRetryAdvice(err)
-	if _, managed := body.(interface{ HTTPFallback() bool }); !managed || a.Unsent {
+	if _, managed := codexsdk.ResponsesWSBody(body); !managed || a.Unsent {
 		return RetryAdvice{Forbidden: a.Unsent || a.Forbidden}
 	}
 	return a
@@ -143,7 +143,11 @@ func MarkWSReadError(body io.ReadCloser, err error) error {
 	if !ok {
 		return err
 	}
-	if origin, ok := body.(interface{ HTTPFallback() bool }); ok && origin.HTTPFallback() {
+	fallback, managed := codexsdk.ResponsesWSBody(body)
+	if !managed {
+		return err
+	}
+	if fallback {
 		return wsFallbackError{wsReadError{he}}
 	}
 	return wsFrameError{wsReadError{he}}
