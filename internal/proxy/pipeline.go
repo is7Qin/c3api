@@ -211,7 +211,7 @@ type attemptState struct {
 	format      domain.RequestFormat // 客户端格式（streaming-required 400 记录用）
 	routeFormat domain.RequestFormat // 路由格式（images codex 分流判定）
 	caller      UpstreamCaller       // 直连调用器（codex 分流复位基准）
-	retained    int                  // 退避时仍持有的 HTTP 缓冲容量（含改写后仍被引用的原体）
+	retained    int                  // 退避时仍持有的缓冲容量（HTTP 请求含改写前原体 + 待收尾的拒绝体）
 	// resp-ws（HandleResponsesWS）：
 	client   *websocket.Conn
 	firstTyp websocket.MessageType
@@ -496,6 +496,12 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		sel.HandleOrDetached().Release()
 		if !p.shouldRetryWithPlan(r.Context(), failure, st.hardContinuation) || dispatched >= maxAttempts {
 			break
+		}
+		if advice.Unsent && limit.classified && !st.turnRetryUsed {
+			// The only possible delay. A classified 429 needs its body and hint
+			// on exhaustion, not the SDK error chain and its extra raw copies.
+			lastErr = nil
+			st.retained += cap(lastBody)
 		}
 		nextSel, nextAttempt, local := p.reserveRetry(r, &plan, &st, reqModel, callStart, advice, limit)
 		if local != nil {

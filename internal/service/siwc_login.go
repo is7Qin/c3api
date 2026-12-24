@@ -163,12 +163,7 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 	out := outcomes[0]
 	if out.Err != nil {
 		s.log.Warn("siwc login: import failed", logx.String("email", cred.Email), logx.Error(out.Err))
-		// 冲突（同键已存在/跨类型同键）可操作；存储故障是服务器故障。上游授权码
-		// 已消费，两者都要求重新登录，但状态码不能混（409 vs 5xx）。
-		if errors.Is(out.Err, ErrConflict) {
-			return nil, fmt.Errorf("%w: 登录成功但账号写入失败——请在账号列表确认或重新登录", ErrConflict)
-		}
-		return nil, out.Err
+		return nil, loginImportError(out.Err)
 	}
 	s.log.Info("siwc login: imported",
 		logx.Int64("account_id", out.AccountID), logx.Int64("template_id", tplID),

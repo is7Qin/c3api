@@ -150,6 +150,10 @@ type Config struct {
 	// 依赖该帧产出 closeOpenBlocks + event: error）与 images 车道（error 对象可能
 	// 表示"某张图失败"）本轮明确不接（§6-6 / §6-9）。
 	FailOnErrorPayload bool
+	// OnLargeErrorPayload observes data skipped by the message parse cap on a
+	// FailOnErrorPayload hit. The bytes are valid only during the callback.
+	// It does not change PayloadError or trigger Mapper or OnEvent.
+	OnLargeErrorPayload func(data []byte)
 }
 
 type relay struct {
@@ -496,6 +500,9 @@ func (r *relay) run() error {
 		// 错误路径的残余字节由 Relay 归还池时统一丢弃（既有语义）。
 		if r.cfg.FailOnErrorPayload {
 			if pe := AsPayloadError(raw); pe != nil {
+				if len(raw.Data) > payloadParseMax && r.cfg.OnLargeErrorPayload != nil {
+					r.cfg.OnLargeErrorPayload(raw.Data)
+				}
 				return pe
 			}
 		}

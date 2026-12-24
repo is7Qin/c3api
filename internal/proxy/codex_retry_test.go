@@ -142,6 +142,62 @@ func TestCodexRetryTurn(t *testing.T) {
 	checkCodexTurnDispatch(t, retryTurn, 429, 1, "upgrade", "prewarm", "create", "delta", "post", "converted", "sse")
 }
 
+// An in-band declaration can veto a second POST, not set the status or hint.
+// Converted lanes drop the declarations; only the later read actually fails.
+func TestCodexRetrySSEPayloadVeto(t *testing.T) {
+	large := `{"error":{"message":"private-` + strings.Repeat("x", 65536) + `","type":"rate_limit_error","code":"turn_rate_limit_exceeded"},"type":"error"}`
+	ordinary := strings.Replace(large, "turn_rate_limit_exceeded", "turn_rate_limit_exceeded_extra", 1)
+	for _, lane := range []struct {
+		dir        domain.ProtocolConvert
+		path, body string
+	}{
+		{"", "/v1/responses", retryRequest},
+		{domain.ProtocolConvertChatToResp, "/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`},
+		{domain.ProtocolConvertMessToResp, "/v1/messages", `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`},
+		{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:streamGenerateContent?alt=sse", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`},
+	} {
+		for _, tc := range []struct {
+			name, event, payload string
+			posts                int
+		}{
+			{"small", "error", retryTurn, 1},
+			{"large", "error", large, 1},
+			{"named only", "error", strings.Replace(large, `,"type":"error"`, "", 1), 1},
+			{"inferred", "", retryTurn, 1},
+			{"inferred large", "", large, 1},
+			{"unrelated", "error", ordinary, 2},
+		} {
+			if lane.dir == "" && tc.event == "" && len(tc.payload) > 4096 {
+				continue // generic relay forwards large data-only frames, already committed
+			}
+			t.Run(lane.path+"/"+tc.name, func(t *testing.T) {
+				posts := 0
+				// A later unrelated error cannot undo the earlier veto.
+				frames := sseData(tc.event, tc.payload) + sseData("error", `{"type":"error","error":{"code":"other"}}`)
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					posts++
+					_ = r.Body.Close()
+					reader := io.MultiReader(strings.NewReader(frames), iotest.ErrReader(io.ErrUnexpectedEOF))
+					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader), ContentLength: -1}, nil
+				}), domain.CodexResponsesTransportHTTP, 2, true)
+				if lane.dir != "" {
+					f.key("ck-1", 1, lane.dir)
+				}
+				r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
+				r.Header.Set("Authorization", "Bearer ck-1")
+				w := f.serve(r)
+				require.Equal(t, tc.posts, posts)
+				require.Equal(t, 502, w.Code)
+				require.Empty(t, w.Header().Get("Retry-After"))
+				require.NotContains(t, w.Body.String(), "private-")
+				row := f.drain(t, tc.posts, 0)
+				require.Equal(t, domain.ErrNetwork, row.ErrorType)
+				require.NotContains(t, *row.ErrorMessage, "private-")
+			})
+		}
+	}
+}
+
 func TestCodexRetrySubmittedConflict(t *testing.T) {
 	conflict := strings.Replace(retryTurn, `"status":429`, `"status":503,"status_code":429`, 1)
 	checkCodexTurnDispatch(t, conflict, 503, 1, "create", "delta", "post")
@@ -427,6 +483,30 @@ func TestCodexRetryRawReaderHint(t *testing.T) {
 			require.Equal(t, 2, posts, "one prior POST and one current POST")
 			require.Equal(t, 429, w.Code)
 			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			f.drain(t, 1, 429)
+		})
+	}
+}
+
+func TestCodexRetryPrewarmWaitCapacity(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			up, ws := newCodexWSScriptUpstream(t, responsesWSCompletedFrame)
+			refusal := strings.Replace(retryTurn, `"message"`, `"headers":{"Retry-After":2},"message"`, 1)
+			refusal = strings.Replace(refusal, "busy", strings.Repeat("x", 1<<20), 1)
+			ws.prewarmScript = []string{refusal}
+			ws.prewarmScriptLimit = 1
+			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 2, false)
+			// Room for the tiny request, not for its 1 MiB refusal.
+			other := f.waiting.Begin(2, 2, 1, 1, (64<<20)-(512<<10))
+			require.NotNil(t, other)
+			w := f.serve(contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","input":"hi","stream":%t}`, stream)))
+			other.Close()
+			require.Len(t, ws.prewarmsSnapshot(), 1)
+			require.Empty(t, ws.framesSnapshot())
+			require.Equal(t, 429, w.Code)
+			require.Equal(t, "2", w.Header().Get("Retry-After"))
+			require.True(t, w.Body.String() == refusal, "the original 429 body must survive exhaustion")
 			f.drain(t, 1, 429)
 		})
 	}

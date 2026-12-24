@@ -541,16 +541,20 @@ func wsPayloadError(f []byte) *sserelay.PayloadError {
 	if len(f) <= 4<<10 {
 		return pe
 	}
+	pe.Code, pe.Type = errorPayloadSelectors(f)
+	return pe
+}
+
+// Error declarations only. Skip messages of any size; no frame bytes survive.
+func errorPayloadSelectors(f []byte) (code, typ string) {
 	var top [3][]byte
 	var inner [2][]byte
 	scanUniqueTopLevelKeys(f, []string{"code", "type", "error"}, top[:])
 	scanUniqueTopLevelKeys(top[2], []string{"code", "type"}, inner[:])
-	pe.Code = wsErrorSelector(inner[0], top[0])
-	pe.Type = wsErrorSelector(inner[1], top[1])
-	return pe
+	return errorSelector(inner[0], top[0]), errorSelector(inner[1], top[1])
 }
 
-func wsErrorSelector(raw, fallback []byte) string {
+func errorSelector(raw, fallback []byte) string {
 	if len(raw) <= 2 || raw[0] != '"' {
 		raw = fallback
 	}

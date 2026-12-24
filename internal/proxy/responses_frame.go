@@ -107,6 +107,7 @@ type responsesFrameInfo struct {
 	Incomplete bool
 	Terminal   bool
 	Content    bool
+	ErrorEvent bool // Explicit or inferred error, independent of content and terminal semantics.
 }
 
 // usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
@@ -125,13 +126,15 @@ const respTypeWirePrefix = `{"type":"`
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
-	kind := respFrameKindOf(responsesDataType(ev.Data))
+	typ := responsesDataType(ev.Data)
+	kind := respFrameKindOf(typ)
 	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
 	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
 	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
 	eventCompleted, eventIncomplete, eventTerminal := eventNameFacts(ev.Event)
 	info := responsesFrameInfo{
-		Kind: kind,
+		Kind:       kind,
+		ErrorEvent: string(typ) == "error" || len(ev.Event) == len("error") && bytes.EqualFold(ev.Event, []byte("error")),
 		// Completed / Incomplete **必须门前算**（#35：截断终态帧的 token 照计）。
 		Completed:  kind == respFrameCompleted || eventCompleted,
 		Incomplete: kind == respFrameIncomplete || eventIncomplete,

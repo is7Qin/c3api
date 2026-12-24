@@ -146,6 +146,16 @@ func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.Devic
 	return s.importOAuthLogin(ctx, tokens, tplID, groupID, credType, profile, cfg)
 }
 
+// Only after authorization: a rejected write (including an owner no longer
+// eligible under lock) cannot be fixed by resubmitting the same grant. Keep
+// preflight and callback errors at 400 and storage failures at 5xx.
+func loginImportError(err error) error {
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidInput) {
+		return fmt.Errorf("%w: 登录成功但账号写入失败——请在账号列表确认或重新登录", ErrConflict)
+	}
+	return err
+}
+
 func (s *Service) importOAuthLogin(ctx context.Context, tokens *domain.CodexLoginTokens, tplID int64, groupID *int64, credType credential.Type, profile []byte, cfg domain.CodexImportConfig) (*domain.CodexLoginResult, error) {
 	if tokens == nil {
 		return nil, fmt.Errorf("%w: 登录响应缺少凭据，请重新登录", serviceerr.ErrUpstream)
@@ -171,13 +181,7 @@ func (s *Service) importOAuthLogin(ctx context.Context, tokens *domain.CodexLogi
 	out := outcomes[0]
 	if out.Err != nil {
 		s.log.Warn("device login: import failed", logx.String("email", tokens.Email), logx.Error(out.Err))
-		// 冲突（键已存在/跨类型同键）与存储故障是两类事实：前者可操作，后者是
-		// 服务器故障。上游授权码已消费，两者都要求重新登录，但状态码不能混。
-		// 软删同键不在此列：那是「重新接管」，落库成功并复活账号（同上核心）。
-		if errors.Is(out.Err, ErrConflict) {
-			return nil, fmt.Errorf("%w: 登录成功但账号写入失败——请在账号列表确认或重新登录", ErrConflict)
-		}
-		return nil, out.Err
+		return nil, loginImportError(out.Err)
 	}
 	return &domain.CodexLoginResult{
 		Status: domain.CodexLoginAuthorized, AccountID: out.AccountID,

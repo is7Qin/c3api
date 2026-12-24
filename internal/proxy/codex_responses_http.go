@@ -383,27 +383,30 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
-	var (
+	// One attempt-local capture shared by the relay callbacks. Only the veto
+	// survives an error declaration; selectors never become status or message.
+	var sample struct {
 		it, ot, cr, cc int64
-		// counts 宿主工具/图片计数（spec 2026-11-29 §4.3）：单一帧入口，**采集在
-		// `if !usageTaken` 之外**——usage 只读一次，但工具/图片计数要逐帧累计。
-		counts     respStreamCounts
-		usageTaken bool // 首个 completed 帧已取（usage 只读一次）
-		ttft       *int64
-		// terminalSeen 直连车道的客户端终态观察（透传：终态帧由上游产生，网关只
-		// 观察不伪造）；转换车道用 plan.terminalDone（mapper.Done）。
-		terminalSeen bool
-		// sawContent 本流是否向客户端交付过**真实内容**（spec ws-close-truth §3 D1）：
-		// 门前由源 kind 派生的独立事实，截断归因只读它（已交付 ⇒ 不罚账号）。
-		sawContent bool
-	)
+		usageTaken     bool
+		terminalSeen   bool // direct only; conversion uses mapper.Done
+		sawContent     bool
+		veto           bool
+	}
+	var ttft *int64
+	var counts respStreamCounts
 	counts.imgOn = respImageDetectOn(sel)
+	var observeError func([]byte)
+	if sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend {
+		observeError = func(data []byte) {
+			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
+		}
+	}
 	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
 	// 判据直接读 OnEvent 已维护的两个事实（不二次解析帧）——首个语义内容/终态帧
 	// 之前到达的非语义帧（created/in_progress/metadata/注释）不写客户端。
 	var holdPrelude func(sserelay.Event) bool
 	if plan.holdPrelude {
-		holdPrelude = func(sserelay.Event) bool { return !sawContent && !terminalSeen }
+		holdPrelude = func(sserelay.Event) bool { return !sample.sawContent && !sample.terminalSeen }
 	}
 	err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 		Output:   out,
@@ -413,22 +416,27 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// （plan.mapper == nil）。转换子车道（mapper != nil）的协议收尾依赖该帧
 		// 产出 closeOpenBlocks + event: error，吞帧会让客户端停在半截内容块
 		// （§6-9 本轮不接）。
-		FailOnErrorPayload: plan.mapper == nil,
-		HoldPrelude:        holdPrelude,
+		FailOnErrorPayload:  plan.mapper == nil,
+		OnLargeErrorPayload: observeError,
+		HoldPrelude:         holdPrelude,
 		OnEvent: func(ev sserelay.Event) {
 			// 帧分类唯一一次（spec §4.10）：计数/终态/usage 嗅探三消费者共享同
 			// 一事实（旧实现每帧 counters 2 次 + 终态 1 次 + usage 嗅探 1 次全扫）。
 			info := classifyResponsesFrame(ev)
+			// Converted lanes may drop an error before an unrelated read fails.
+			if info.ErrorEvent && plan.mapper != nil && observeError != nil {
+				observeError(ev.Data)
+			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
 			counts.onFrame(info.Kind, ev.Data)
 			// 终态观察（F1，仅直连）：转换车道的客户端终态由 plan.finish /
 			// mapper 自产，上游帧协议的终态嗅探在那里不适用。
-			if plan.mapper == nil && !terminalSeen && info.Terminal {
-				terminalSeen = true
+			if plan.mapper == nil && info.Terminal {
+				sample.terminalSeen = true
 			}
 			// 交付事实（§3 D1）：车道只累积事实，不解释 kind 语义。
 			if info.Content {
-				sawContent = true
+				sample.sawContent = true
 			}
 			// 唯一写出前采样 seam（含 drop 帧）：TTFT 仅对**真实 payload** 计时
 			// （旧 SDK 只对真实 data 行回调——纯注释/控制帧、仅 [DONE] 不计；
@@ -446,10 +454,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// classifyResponsesFrame）。取值走 responsesCompletedUsage（无类型门）
 			// ——不要换成 responsesTerminalUsage：那会对同一帧再分类一次。
 			// 首个命中后跳过（终态事件唯一）。
-			if !usageTaken && info.usageTerminal() {
+			if !sample.usageTaken && info.usageTerminal() {
 				if hit, ok := responsesCompletedUsage(ev.Data); ok {
-					it, ot, cr, cc = hit.it, hit.ot, hit.cr, hit.cc
-					usageTaken = true
+					sample.it, sample.ot, sample.cr, sample.cc = hit.it, hit.ot, hit.cr, hit.cc
+					sample.usageTaken = true
 				}
 			}
 			// Codex 不写续接绑定（直连与转换车道一致）：会话连续性由 SDK
@@ -473,6 +481,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	// 客户端终态（§3.3）：直连车道由 isResponsesTerminal 观察上游帧；转换车道用
 	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
+	sawContent, terminalSeen := sample.sawContent, sample.terminalSeen
 	clientTerminalSeen := terminalSeen
 	if plan.terminalDone != nil {
 		clientTerminalSeen = plan.terminalDone()
@@ -495,12 +504,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// 推进/退休（§3.3 顺序契约）：relay 读到终态 → Close（连接同步归还进 idle 表）
 	// → Step（退休此刻才看得见那条连接）→ finish。提前 Close / 取消 / 读取失败
 	// **不推进不退休**；failover 重试因此不可能"先推进再失败"。
-	if err == nil && usageTaken {
+	if err == nil && sample.usageTaken {
 		sel.HandleOrDetached().StepIdentity()
 	}
 	if ttft != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 	}
+	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		if transport == domain.CodexResponsesTransportWS {
@@ -508,7 +518,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
 		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
-		if payload, ok := errors.AsType[*sserelay.PayloadError](err); ok && sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
+		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && observeError != nil && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
 			advice.Forbidden = true
 		}
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。

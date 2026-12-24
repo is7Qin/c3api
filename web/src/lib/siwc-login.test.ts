@@ -208,6 +208,15 @@ describe('一轮登录的状态迁移', () => {
     // pending 保留，text 不清（用户改一行即可重试）。
     assert.deepEqual(s.pending, pending)
     assert.equal(s.callback, 'http://127.0.0.1:1455/auth/callback?bad=1')
+    // The same 400 also covers a login setting that became invalid before exchange.
+    for (const locale of [zh, en]) {
+      const text = locale.match(/"errorInvalidCallback": "([^"]+)"/)?.[1]
+      assert.ok(text)
+      assert.match(text, /callback|回调/i)
+      assert.match(text, /owner|归属/i)
+      assert.match(text, /cancel|取消/i)
+      assert.match(text, /start over|restart|重新/i)
+    }
   })
 
   it('落库冲突（409）结束本轮并清掉已消费的授权，包括再授权轮', () => {

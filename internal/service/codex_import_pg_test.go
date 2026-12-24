@@ -192,6 +192,73 @@ func TestCodexCreationOwnerInvalidPG(t *testing.T) {
 	require.Zero(t, reload.calls)
 }
 
+// Synchronously change the owner after preflight and before returning the grant.
+type ownerChangeLogin struct {
+	fakeSIWCProvider
+	fakeBPSLoginProvider
+	disable func()
+}
+
+func (p *ownerChangeLogin) Complete(context.Context, domain.SIWCPending, string) (domain.SIWCLoginStatus, *domain.SIWCCredential, *domain.SIWCPending, error) {
+	p.disable()
+	cred := siwcCred("login@example.com", "account", "oaiapp_login")
+	return domain.SIWCLoginAuthorized, &cred, nil, nil
+}
+
+func (p *ownerChangeLogin) PollDeviceFlow(context.Context, string, string) (domain.CodexLoginStatus, *domain.CodexLoginTokens, error) {
+	p.disable()
+	return domain.CodexLoginAuthorized, &domain.CodexLoginTokens{Email: "login@example.com", AccountID: "account", AccessToken: "at", RefreshToken: "rt"}, nil
+}
+
+func TestCodexLoginOwnerDisabledDuringGrantPG(t *testing.T) {
+	for _, typ := range []credential.Type{credential.TypeSIWC, credential.TypeCodexOAuth, credential.TypeBPS} {
+		t.Run(string(typ), func(t *testing.T) {
+			ctx := t.Context()
+			_, repos := newCodexImportPG(t)
+			tpl, err := repos.CreateTemplate(ctx, &domain.Template{
+				Name: "login", CredentialType: typ, ModelMapping: domain.ModelMapping{},
+				SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
+			})
+			require.NoError(t, err)
+			owner := seedSupplierUserSvc(t, repos, "owner@example.com")
+			grants := 0
+			provider := &ownerChangeLogin{disable: func() {
+				grants++
+				_, err := repos.UpdateUser(ctx, &repository.UserPatch{ID: owner.ID, Status: new(domain.UserStatusDisabled)})
+				require.NoError(t, err)
+			}}
+			pub, reload := &notifyRecorder{}, &fakeSupplierViewReloader{}
+			svc := New(Deps{Store: repos, Invalidate: NopInvalidator{}, Publisher: pub, SupplierViewReload: reload, EmailCodeStore: testEmailCodes, SIWCLogin: provider, CodexLogin: provider, BPSLogin: provider})
+			cfg := &domain.CodexImportConfig{SupplierUserID: &owner.ID}
+			complete := func() error {
+				if typ == credential.TypeSIWC {
+					_, err := svc.CompleteSIWCLogin(ctx, domain.SIWCPending{State: "s", Verifier: "v"}, "http://127.0.0.1:1455/auth/callback", tpl.ID, nil, cfg)
+					return err
+				}
+				device := domain.DeviceLoginCodex
+				if typ == credential.TypeBPS {
+					device = domain.DeviceLoginBPS
+				}
+				_, err := svc.CompleteDeviceLogin(ctx, device, "id", "code", tpl.ID, nil, cfg)
+				return err
+			}
+			spent := complete()
+			require.ErrorIs(t, complete(), ErrInvalidInput, "subsequent preflight must not exchange")
+			require.Equal(t, 1, grants)
+			_, err = repos.FindAccountExtByCodexKey(ctx, "login@example.com", "account", typ)
+			require.ErrorIs(t, err, repository.ErrNotFound)
+			_, total, err := repos.ListAccounts(ctx, repository.ListQuery{})
+			require.NoError(t, err)
+			require.Zero(t, total)
+			require.Empty(t, pub.changes)
+			require.Zero(t, reload.calls)
+			require.ErrorIs(t, spent, ErrConflict)
+			require.NotErrorIs(t, spent, ErrInvalidInput)
+			require.NotContains(t, spent.Error(), "supplier_user_id")
+		})
+	}
+}
+
 func TestAccountPublicationPG(t *testing.T) {
 	t.Run("ungrouped proxy expansion cancellation rolls back creation", func(t *testing.T) {
 		pool := pgtest.OpenPool(t, pgtest.Clone(t))
