@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -56,6 +57,7 @@ type convTestAcc struct {
 	domain       string // "" = 未配置（私有域 private:<id>）
 	mapped       string // 非空：gpt-4o → mapped（显式映射）
 	maxConc      int    // 0 → 4；负数 → 0（无槽位池）
+	transport    domain.CodexResponsesTransport
 }
 
 type convTestOpts struct {
@@ -64,6 +66,7 @@ type convTestOpts struct {
 	transport domain.CodexResponsesTransport
 	pcs       []domain.ProtocolConvert // ck-1 的协议转换方向
 	book      *sdkbridge.Book
+	logs      *captureLogStore
 }
 
 func convInstallation(id int64) string {
@@ -84,7 +87,7 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 			CredentialType:          credential.TypeCodexPAT,
 			SupportedFormats:        []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS},
 			Models:                  []string{"gpt-4o"},
-			CodexResponsesTransport: o.transport,
+			CodexResponsesTransport: cmp.Or(a.transport, o.transport),
 		}
 		if a.mapped != "" {
 			tpl.ModelMapping = map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: a.mapped, Mode: domain.ModelMappingModeExplicit}}
@@ -112,7 +115,7 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 		}
 		accs[10] = append(accs[10], acc)
 	}
-	logs := &captureLogStore{}
+	logs := cmp.Or(o.logs, &captureLogStore{})
 	rec := usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, logs, nil)
 	cfg := Config{
 		MaxBodySize: 1 << 20, FailoverAttempts: 2,
@@ -160,6 +163,8 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 
 // convWire 是假上游收到的一次请求（HTTP 一次 POST；WS 一次握手 + 其后所有帧）。
 type convWire struct {
+	method string
+	path   string
 	ws     bool
 	header http.Header
 	body   []byte   // HTTP：zstd 解压后的体
@@ -171,10 +176,11 @@ type convWire struct {
 // created + response.metadata（ts-<序号>）+ completed。statuses 按序弹出（HTTP
 // 每次 POST / WS 每次握手各弹一个；耗尽 = 200）。
 type convUpstream struct {
-	mu       sync.Mutex
-	wires    []*convWire
-	statuses []int
-	seq      int
+	mu          sync.Mutex
+	wires       []*convWire
+	statuses    []int
+	seq         int
+	firstWSItem string // 可选：替换首个 WS 业务轮的 output_item.done
 }
 
 func newConvUpstream(t *testing.T, statuses ...int) (*httptest.Server, *convUpstream) {
@@ -198,7 +204,7 @@ func (u *convUpstream) next() (int, int) {
 }
 
 func (u *convUpstream) serve(w http.ResponseWriter, r *http.Request) {
-	wire := &convWire{header: r.Header.Clone()}
+	wire := &convWire{method: r.Method, path: r.URL.Path, header: r.Header.Clone()}
 	isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 	wire.ws = isWS
 	if !isWS {
@@ -236,11 +242,14 @@ func (u *convUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		u.mu.Lock()
-		wire.frames = append(wire.frames, msg)
-		u.mu.Unlock()
 		id := fmt.Sprintf("resp_%d_%d", seq, n)
 		evs := convEvents(id)
+		u.mu.Lock()
+		wire.frames = append(wire.frames, msg)
+		if u.firstWSItem != "" && !isPrewarmFrame(msg) {
+			evs[1], u.firstWSItem = u.firstWSItem, ""
+		}
+		u.mu.Unlock()
 		meta := `{"type":"response.metadata","response_id":"` + id + `","headers":{"x-codex-turn-state":"` + fmt.Sprintf("ts-%d", seq) + `"}}`
 		evs = append(evs[:1], append([]string{meta}, evs[1:]...)...)
 		for _, ev := range evs {
@@ -272,6 +281,26 @@ func (u *convUpstream) n() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return len(u.wires)
+}
+
+// wsCreates 跨连接只看业务帧，不假设 SDK 复用连接，也不允许回退到 HTTP。
+func (u *convUpstream) wsCreates(t *testing.T) []gjson.Result {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var creates []gjson.Result
+	for _, w := range u.wires {
+		require.True(t, w.ws, "应走 WS，不能 POST")
+		for _, msg := range w.frames {
+			if isPrewarmFrame(msg) {
+				continue
+			}
+			frame := gjson.ParseBytes(msg)
+			require.True(t, frame.Get("type").Str == "response.create")
+			creates = append(creates, frame)
+		}
+	}
+	return creates
 }
 
 // allBytes 全部出网字节（头名与值 + 解压后的体 / 帧），哨兵扫描面。

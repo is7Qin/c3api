@@ -547,15 +547,16 @@ func (p *Proxy) callConvertedCodexResponses(ctx context.Context, w http.Response
 	}
 	cred := sel.HandleOrDetached().Credential()
 	cm := sel.ClientResponseModel(reqModel)
-	// 出站传输钉死 http：转换车道上游跑的是**转换后的 payload**，本轮 WS 臂只
-	// 验证原生 responses 请求（sdkbridge 组合用例），未覆盖转换产物；钉 http
-	// 让转换车道保持本轮唯一已验证的腿，而不是跟随模板开关走进未验证面。
-	// 这也让本车道绕过 callCodexResponses ⇒ 天然不写生效传输头。
+	// 与直连共用本跳出站传输，但绕过 callCodexResponses，不写原生传输头。
 	if stream {
 		// 转换车道不参与前置交接（hold 关闭、没有 preDeliveryFailure）⇒ delivery=nil。
-		return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body, codexConvertedStreamPlan(dir, cm), domain.CodexResponsesTransportHTTP, nil)
+		plan := codexConvertedStreamPlan(dir, cm)
+		ctx = plan.ws.Bind(ctx, sel.CodexResponsesTransport)
+		return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body, plan, nil)
 	}
-	return p.nonstreamCodexResponsesCore(ctx, r, reqID, groupID, start, sel, reqModel, &cred, body, newCodexConvertedOutput(w, dir, cm), domain.CodexResponsesTransportHTTP)
+	out := newCodexConvertedOutput(w, dir, cm)
+	ctx = out.ws.Bind(ctx, sel.CodexResponsesTransport)
+	return p.nonstreamCodexResponsesCore(ctx, r, reqID, groupID, start, sel, reqModel, &cred, body, out)
 }
 
 // convertedOpTag 转换方向对应的操作标签：由 domain.ProtocolConvert.Client()

@@ -109,8 +109,10 @@ func testCodex403Lanes(t *testing.T, typ credential.Type) {
 		{"inbound WS ignores HTTP template", "ws_dial", "ws", "ws_upgrade", "no", "http", false, ""},
 		{"HTTP empty", "rest_nonstream", "http", "sdk_http_error", "unknown", "", false, ""},
 		{"HTTP body", "rest_stream", "http", "sdk_http_error", "unknown", "http", false, body403},
-		{"converted stream", "rest_stream", "http", "sdk_http_error", "unknown", "ws", true, ""},
-		{"converted nonstream", "rest_nonstream", "http", "sdk_http_error", "unknown", "ws", true, ""},
+		{"converted HTTP stream", "rest_stream", "http", "sdk_http_error", "unknown", "http", true, ""},
+		{"converted HTTP nonstream", "rest_nonstream", "http", "sdk_http_error", "unknown", "http", true, ""},
+		{"converted WS stream", "rest_stream", "ws", "ws_upgrade", "no", "ws", true, ""},
+		{"converted WS nonstream", "rest_nonstream", "ws", "ws_upgrade", "no", "ws", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testHealthSink.reset()
@@ -188,7 +190,6 @@ func testCodex403Lanes(t *testing.T, typ credential.Type) {
 			calls := mock.callsN()
 			require.Equal(t, 1, calls)
 			require.Equal(t, codexOfficialRespPath, mock.path(0))
-			require.Equal(t, tc.selected == "ws", len(mock.body(0)) == 0, "upgrade carries no POST body")
 			require.Zero(t, recorderCalls(failures))
 			require.Empty(t, testHealthSink.throttlesFor(10))
 			rows := codexFatalRows(t, p, logs, 1)
@@ -241,6 +242,8 @@ func testCodex403Lanes(t *testing.T, typ credential.Type) {
 			require.Equal(t, tc.selected, rec["selected_transport"])
 			require.Equal(t, tc.stage, rec["stage"])
 			require.Equal(t, tc.refreshed, rec["dial_refreshed"])
+			// 本夹具在首次请求就拒绝；不能单凭 sdk_http_error 推断实际链路。
+			require.Equal(t, tc.selected == "ws", len(mock.body(0)) == 0, "upgrade carries no POST body")
 			require.Equal(t, shape, rec["body_shape"])
 			require.Equal(t, family, rec["declared_family"])
 			require.True(t, afterTerminal.Load(), "403 gate ran before attempt record or WS terminal handling")

@@ -257,10 +257,10 @@
   REST 在尝试耗时采样、分类与失败明细投递点之后才观测；WS 在拨号失败时冻结资格，
   等终态错误帧和关闭处理完成后才观测。均不改变处置。
 - `entrypoint` = `rest_stream|rest_nonstream|ws_dial`。`selected_transport` 是调用选项
-  （转换钉 `http`、WS 拨号钉 `ws`），不是实际链路。`stage=ws_upgrade` 仅当错误链有
-  403 DialError；`dial_refreshed=yes|no` 仅指 SDK 重试标志，不代表刷新成功。
-  `sdk_http_error` 也可能是升级成功后 SDK 在预热或非流式调用中翻译的错误帧，
-  不能推断物理传输，刷新标志 `unknown`。
+  （REST 直连与协议转换均取本跳模板，入站 WS 拨号固定 `ws`），不是实际链路。
+  `stage=ws_upgrade` 仅当错误链有 403 DialError；`dial_refreshed=yes|no` 仅指 SDK
+  重试标志，不代表刷新成功。`sdk_http_error` 可来自 HTTP（含 SDK 回退），也可能是
+  升级后 SDK 在预热或非流式调用中翻译的错误帧，不能推断物理传输，刷新标志 `unknown`。
 - `source_identity_revision` / `source_failure_epoch` 冻结在请求的 Prepared；
   `entry_current` 是观测时来源条目指针是否仍在表中，`entry_rotation_committed` 是该条目
   是否已有本地轮转提交，都不能证明上游收到哪个令牌。`snapshot_row_xid` 是所选快照
@@ -268,8 +268,8 @@
   比较相等性：XID 可回绕，同一事务多次写可共用，非凭据编辑也能改变它。不同不证明令牌不同，
   相同也不证明 SDK 鉴权或连接新鲜。即使两个实例的 `dial_vs_snapshot` 都是 `same`，
   相等的非零 xmin 也只能佐证，不能单独证明跨实例 AT 相同。禁止用 xmin 排序或推定轮转时刻。
-- 只有普通 Codex OAuth 的直连升级 403 能提供七个 `dial_*` 新字段的实际值。其它场景均为
-  `unknown`。SDK 以最后一次物理握手为准（包括 401 后重拨），能核实的边界止于 Go 请求。
+- 只有未重定向的普通 OAuth WS 握手（含协议转换）返回 403 时，才能提供七个 `dial_*` 新字段的实际值。
+  其它场景均为 `unknown`。SDK 以最后一次物理握手为准（包括 401 后重拨），能核实的边界止于 Go 请求。
   `dial_vs_sdk` 比较握手 AT 与拒绝时的 SDK 缓存。`dial_vs_snapshot` 比较原租约冻结的 AT，
   旧租约可能正由更新的条目服务。`dial_vs_local_commit` 比较来源条目在桥接层比对时已发布的
   同 K 本地提交，空槽不回退到初始 AT。三项只比较 AT 字节，取 `same|different|unknown`。

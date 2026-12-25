@@ -6,11 +6,10 @@ package domain
 
 import "github.com/is7qin/c3api/internal/credential"
 
-// CodexResponsesTransport 原生 codex responses 车道的**出站传输**选择
-// （spec-codex-outbound-transport §3）：模板级开关，落在
-// template_ext.codex_responses_transport。
+// CodexResponsesTransport 是模板级 Responses 出站传输选择，落在
+// template_ext.codex_responses_transport。Codex REST 直连和协议转换共用，BPS 仅直连。
 //
-// 网关只存/校验/透传——帧构造、读模型、close 语义、错误面全在 codex-sdk。
+// 网关只存/校验/透传——帧构造、读模型、close 语义、错误面由各自 SDK 处理。
 // 用它而不是裸 string：该值出现在 TemplateExt/Template/Selection/planKey/
 // sdkbridge 五处，裸 string 会让"任意字符串都能塞进来"成为编译期合法行为。
 //
@@ -23,7 +22,7 @@ const (
 	CodexResponsesTransportDefault CodexResponsesTransport = ""
 	// CodexResponsesTransportHTTP 显式 HTTP/SSE（与 Default 效果相同，仅表达意图）。
 	CodexResponsesTransportHTTP CodexResponsesTransport = "http"
-	// CodexResponsesTransportWS 上游 WebSocket（每次 attempt 一条连接，无池）。
+	// CodexResponsesTransportWS 选择上游 WebSocket，连接复用与回退由 SDK 管理。
 	CodexResponsesTransportWS CodexResponsesTransport = "ws"
 )
 
@@ -54,9 +53,6 @@ func (t CodexResponsesTransport) AllowedFor(ct credential.Type) bool {
 
 // Key 计划/缓存键维度的归一："" 与 "http" 同键（否则一次"留空改成显式
 // http"的空改动就换叶换计划）；非法值 → ""（默认面）。
-//
-// 与 Name 的分工写死在这里：**三份归一 = 三份静默分歧**，sdkbridge 的
-// codexTransport 与 proxy 的响应头都只调这两个方法。
 func (t CodexResponsesTransport) Key() string {
 	if t == CodexResponsesTransportWS {
 		return string(CodexResponsesTransportWS)
@@ -64,8 +60,8 @@ func (t CodexResponsesTransport) Key() string {
 	return ""
 }
 
-// Name 对外观测（响应头 x-c3api-upstream-transport）的归一："http" | "ws"；
-// 非法值 → "http"（与 Key 的默认面一致，不把脏值透给实验仪器）。
+// Name 归一所选传输（原生 Codex REST 响应头和 403 诊断），不反映 SDK 回退。
+// 非法值 → "http"（与 Key 的默认面一致）。
 func (t CodexResponsesTransport) Name() string {
 	if t == CodexResponsesTransportWS {
 		return string(CodexResponsesTransportWS)

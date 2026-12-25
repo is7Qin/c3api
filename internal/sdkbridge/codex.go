@@ -634,17 +634,80 @@ func (a *Codex) clientForEntry(e *codexEntry, eg *egress.Client, transport domai
 	return a.clientOnEgress(e, eg, transport), nil
 }
 
+// ResponsesWSAttempt lives in the conversion's existing output/mapper. The SDK
+// can return the same HTTPError for a WS frame and an HTTP fallback rejection.
+// Track this call's actual transport, never the thread's fallback state.
+type ResponsesWSAttempt struct {
+	context.Context
+	httpResponse bool
+}
+
+type responsesWSAttemptKey struct{}
+
+func (a *ResponsesWSAttempt) Bind(ctx context.Context, transport domain.CodexResponsesTransport) context.Context {
+	if transport != domain.CodexResponsesTransportWS {
+		return ctx
+	}
+	a.Context = ctx
+	return a
+}
+
+func (a *ResponsesWSAttempt) Value(key any) any {
+	if key == (responsesWSAttemptKey{}) {
+		return a
+	}
+	return a.Context.Value(key)
+}
+
+type responsesWSTransport struct{ http.RoundTripper }
+
+func (t responsesWSTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(r)
+	if a, ok := r.Context().Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt); ok {
+		// A fatal handshake rejection has no DialError. A successful re-dial
+		// supersedes a rejection; a reused socket has no HTTP exchange.
+		a.httpResponse = r.Method == http.MethodPost || resp == nil || resp.StatusCode != http.StatusSwitchingProtocols
+	}
+	return resp, err
+}
+
+// ConvertedWSFrame returns only event bytes from converted Responses attempts.
+// Read errors have SDK provenance; call errors include prewarm and aggregation.
+func ConvertedWSFrame(ctx context.Context, err error) []byte {
+	a, _ := ctx.Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt)
+	if a == nil || a.httpResponse {
+		return nil
+	}
+	switch e := err.(type) {
+	case wsFrameError:
+		return e.Raw
+	case *EnvelopeError:
+		// Even a 101 can fail WS handshake validation (HTTPError -> DialError).
+		if he, ok := e.Err.(*codexsdk.HTTPError); ok && he.Unwrap() == nil {
+			return he.Raw
+		}
+	case *codexsdk.AccountDisabledError:
+		return e.Raw
+	case *codexsdk.AuthPermanentlyRevokedError:
+		return e.Raw
+	}
+	return nil
+}
+
 // clientOnEgress 出口已归一后的取/建 client 本体（条目私有桶；miss 时按该条目的
 // auth 构造）。
 func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domain.CodexResponsesTransport) *codexsdk.HTTPClient {
 	key := clientKey{proxy: egressDigest(eg), transport: transport.Key()}
 	return a.clients.Client(e, key, func() *codexsdk.HTTPClient {
+		rt := egressCodexTransport(eg)
+		if transport == domain.CodexResponsesTransportWS {
+			if rt == nil { // 裸测试 client：沿用 net/http 默认底座。
+				rt = http.DefaultTransport
+			}
+			rt = responsesWSTransport{rt}
+		}
 		c := codexsdk.NewHTTPClient(e.auth,
-			// 出口 transport（spec §4.6）：eg 恒非 nil（resolveEgress 保证），用该出口
-			// 的 Codex 底座（关闭自动压缩的独立连接池，egressCodexTransport）。底座是
-			// 裸 client（`Transport == nil`）时 WithTransport(nil) 等价于"不加
-			// Transport"——所以这里恒注入、不写分支（测试路径也走这一条，与生产同构）。
-			codexsdk.WithTransport(egressCodexTransport(eg)),
+			codexsdk.WithTransport(rt),
 			// responses 出站传输（spec §5）：同样恒注入。WithResponsesTransport
 			// (TransportHTTP) 与"不注入"等价，而不写 if 分支的原因正是要让"注入点
 			// 被删掉"这种变异在组合用例里现红（删了它，ws 臂会静默跑 HTTP）。
