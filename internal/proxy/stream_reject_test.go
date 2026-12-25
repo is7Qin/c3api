@@ -22,6 +22,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/sdkbridge"
+	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -69,7 +70,7 @@ func TestStreamRejectDelivery(t *testing.T) {
 		wsReject = `{"type":"error","status":400,"error":{"code":"context_length_exceeded","message":"input too long","param":"input"}}`
 		conflict = `{"type":"error","code":"context_length_exceeded","message":"outer","param":"tools","error":{"message":"inner"}}`
 	)
-	for _, lane := range append(preDeliveryLanes(), preDeliveryLane{name: "ws", rows: preDeliveryCodexRows}) {
+	for _, lane := range append(preDeliveryLanes(), preDeliveryLane{name: "ws"}) {
 		for _, tc := range []struct {
 			name, content         string
 			http, attempts, usage int
@@ -125,6 +126,10 @@ func TestStreamRejectDelivery(t *testing.T) {
 					calls = mock.attempts
 					p, sink = lane.newProxy(t, up.URL, store)
 				}
+				// Keep the running Codex worker under fixture cleanup. This request uses
+				// separate stores and a nonstarted errlog so both queues drain synchronously.
+				errStore := &captureLogStore{}
+				p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, errStore, nil)
 				pinPreDeliveryRoute(p, 10, 20)
 				q, tap := wireObserverHarness(t, fx.attach(p))
 				var resp *http.Response
@@ -146,10 +151,13 @@ func TestStreamRejectDelivery(t *testing.T) {
 					}
 					requireInputErrorFrames(t, body, "context_length_exceeded", message)
 				}
-				rows := lane.rows(t, p, store, 1+tc.usage)
-				require.Len(t, rows, 1+tc.usage)
-				require.Equal(t, logTracks{usage: tc.usage, errs: 1}, inbandTracks(rows))
-				row := inbandErrRowDedup(t, rows)
+				usageRows, errRows := drainSurface(t, p, store, errStore)
+				require.Len(t, usageRows, tc.usage)
+				require.Len(t, errRows, 1)
+				row := errRows[0]
+				if tc.usage == 1 {
+					require.Same(t, row, usageRows[0])
+				}
 				require.Zero(t, row.TotalTokens)
 				require.Equal(t, 400, row.StatusCode)
 				require.Equal(t, domain.Err4xx, row.ErrorType)
@@ -319,6 +327,7 @@ func TestStreamRejectSourceBoundary(t *testing.T) {
 				require.Equal(t, float64(429), rejects[0]["up_status"])
 				require.Equal(t, "openai-chat", rejects[0]["format"])
 				require.Empty(t, sink.snapshot())
+				require.Len(t, rows, 2, "one usage row and one error row")
 				require.Equal(t, domain.Err429, inbandErrRowDedup(t, rows).ErrorType)
 				events := testHealthSink.eventsFor(1)
 				require.Len(t, events, 1)
