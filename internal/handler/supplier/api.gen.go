@@ -1402,8 +1402,8 @@ type SupplierOverview struct {
 	// LifetimePaid 累计已付（只增，永久）
 	LifetimePaid int64 `json:"lifetime_paid"`
 
-	// ShareBp 生效分成率（bp；10000 = 100%）
-	ShareBp int `json:"share_bp"`
+	// SharePercent 生效分成率（90 表示 90%）
+	SharePercent float64 `json:"share_percent"`
 }
 
 // SupplierSettlement defines model for SupplierSettlement.

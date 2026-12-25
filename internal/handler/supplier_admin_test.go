@@ -5,6 +5,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,86 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/service"
 )
+
+func supplierBalanceAPI(row *domain.SupplierBalance) (*AdminAPI, func(string) *httptest.ResponseRecorder) {
+	store := newFakeStore()
+	store.supplierAdmin = &fakeSupplierAdminStore{balances: map[int64]*domain.SupplierBalance{7: row}}
+	api := New(service.New(service.Deps{Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{}, Auth: &fakeKeys{}, EmailCodeStore: store}))
+	return api, func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPatch, "/api/admin/supplier/balances/7", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		api.PatchAdminSupplierBalancesUid(rec, req, 7)
+		return rec
+	}
+}
+
+func TestSupplierBalancePercentPatch(t *testing.T) {
+	row := &domain.SupplierBalance{SupplierUserID: 7}
+	api, patch := supplierBalanceAPI(row)
+	// 顺序执行：缺席不覆盖另一字段；null 恢复继承；0 也是显式覆盖。
+	for _, tc := range []struct {
+		body, percent, hours string
+		bp, freeze           *int
+	}{
+		{`{"share_percent":90,"freeze_hours":12}`, "90", "12", new(9000), new(12)},
+		{`{}`, "90", "12", new(9000), new(12)},
+		{`{"share_percent":null}`, "null", "12", nil, new(12)},
+		{`{"share_percent":0.01}`, "0.01", "12", new(1), new(12)},
+		{`{"freeze_hours":null}`, "0.01", "null", new(1), nil},
+		{`{"share_percent":0.29}`, "0.29", "null", new(29), nil},
+		{`{"share_percent":12.34}`, "12.34", "null", new(1234), nil},
+		{`{"share_percent":1.2340e1}`, "12.34", "null", new(1234), nil},
+		{`{"share_percent":100}`, "100", "null", new(10000), nil},
+		{`{"share_percent":0,"freeze_hours":0}`, "0", "0", new(0), new(0)},
+		{`{"share_percent":null,"freeze_hours":null}`, "null", "null", nil, nil},
+	} {
+		rec := patch(tc.body)
+		require.Equal(t, http.StatusOK, rec.Code, "%s: %s", tc.body, rec.Body.String())
+		require.Equal(t, tc.bp, row.ShareBp, tc.body)
+		require.Equal(t, tc.freeze, row.FreezeHours, tc.body)
+		var result map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+		require.NotContains(t, result, "share_bp")
+		require.Equal(t, tc.percent, string(result["share_percent"]), tc.body)
+		require.Equal(t, tc.hours, string(result["freeze_hours"]), tc.body)
+
+		rec = httptest.NewRecorder()
+		api.GetAdminSupplierBalances(rec, httptest.NewRequest(http.MethodGet, "/api/admin/supplier/balances", nil), GetAdminSupplierBalancesParams{})
+		require.Equal(t, http.StatusOK, rec.Code)
+		var list struct{ Items []map[string]json.RawMessage }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
+		require.Len(t, list.Items, 1)
+		require.Equal(t, result, list.Items[0], tc.body)
+	}
+}
+
+func TestSupplierBalancePercentInvalid(t *testing.T) {
+	row := &domain.SupplierBalance{SupplierUserID: 7, ShareBp: new(9000), FreezeHours: new(12)}
+	_, patch := supplierBalanceAPI(row)
+	bodies := []string{
+		`{"share_bp":1234}`, `{"share_percent":0,"share_bp":0}`, `{"share_percent":1,"other":0}`, `null`,
+		`{"share_percent":null,"freeze_hours":-1}`, `{"share_percent":10,"freeze_hours":0.5}`,
+		`{"share_percent":10,"freeze_hours":"12"}`, `{"share_percent":0} {}`,
+	}
+	for _, value := range []string{`"90"`, `""`, `"invalid"`, `true`, `{}`, `[]`, `-0.01`, `100.01`, `0.001`, `12.345`,
+		`12.340000000000000001`, `100.00000000000000001`, `1e-400`, `1e1000`, `1e-99999999999999`} {
+		bodies = append(bodies, `{"freeze_hours":null,"share_percent":`+value+`}`)
+	}
+	for _, body := range bodies {
+		require.Equal(t, http.StatusBadRequest, patch(body).Code, body)
+		require.Equal(t, new(9000), row.ShareBp, body)
+		require.Equal(t, new(12), row.FreezeHours, body)
+	}
+}
+
+func TestSupplierOverviewPercent(t *testing.T) {
+	rec := newProxySupplierHarness(t).call(t, 7, http.MethodGet, "/overview", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var result map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+	require.Equal(t, "10", string(result["share_percent"])) // fixture: 1000 bp
+	require.NotContains(t, result, "share_bp")
+}
 
 // TestAdminFundsCommandsRequireNamedJWT I5（spec 2026-10-09 §6.5）：所有资金命令
 // 在缺少具名 JWT 操作者（静态 admin token 路径）时一律 403——在触及 service 之前

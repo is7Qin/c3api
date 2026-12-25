@@ -22,7 +22,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toast'
-import { formatDateTime, formatQuotaMillis, parseQuotaUSD } from '@/components/fmt'
+import { formatDateTime, formatQuotaMillis, formatSharePercent, parseQuotaUSD } from '@/components/fmt'
 import type { components } from '@/lib/api/schema'
 
 type SupplierSettlement = components['schemas']['SupplierSettlement']
@@ -154,7 +154,7 @@ export default function SupplierConsole() {
           <StatCard icon={Snowflake} label={t('supplier.card.frozen')} value={formatQuotaMillis(ov.frozen_amount)} hint={t('supplier.card.frozenHint', { rows: ov.bucket_rows, at: ov.latest_available_at ? formatDateTime(ov.latest_available_at) : t('supplier.card.noBucket') })} />
           <StatCard icon={TrendingUp} label={t('supplier.card.lifetimeCredited')} value={formatQuotaMillis(ov.lifetime_credited)} />
           <StatCard icon={Coins} label={t('supplier.card.lifetimePaid')} value={formatQuotaMillis(ov.lifetime_paid)} />
-          <StatCard icon={Coins} label={t('supplier.card.shareBp')} value={`${(ov.share_bp / 100).toFixed(2)}%`} hint={t('supplier.card.shareBpHint', { bp: ov.share_bp })} />
+          <StatCard icon={Coins} label={t('supplier.card.sharePercent')} value={formatSharePercent(ov.share_percent)} />
           <StatCard icon={Snowflake} label={t('supplier.card.freezeHours')} value={ov.freeze_hours === 0 ? t('supplier.card.noFreeze') : `${ov.freeze_hours} h`} />
         </div>
       )}

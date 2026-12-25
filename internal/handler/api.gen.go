@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -4161,8 +4162,10 @@ type SupplierBalance struct {
 	LatestAvailableAt *time.Time `json:"latest_available_at"`
 	LifetimeCredited  int64      `json:"lifetime_credited"`
 	LifetimePaid      int64      `json:"lifetime_paid"`
-	ShareBp           *int       `json:"share_bp"`
-	SupplierUserId    int64      `json:"supplier_user_id"`
+
+	// SharePercent 分成率覆盖值（90 表示 90%；null 表示继承）
+	SharePercent   *float64 `json:"share_percent"`
+	SupplierUserId int64    `json:"supplier_user_id"`
 }
 
 // SupplierBalanceList defines model for SupplierBalanceList.
@@ -4171,10 +4174,10 @@ type SupplierBalanceList struct {
 	Total int64             `json:"total"`
 }
 
-// SupplierBalancePatchBody PATCH 逐供应商配置（仅 share_bp/freeze_hours；缺席 = 不变；null = 清空回继承）
+// SupplierBalancePatchBody PATCH 逐供应商配置（仅 share_percent/freeze_hours；缺席 = 不变；null = 清空回继承；0 = 显式覆盖）
 type SupplierBalancePatchBody struct {
-	FreezeHours nullable.Nullable[int] `json:"freeze_hours,omitempty"`
-	ShareBp     nullable.Nullable[int] `json:"share_bp,omitempty"`
+	FreezeHours  nullable.Nullable[int]             `json:"freeze_hours,omitempty"`
+	SharePercent nullable.Nullable[json.RawMessage] `json:"share_percent,omitempty"`
 }
 
 // SupplierSettlement defines model for SupplierSettlement.
@@ -5788,7 +5791,7 @@ type ServerInterface interface {
 	// 余额列表（含最晚 available_at / bucket_rows）
 	// (GET /supplier/balances)
 	GetAdminSupplierBalances(w http.ResponseWriter, r *http.Request, params GetAdminSupplierBalancesParams)
-	// 仅 share_bp / freeze_hours（不接受金额）
+	// 仅 share_percent / freeze_hours（不接受金额）
 	// (PATCH /supplier/balances/{uid})
 	PatchAdminSupplierBalancesUid(w http.ResponseWriter, r *http.Request, uid int64)
 	// 结算单列表（按 status / kind 过滤；pending 是工作台）
@@ -6598,7 +6601,7 @@ func (_ Unimplemented) GetAdminSupplierBalances(w http.ResponseWriter, r *http.R
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 仅 share_bp / freeze_hours（不接受金额）
+// 仅 share_percent / freeze_hours（不接受金额）
 // (PATCH /supplier/balances/{uid})
 func (_ Unimplemented) PatchAdminSupplierBalancesUid(w http.ResponseWriter, r *http.Request, uid int64) {
 	w.WriteHeader(http.StatusNotImplemented)

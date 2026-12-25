@@ -3814,7 +3814,7 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** 仅 share_bp / freeze_hours（不接受金额） */
+        /** 仅 share_percent / freeze_hours（不接受金额） */
         patch: operations["PatchAdminSupplierBalancesUid"];
         trace?: never;
     };
@@ -3956,8 +3956,11 @@ export interface components {
              * @description 累计已付（只增，永久）
              */
             lifetime_paid: number;
-            /** @description 生效分成率（bp；10000 = 100%） */
-            share_bp: number;
+            /**
+             * Format: double
+             * @description 生效分成率（90 表示 90%）
+             */
+            share_percent: number;
             /** @description 生效冻结小时（0 = 不冻结） */
             freeze_hours: number;
             /**
@@ -4151,8 +4154,12 @@ export interface components {
             lifetime_credited: number;
             /** Format: int64 */
             lifetime_paid: number;
-            share_bp?: number | null;
-            freeze_hours?: number | null;
+            /**
+             * Format: double
+             * @description 分成率覆盖值（90 表示 90%；null 表示继承）
+             */
+            share_percent: number | null;
+            freeze_hours: number | null;
             /** Format: date-time */
             latest_available_at?: string | null;
             /** Format: int64 */
@@ -4163,9 +4170,10 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
-        /** @description PATCH 逐供应商配置（仅 share_bp/freeze_hours；缺席 = 不变；null = 清空回继承） */
+        /** @description PATCH 逐供应商配置（仅 share_percent/freeze_hours；缺席 = 不变；null = 清空回继承；0 = 显式覆盖） */
         SupplierBalancePatchBody: {
-            share_bp?: number | null;
+            /** Format: double */
+            share_percent?: number | null;
             freeze_hours?: number | null;
         };
         ErrorResponse: {

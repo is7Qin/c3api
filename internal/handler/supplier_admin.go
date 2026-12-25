@@ -34,12 +34,16 @@ func requireFundsActor(w http.ResponseWriter, r *http.Request) (domain.FundsActo
 }
 
 func toAPISupplierBalance(b domain.SupplierBalance) SupplierBalance {
+	var share *float64
+	if b.ShareBp != nil {
+		share = new(httpface.BPToPercent(*b.ShareBp))
+	}
 	return SupplierBalance{
 		SupplierUserId:    b.SupplierUserID,
 		Available:         b.Available,
 		LifetimeCredited:  b.LifetimeCredited,
 		LifetimePaid:      b.LifetimePaid,
-		ShareBp:           b.ShareBp,
+		SharePercent:      share,
 		FreezeHours:       b.FreezeHours,
 		LatestAvailableAt: b.LatestAvailableAt,
 		BucketRows:        b.BucketRows,
@@ -86,29 +90,32 @@ func (h *AdminAPI) GetAdminSupplierBalances(w http.ResponseWriter, r *http.Reque
 }
 
 // PatchAdminSupplierBalancesUid PATCH /api/admin/supplier/balances/{uid}（§6.3/§6.4
-// A16⑤）：仅 share_bp/freeze_hours（不接受金额）。
+// A16⑤）：仅 share_percent/freeze_hours（不接受金额）。
 func (h *AdminAPI) PatchAdminSupplierBalancesUid(w http.ResponseWriter, r *http.Request, uid int64) {
-	var body SupplierBalancePatchBody
+	var body *SupplierBalancePatchBody
 	if err := httpface.Decode(r, &body); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	var patch domain.SupplierBalancePatch
-	if body.ShareBp.IsSpecified() {
-		if body.ShareBp.IsNull() {
-			patch.ClearShareBp = true
-		} else {
-			v := body.ShareBp.MustGet()
-			patch.ShareBp = &v
-		}
+	if body == nil {
+		httpface.WriteErr(w, http.StatusBadRequest, "expected a JSON object")
+		return
 	}
-	if body.FreezeHours.IsSpecified() {
-		if body.FreezeHours.IsNull() {
-			patch.ClearFreezeHours = true
-		} else {
-			v := body.FreezeHours.MustGet()
-			patch.FreezeHours = &v
+	var patch domain.SupplierBalancePatch
+	if body.SharePercent.IsNull() {
+		patch.ClearShareBp = true
+	} else if body.SharePercent.IsSpecified() {
+		bp, err := httpface.PercentToBPChecked(body.SharePercent.MustGet())
+		if err != nil {
+			httpface.WriteErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
+		patch.ShareBp = &bp
+	}
+	if body.FreezeHours.IsNull() {
+		patch.ClearFreezeHours = true
+	} else if body.FreezeHours.IsSpecified() {
+		patch.FreezeHours = new(body.FreezeHours.MustGet())
 	}
 	out, err := h.svc.AdminPatchSupplierBalance(r.Context(), uid, patch)
 	if err != nil {

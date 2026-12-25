@@ -8,6 +8,11 @@ export function formatPercent(v?: number): string {
   return v == null ? '—' : `${(v * 100).toFixed(1)}%`
 }
 
+// 分成率已经是百分点，不是比率；显式 0 也要显示。
+export function formatSharePercent(value: number): string {
+  return `${value.toFixed(2)}%`
+}
+
 export function formatDateTime(iso?: string): string {
   if (!iso) return '—'
   const d = new Date(iso)
