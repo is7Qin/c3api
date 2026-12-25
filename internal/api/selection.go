@@ -46,8 +46,8 @@ type Selection struct {
 	// 指针；只读引用快照对象，不复制、不修改；nil = 未配置 = 全部回落官方默认
 	// 端点、无请求修饰）。map 8B → 指针 8B：Sizeof 仍 264（§5.1）。
 	Upstream *domain.TemplateUpstream
-	// CodexResponsesTransport 原生 codex responses 的出站传输（构造期参数，
-	// 来自 tpl.CodexResponsesTransport 原值；消费方只调 Key()/Name()）。
+	// CodexResponsesTransport 本次 Responses 出站传输选择，取自模板原值。
+	// Codex REST 直连和协议转换共用，BPS 仅直连；不代表 SDK 回退后的实际链路。
 	//
 	// 为什么是构造期而不是热路径判断：它由模板配置决定、随快照定型；热路径
 	// 多一次分支只为读一个已经定型的事实。它进 planKey（换值 ⇒ 换叶子）与

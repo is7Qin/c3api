@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
@@ -129,6 +130,84 @@ func TestCodexConversationIdentityStable(t *testing.T) {
 	require.Equal(t, a.metaThread, d.metaThread)
 	require.Equal(t, convInstallation(10), a.metaInstallation)
 	require.Equal(t, convInstallation(11), d.metaInstallation, "installation 按账号")
+}
+
+func TestConvertedCodexWSConversation(t *testing.T) {
+	t.Run("PAT", func(t *testing.T) {
+		// item id 与配对用的 call_id 不同；首个业务帧才消费这次工具调用。
+		u := &convUpstream{firstWSItem: strings.Replace(t6RespCallEv, `"id":"call_1"`, `"id":"fc_1"`, 1)}
+		up := httptest.NewServer(http.HandlerFunc(u.serve))
+		defer up.Close()
+		book := newMiniredisBook(t, miniredis.RunT(t))
+		logs := &captureLogStore{}
+		p := newConvTestProxy(t, up.URL, convTestOpts{
+			accs: []convTestAcc{{id: 10}}, transport: domain.CodexResponsesTransportWS,
+			pcs: []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, book: book, logs: logs,
+		})
+		hdr := convHdr("converted-session")
+		const start = `{"model":"gpt-4o","tools":[{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"first"}`
+		first := postChatConv(t, p, start+`]}`, hdr)
+		require.Equal(t, http.StatusOK, first.Code)
+		require.Equal(t, 1, len(u.wsCreates(t)))
+		require.Equal(t, 1, p.rec.Pending())
+		require.True(t, gjson.ValidBytes(first.Body.Bytes()))
+		reply := gjson.ParseBytes(first.Body.Bytes())
+		require.EqualValues(t, 30, reply.Get("usage.total_tokens").Int())
+		require.True(t, reply.Get("choices.0.finish_reason").Str == "tool_calls")
+		assistant := reply.Get("choices.0.message")
+		require.EqualValues(t, 1, assistant.Get("tool_calls.#").Int())
+		call := assistant.Get("tool_calls.0")
+		require.True(t, call.Get("type").Str == "function" && call.Get("id").Str == "call_1")
+		require.True(t, call.Get("function.name").Str == "shell" && call.Get("function.arguments").Str == "{}")
+
+		// 只追加工具结果属于同一轮；新的用户问题才建立第二轮。
+		second := postChatConv(t, p, start+`,`+assistant.Raw+`,{"role":"tool","tool_call_id":"call_1","content":"ok"},{"role":"user","content":"next"}]}`, hdr)
+		require.Equal(t, http.StatusOK, second.Code)
+		requireConvertedCodexReply(t, second, domain.ProtocolConvertChatToResp, "json")
+		requireConvertedChatUsage(t, p, logs, 2, 10)
+		require.EqualValues(t, 1, book.Stats().ConvOpens)
+		creates := u.wsCreates(t)
+		require.Equal(t, 2, len(creates))
+		a, b := creates[0].Get("client_metadata"), creates[1].Get("client_metadata")
+		for _, key := range []string{"thread_id", "session_id"} {
+			require.True(t, isUUIDv7(a.Get(key).Str) && a.Get(key).Str == b.Get(key).Str, key)
+		}
+		for i := range u.n() {
+			h := u.wire(t, i).header
+			require.True(t, h.Get("Thread-Id") == a.Get("thread_id").Str && h.Get("Session-Id") == a.Get("session_id").Str, "握手与业务帧身份一致")
+		}
+		turn1, turn2 := a.Get("turn_id").Str, b.Get("turn_id").Str
+		require.True(t, turn1 != "" && turn2 != "" && turn1 != turn2, "新问题应有独立轮次号")
+		require.True(t, creates[0].Get(`tools.#(type=="function").name`).Str == "shell")
+		result := creates[1].Get(`input.#(type=="function_call_output")`)
+		require.True(t, result.Get("call_id").Str == "call_1" && result.Get("output").Str == "ok")
+	})
+
+	t.Run("SIWC", func(t *testing.T) {
+		up, u := newConvUpstream(t)
+		prevRT, prevBook := testEgressRoundTripper, testConversations
+		t.Cleanup(func() { testEgressRoundTripper, testConversations = prevRT, prevBook })
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		testConversations = newMiniredisBook(t, miniredis.RunT(t))
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
+			up.URL, nil, nil, logs, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
+		key := activeKey(1, 1, 10)
+		key.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}
+		p.auth.Upsert("ck-1", key)
+		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"store":true,"previous_response_id":"resp_old"}`, convHdr("siwc-session"))
+		require.Equal(t, http.StatusOK, rec.Code)
+		creates := u.wsCreates(t)
+		require.Equal(t, 1, len(creates))
+		require.True(t, u.wire(t, 0).path == "/v1/responses", "SIWC 必须走平台端点")
+		require.True(t, creates[0].Get(`input.#(role=="user").content.0.text`).Str == "hi")
+		require.Equal(t, gjson.False, creates[0].Get("store").Type)
+		require.False(t, creates[0].Get("previous_response_id").Exists())
+		require.Zero(t, testConversations.Stats())
+		requireConvertedCodexReply(t, rec, domain.ProtocolConvertChatToResp, "json")
+		requireConvertedChatUsage(t, p, logs, 1, 10)
+	})
 }
 
 // TestCodexConversationCrossReplica（C3-5）：两个 Proxy 实例（两份会话簿）共用一个
