@@ -1364,8 +1364,8 @@ type SupplierOverview struct {
 	// LifetimePaid 累计已付（只增，永久）
 	LifetimePaid int64 `json:"lifetime_paid"`
 
-	// ShareBp 生效分成率（bp；10000 = 100%）
-	ShareBp int `json:"share_bp"`
+	// SharePercent 生效分成率（90 表示 90%）
+	SharePercent float64 `json:"share_percent"`
 }
 
 // SupplierSIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。

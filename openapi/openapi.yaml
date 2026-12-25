@@ -4969,7 +4969,7 @@ paths:
     patch:
       operationId: PatchAdminSupplierBalancesUid
       tags: [admin-supplier]
-      summary: 仅 share_bp / freeze_hours（不接受金额）
+      summary: 仅 share_percent / freeze_hours（不接受金额）
       parameters: [{ name: uid, in: path, required: true, schema: { type: integer, format: int64 } }]
       requestBody:
         required: true
@@ -5295,13 +5295,13 @@ components:
   schemas:
     SupplierOverview:
       type: object
-      required: [available, frozen_amount, lifetime_credited, lifetime_paid, share_bp, freeze_hours, bucket_rows]
+      required: [available, frozen_amount, lifetime_credited, lifetime_paid, share_percent, freeze_hours, bucket_rows]
       properties:
         available: { type: integer, format: int64, description: 可提领（结算申请条件扣） }
         frozen_amount: { type: integer, format: int64, description: Σ 未解冻桶 amount }
         lifetime_credited: { type: integer, format: int64, description: 累计已入账（只增，永久） }
         lifetime_paid: { type: integer, format: int64, description: 累计已付（只增，永久） }
-        share_bp: { type: integer, description: 生效分成率（bp；10000 = 100%） }
+        share_percent: { type: number, format: double, minimum: 0, maximum: 100, multipleOf: 0.01, description: 生效分成率（90 表示 90%） }
         freeze_hours: { type: integer, description: 生效冻结小时（0 = 不冻结） }
         latest_available_at:
           type: string
@@ -5442,13 +5442,13 @@ components:
         note: { type: string }
     SupplierBalance:
       type: object
-      required: [supplier_user_id, available, lifetime_credited, lifetime_paid, bucket_rows]
+      required: [supplier_user_id, available, lifetime_credited, lifetime_paid, share_percent, freeze_hours, bucket_rows]
       properties:
         supplier_user_id: { type: integer, format: int64 }
         available: { type: integer, format: int64 }
         lifetime_credited: { type: integer, format: int64 }
         lifetime_paid: { type: integer, format: int64 }
-        share_bp: { type: integer, nullable: true }
+        share_percent: { type: number, format: double, minimum: 0, maximum: 100, multipleOf: 0.01, nullable: true, description: 分成率覆盖值（90 表示 90%；null 表示继承） }
         freeze_hours: { type: integer, nullable: true }
         latest_available_at: { type: string, format: date-time, nullable: true }
         bucket_rows: { type: integer, format: int64 }
@@ -5460,13 +5460,18 @@ components:
         total: { type: integer, format: int64 }
     SupplierBalancePatchBody:
       type: object
-      description: PATCH 逐供应商配置（仅 share_bp/freeze_hours；缺席 = 不变；null = 清空回继承）
+      additionalProperties: false
+      description: PATCH 逐供应商配置（仅 share_percent/freeze_hours；缺席 = 不变；null = 清空回继承；0 = 显式覆盖）
       properties:
-        share_bp:
+        share_percent:
           x-omitempty: true
-          type: integer
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          multipleOf: 0.01
           nullable: true
-          x-go-type: nullable.Nullable[int]
+          x-go-type: nullable.Nullable[json.RawMessage]
           x-go-type-import: { path: github.com/oapi-codegen/nullable }
           x-go-type-skip-optional-pointer: true
         freeze_hours:

@@ -12,6 +12,8 @@ Releases follow [Semantic Versioning 2.0.0](https://semver.org/): `vMAJOR.MINOR.
 
 ### Breaking
 
+- **Supplier APIs now use `share_percent` instead of `share_bp`.** Admin balances and the supplier overview return percentage points (e.g. `90` for 90%). Update clients and reload cached consoles with the server: balance PATCH accepts numbers from `0` to `100` in `0.01` steps and rejects `share_bp` with HTTP 400. For either `share_percent` or `freeze_hours`, omit the field to keep its value, send `null` to inherit the default, or send `0` to explicitly override it. Stored values and earnings are unchanged.
+
 - **SIWC no longer drops unsupported tasks or silently relaxes tool choices.** Encrypted or mixed agent messages, unpaired legacy shell or client-side tool-search calls, and tool restrictions that cannot be preserved now return `400 unsupported_request`. Compatible plain-text `agent_message` items and paired history become labelled user data, not executable tools. Supported deferred tools, including those in namespaces, become available immediately.
 - **Native SIWC Responses WebSockets can continue the latest eligible response on the same connection.** Wait for each generation to finish before sending another create. Reuse the original client model alias and pass `previous_response_id` for incremental input, such as a tool result. A `generate:false` warm-up or `response.incomplete` with a valid ID can also serve as the predecessor. Open a new connection to change models. After reconnecting or receiving `400 previous_response_not_found`, resend the full input without the ID. An ordinary tool error is not a replay request. HTTP clients, including those routed upstream over WebSocket, still need to send full history. `store` remains false.
 

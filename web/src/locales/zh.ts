@@ -3310,8 +3310,7 @@ export default {
       "noBucket": "暂无",
       "lifetimeCredited": "累计入账",
       "lifetimePaid": "累计已付",
-      "shareBp": "分成率",
-      "shareBpHint": "{{bp}} bp（10000 = 100%）",
+      "sharePercent": "分成率",
       "freezeHours": "冻结期",
       "noFreeze": "不冻结"
     },
@@ -3427,14 +3426,15 @@ export default {
     "balance": {
       "edit": "配置",
       "title": "供应商 #{{uid}} 配置",
-      "desc": "仅可改分成率与冻结期（不接受金额）。留空 = 继承全局默认。",
-      "shareBp": "分成率（bp）",
+      "desc": "分成率填 90 表示 90%。任一项留空即继承全局默认值，填 0 则设为零。",
+      "sharePercent": "分成率（%）",
       "freezeHours": "冻结期（小时）",
       "success": "已保存",
-      "invalid": "请输入非负整数"
+      "invalidShare": "分成率请输入 0 到 100 之间的数字，最多保留两位小数。",
+      "invalidFreeze": "冻结期请输入非负整数小时数。"
     },
     "inherit": "继承",
-    "inheritPlaceholder": "留空 = 继承",
+    "inheritPlaceholder": "继承全局默认值",
     "tab": {
       "settlements": "结算单",
       "balances": "供应商余额"
@@ -3460,7 +3460,7 @@ export default {
       "available": "可提领",
       "lifetimeCredited": "累计入账",
       "lifetimePaid": "累计已付",
-      "shareBp": "分成率",
+      "sharePercent": "分成率",
       "freezeHours": "冻结期",
       "buckets": "桶行数"
     }

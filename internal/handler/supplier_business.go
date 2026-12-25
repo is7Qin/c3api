@@ -56,7 +56,7 @@ func (h *AdminAPI) GetSupplierOverview(w http.ResponseWriter, r *http.Request) {
 		FrozenAmount:      ov.FrozenAmount,
 		LifetimeCredited:  ov.LifetimeCredited,
 		LifetimePaid:      ov.LifetimePaid,
-		ShareBp:           ov.ShareBp,
+		SharePercent:      httpface.BPToPercent(ov.ShareBp),
 		FreezeHours:       ov.FreezeHours,
 		LatestAvailableAt: ov.LatestAvailableAt,
 		BucketRows:        ov.BucketRows,

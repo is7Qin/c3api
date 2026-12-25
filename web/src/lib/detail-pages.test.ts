@@ -49,6 +49,24 @@ test('uses and owner invite clients send the requested window, not just the defa
   ])
 })
 
+test('supplier balance client sends an explicit clear without rewriting unchanged hours', async t => {
+  const { adminApi } = await import('./api/client.ts')
+  const { buildSupplierBalancePatch } = await import('./supplier-balance.ts')
+  const initial = {
+    supplier_user_id: 7, available: 0, lifetime_credited: 0, lifetime_paid: 0, bucket_rows: 0,
+    share_percent: 90, freeze_hours: 12,
+  }
+  const requests: unknown[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push([url, init.method, init.body])
+    return Response.json({ ...initial, share_percent: null })
+  })
+  const patch = buildSupplierBalancePatch(initial, ' ', '12')
+  assert.ok(typeof patch !== 'string')
+  await adminApi.patchSupplierBalance(initial.supplier_user_id, patch)
+  assert.deepEqual(requests, [['/api/admin/supplier/balances/7', 'PATCH', '{"share_percent":null}']])
+})
+
 test('page resize starts over; only a settled success can correct a shrinking tail', async () => {
   const { detailPager, FIRST_DETAIL_PAGE } = await import('./page-numbers.ts')
   assert.deepEqual(FIRST_DETAIL_PAGE, { limit: 20, offset: 0 })
@@ -76,6 +94,7 @@ test('page resize starts over; only a settled success can correct a shrinking ta
 const source = (name: string) => readFileSync(new URL(`../pages/${name}.tsx`, import.meta.url), 'utf8')
 for (const [file, name, call, key] of [
   ['redemption-codes', 'uses', 'getRedemptionCodeUses(usesFor!.ID, usesPage)', "'redemption-uses', usesFor?.ID, usesPage"],
+  ['supplier-admin', 'settlements', 'listAdminSupplierSettlements({', "'admin-supplier-settlements', status, kind, settlementsPage"],
   ['supplier-admin', 'balances', 'listSupplierBalances(balancesPage)', "'admin-supplier-balances', balancesPage"],
   ['user/organization', 'invites', 'listUserOrgInvites(invitesPage)', "'user', 'org', 'invites'"],
   ['user/plans', 'plans', 'listUserSubscriptionPlans(plansParams)', '...USER_PLANS_QUERY_KEY, plansParams'],
@@ -94,7 +113,15 @@ test('reopening uses resets its offset without resetting codes; settlements keep
   const uses = source('redemption-codes')
   assert.ok(uses.includes('enabled: !!usesFor'))
   assert.match(uses.match(/onClick=\{[^\n]*setUsesFor\(c\)[^\n]*/)?.[0] ?? '', /setUsesPage\(/)
-  assert.ok(source('supplier-admin').includes("['admin-supplier-settlements', status, kind, offset]"))
+  const supplier = source('supplier-admin')
+  const request = supplier.split('listAdminSupplierSettlements({')[1].split('})')[0]
+  assert.ok(request.includes('...settlementsPage'))
+  for (const filter of ['status', 'kind']) {
+    assert.ok(request.includes(`${filter}: ${filter} === 'all' ? undefined : ${filter}`))
+    const change = supplier.split(`value={${filter}} onValueChange=`)[1].split('\n')[0]
+    assert.ok(change.includes('settlementsPager.onOffsetChange(0)'))
+  }
+  assert.ok(supplier.includes('refetchInterval: 15_000'))
   assert.ok(source('user/plans').includes('page: plansPage.offset / plansPage.limit + 1, page_size: plansPage.limit'))
 })
 

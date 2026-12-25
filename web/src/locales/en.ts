@@ -3310,8 +3310,7 @@ export default {
       "noBucket": "none",
       "lifetimeCredited": "Lifetime credited",
       "lifetimePaid": "Lifetime paid",
-      "shareBp": "Revenue share",
-      "shareBpHint": "{{bp}} bp (10000 = 100%)",
+      "sharePercent": "Revenue share",
       "freezeHours": "Freeze window",
       "noFreeze": "No freeze"
     },
@@ -3427,14 +3426,15 @@ export default {
     "balance": {
       "edit": "Configure",
       "title": "Supplier #{{uid}} configuration",
-      "desc": "Only share and freeze window are editable (no amounts). Empty = inherit the global default.",
-      "shareBp": "Revenue share (bp)",
+      "desc": "Enter 90 for a 90% share. Clear either field to use the global default. Enter 0 to set it to zero.",
+      "sharePercent": "Revenue share (%)",
       "freezeHours": "Freeze window (hours)",
       "success": "Saved",
-      "invalid": "Enter a non-negative integer"
+      "invalidShare": "Enter a share from 0 to 100 with up to two decimal places.",
+      "invalidFreeze": "Enter a whole number of hours, 0 or more."
     },
-    "inherit": "Inherit",
-    "inheritPlaceholder": "Empty = inherit",
+    "inherit": "Inherited",
+    "inheritPlaceholder": "Use global default",
     "tab": {
       "settlements": "Settlements",
       "balances": "Supplier balances"
@@ -3460,7 +3460,7 @@ export default {
       "available": "Available",
       "lifetimeCredited": "Lifetime credited",
       "lifetimePaid": "Lifetime paid",
-      "shareBp": "Share",
+      "sharePercent": "Share",
       "freezeHours": "Freeze",
       "buckets": "Buckets"
     }

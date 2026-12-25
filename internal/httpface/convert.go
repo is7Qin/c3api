@@ -5,8 +5,10 @@
 package httpface
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -39,6 +41,22 @@ func UnitsToUSDPtr(v *int64) *float64 {
 // 内部存储恒单位）。
 func USDToUnits(usd float64) int64 {
 	return int64(math.Round(usd * float64(domain.MoneyUnitsPerUSD)))
+}
+
+// BPToPercent 分成率万分数 → 百分点（9000 → 90）。
+func BPToPercent(bp int) float64 { return float64(bp) / 100 }
+
+// PercentToBPChecked 按原始 JSON 数字精确判定步长，避免先转 float64 将越界或过小的值舍入为合法值。
+func PercentToBPChecked(raw json.RawMessage) (int, error) {
+	v, ok := new(big.Rat).SetString(string(raw))
+	if !ok || v.Sign() < 0 || v.Cmp(big.NewRat(100, 1)) > 0 {
+		return 0, errors.New("share_percent must be a number between 0 and 100")
+	}
+	v.Mul(v, big.NewRat(100, 1))
+	if !v.IsInt() {
+		return 0, errors.New("share_percent must be a multiple of 0.01")
+	}
+	return int(v.Num().Int64()), nil
 }
 
 // MultBPToNormal 万分数 *int → 正常值 *float64（API 展示换算：15000 → 1.5）；
