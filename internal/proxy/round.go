@@ -152,7 +152,7 @@ func (r *round) roll(now time.Time) {
 		r.ws.last = r.ws.active
 	}
 	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
-	r.ws.lifecycleID, r.ws.unsolicited, r.ws.started = false, false, 0
+	r.ws.lifecycleID, r.ws.unsolicited, r.ws.riskStale, r.ws.started = false, false, false, 0
 	r.index++
 	r.StartedAt = now
 	r.state = RoundOpen
@@ -228,7 +228,7 @@ func (r *round) settle(ctx context.Context, p *Proxy, sel *api.Selection, l *dom
 	// ACK 或首次下行写失败时，已观测到工具计数也不代表本轮已交付。
 	billable := logBillable(l)
 	if billable {
-		if l.CacheReadTokens > 0 && !r.ws.unsolicited && p.risk != nil && p.bill != nil && p.bill.Resolver != nil {
+		if l.CacheReadTokens > 0 && !r.ws.unsolicited && !r.ws.riskStale && p.risk != nil && p.bill != nil && p.bill.Resolver != nil {
 			rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
 			l.BillCacheAsInput = rm.riskMatch(p.risk, r.ws.started)
 		}

@@ -199,7 +199,8 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			var err error
 			var started int64
 			if pending != nil {
-				typ, f, err = pending.read() // began during admission: no reliable start
+				typ, f, err = pending.read()
+				started = pending.started
 				pending = nil
 			} else {
 				typ, f, err = client.Read(r.Context())

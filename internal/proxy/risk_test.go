@@ -105,6 +105,7 @@ const (
 	riskFailed    = `{"type":"response.failed","response":{"id":"a","status":"failed","error":{"code":"cyber_policy","message":"fixture"}}}`
 	riskRejected  = `{"type":"response.rejected","code":"cyber_policy","message":"fixture"}`
 	riskNonstream = `{"model":"gpt-4o","input":"hi"}`
+	riskWSCreate  = `{"type":"response.create","model":"gpt-4o","input":"hi","conversation_id":"ws"}`
 	riskChat      = `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
 )
 
@@ -128,6 +129,17 @@ func TestRiskGatewayMarkers(t *testing.T) {
 		{"HTTP 400", riskNonstream, codexHTTPStep{status: 400, body: riskError}, true},
 		{"HTTP stream", siwcGuardPayload, codexHTTPStep{status: 400, body: riskError}, true},
 		{"nonstream selected object", riskNonstream, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
+		{"nonstream selected code only", riskNonstream, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","response":{"id":"a","status":"failed","error":{"code":"cyber_policy"}}}`}}, true},
+		{"nonstream selected typed", riskNonstream, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","response":{"id":"a","status":"failed","error":{"type":"invalid_request_error","code":"cyber_policy","message":"fixture","param":null}}}`}}, true},
+		{"stream HTTP malformed type", siwcGuardPayload, codexHTTPStep{status: 400, body: `{"type":42,"code":"cyber_policy"}`}, false},
+		{"nonstream HTTP malformed type", riskNonstream, codexHTTPStep{status: 400, body: `{"type":42,"code":"cyber_policy"}`}, false},
+		{"nonstream HTTP null type", riskNonstream, codexHTTPStep{status: 400, body: `{"type":null,"code":"cyber_policy","message":"fixture"}`}, false},
+		// SDK-selected code-only error and a direct POST of these exact bytes are indistinguishable.
+		{"nonstream HTTP bare code", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy"}`}, true},
+		{"nonstream HTTP null message", riskNonstream, codexHTTPStep{status: 400, body: `{"message":null,"code":"cyber_policy"}`}, false},
+		{"nonstream HTTP metadata", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy","metadata":{"id":"a"}}`}, false},
+		{"nonstream HTTP metadata with message", riskNonstream, codexHTTPStep{status: 400, body: `{"object":"event","code":"cyber_policy","message":"fixture"}`}, false},
+		{"nonstream HTTP malformed message", riskNonstream, codexHTTPStep{status: 400, body: `{"message":[],"code":"cyber_policy"}`}, false},
 		{"precommit", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{riskError}}, true},
 		{"postcommit", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{respTermDelta, riskError}}, true},
 		{"terminal", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
@@ -235,10 +247,42 @@ func TestRiskHTTPOverWS(t *testing.T) {
 	}
 }
 
+func TestRiskWSDeclaration(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame string
+		status      int // existing health/settlement classification, independent of the mark
+		want        bool
+	}{
+		{"plain error ignores response", `{"type":"error","status":400,"error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, 400, false},
+		{"plain error owns code", `{"type":"error","status":400,"error":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`, 400, true},
+		{"plain error keeps health", `{"type":"error","status":400,"code":"cyber_policy","response":{"error":{"code":"usage_limit_reached"}}}`, 429, true},
+		{"failed owns response", `{"type":"response.failed","error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, 400, true},
+		{"rejected ignores sibling", `{"type":"response.rejected","error":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`, 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, peers := newWSRoundSession(t, credential.TypeCodexPAT, 4)
+			s.p.risk = newGatewayRisk(t, "observe")
+			s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, riskWSCreate)
+			s.acceptFirst(t, peers)
+			s.reply(t, tc.frame)
+			_, errs := s.finish(t, ResultFailed)
+			require.Len(t, errs, 1)
+			require.Equal(t, tc.status, errs[0].StatusCode)
+			require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+			marks := riskMarks(t, s.p.risk)
+			if tc.want {
+				require.Len(t, marks, 1)
+			} else {
+				require.Empty(t, marks)
+			}
+		})
+	}
+}
+
 func TestRiskWSClaim(t *testing.T) {
 	s, peers := newWSRoundSession(t, credential.TypeSIWC, 4)
 	s.p.risk, s.p.bill = newGatewayRisk(t, "enforce"), riskHooks(t)
-	s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, `{"type":"response.create","model":"gpt-4o","input":"hi","conversation_id":"ws"}`)
+	s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, riskWSCreate)
 	s.acceptFirst(t, peers)
 	s.reply(t, riskFailed)
 	s.reply(t, riskFailed)
@@ -257,6 +301,45 @@ func TestRiskWSClaim(t *testing.T) {
 	require.Equal(t, "ws", marks[0].Session)
 	require.Equal(t, "conversation_id", marks[0].Source)
 	require.Equal(t, 2, marks[0].Count)
+}
+
+func TestRiskWSKnownPrior(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		replay []string
+		errors int
+	}{
+		{"direct failure", []string{riskFailed}, 2},
+		{"created then failure", []string{string(roundWireCreated("a")), riskFailed}, 2},
+		{"cached terminal", []string{riskCompleted("a")}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, peers := newWSRoundSession(t, credential.TypeSIWC, 4)
+			s.p.risk, s.p.bill = newGatewayRisk(t, "enforce"), riskHooks(t)
+			s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, riskWSCreate)
+			s.acceptFirst(t, peers)
+			s.reply(t, riskFailed) // a
+			riskReady(t, s.p.risk, "ws")
+			s.create(t)
+			s.reply(t, riskCompleted("b"))
+			s.create(t)
+			for _, frame := range tc.replay {
+				s.reply(t, frame) // the relay still consumes the ticket but a is a known prior ID
+			}
+			s.create(t)
+			s.reply(t, riskCompleted("d"))
+			rows, errs := s.finish(t, ResultSuccess)
+			require.Len(t, errs, tc.errors)
+			checkRiskSplit(t, roundRowOf(t, rows, 2), true)
+			if tc.errors == 1 {
+				checkRiskSplit(t, roundRowOf(t, rows, 3), false)
+			}
+			checkRiskSplit(t, roundRowOf(t, rows, 4), true)
+			marks := riskMarks(t, s.p.risk)
+			require.Len(t, marks, 1)
+			require.Equal(t, 1, marks[0].Count)
+		})
+	}
 }
 
 func TestRiskWSTentative(t *testing.T) {
@@ -500,7 +583,7 @@ func TestRiskWSTiming(t *testing.T) {
 	s, peers := newWSRoundSession(t, credential.TypeSIWC, 4)
 	e := newGatewayRisk(t, "enforce")
 	s.p.risk, s.p.bill, s.p.cfg.BillingCapture = e, riskHooks(t), true
-	s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, `{"type":"response.create","model":"gpt-4o","input":"hi","conversation_id":"ws"}`)
+	s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, riskWSCreate)
 	s.acceptFirst(t, peers)
 	s.reply(t, riskCompleted("a"))
 	s.create(t) // reached the upstream before the mark; response arrives after it

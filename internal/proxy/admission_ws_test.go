@@ -135,9 +135,12 @@ func TestAdmissionWSReaderDefersPayloadAndKeepsLimit(t *testing.T) {
 	defer rm.closeWS(c)
 	r := &rm.wait.ws
 	r.client = c
-	peer := r.start(t.Context(), &Proxy{})
+	peer := r.start(t.Context(), &Proxy{risk: newGatewayRisk(t, "enforce"), bill: riskHooks(t)})
+	before := time.Now().UnixNano()
 	require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(admissionWSFirst)))
 	waitAdmissionWSDone(t, r.done)
+	require.GreaterOrEqual(t, r.started, before, "the message arrived only after the reader was parked")
+	require.LessOrEqual(t, r.started, time.Now().UnixNano(), "publish the start before payload read or promotion")
 	select {
 	case <-peer:
 		t.Fatal("oversized payload consumed during admission")

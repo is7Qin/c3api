@@ -23,6 +23,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/testsupport/racetest"
@@ -160,9 +161,12 @@ func (s *wsRoundSession) finish(t *testing.T, result AttemptResult) ([]*domain.U
 }
 
 func TestAdmissionWSSIWCRounds(t *testing.T) {
-	park := func(t *testing.T, first string) (*wsRoundSession, <-chan *websocket.Conn, func()) {
+	park := func(t *testing.T, first string, e *risk.Engine) (*wsRoundSession, <-chan *websocket.Conn, func()) {
 		t.Helper()
 		s, peers := newWSRoundSession(t, credential.TypeSIWC, 1)
+		if e != nil {
+			s.p.risk, s.p.bill = e, riskHooks(t)
+		}
 		f := &admissionFixture{Proxy: s.p}
 		f.cfg.ConcurrencyWaitTimeout = 10 * time.Second
 		f.waiting = admission.New(1)
@@ -174,7 +178,7 @@ func TestAdmissionWSSIWCRounds(t *testing.T) {
 		return s, peers, holder.Handle.Release
 	}
 	t.Run("pending create", func(t *testing.T) {
-		s, peers, release := park(t, wsRoundCreate)
+		s, peers, release := park(t, wsRoundCreate, nil)
 		const next = `{"model":"gpt-4o","previous_response_id":"a","input":[]}`
 		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(next)))
 		release()
@@ -199,8 +203,37 @@ func TestAdmissionWSSIWCRounds(t *testing.T) {
 		}
 		require.EqualValues(t, 1, s.p.admission.admitted.Load())
 	})
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marked before admission=%t", before), func(t *testing.T) {
+			e := newGatewayRisk(t, "enforce")
+			mark := func() {
+				e.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "conversation_id"})
+				riskReady(t, e, "ws")
+			}
+			if before {
+				mark()
+			}
+			s, peers, release := park(t, riskWSCreate, e)
+			release()
+			s.acceptFirst(t, peers)
+			s.reply(t, riskCompleted("a"))
+			if !before {
+				mark()
+			}
+			s.create(t) // parked Reader receives the header only now
+			s.reply(t, riskCompleted("b"))
+			s.create(t)
+			s.reply(t, riskCompleted("c"))
+			rows, errs := s.finish(t, ResultSuccess)
+			require.Empty(t, errs)
+			require.Len(t, rows, 3)
+			for i, want := range []bool{before, true, true} {
+				checkRiskSplit(t, roundRowOf(t, rows, i+1), want)
+			}
+		})
+	}
 	t.Run("typed pre-dial rejection", func(t *testing.T) {
-		s, peers, release := park(t, `{"type":"response.create","model":"gpt-4o",`+siwcStale+`}`)
+		s, peers, release := park(t, `{"type":"response.create","model":"gpt-4o",`+siwcStale+`}`, nil)
 		release()
 		require.JSONEq(t, `{"type":"error","status":400,"error":`+siwcNotFound+`}`, string(readResponsesWSFrame(t, s.client)))
 		// Do not acknowledge a close: the idle admission reader must be joined.

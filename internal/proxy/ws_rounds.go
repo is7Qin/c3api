@@ -242,6 +242,7 @@ type wsRounds struct {
 	created      bool
 	lifecycleID  bool // ID seen in created or a success, not inferred from an item or delta
 	unsolicited  bool
+	riskStale    bool                   // known prior ID before roll; never change relay or SIWC ownership
 	started      int64                  // ingress start for billing, not response arrival (StartedAt); zero if unknown
 	result       AttemptResult          // settled failure/cancellation, never a second health event
 	legacy       *sserelay.PayloadError // ambiguous, statusless third-party first-round payload
@@ -519,7 +520,8 @@ func (w *wsRounds) priorID(id wsResponseID) bool {
 func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 	named := id.size != 0
 	if r.state != RoundOpen {
-		if success && !named || named && (id == r.ws.active || id == r.ws.siwcBase || r.ws.active.size == 0 && r.ws.priorID(id)) {
+		prior := named && r.ws.priorID(id) // roll replaces last with the active ID
+		if success && !named || named && (id == r.ws.active || id == r.ws.siwcBase || r.ws.active.size == 0 && prior) {
 			return false
 		}
 		ok, verdict, started := r.ws.creates.claim()
@@ -530,7 +532,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict, independent: created}
 		}
 		r.roll(time.Now())
-		r.ws.unsolicited, r.ws.started = !ok, started
+		r.ws.unsolicited, r.ws.riskStale, r.ws.started = !ok, prior, started
 	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
@@ -707,14 +709,22 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 	failure := streamFailure{ET: domain.ErrAbort}
 	if kind != respFrameCancelled {
 		if pe == nil {
+			payload := f
 			if len(event.failure) != 0 && event.failure[0] == '{' {
-				f = event.failure // response.failed carries its declaration in response.error
+				payload = event.failure // preserve the existing health/terminal projection
 			}
-			pe = wsPayloadError(f)
+			pe = wsPayloadError(payload)
 		}
 		failure = classifyPayloadFailure(pe, event.status, pe.Error())
-		if failure.Status == 400 && p.risk.CanObserve() && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex && cyberRejection(pe.Code) {
-			failure.riskAt = time.Now().UnixNano()
+		if p.risk.CanObserve() && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+			code := pe.Code
+			if kind == respFrameError && event.failure != nil {
+				// A plain error owns error.code (or code), not response.error.
+				code = riskDeclaration(f, riskErrorFrame)
+			}
+			if cyberRejection(code) {
+				failure.riskAt = time.Now().UnixNano()
+			}
 		}
 	}
 	// An anonymous error can be ambiguous for the first round but terminal
@@ -746,7 +756,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 }
 
 func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
-	if failure.riskAt != 0 && !r.ws.unsolicited && !r.billingSettled {
+	if failure.riskAt != 0 && !r.ws.unsolicited && !r.ws.riskStale && !r.billingSettled {
 		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
 			rm.observeRisk(p.risk, sel.AccountID, reqModel, time.Unix(0, failure.riskAt))
 		}

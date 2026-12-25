@@ -5,6 +5,7 @@ package proxy
 import (
 	"context"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -115,7 +116,18 @@ func riskDeclaration(raw []byte, origin riskOrigin) string {
 	}
 	switch origin {
 	case riskAggregate:
-		if top[0] != nil || typ != "" && typ != "error" && !strings.HasSuffix(typ, "_error") {
+		// The SDK returns the same 400 for a selected failure object and a
+		// POST with those exact bytes. Accept only the flat error schema.
+		if top[0] != nil || top[1] == nil || top[3] != nil && typ != "error" && !strings.HasSuffix(typ, "_error") {
+			return ""
+		}
+		var selected struct {
+			Code    string         `json:"code"`
+			Type    string         `json:"type"`
+			Message jsontext.Value `json:"message"`
+			Param   string         `json:"param"`
+		}
+		if json.Unmarshal(raw, &selected, json.RejectUnknownMembers(true)) != nil || len(selected.Message) != 0 && selected.Message[0] != '"' {
 			return ""
 		}
 	case riskErrorFrame, riskTerminalFrame:
