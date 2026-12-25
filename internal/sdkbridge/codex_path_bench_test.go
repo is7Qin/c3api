@@ -94,7 +94,9 @@ func benchCodexAdapter(b *testing.B) (*Codex, *domain.AccountCredential, []byte)
 		IdleConnTimeout:     time.Minute,
 	}
 	b.Cleanup(tr.CloseIdleConnections)
-	a := NewCodex(nil, egress.NewPool(&http.Client{Transport: tr}), nil, RotationDeps{})
+	a := NewCodex(nil, egress.NewPool(&http.Client{Transport: tr}), nil, RotationDeps{}, Options{
+		WSFallbackObserver: func(context.Context, WSFallbackEvent) { b.Fatal("unexpected WS fallback") },
+	})
 	cred := &domain.AccountCredential{AccountID: 1, PATKey: "bench-pat"}
 	return a, cred, []byte(`{"model":"gpt-5.6","input":[]}`)
 }

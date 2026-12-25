@@ -25,8 +25,7 @@ package proxy
 //
 // 只用 referenceFrameInfo 当基线会把判据从「优化 ≤ BASE」放宽成「优化 ≤ 3.7×BASE」
 // ——性能回退到 BASE 的 3 倍仍然绿，门禁对回归没有鉴别力（A-M1 / B-P2）。所以取
-// min(两条基线)：谁都不得认为「比另一条慢也没关系」。镜像同样**不得**调用生产
-// classifyResponsesData / respFrameKindOf / eventNameFacts。
+// min(两条基线)：谁都不得认为「比另一条慢也没关系」。镜像必须独立于生产分类器和测试投影。
 //
 // -race 下 ns 放大数倍、不可比 ⇒ 用 internal/testsupport/racetest.Enabled 跳过时间
 // 断言（该包注释明令禁止在各包里各写一套 //go:build race 文件）。
@@ -77,8 +76,8 @@ func benchClassifyReference(b *testing.B) {
 // + **既有 5 个长度桶** + **无条件**空行门 + Completed 门前算。BASE 里还没有
 // Lifecycle / Unparsed 两个 kind（未命中的 type 一律落 Other），所以镜像也不产生它们。
 //
-// 独立性红线：**不得**调用生产的 classifyResponsesData / respFrameKindOf /
-// eventNameFacts——镜像一旦跟着生产实现改，门禁就退化成「自己和自己比」。
+// 独立性红线：**不得**调用生产的 classifyResponsesFrame / respFrameKindOf /
+// eventNameFacts 或测试的 classifyResponsesData，否则门禁就退化成「自己和自己比」。
 
 var (
 	baseMirrorCreatedType    = []byte("response.created")

@@ -137,6 +137,23 @@ func TestStreamFatalIneligibleAfterContent(t *testing.T) {
 	require.Contains(t, reason, "subscription_sharing_user_not_eligible", "reason=%q", reason)
 }
 
+func TestStreamRejectFatal403AfterContent(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	up, mock := newCodexWSScriptUpstream(t, codexWSContentDeltaFrame, codexWSIneligible403Frame)
+	logs := &captureLogStore{}
+	p, failures, srv := wsFatalProxy(t, up.URL, logs)
+	fx.attach(p)
+	resp, body := postStreamResponses(t, srv)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Contains(t, string(body), codexWSContentDeltaFrame)
+	require.Len(t, mock.framesSnapshot(), 1)
+	require.Equal(t, 1, recorderCalls(failures))
+	row := inbandErrRowDedup(t, codexFatalRows(t, p, logs, 2))
+	require.Equal(t, 403, row.StatusCode)
+	require.Empty(t, fx.rejects(t))
+}
+
 // TestStreamFatalIneligibleWithStatus403（V3）：带 `status:403` 的资格类判死帧
 // （形状 #14）⇒ 失效链恰一次 + err_logs 仍落 4xx（`statusOf` 反射读 StatusCode，
 // 现状口径，本切片不改归因）。

@@ -38,7 +38,8 @@ type Codex struct {
 	failure  FailureHandler // 统一失效回调；nil = no-op（测试/未装配）
 	rotation RotationDeps
 	// wsCache 每个 client 的 WS 空闲连接上限（构造期参数；见 Options.WSConnCache）。
-	wsCache int
+	wsCache      int
+	onWSFallback func(context.Context, WSFallbackEvent)
 	// egress 出口池（构造期注入；M3 取代旧的单个 http.RoundTripper 字段）。
 	// SDK 客户端的 transport 是**构造期**参数，所以出口只能按账号在 clientFor
 	// 构造时注入（`eg.NoCompression().Transport`——同一出口派生的关闭自动压缩连接池，见
@@ -237,6 +238,19 @@ type codexEntry struct {
 	usageMu sync.Mutex
 }
 
+// WS 回退只转交 SDK 裁定的值和枚举，原因与阶段的日志标签由 SDK 定义。
+type WSFallbackEvent = codexsdk.WSFallbackEvent
+type WSFallbackReason = codexsdk.WSFallbackReason
+
+const (
+	WSFallbackLocalOversize = codexsdk.WSFallbackLocalOversize
+	WSFallbackPeer1009      = codexsdk.WSFallbackPeer1009
+	WSFallbackUpgrade426    = codexsdk.WSFallbackUpgrade426
+	WSFallbackHandshake     = codexsdk.WSFallbackHandshake
+	WSFallbackPrewarm       = codexsdk.WSFallbackPrewarm
+	WSFallbackBusiness      = codexsdk.WSFallbackBusiness
+)
+
 // Options 构造期开关（零值 = 生产默认）。
 type Options struct {
 	// WSConnCache 每个 HTTPClient 的 WS 空闲连接上限；0 = 生产默认
@@ -250,6 +264,8 @@ type Options struct {
 	WarnGate *WarnGate
 	// InstanceSrc 复用组合根的实例来源，仅用于进程诊断。
 	InstanceSrc string
+	// WSFallbackObserver 由 SDK 在调用或读流时同步通知。不同调用可能并发；不得阻塞、保留 ctx 或做 I/O。
+	WSFallbackObserver func(context.Context, WSFallbackEvent)
 }
 
 // NewCodex 构造 codex 适配层。failure 为统一失效回调（适配层构造注册
@@ -269,7 +285,11 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 	wsCache := codexWSConnCacheCapacity
 	warnGate := (*WarnGate)(nil)
 	var instanceSrc string
+	var onWSFallback func(context.Context, WSFallbackEvent)
 	for _, o := range opts {
+		if o.WSFallbackObserver != nil {
+			onWSFallback = o.WSFallbackObserver
+		}
 		if o.InstanceSrc != "" {
 			instanceSrc = o.InstanceSrc
 		}
@@ -293,6 +313,7 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		egress:        egressPool,
 		rotation:      rotation,
 		wsCache:       wsCache,
+		onWSFallback:  onWSFallback,
 		usageSem:      make(chan struct{}, usageFetchConcurrency),
 		usageTTL:      defaultUsageSnapshotTTL,
 		usageCooldown: defaultUsageCooldown,
@@ -639,6 +660,66 @@ func (a *Codex) clientForEntry(p Prepared, eg *egress.Client, transport domain.C
 	return a.clientOnEgress(p, eg, transport), nil
 }
 
+// ResponsesWSAttempt lives in the conversion's existing output/mapper. The SDK
+// can return the same HTTPError for a WS frame and an HTTP fallback rejection.
+// Track this call's actual transport, never the thread's fallback state.
+type ResponsesWSAttempt struct {
+	context.Context
+	httpResponse bool
+}
+
+type responsesWSAttemptKey struct{}
+
+func (a *ResponsesWSAttempt) Bind(ctx context.Context, transport domain.CodexResponsesTransport) context.Context {
+	if transport != domain.CodexResponsesTransportWS {
+		return ctx
+	}
+	a.Context = ctx
+	return a
+}
+
+func (a *ResponsesWSAttempt) Value(key any) any {
+	if key == (responsesWSAttemptKey{}) {
+		return a
+	}
+	return a.Context.Value(key)
+}
+
+type responsesWSTransport struct{ http.RoundTripper }
+
+func (t responsesWSTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(r)
+	if a, ok := r.Context().Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt); ok {
+		// A fatal handshake rejection has no DialError. A successful re-dial
+		// supersedes a rejection; a reused socket has no HTTP exchange.
+		a.httpResponse = r.Method == http.MethodPost || resp == nil || resp.StatusCode != http.StatusSwitchingProtocols
+	}
+	return resp, err
+}
+
+// ConvertedWSFrame returns only event bytes from converted Responses attempts.
+// Read errors have SDK provenance; call errors include prewarm and aggregation.
+func ConvertedWSFrame(ctx context.Context, err error) []byte {
+	a, _ := ctx.Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt)
+	if a == nil || a.httpResponse {
+		return nil
+	}
+	switch e := err.(type) {
+	case wsFrameError:
+		return e.Raw
+	case *EnvelopeError:
+		// Even a 101 can fail WS handshake validation (HTTPError -> DialError).
+		if he, ok := e.Err.(*codexsdk.HTTPError); ok && he.Unwrap() == nil {
+			return he.Raw
+		}
+	case *codexsdk.AccountDisabledError:
+		return e.Raw
+	case *codexsdk.AuthPermanentlyRevokedError:
+		return e.Raw
+	}
+	return nil
+}
+
 // clientOnEgress 出口已归一后的取/建 client 本体（条目私有桶；miss 时按该条目的
 // auth 构造）。
 func (a *Codex) clientOnEgress(p Prepared, eg *egress.Client, transport domain.CodexResponsesTransport) *codexsdk.HTTPClient {
@@ -649,12 +730,15 @@ func (a *Codex) clientOnEgress(p Prepared, eg *egress.Client, transport domain.C
 		if !reusable {
 			cache = 0 // 退役线路只允许在途工作排空，不能留下无人回收的 idle WS。
 		}
+		rt := egressCodexTransport(eg)
+		if transport == domain.CodexResponsesTransportWS {
+			if rt == nil { // 裸测试 client：沿用 net/http 默认底座。
+				rt = http.DefaultTransport
+			}
+			rt = responsesWSTransport{rt}
+		}
 		c := codexsdk.NewHTTPClient(e.auth,
-			// 出口 transport（spec §4.6）：eg 恒非 nil（resolveEgress 保证），用该出口
-			// 的 Codex 底座（关闭自动压缩的独立连接池，egressCodexTransport）。底座是
-			// 裸 client（`Transport == nil`）时 WithTransport(nil) 等价于"不加
-			// Transport"——所以这里恒注入、不写分支（测试路径也走这一条，与生产同构）。
-			codexsdk.WithTransport(egressCodexTransport(eg)),
+			codexsdk.WithTransport(rt),
 			// responses 出站传输（spec §5）：同样恒注入。WithResponsesTransport
 			// (TransportHTTP) 与"不注入"等价，而不写 if 分支的原因正是要让"注入点
 			// 被删掉"这种变异在组合用例里现红（删了它，ws 臂会静默跑 HTTP）。
@@ -669,6 +753,7 @@ func (a *Codex) clientOnEgress(p Prepared, eg *egress.Client, transport domain.C
 			// 也不要用 WithTimeout 替代——那是整段请求的硬上限，会切断长流。缓存里的空闲
 			// 连接不在等待、不计时；取用时才开始算。
 			codexsdk.WithWSConnCache(cache),
+			codexsdk.WithWSFallbackObserver(a.onWSFallback),
 		)
 		// 首帧守卫（SDK 侧 opt-in，默认关闭）：开关只由条目的 `firstFrameGuard`
 		// 决定，而它只由 `buildSIWCAuth` 置位 ⇒ 作用域恒等于「siwc 凭据」，这里的
@@ -741,10 +826,7 @@ func closeWSIdleConns(clients []*codexsdk.HTTPClient) {
 // 第二例）。判"codex 用量上游失败"只许用本包的值或 codexproto.ErrKindUpstream，
 // 不要拿 serviceerr 的那个取代它。
 
-// ErrAuthExpired 凭据失效分类错误（GetUsageSnapshot 错误面——IsFatal 纯判定
-// 零副作用：usage 查询面不重复上报不摘除——凭据失效由会话路径（Dial/
-// Responses）经 FatalAuth 上报，防循环；凭据变更后 entry sig 重建自然恢复。
-// upstream_error 映射输入）。
+// ErrAuthExpired 是 GetUsageSnapshot 的凭据失效分类错误。分类本身不补报、不摘除条目。
 //
 // 保留为**值**（老调用方与老测试认它）；新的判定请用 &codexproto.Error 的 Kind。
 var ErrAuthExpired = errors.New("codex: usage auth expired")
@@ -1207,16 +1289,12 @@ func fromSDKUsage(u *codexsdk.UsageStatus) *domain.CodexUsageSnapshot {
 //
 // 语义（§2 接线）：建立到上游的 Responses WebSocket 连接——Auth 是账号级长存的
 // 句柄（at 缓存/单飞/rt 轮换在 Auth 内，与 HTTP 面共享；WS 连接本身 per-请求不
-// 缓存）。id 是本次连接的身份（握手头 + 帧内 metadata + ts 落点）；opts 由网关侧
-// 组装（codex_responses_ws.go——WithPingInterval(0) 等；SDK 侧按 codex 形状归一
-// WS 帧）；端点归 SDK 官方默认（wss://chatgpt.com/backend-api/codex/responses，
-// transport 观察为 https）。错误翻译（translateDialError）：
+// 缓存）。id 是本次连接的身份（握手头 + 帧内 metadata + ts 落点）；DialCall 经
+// CallRequest.wsIdentity 传入 WithConversation 或 WithFirstFrame，这里追加出口
+// WithTransport。WS 帧归一与默认端点由 SDK 负责。错误翻译（translateDialError）：
 //   - *DialError → 信封包装（EnvelopeError——StatusCode()/RawJSON()/Unwrap
 //     链，Refreshed 语义保留：已轮转重连一次仍失败 → 网关避免双份刷新）
-//   - 裸错误（401 轮转路径 refresh 失败——client.go:391-394 透传，不包
-//     DialError）→ translateError 既有双分支：fatal 类（RefreshOAuthError /
-//     AccountDisabledError）→ 统一回调单次上报 + 原样透传（网关"该请求不转
-//     移"，IsFatal 判定）；RefreshError/网络 → 原样透传（网关正常 failover）
+//   - 其余错误交给 translateError；账号级 fatal 去重上报并原样返回，是否换号由网关决定。
 //
 // 读帧空闲上限（仅 WS）不在这里设：SDK 默认 5 分钟（对齐上游
 // DEFAULT_STREAM_IDLE_TIMEOUT_MS；只计"一次取帧等待里没有任何可交付帧"，Ping/Pong
@@ -1647,8 +1725,7 @@ func asFatal(err error) error {
 	return nil
 }
 
-// IsFatal 网关侧 fatal 判定（§5：Dial 裸错误 fatal 类 → 该请求不转移，由
-// handleCodexDialError 调用）：与 asFatal 同构导出（errors.As 穿透信封链）。
+// IsFatal 仅判定错误链是否包含账号级终止错误，不决定请求是否重试。
 func IsFatal(err error) bool { return asFatal(err) != nil }
 
 // --- domain ↔ codexsdk 双向转换（集中本文件 + 转换单测防漂移） ---

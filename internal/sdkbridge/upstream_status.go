@@ -57,32 +57,10 @@ func sdkCause(matched, original error) error {
 	return envelopeCause{matched, original}
 }
 
-// 上游错误码（输入族 + 配额族）→ HTTP 等价状态的**唯一转发入口**
-// （spec-inband-input-error-kind §4/§5.2、spec-siwc-quota-error-semantics D1/D2）。
-//
-// 归属理由与 fatal.go 同一把尺子：哪些码属于「这个请求本身有问题」（换任何账号都会
-// 同样失败 ⇒ 不换号、不冷却）与哪些码属于「这个账号当下被限流/配额耗尽」（可恢复、
-// 换号有意义 ⇒ 429）是 SDK 与上游协议之间的事实，不是网关的策略。两族码表都在
-// `codex-sdk/upstream_error.go`（该包是上游错误唯一分类点），分表是为了让「4xx 还是
-// 429」一眼可读：输入内容族 ⇒ 400，配额/限流族 ⇒ 429。本包只转发、**不持有任何码集
-// 副本**——网关侧（`internal/proxy`）也只经这里查表，不 import SDK
-// （`boundary_gate_test.go` 的边界门：非测试文件里唯一允许 import SDK 的包是本包）。
-//
-// **冷却时长不在本表的语义里**（本表只回答"码 → 等价状态"）：码表只吃
-// `error.code` / `error.type`，永远产生不了 `ResetAt`；宿主的实际口径是
-// 429 ⇒ `seed-429`（throttle retry_after + use_reset，相对冷却 = max(规则档位,
-// **耗尽族 10m 下限**)，`ResetAt` 仍为 nil ⇒ 异步额度补拉照旧生效）vs
-// 5xx ⇒ `seed-5xx`（open **10m**），细节见 `internal/proxy/stream_failure.go` 的
-// `quotaCooldownFloor` 与 `internal/scheduler/sink.go` 的下限分支。
-//
-// 返回 `(0, false)` 表示"这个码不在任何表里"（含空码）：调用方必须退回 BASE 行为
-// （未提交出口 `statusOf`、已提交归因 5xx + 状态 0），**不得**把 0 当成状态码写出去。
-func UpstreamCodeStatus(code string) (int, bool) {
-	return codexsdk.UpstreamStatusForCode(code)
-}
-
-// UpstreamStatusFrom 是「上游错误载荷 → HTTP 等价状态」的**唯一归因入口**：
-// `code` 查两张既有表（输入族 400 / 配额族 429），`typ` **只查耗尽族**。
+// UpstreamStatusFrom 是「上游错误载荷 → HTTP 等价状态」的唯一归因入口。
+// 先用 code 查 SDK 码表（输入族 400 / 配额族 429），未命中才用 typ 查耗尽族。
+// 仅查 code 时传空 typ。两者均未命中返回 (0, false)，调用方不得把 0 写作状态码。
+// 网关不复制 SDK 码表；冷却时长和 ResetAt 不由本函数决定。
 //
 // 为什么要看 `typ`：`usage_limit_reached` 这类聊天计划额度码由上游放在
 // `error.type` 里（`error.code` 为空），只看 `code` 就会把它当未知码 ⇒ 未提交出口
@@ -114,9 +92,7 @@ func UpstreamStatusFrom(code, typ string) (int, bool) {
 // QuotaExhaustionCodes 返回**耗尽族**的键集副本（SDK `QuotaExhaustionCodes` 的转发，
 // 字典序）。耗尽族 ⊂ 配额族：普通限流码不在其中。
 //
-// 唯一用途是让「哪些码算耗尽」只有一份事实源：数据面归因（`UpstreamStatusFrom` 的
-// `typ` 回退）与冷却下限（`internal/proxy` 的 `quotaCooldownFloor`）都经这里，宿主
-// 不自建码集。测试用它钉族划分，生产用它判断下限是否需要加。
+// 测试用枚举核对族划分；生产的 typ 回退和冷却下限都用 SDK 的 IsQuotaExhaustion 判定。
 func QuotaExhaustionCodes() []string {
 	return codexsdk.QuotaExhaustionCodes()
 }
@@ -153,14 +129,34 @@ func MarkWSReadError(body io.ReadCloser, err error) error {
 	return wsFrameError{wsReadError{he}}
 }
 
-// ResponsesErrorSource 区分事件（WS 错误帧或 HTTP 首帧守卫）与惰性 HTTP 回退。
-// 其他读错（含判死）不能凭 RawJSON 推断来源。
-func ResponsesErrorSource(err error) (event, fallback bool) {
-	if _, ok := errors.AsType[wsFallbackError](err); ok {
-		return false, true
+// ResponsesReadPayload 只借用本次读体直接标记的 SDK 原文；nil 表示无证据。
+// 不沿错误链回溯：普通读错可能包装另一次交换的拒绝。
+func ResponsesReadPayload(err error) (raw []byte, fallback bool) {
+	switch e := err.(type) {
+	case wsFrameError:
+		return e.Raw, false
+	case wsFallbackError:
+		return e.Raw, true
 	}
-	_, ws := errors.AsType[wsFrameError](err)
-	return ws || HTTPErrorCode(err) != "", false
+	return nil, false
+}
+
+// ResponsesCallEvent 只在 Responses 调用失败时借用本次事件。不能沿调用方或
+// sdkCause 的包装链寻找历史错误；普通 HTTP 非 2xx 和升级拒绝没有事件标记。
+func ResponsesCallEvent(err error) (raw []byte, guardCode string, selectedObject bool) {
+	env, ok := err.(*EnvelopeError)
+	if !ok || env == nil {
+		return nil, "", false
+	}
+	he, ok := env.Err.(*codexsdk.HTTPError)
+	if !ok {
+		return nil, "", false
+	}
+	raw, selectedObject = he.ResponsesEventPayload()
+	if raw == nil {
+		return nil, "", false
+	}
+	return raw, he.Code, selectedObject
 }
 
 // HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。
@@ -173,9 +169,7 @@ func ResponsesErrorSource(err error) (event, fallback bool) {
 // （HTTP 非 2xx、WS 升级失败、错误事件帧、合成失败终态）恒空 ⇒ 调用方拿到空串按
 // 「无码」处理，退回 BASE 的规则档位冷却。
 //
-// 这是网关回读该码的**唯一转发点**（`internal/proxy` 不 import SDK，见
-// `boundary_gate_test.go`）。SDK 错误可能被信封（`*EnvelopeError`）包装，
-// `errors.AsType` 沿 Unwrap 链取到 `*HTTPError`。
+// 冷却判定沿 Unwrap 链取码；这不能证明是本次调用的事件（见 ResponsesCallEvent）。
 func HTTPErrorCode(err error) string {
 	he, ok := errors.AsType[*codexsdk.HTTPError](err)
 	if !ok {

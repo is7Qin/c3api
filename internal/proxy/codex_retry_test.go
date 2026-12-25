@@ -18,6 +18,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -42,7 +43,7 @@ type retryFixture struct {
 	health recordingHealthSink
 }
 
-func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool) *retryFixture {
+func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool, rules ...domain.Rule) *retryFixture {
 	t.Helper()
 	require.NotNil(t, rt)
 	f := &retryFixture{}
@@ -56,8 +57,11 @@ func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexR
 			Ext: codexWSExt(id, fmt.Sprintf("test-%d", id), fmt.Sprintf("fixture-%d", id))})
 	}
 	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
-	if !seed {
-		_, err := store.CreateRule(t.Context(), domain.Rule{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}})
+	if !seed && len(rules) == 0 {
+		rules = []domain.Rule{{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}}
+	}
+	for _, r := range rules {
+		_, err := store.CreateRule(t.Context(), r)
 		require.NoError(t, err)
 	}
 	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
@@ -758,6 +762,231 @@ func TestCodexRetryFatal429(t *testing.T) {
 	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
 	require.Empty(t, us)
 	require.Len(t, es, 2) // existing account-fatal and exhaustion entries
+}
+
+func TestCodexRetryConvertedWS(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		for _, phase := range []string{"submitted", "fallback_1009"} {
+			t.Run(fmt.Sprintf("%s/stream=%t", phase, stream), func(t *testing.T) {
+				var up *httptest.Server
+				var ws *codexWSUpstream
+				wantPosts := 0
+				if phase == "submitted" {
+					up, ws = newCodexWSScriptUpstream(t, retryTurn)
+				} else {
+					up, ws = newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+					wantPosts = 1
+				}
+				local := newProxyOfficialRewriteTransportWithAssert(t, up.URL)
+				const input = `input.#(role=="user").content.0.text`
+				posts, postHasInput := 0, false
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodPost {
+						posts++
+						postHasInput = gjson.GetBytes(readFakeUpstreamBody(r), input).Str == "hi"
+						_ = r.Body.Close()
+						return retryRefusal(r, "13"), nil
+					}
+					return local.RoundTrip(r)
+				}), domain.CodexResponsesTransportWS, 2, true)
+				f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+				w := postChatConv(t, f.Proxy, fmt.Sprintf(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream), nil)
+				require.Equal(t, 1, ws.upgradesN())
+				frames := ws.framesSnapshot() // 不含 generate:false 预热
+				require.Equal(t, 1, len(frames))
+				require.True(t, gjson.Get(frames[0], "type").Str == "response.create" && gjson.Get(frames[0], input).Str == "hi")
+				require.Equal(t, wantPosts, posts)
+				require.Equal(t, http.StatusTooManyRequests, w.Code)
+				if wantPosts == 1 {
+					require.True(t, postHasInput, "回退 POST 必须带本轮输入")
+					require.Equal(t, "13", w.Header().Get("Retry-After"))
+				}
+				attempts := f.attempts.snapshot()
+				require.Equal(t, 1, len(attempts), "SDK 回退不产生第二次网关派发")
+				require.EqualValues(t, 1, attempts[0].AccountID)
+				us, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				require.Zero(t, len(us))
+				require.Equal(t, 1, len(errs))
+			})
+		}
+	}
+}
+
+// Neither status 101 alone nor the absence of DialError proves an upgrade.
+func TestCodexConvertedWSRejectedHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"invalid_101", 101, `{"type":"error","status":400,"message":"rejected"}`},
+		{"fatal_400", 400, `{"type":"error","status":400,"error":{"code":"deactivated_workspace","message":"rejected"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body)), ContentLength: int64(len(tc.body))}, nil
+			}), domain.CodexResponsesTransportWS, 1, true)
+			f.key("ck-1", 1, domain.ProtocolConvertChatToResp)
+			w := postChatConv(t, f.Proxy, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, nil)
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Zero(t, len(us))
+			if tc.status == 400 {
+				require.Equal(t, 400, w.Code)
+				require.True(t, w.Body.String() == tc.body, "fatal HTTP rejection changed")
+			} else {
+				require.Equal(t, 502, w.Code)
+				require.Equal(t, 1, len(es))
+				require.True(t, es[0].ErrorMessage != nil && *es[0].ErrorMessage == tc.body, "invalid upgrade treated as an event")
+			}
+		})
+	}
+}
+
+// Identical JSON is an event on WS, but an ordinary HTTP rejection on POST
+// (including SDK fallback) or a refused handshake. Only events need projection.
+func TestCodexConvertedWSRejection(t *testing.T) {
+	const (
+		flat     = `{"type":"error","status":400,"headers":{"X-Trace":"private-marker"},"code":"invalid_prompt","message":"bad input"}`
+		nested   = `{"type":"error","status":400,"metadata":"private-marker","error":{"code":"invalid_prompt","message":"bad input","extra":"private-marker"}}`
+		objects  = `{"type":"error","status":400,"error":{"message":{"x":"private-marker"},"code":["private-marker"],"type":{"x":"private-marker"}}}`
+		overload = `{"type":"error","status_code":503,"headers":{"X-Trace":"private-marker"},"error":{"message":"overload","extra":"private-marker"}}`
+	)
+	rate := strings.Replace(retryTurn, `"code"`, `"headers":{"Retry-After":13,"X-Trace":"private-marker"},"param":"turn-only","code"`, 1)
+	for _, stream := range []bool{false, true} {
+		messages := fmt.Sprintf(`{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream)
+		action := "generateContent"
+		if stream {
+			action = "streamGenerateContent?alt=sse"
+		}
+		for _, lane := range []struct {
+			dir        domain.ProtocolConvert
+			path, body string
+		}{
+			{domain.ProtocolConvertChatToResp, "/v1/chat/completions", messages},
+			{domain.ProtocolConvertMessToResp, "/v1/messages", messages},
+			{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:" + action, geminiBody},
+		} {
+			for _, tc := range []struct {
+				phase, raw, message string
+				status              int
+				wire                [4]int // upgrade attempts, prewarms, creates, POSTs
+			}{
+				{"prewarm", flat, "bad input", 400, [4]int{1, 1, 0, 0}},
+				{"create", flat, "bad input", 400, [4]int{1, 1, 1, 0}},
+				{"nested", nested, "bad input", 400, [4]int{1, 1, 1, 0}},
+				{"capability", capabilityWSReject, "rejected", 400, [4]int{1, 1, 1, 0}},
+				{"objects", objects, "upstream rejected request", 400, [4]int{1, 1, 1, 0}},
+				{"exhausted", overload, "overload", 503, [4]int{1, 1, 1, 0}},
+				{"passthrough_429", rate, "busy", 429, [4]int{1, 1, 1, 0}},
+				{"http", flat, "", 400, [4]int{0, 0, 0, 1}},
+				{"upgrade", flat, "", 400, [4]int{1, 0, 0, 0}},
+				{"fallback_426", flat, "", 400, [4]int{1, 0, 0, 1}},
+				{"fallback_1009", flat, "", 400, [4]int{1, 1, 1, 1}},
+				{"http", capabilityWSReject, "", 400, [4]int{0, 0, 0, 1}},
+				{"upgrade", capabilityWSReject, "", 400, [4]int{1, 0, 0, 0}},
+				{"fallback_426", capabilityWSReject, "", 400, [4]int{1, 0, 0, 1}},
+				{"fallback_1009", capabilityWSReject, "", 400, [4]int{1, 1, 1, 1}},
+			} {
+				name := tc.phase
+				if tc.raw == capabilityWSReject && tc.message == "" {
+					name += "-capability"
+				}
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", lane.dir, stream, name), func(t *testing.T) {
+					var up *httptest.Server
+					var ws *codexWSUpstream
+					if tc.phase == "fallback_1009" {
+						up, ws = newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+					} else {
+						up, ws = newCodexWSScriptUpstream(t, tc.raw)
+						if tc.phase == "prewarm" {
+							ws.prewarmScript = []string{tc.raw}
+						}
+					}
+					local := newProxyOfficialRewriteTransportWithAssert(t, up.URL)
+					transport := domain.CodexResponsesTransportWS
+					if tc.phase == "http" {
+						transport = domain.CodexResponsesTransportHTTP
+					}
+					accounts := 2 // A 400 must not reach the second account.
+					if tc.phase == "exhausted" {
+						accounts = 1
+					}
+					upgrades, posts := 0, 0
+					f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						status := 400
+						if r.Method == http.MethodPost {
+							posts++
+							_ = r.Body.Close()
+						} else {
+							upgrades++
+							switch tc.phase {
+							case "fallback_426":
+								status = 426
+							case "upgrade":
+							default:
+								return local.RoundTrip(r)
+							}
+						}
+						return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, ContentLength: int64(len(tc.raw)), Body: io.NopCloser(strings.NewReader(tc.raw))}, nil
+					}), transport, accounts, tc.phase != "passthrough_429")
+					var fx *rejectWarnFixture
+					if tc.status == 429 {
+						resetUpstreamRejectGate()
+						fx = newRejectWarnFixture(t)
+						fx.attach(f.Proxy)
+					}
+					f.key("ck-1", 1, lane.dir)
+					r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
+					r.Header.Set("Authorization", "Bearer ck-1")
+					w := f.serve(r)
+					row := f.drain(t, 1, tc.status)
+					require.Equal(t, tc.wire, [4]int{upgrades, len(ws.prewarmsSnapshot()), len(ws.framesSnapshot()), posts})
+					require.Equal(t, tc.status, w.Code)
+					if tc.status == 429 {
+						require.Equal(t, "13", w.Header().Get("Retry-After"))
+						rejects := fx.rejects(t)
+						require.Len(t, rejects, 1)
+						require.Equal(t, "turn-only", rejects[0]["up_param"])
+						require.NotContains(t, w.Body.String(), "turn-only")
+					}
+					body := w.Body.String()
+					if lane.dir == domain.ProtocolConvertGeminiToResp {
+						require.EqualValues(t, tc.status, gjson.Get(body, "error.code").Int())
+						require.True(t, gjson.Get(body, "error.message").Str == "upstream rejected request")
+					} else if tc.message == "" {
+						require.True(t, body == tc.raw, "HTTP rejection changed")
+					} else {
+						require.True(t, gjson.Valid(body) && gjson.Get(body, "error.message").Str == tc.message, "missing or invalid error envelope")
+						if tc.raw == flat || tc.raw == nested {
+							require.True(t, gjson.Get(body, "error.code").Str == "invalid_prompt", "lost input diagnostic")
+						}
+					}
+					if tc.message == "" {
+						require.Equal(t, &tc.raw, row.ErrorMessage)
+						require.Equal(t, &tc.raw, f.attempts.snapshot()[0].ErrorMessage)
+					} else {
+						if tc.raw == flat || tc.raw == nested || tc.raw == capabilityWSReject {
+							want := `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"bad input"}}`
+							if tc.raw == capabilityWSReject {
+								want = `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected"}}`
+							}
+							for _, msg := range []*string{row.ErrorMessage, f.attempts.snapshot()[0].ErrorMessage} {
+								require.NotNil(t, msg)
+								require.JSONEq(t, want, *msg)
+							}
+							if lane.dir != domain.ProtocolConvertGeminiToResp {
+								require.JSONEq(t, want, body)
+							}
+						}
+						require.False(t, strings.Contains(body, "private-marker") || gjson.Get(body, "status").Exists() || gjson.Get(body, "status_code").Exists(), "event fields leaked")
+						for _, msg := range []*string{row.ErrorMessage, f.attempts.snapshot()[0].ErrorMessage} {
+							require.True(t, msg != nil && strings.Contains(*msg, tc.message) && !strings.Contains(*msg, "private-marker"), "unsafe or missing persisted diagnostic")
+						}
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestCodexRetryFallbackHint(t *testing.T) {

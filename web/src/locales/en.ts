@@ -1728,7 +1728,8 @@ export default {
   },
   "keybox": {
     "copy": "Copy",
-    "copied": "Copied"
+    "copied": "Copied",
+    "copyFailed": "Copy failed"
   },
   "dateRange": {
     "label": "Time range",
@@ -2526,6 +2527,10 @@ export default {
       "shape_prewarm_redials": "Prewarm redials",
       "shape_prewarm_chained": "Prewarm chained",
       "shape_prewarm_unchained": "Prewarm unchained",
+      "ws_fallback_local_oversize": "HTTP chosen: local WS size check failed",
+      "ws_fallback_peer_1009": "HTTP chosen: WS peer closed (1009)",
+      "ws_fallback_upgrade_426": "HTTP chosen: WS upgrade denied (426)",
+      "ws_fallback_cooldown_bypass": "HTTP chosen: WS skipped (426 cooldown)",
       "warned_reject": "Warned (reject)",
       "warned_exempt": "Warned (exempt)",
       "running": "Running",

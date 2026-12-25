@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,11 @@ import (
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
@@ -129,6 +132,84 @@ func TestCodexConversationIdentityStable(t *testing.T) {
 	require.Equal(t, a.metaThread, d.metaThread)
 	require.Equal(t, convInstallation(10), a.metaInstallation)
 	require.Equal(t, convInstallation(11), d.metaInstallation, "installation 按账号")
+}
+
+func TestConvertedCodexWSConversation(t *testing.T) {
+	t.Run("PAT", func(t *testing.T) {
+		// item id 与配对用的 call_id 不同；首个业务帧才消费这次工具调用。
+		u := &convUpstream{firstWSItem: strings.Replace(t6RespCallEv, `"id":"call_1"`, `"id":"fc_1"`, 1)}
+		up := httptest.NewServer(http.HandlerFunc(u.serve))
+		defer up.Close()
+		book := newMiniredisBook(t, miniredis.RunT(t))
+		logs := &captureLogStore{}
+		p := newConvTestProxy(t, up.URL, convTestOpts{
+			accs: []convTestAcc{{id: 10}}, transport: domain.CodexResponsesTransportWS,
+			pcs: []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, book: book, logs: logs,
+		})
+		hdr := convHdr("converted-session")
+		const start = `{"model":"gpt-4o","tools":[{"type":"function","function":{"name":"shell","parameters":{"type":"object"}}}],"messages":[{"role":"user","content":"first"}`
+		first := postChatConv(t, p, start+`]}`, hdr)
+		require.Equal(t, http.StatusOK, first.Code)
+		require.Equal(t, 1, len(u.wsCreates(t)))
+		require.Equal(t, 1, p.rec.Pending())
+		require.True(t, gjson.ValidBytes(first.Body.Bytes()))
+		reply := gjson.ParseBytes(first.Body.Bytes())
+		require.EqualValues(t, 30, reply.Get("usage.total_tokens").Int())
+		require.True(t, reply.Get("choices.0.finish_reason").Str == "tool_calls")
+		assistant := reply.Get("choices.0.message")
+		require.EqualValues(t, 1, assistant.Get("tool_calls.#").Int())
+		call := assistant.Get("tool_calls.0")
+		require.True(t, call.Get("type").Str == "function" && call.Get("id").Str == "call_1")
+		require.True(t, call.Get("function.name").Str == "shell" && call.Get("function.arguments").Str == "{}")
+
+		// 只追加工具结果属于同一轮；新的用户问题才建立第二轮。
+		second := postChatConv(t, p, start+`,`+assistant.Raw+`,{"role":"tool","tool_call_id":"call_1","content":"ok"},{"role":"user","content":"next"}]}`, hdr)
+		require.Equal(t, http.StatusOK, second.Code)
+		requireConvertedCodexReply(t, second, domain.ProtocolConvertChatToResp, "json")
+		requireConvertedChatUsage(t, p, logs, 2, 10)
+		require.EqualValues(t, 1, book.Stats().ConvOpens)
+		creates := u.wsCreates(t)
+		require.Equal(t, 2, len(creates))
+		a, b := creates[0].Get("client_metadata"), creates[1].Get("client_metadata")
+		for _, key := range []string{"thread_id", "session_id"} {
+			require.True(t, isUUIDv7(a.Get(key).Str) && a.Get(key).Str == b.Get(key).Str, key)
+		}
+		for i := range u.n() {
+			h := u.wire(t, i).header
+			require.True(t, h.Get("Thread-Id") == a.Get("thread_id").Str && h.Get("Session-Id") == a.Get("session_id").Str, "握手与业务帧身份一致")
+		}
+		turn1, turn2 := a.Get("turn_id").Str, b.Get("turn_id").Str
+		require.True(t, turn1 != "" && turn2 != "" && turn1 != turn2, "新问题应有独立轮次号")
+		require.True(t, creates[0].Get(`tools.#(type=="function").name`).Str == "shell")
+		result := creates[1].Get(`input.#(type=="function_call_output")`)
+		require.True(t, result.Get("call_id").Str == "call_1" && result.Get("output").Str == "ok")
+	})
+
+	t.Run("SIWC", func(t *testing.T) {
+		up, u := newConvUpstream(t)
+		prevRT, prevBook := testEgressRoundTripper, testConversations
+		t.Cleanup(func() { testEgressRoundTripper, testConversations = prevRT, prevBook })
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		testConversations = newMiniredisBook(t, miniredis.RunT(t))
+		logs := &captureLogStore{}
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-siwc", "rt-siwc")},
+			up.URL, nil, nil, logs, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
+		key := activeKey(1, 1, 10)
+		key.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}
+		p.auth.Upsert("ck-1", key)
+		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"store":true,"previous_response_id":"resp_old"}`, convHdr("siwc-session"))
+		require.Equal(t, http.StatusOK, rec.Code)
+		creates := u.wsCreates(t)
+		require.Equal(t, 1, len(creates))
+		require.True(t, u.wire(t, 0).path == "/v1/responses", "SIWC 必须走平台端点")
+		require.True(t, creates[0].Get(`input.#(role=="user").content.0.text`).Str == "hi")
+		require.Equal(t, gjson.False, creates[0].Get("store").Type)
+		require.False(t, creates[0].Get("previous_response_id").Exists())
+		require.Zero(t, testConversations.Stats())
+		requireConvertedCodexReply(t, rec, domain.ProtocolConvertChatToResp, "json")
+		requireConvertedChatUsage(t, p, logs, 1, 10)
+	})
 }
 
 // TestCodexConversationCrossReplica（C3-5）：两个 Proxy 实例（两份会话簿）共用一个
@@ -337,6 +418,133 @@ func TestCodexSlotPathStillWorks(t *testing.T) {
 	require.Equal(t, a.metaThread, h2.identity(0).metaThread)
 	require.Empty(t, h2.identity(0).turnState, "槽位路径不带 turn-state")
 	require.Equal(t, sdkbridge.BookStats{}, book.Stats(), "槽位路径不碰会话簿")
+}
+
+// 这里验证正常会话簿下的传输切换。-race 下 miniredis 的 EVALSHA 偶发超时会触发
+// 一次性身份；只给夹具 Redis 命令使用测试上下文和 redisx 的 I/O 上限，照常执行脚本。
+type convFixtureRedis struct {
+	contHook
+	ctx context.Context
+}
+
+func (h *convFixtureRedis) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error { return next(h.ctx, cmd) }
+}
+
+// 超限只回退当前消息；同一槽位（即使换 key）或会话的下一轮仍用 WS。
+func TestCodexMessageFallbackIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, lastKey string
+		hdr           map[string]string
+		wantBookOpens int64
+	}{
+		{"slot", "ck-2", nil, 0},
+		{"book", "ck-1", convHdr("conv-fallback"), 1},
+	} {
+		for _, stream := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				u := &convUpstream{}
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if isCodexWSUpgrade(r) {
+						w.Header().Set("x-codex-websocket-max-message-bytes", "8192")
+					} else if r.Method != http.MethodPost {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+					u.serve(w, r)
+				}))
+				t.Cleanup(up.Close)
+				_, rdb := newTestGateRedis(t)
+				rdb.AddHook(&convFixtureRedis{ctx: t.Context()})
+				book := sdkbridge.NewBook(rdb)
+				logs := &captureLogStore{}
+				p := newConvTestProxy(t, up.URL, convTestOpts{
+					accs: []convTestAcc{{id: 10, maxConc: 1}}, transport: domain.CodexResponsesTransportWS, book: book, logs: logs,
+				})
+				fx := fallbackLog(t, p, 10, sdkbridge.WSFallbackLocalOversize)
+				attempts := &captureAttemptSink{}
+				p.SetAttemptLogs(attempts)
+				before := sdkbridge.WSFallbackStatsSnapshot()
+
+				// 复用连接时握手顺序不是业务顺序；每次同步请求返回后只看各连接新增的帧和 POST。
+				seen := make(map[*convWire]int)
+				var businessWS []bool
+				var ids []convIdentity
+				observe := func(input string) {
+					t.Helper()
+					u.mu.Lock()
+					defer u.mu.Unlock()
+					for _, w := range u.wires {
+						msgs := w.frames
+						if !w.ws {
+							msgs = [][]byte{w.body}
+						}
+						for n := seen[w]; n < len(msgs); n++ {
+							if w.ws && isPrewarmFrame(msgs[n]) {
+								continue
+							}
+							require.Equal(t, input, gjson.GetBytes(msgs[n], "input.0.content.0.text").String())
+							businessWS = append(businessWS, w.ws)
+							ids = append(ids, w.identity(n))
+						}
+						seen[w] = len(msgs)
+					}
+				}
+				for i, input := range []string{"first question", strings.Repeat("x", 20000), "last question"} {
+					key := "ck-1"
+					if i == 2 {
+						key = tc.lastKey
+					}
+					body := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"input":[{"role":"user","content":[{"type":"input_text","text":%q}]}]}`, stream, input)
+					rec := postConvRecorder(t, p, key, body, tc.hdr)
+					out := rec.Body.String()
+					require.Equal(t, http.StatusOK, rec.Code, out)
+					require.Equal(t, "ws", rec.Header().Get(headerUpstreamTransport))
+					if stream {
+						require.Contains(t, out, `"type":"response.completed"`)
+					} else {
+						require.Equal(t, "completed", gjson.Get(out, "status").String(), out)
+					}
+					observe(input)
+					require.Len(t, businessWS, i+1, "每轮只发一次业务请求")
+				}
+				stats := book.Stats()
+				require.Zero(t, stats.ConvOpenFailures, "会话簿打开失败：%+v", stats)
+				require.Equal(t, tc.wantBookOpens, stats.ConvOpens)
+				first := ids[0]
+				require.NotEmpty(t, first.metaSession)
+				require.NotEmpty(t, first.metaThread)
+				require.NotEmpty(t, first.metaWindow)
+				for _, id := range ids {
+					require.Equal(t, first.metaSession, id.metaSession)
+					require.Equal(t, first.metaThread, id.metaThread)
+					require.Equal(t, first.metaWindow, id.metaWindow)
+					require.Equal(t, convInstallation(10), id.metaInstallation)
+					require.Equal(t, id.metaSession, id.sessionHdr)
+					require.Equal(t, id.metaThread, id.threadHdr)
+					require.Equal(t, id.metaWindow, id.windowHdr)
+				}
+				require.Equal(t, []bool{true, false, true}, businessWS, "业务请求应走 WS → POST → WS")
+				before.LocalOversize++
+				require.Equal(t, before, sdkbridge.WSFallbackStatsSnapshot())
+				require.Empty(t, attempts.snapshot())
+				require.NoError(t, p.rec.Close(t.Context()))
+				rows := storeRows(logs)
+				require.Len(t, rows, 3)
+				for _, row := range rows {
+					require.Equal(t, domain.ErrNone, row.ErrorType)
+					require.EqualValues(t, 30, row.TotalTokens)
+					require.Equal(t, stream, row.TTFTMS != nil)
+				}
+				samples := fx.records(t)
+				require.Len(t, samples, 1)
+				requireFallbackSample(t, samples[0], rows[1].RequestID, "openai-responses", "local_oversize", "codex-pat", 10)
+				require.Greater(t, samples[0]["frame_bytes"].(float64), float64(20000))
+				require.Equal(t, float64(8192), samples[0]["advertised_limit_bytes"])
+				require.Equal(t, true, samples[0]["ws_reused"])
+			})
+		}
+	}
 }
 
 // TestCodexClientIdentityNeverEgress（C3-12）：客户端头与体里的对话标识、

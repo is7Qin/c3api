@@ -95,11 +95,10 @@ func (r CallRequest) httpIdentity(ctx context.Context) codexsdk.Identity {
 
 // DialCall 建立上游 Responses WS 连接。
 //
-// 心跳单源：SDK 内部心跳恒关（WithPingInterval(0)，且该选项已被 SDK 标记为无效果），
-// 由编排层 30s Ping + 10s pong 超时单一负责。
+// 只有网关中继主动发送心跳（每 30s Ping，等待 Pong 最多 10s）。
 func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest) (*Stream, error) {
 	id, opts := r.wsIdentity()
-	c, err := a.DialPrepared(ctx, p, eg, id, append(opts, codexsdk.WithPingInterval(0))...)
+	c, err := a.DialPrepared(ctx, p, eg, id, opts...)
 	if err != nil {
 		return nil, err
 	}

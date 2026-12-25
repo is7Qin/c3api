@@ -5,9 +5,11 @@
 package proxy
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -56,6 +58,7 @@ type convTestAcc struct {
 	domain       string // "" = 未配置（私有域 private:<id>）
 	mapped       string // 非空：gpt-4o → mapped（显式映射）
 	maxConc      int    // 0 → 4；负数 → 0（无槽位池）
+	transport    domain.CodexResponsesTransport
 }
 
 type convTestOpts struct {
@@ -64,6 +67,7 @@ type convTestOpts struct {
 	transport domain.CodexResponsesTransport
 	pcs       []domain.ProtocolConvert // ck-1 的协议转换方向
 	book      *sdkbridge.Book
+	logs      *captureLogStore
 }
 
 func convInstallation(id int64) string {
@@ -84,7 +88,7 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 			CredentialType:          credential.TypeCodexPAT,
 			SupportedFormats:        []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS},
 			Models:                  []string{"gpt-4o"},
-			CodexResponsesTransport: o.transport,
+			CodexResponsesTransport: cmp.Or(a.transport, o.transport),
 		}
 		if a.mapped != "" {
 			tpl.ModelMapping = map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: a.mapped, Mode: domain.ModelMappingModeExplicit}}
@@ -112,7 +116,7 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 		}
 		accs[10] = append(accs[10], acc)
 	}
-	logs := &captureLogStore{}
+	logs := cmp.Or(o.logs, &captureLogStore{})
 	rec := usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, logs, nil)
 	cfg := Config{
 		MaxBodySize: 1 << 20, FailoverAttempts: 2,
@@ -124,6 +128,14 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 	require.NoError(t, re.Reload(context.Background()))
 	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
 	codexClients := sdkbridge.NewClientTable()
+	t.Cleanup(func() {
+		// httptest.Server 不关闭已劫持的 WS。夹具私有表用最大批次号收尾，避免被判为旧批次。
+		batch := domain.ResourceBatch{Gen: math.MaxUint64}
+		for _, id := range codexClients.Accounts() {
+			batch.Directives = append(batch.Directives, domain.AccountResourceDirective{AccountID: id, Action: domain.ResourceDelete})
+		}
+		codexClients.ApplyBatch(batch)
+	})
 	sched := scheduler.New(scheduler.Config{
 		SyncInterval: time.Hour, Egress: egPool,
 		RetireThread: codexClients.RetireThread, ClientResources: codexClients,
@@ -154,12 +166,14 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 	wctx, wcancel := context.WithCancel(context.Background())
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
-	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
+	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	return New(cfg, sched, rec, clients, auth, nil, nil, errlogW, Deps{Codex: codexAdapter, Conversations: o.book})
 }
 
 // convWire 是假上游收到的一次请求（HTTP 一次 POST；WS 一次握手 + 其后所有帧）。
 type convWire struct {
+	method string
+	path   string
 	ws     bool
 	header http.Header
 	body   []byte   // HTTP：zstd 解压后的体
@@ -171,10 +185,12 @@ type convWire struct {
 // created + response.metadata（ts-<序号>）+ completed。statuses 按序弹出（HTTP
 // 每次 POST / WS 每次握手各弹一个；耗尽 = 200）。
 type convUpstream struct {
-	mu       sync.Mutex
-	wires    []*convWire
-	statuses []int
-	seq      int
+	mu            sync.Mutex
+	wires         []*convWire
+	statuses      []int
+	seq           int
+	firstWSItem   string               // 可选：替换首个 WS 业务轮的 output_item.done
+	closeBusiness websocket.StatusCode // 非零：收到业务帧后不发任何文本，直接关闭
 }
 
 func newConvUpstream(t *testing.T, statuses ...int) (*httptest.Server, *convUpstream) {
@@ -198,7 +214,7 @@ func (u *convUpstream) next() (int, int) {
 }
 
 func (u *convUpstream) serve(w http.ResponseWriter, r *http.Request) {
-	wire := &convWire{header: r.Header.Clone()}
+	wire := &convWire{method: r.Method, path: r.URL.Path, header: r.Header.Clone()}
 	isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 	wire.ws = isWS
 	if !isWS {
@@ -236,11 +252,18 @@ func (u *convUpstream) serve(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		u.mu.Lock()
-		wire.frames = append(wire.frames, msg)
-		u.mu.Unlock()
 		id := fmt.Sprintf("resp_%d_%d", seq, n)
 		evs := convEvents(id)
+		u.mu.Lock()
+		wire.frames = append(wire.frames, msg)
+		if u.firstWSItem != "" && !isPrewarmFrame(msg) {
+			evs[1], u.firstWSItem = u.firstWSItem, ""
+		}
+		u.mu.Unlock()
+		if u.closeBusiness != 0 && !isPrewarmFrame(msg) {
+			_ = c.Close(u.closeBusiness, "private-close-marker")
+			return
+		}
 		meta := `{"type":"response.metadata","response_id":"` + id + `","headers":{"x-codex-turn-state":"` + fmt.Sprintf("ts-%d", seq) + `"}}`
 		evs = append(evs[:1], append([]string{meta}, evs[1:]...)...)
 		for _, ev := range evs {
@@ -272,6 +295,26 @@ func (u *convUpstream) n() int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return len(u.wires)
+}
+
+// wsCreates 跨连接只看业务帧，不假设 SDK 复用连接，也不允许回退到 HTTP。
+func (u *convUpstream) wsCreates(t *testing.T) []gjson.Result {
+	t.Helper()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var creates []gjson.Result
+	for _, w := range u.wires {
+		require.True(t, w.ws, "应走 WS，不能 POST")
+		for _, msg := range w.frames {
+			if isPrewarmFrame(msg) {
+				continue
+			}
+			frame := gjson.ParseBytes(msg)
+			require.True(t, frame.Get("type").Str == "response.create")
+			creates = append(creates, frame)
+		}
+	}
+	return creates
 }
 
 // allBytes 全部出网字节（头名与值 + 解压后的体 / 帧），哨兵扫描面。
@@ -331,6 +374,12 @@ func (w *convWire) identity(frame int) convIdentity {
 // postConv 向网关发 /v1/responses（key = ck-1/ck-2，hdr 附加头），读完并返回状态码。
 func postConv(t *testing.T, p *Proxy, key, body string, hdr map[string]string) (int, string) {
 	t.Helper()
+	rec := postConvRecorder(t, p, key, body, hdr)
+	return rec.Code, rec.Body.String()
+}
+
+func postConvRecorder(t *testing.T, p *Proxy, key, body string, hdr map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
@@ -339,7 +388,7 @@ func postConv(t *testing.T, p *Proxy, key, body string, hdr map[string]string) (
 	}
 	rec := httptest.NewRecorder()
 	AIRouter(p).ServeHTTP(rec, req)
-	return rec.Code, rec.Body.String()
+	return rec
 }
 
 // wsConvSession 经网关开一条 WS 会话：写 frames，每帧读到 response.completed 为止，

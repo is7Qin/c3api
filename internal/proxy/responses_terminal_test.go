@@ -962,7 +962,7 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	code, respBody, handled, err := p.streamCodexResponsesCore(req.Context(), w, req, "req-1", 10, time.Now(), sel, "gpt-4o", &cred,
-		[]byte(`{"model":"gpt-4o","stream":true}`), plan, domain.CodexResponsesTransportHTTP, nil)
+		[]byte(`{"model":"gpt-4o","stream":true}`), plan, nil)
 	require.True(t, handled)
 	require.Equal(t, http.StatusOK, code, "成功收口（不是失败折返 0）")
 	require.Nil(t, respBody)

@@ -63,6 +63,25 @@ type ShapeStats struct {
 	ShapePrewarmUnchained      int64 `json:"shape_prewarm_unchained"`
 }
 
+// WSFallbackStats 进程级 WS → HTTP 决策计数，不代表实际发送次数或成功次数。
+type WSFallbackStats struct {
+	LocalOversize  int64 `json:"ws_fallback_local_oversize"`
+	Peer1009       int64 `json:"ws_fallback_peer_1009"`
+	Upgrade426     int64 `json:"ws_fallback_upgrade_426"`
+	CooldownBypass int64 `json:"ws_fallback_cooldown_bypass"`
+}
+
+// WSFallbackStatsSnapshot 只读 SDK 计数，包含冷却期内跳过握手的决策。
+func WSFallbackStatsSnapshot() WSFallbackStats {
+	s := codexsdk.WSFallbackStatsSnapshot()
+	return WSFallbackStats{
+		LocalOversize:  s.LocalOversize,
+		Peer1009:       s.Peer1009,
+		Upgrade426:     s.Upgrade426,
+		CooldownBypass: s.CooldownBypass,
+	}
+}
+
 // Stats 会话簿计数快照（原子读组装，零锁、零分配）。
 func (b *Book) Stats() BookStats {
 	s := b.b.Stats()

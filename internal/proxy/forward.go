@@ -239,7 +239,7 @@ func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *a
 		domain.ProtocolConvertGeminiToChat: &convertedCaller{p: p, dir: domain.ProtocolConvertGeminiToChat},
 		// 客户端 Gemini 原生 → 上游 Responses（spec gemini-to-resp T2a）：目标
 		// FormatOpenAIResponses，convertedCaller 的默认（resp）分支覆盖它
-		// （帧分类走 classifyResponsesFrame、用量走 responsesTerminalUsage）。
+		// （classifyResponsesFrame 分类，info.usageTerminal() 命中后由 responsesCompletedUsage 取值）。
 		// 客户端 chat → 上游 gemini 原生（spec chat-to-gemini，全仓第 10 个方向；
 		// gemini 首次作为**上游**）。目标 FormatGemini ⇒ 上游帧是 gemini 的完整
 		// GenerateContentResponse，走 gemini 帧解码分支（不是 chat chunk 解析）。

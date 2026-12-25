@@ -175,7 +175,7 @@ type planKey struct {
 	// 路径直接决定上游 URL、patch 直接决定出站报文——任一变化都必须换新计划，
 	// 否则旧计划继续打到旧端点/带着旧 patch。
 	upstreamPathsKey [32]byte
-	// codexResponsesTransport 原生 codex responses 的出站传输（spec §5）。
+	// codexResponsesTransport 模板的 Responses 出站传输（Codex 直连与转换、BPS 直连）。
 	// 归一取 Key()：""/"http" 同键，"ws" 独立键，非法值折默认面。
 	//
 	// 为什么必须进键：`sameStatic := staticKeyOf(oldAv) == staticKeyOf(av)` 命中时

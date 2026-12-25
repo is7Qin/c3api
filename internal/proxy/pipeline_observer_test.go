@@ -204,7 +204,8 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	// 非负 ⇒ 这条腿是防御腿，但仍不许静默）。
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	p.observeDispatchFailure(&dispatchObservation{observer: obs, base: base, carriedUsage: AttemptUsage{InputTokens: -1}},
+	carryStreamUsage(cancelled, AttemptUsage{InputTokens: -1}, nil)
+	p.observeDispatchFailure(dispatchFromContext(cancelled),
 		dispatchFailureOutcome(base, 0, dispatchClientCancel(cancelled, 0), true), false)
 	require.Equal(t, int64(5), rejectedOf(stats),
 		"分类缝的 Cancel 拒收也必须计数（不许再出现第二处 `_ =` 静默吞掉）")

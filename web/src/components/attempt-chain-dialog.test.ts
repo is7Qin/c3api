@@ -40,6 +40,7 @@ let server: ViteDevServer
 let AttemptChainBody: ComponentType<{ q: unknown }>
 let attemptChainTarget: (requestID: string, createdAt: string) => { requestID: string; createdAt: string; from: string; to: string }
 let RequestIdCell: ComponentType<{ id?: string; onOpen?: (id: string) => void }>
+let CopyLogValue: ComponentType<{ value?: string | null }>
 let REQUEST_ID_SHOWN_CHARS: number
 let t: (key: string) => string = () => ''
 
@@ -61,6 +62,7 @@ before(async () => {
   attemptChainTarget = dialog.attemptChainTarget
   const display = await server.ssrLoadModule('/src/components/log-display.tsx')
   RequestIdCell = display.RequestIdCell
+  CopyLogValue = display.CopyLogValue
   REQUEST_ID_SHOWN_CHARS = display.REQUEST_ID_SHOWN_CHARS
 })
 
@@ -244,3 +246,34 @@ test('短 request_id 不截断（无省略号）', () => {
   assert.ok(html.includes(`>${id}<`), 'short ids render verbatim')
   assert.ok(!html.includes('…'))
 })
+
+test('长错误信息和 IP 的复制按钮保留全文，空值只显示 —', () => {
+  assert.ok(CopyLogValue, 'log-display 未导出 CopyLogValue')
+  for (const value of ['upstream timeout '.repeat(20), '192.0.2.1', '2001:db8:1234:5678:90ab:cdef:1234:5678']) {
+    const html = renderToStaticMarkup(createElement(CopyLogValue, { value }))
+    assert.match(html, /<button /)
+    assert.ok(html.includes(`title="${value}"`))
+    assert.ok(html.includes(`aria-label="${t('keybox.copy')} ${value}"`))
+    assert.ok(html.includes(`>${value}</button>`))
+  }
+  for (const value of [undefined, null, '']) {
+    const html = renderToStaticMarkup(createElement(CopyLogValue, { value }))
+    assert.doesNotMatch(html, /<button/)
+    assert.match(html, /—/)
+  }
+})
+
+for (const page of ['logs.tsx', 'user/logs.tsx']) {
+  test(`${page}：两个 Tab 的 IP 和错误日志的错误信息均可复制`, () => {
+    const source = readFileSync(path.resolve(webRoot, 'src/pages', page), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const fields = (rowType: string) => {
+      const start = source.indexOf(`(visibleRows as ${rowType}[])`)
+      const end = source.indexOf('</TableRow>', start)
+      assert.ok(start >= 0 && end > start, `未找到 ${rowType} 行`)
+      const row = source.slice(start, end)
+      return [...row.matchAll(/<CopyLogValue\b[^>]*\bvalue=\{l\.(\w+)\}/g)].map(m => m[1]).sort()
+    }
+    assert.deepEqual(fields('UsageLog'), ['ClientIP'])
+    assert.deepEqual(fields('ErrLog'), ['ClientIP', 'ErrorMessage'])
+  })
+}

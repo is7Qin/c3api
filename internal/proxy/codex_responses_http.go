@@ -7,9 +7,11 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -164,7 +166,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 //
 //   - 会话路径（sel.Conversation，选号时已保证 p.conversations != nil）：会话簿
 //     按 (缓存域, API key, 对话标识) 合成身份；本副本命中零 Redis。
-//   - 槽位路径：`sel.IdentityFor(first)`，不带也不捕获 turn-state（Sink=nil）。
+//   - 槽位路径：传入 `sel.HandleOrDetached().Thread()`，由 sdkbridge 按 payload 组装身份。
 func (p *Proxy) codexRequestPrep(ctx context.Context, sel *api.Selection, cred *domain.AccountCredential, payload []byte) (sdkbridge.Prepared, sdkbridge.CallRequest, error) {
 	prep, err := p.codex.Prepare(cred)
 	if err != nil {
@@ -210,10 +212,78 @@ type codex403Failure struct {
 func (e *codex403Failure) Error() string { return e.err.Error() }
 func (e *codex403Failure) Unwrap() error { return e.err }
 
+// Only the failing SDK boundary can establish event provenance. The selected
+// object is for diagnostics; the envelope alone feeds rules and persistence.
+type responsesEventFailure struct {
+	*sdkbridge.EnvelopeError
+	source responseErrorSource
+	input  clientStreamError
+}
+
+func (e *responsesEventFailure) Unwrap() error { return e.EnvelopeError }
+
+// Only an uncommitted, verified event needs to carry diagnostics alongside
+// its existing envelope. An empty selection still rules out raw-body logging.
+func (s responseErrorSource) withDiagnostics(err error) error {
+	if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
+		return &responsesEventFailure{EnvelopeError: env, source: s}
+	}
+	return err
+}
+
+func codexCallError(ctx context.Context, err error) error {
+	raw, guardCode, selected := sdkbridge.ResponsesCallEvent(err)
+	if raw == nil {
+		return codexResponsesError(ctx, err, responseErrorSource{})
+	}
+	var source responseErrorSource
+	if selected { // Aggregation already selected the bare error object.
+		source = responseErrorSource{raw: raw, code: gjson.GetBytes(raw, "code").Str}
+	} else {
+		source = selectResponseError(raw, guardCode, true)
+	}
+	return source.withDiagnostics(codexResponsesError(ctx, err, source))
+}
+
+func codexReadSource(err error) responseErrorSource {
+	raw, fallback := sdkbridge.ResponsesReadPayload(err)
+	if raw == nil || fallback || statusOf(err) != http.StatusBadRequest {
+		return responseErrorSource{}
+	}
+	return selectResponseError(raw, "", true)
+}
+
+func codexResponsesError(ctx context.Context, err error, source responseErrorSource) error {
+	if source.code != "" {
+		if input := source.inputError(statusOf(err)); input.code != "" {
+			body, _ := json.Marshal(input.inputEnvelope())
+			return &responsesEventFailure{sdkbridge.NewEnvelopeError(http.StatusBadRequest, string(body), err), source, input}
+		}
+	}
+	// Other converted WS errors retain the existing scalar-only envelope.
+	if frame := sdkbridge.ConvertedWSFrame(ctx, err); len(frame) != 0 {
+		detail := map[string]string{"message": "upstream rejected request"}
+		if gjson.ValidBytes(frame) {
+			if msg := emOr(gjson.GetBytes(frame, "error.message").Str, gjson.GetBytes(frame, "message").Str); strings.TrimSpace(msg) != "" {
+				detail["message"] = truncateRunes(msg, domain.ErrMsgMaxLen)
+			}
+			if code := emOr(gjson.GetBytes(frame, "error.code").Str, gjson.GetBytes(frame, "code").Str); code != "" && len(code) <= upstreamRejectCodeMaxLen {
+				detail["code"] = code
+			}
+			if typ := gjson.GetBytes(frame, "error.type").Str; typ != "" && len(typ) <= upstreamRejectCodeMaxLen {
+				detail["type"] = typ
+			}
+		}
+		body, _ := json.Marshal(map[string]any{"error": detail})
+		err = sdkbridge.NewEnvelopeError(statusOf(err), string(body), err)
+	}
+	return err
+}
+
 // nonstreamCodexResponses 直连 codex resp 非流式（薄封装 core：注入直连 output——
 // 合成体原样透传、日志口径 openai-responses）。直连路径逐字节不变。
 func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte) (int, []byte, bool, error) {
-	return p.nonstreamCodexResponsesCore(ctx, r, reqID, groupID, start, sel, reqModel, cred, body, &codexDirectOutput{w: w}, sel.CodexResponsesTransport)
+	return p.nonstreamCodexResponsesCore(ctx, r, reqID, groupID, start, sel, reqModel, cred, body, &codexDirectOutput{w: w})
 }
 
 // nonstreamCodexResponsesCore 非流式 codex resp core（渲染经注入 output——core
@@ -224,8 +294,7 @@ func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWrit
 // 提升到合成体顶层；无 type 字段）。turn-state：槽位路径既不带也不捕获（Sink=nil）
 // ——本层不读也不回写。
 // 日志 Format 由 out.LogFormat() 自报。
-// transport 为出站传输实参（原生车道 = Selection 原值；转换车道钉 http）。
-func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, out codexRespBody, transport domain.CodexResponsesTransport) (int, []byte, bool, error) {
+func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, out codexRespBody) (int, []byte, bool, error) {
 	streamBody, err := setModel(body, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
@@ -246,9 +315,8 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		return statusOf(err), upstreamBody(err), false, err
 	}
-	// 出站传输开关由调用方给值（原生车道 = Selection 原值；转换车道钉 http，
-	// 见 caller_converted.go）。sdkbridge 侧按它分 client 条目——构造期参数，
-	// 改模板 ⇒ 换条目。**同一个 prep 句柄**继续取 client/auth（不查第二次）。
+	// 直连和转换都用本跳模板的选择；实际传输及回退由 SDK 决定。
+	transport := sel.CodexResponsesTransport
 	raw, err := p.codex.ResponsesCall(ctx, prep, sel.Egress, call, transport)
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -262,6 +330,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
+		err = codexCallError(ctx, err)
 		code, rb := statusOf(err), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
@@ -300,7 +369,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 // streamCodexResponses 直连 codex resp 流式（薄封装 core：注入直连 plan——上游
 // 原始 SSE 字节 verbatim 透传；日志口径 openai-responses）。
 func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, delivery *streamDelivery) (int, []byte, bool, error) {
-	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), sel.CodexResponsesTransport, delivery)
+	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), delivery)
 }
 
 // streamCodexResponsesCore 流式 codex resp core（渲染经注入 plan——core 体内无
@@ -310,7 +379,6 @@ func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter,
 // plan.mapper（protoconv.StreamMapper 适配 sserelay seam，先过滤源协议 [DONE]）
 // 映射为客户端协议帧 + 客户端模型回填，流末按「目标终止帧尚未产生」补发
 // （plan.finish）。日志 Format 由 plan.logFormat 自报。
-// transport 为出站传输实参（原生车道 = Selection 原值；转换车道钉 http）。
 //
 // 采集统一在**唯一写出前 seam**（sserelay.Config.OnEvent，与 native 五路同一回调
 // 实例）：TTFT（保真「输出前、drop 帧也记」）/usage/图像计数/轮次 hooks/续接入队
@@ -323,7 +391,7 @@ func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter,
 // 断开/超时/已提交错误收尾走统一出口判定 classifyStreamExit（§3.7）：客户端取消
 // → 不 MarkResult（200 ErrAbort——上游已消费请求，token 取断前已收 usage）；
 // 未提交读取失败 → pipeline；已提交 → 客户端协议 SSE error + recordStreamAbort。
-func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, transport domain.CodexResponsesTransport, delivery *streamDelivery) (int, []byte, bool, error) {
+func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery *streamDelivery) (int, []byte, bool, error) {
 	ctx, cancel := p.streamBudgetCtx(ctx)
 	defer cancel()
 	streamBody, err := setModel(body, sel.Model)
@@ -338,8 +406,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		return streamUpstreamStatus(statusOf(err)), upstreamBody(err), false, err
 	}
-	// 出站传输开关同非流式（原生车道 = Selection 原值；转换车道钉 http）。
-	// 同一个 prep 句柄继续取 client/auth（不查第二次）。
+	transport := sel.CodexResponsesTransport
 	resp, err := p.codex.StreamBodyCall(ctx, prep, sel.Egress, call, transport)
 	if err != nil {
 		// 客户端断开（上游响应前）优先归因。
@@ -362,6 +429,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
+		err = codexCallError(ctx, err)
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
@@ -446,8 +514,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 就等于计 0（spec gemini-to-resp §6.3 / backlog-behavior-fixes S2）。
 			// 判定用 `info.usageTerminal()`（Completed || Incomplete；data.type 或
 			// event 名，**不**吃空行门：截断末帧 token 照计，见
-			// classifyResponsesFrame）。取值走 responsesCompletedUsage（无类型门）
-			// ——不要换成 responsesTerminalUsage：那会对同一帧再分类一次。
+			// classifyResponsesFrame）。responsesCompletedUsage 只取值，不再分类。
 			// 首个命中后跳过（终态事件唯一）。
 			if !sample.usageTaken && info.usageTerminal() {
 				if hit, ok := responsesCompletedUsage(ev.Data); ok {
@@ -474,7 +541,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err != nil && sdkbridge.IsFatal(err) {
 		p.codex.FatalPrepared(prep, err)
 	}
-	// 客户端终态（§3.3）：直连车道由 isResponsesTerminal 观察上游帧；转换车道用
+	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
 	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
 	sawContent, terminalSeen := sample.sawContent, sample.terminalSeen
 	clientTerminalSeen := terminalSeen
@@ -508,8 +575,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
+		readErr := err
+		var source responseErrorSource
 		if transport == domain.CodexResponsesTransportWS {
-			err = sdkbridge.MarkWSReadError(resp.Body, err)
+			readErr = sdkbridge.MarkWSReadError(resp.Body, err)
+			source = codexReadSource(readErr)
+			err = codexResponsesError(ctx, readErr, source)
+			if _, ok := err.(*responsesEventFailure); ok {
+				readErr = err // 投影已保留所选的原始字段，无需观测时重扫。
+			}
 		}
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
 		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
@@ -534,6 +608,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start)), commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
+			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
+			if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
+				if raw, fallback := sdkbridge.ResponsesReadPayload(readErr); raw != nil && !fallback {
+					if env.Status != http.StatusBadRequest {
+						source = selectResponseError(raw, "", true)
+					}
+					err = source.withDiagnostics(err)
+				}
+			}
 			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 			// body 带上游原文（SDK *HTTPError.RawJSON）：否则 429 行的 ErrorMessage
 			// 恒空（pipeline.go:355-358 从 body 取 message），"网关侧看不到为什么"的
@@ -584,7 +667,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
 		l.ErrorMessage = f.message()
 		p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
-		return 0, nil, true, nil
+		return f.handled(readErr)
 	}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 	o.Result = ResultSuccess
@@ -637,6 +720,7 @@ func (o *codexDirectOutput) Writer() http.ResponseWriter { return o.w }
 // codexConvertedOutput 协议转换非流式渲染：上游 responses 合成体经 protoconv 反向
 // 映射回客户端协议；clientModel 非空 → 回填客户端模型。
 type codexConvertedOutput struct {
+	ws          sdkbridge.ResponsesWSAttempt
 	w           http.ResponseWriter
 	dir         domain.ProtocolConvert
 	clientModel string
@@ -674,6 +758,7 @@ func (o *codexConvertedOutput) LogFormat() domain.RequestFormat {
 // codexStreamPlan 描述 codex responses 流式下行：直连 verbatim 或经协议转换适配
 // 后写入 sserelay 统一 relay（完整帧转发/保活/采样）。
 type codexStreamPlan struct {
+	ws *sdkbridge.ResponsesWSAttempt // conversion only; stored with the mapper
 	// mapper sserelay 逐帧转换器；nil = 直连 verbatim（上游原始 SSE 字节含
 	// event:/[DONE] 原样透传）。
 	mapper func(sserelay.Event) ([]byte, bool)
@@ -681,8 +766,7 @@ type codexStreamPlan struct {
 	finish func() []byte
 	// terminalDone 客户端终态是否已产出（converted 专用 = mapper.Done；direct =
 	// nil）。用于（a）错误出口判断「客户端已见终态，不再追加第二条」，（b）尾随
-	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，它用 isResponsesTerminal
-	// 直接观察上游帧。
+	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，直接观察帧分类的 info.Terminal。
 	terminalDone func() bool
 	// holdPrelude 开启 sserelay 的前导帧暂存（spec sse-predelivery-failover §4）：
 	// **只有直连 plan**（原样透传 Responses 字节、客户端协议 == 上游协议）置 true；
@@ -708,8 +792,13 @@ func codexDirectStreamPlan() codexStreamPlan {
 // sserelay seam（源协议 [DONE] 由适配层过滤），流末按目标终止帧条件补发。
 // Codex 不写续接绑定。
 func codexConvertedStreamPlan(dir domain.ProtocolConvert, clientModel string) codexStreamPlan {
-	a := convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(dir), client: dir.Client(), clientModel: clientModel}
+	var a struct {
+		convertedStreamMapper
+		ws sdkbridge.ResponsesWSAttempt
+	}
+	a.convertedStreamMapper = convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(dir), client: dir.Client(), clientModel: clientModel}
 	return codexStreamPlan{
+		ws:           &a.ws,
 		mapper:       a.mapCodexEvent,
 		finish:       a.finish,
 		terminalDone: a.Done,

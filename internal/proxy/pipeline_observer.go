@@ -8,6 +8,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/quality"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
@@ -26,14 +27,12 @@ type ctxKeyDispatch struct{}
 // lifecycle revision / previous linkage), never a placeholder.
 type dispatchObservation struct {
 	observer *AttemptObserver
-	base     AttemptOutcome
-	pin      domain.EgressPin // frozen for sync, queued, and every WS round
-	// carriedUsage/carriedTTFT：caller 在「未提交 → 交 pipeline」出口（统一
-	// 出口 helper）写入的已采 usage/TTFT，供 observeDispatchFailure 合并进
-	// handled=false 结束观测（§3.7）。写读均在同一请求 goroutine
-	// 顺序发生（caller 先写、返回后 loop 再读），无需加锁。
-	carriedUsage AttemptUsage
-	carriedTTFT  *int64
+	// Identity stays immutable. Only the uncommitted exit stages Usage and
+	// Timing.TTFTMS here for the loop. The SDK callback and caller run on
+	// this same dispatch goroutine, including lazy fallback during Body.Read.
+	base       AttemptOutcome
+	pin        domain.EgressPin // frozen for sync, queued, and every WS round
+	wsFallback sdkbridge.WSFallbackEvent
 }
 
 func (d *dispatchObservation) abandon() {
@@ -537,7 +536,7 @@ func withCarriedUsage(o AttemptOutcome, d *dispatchObservation) AttemptOutcome {
 	if d == nil {
 		return o
 	}
-	o.Usage = d.carriedUsage
-	o.Timing.TTFTMS = d.carriedTTFT
+	o.Usage = d.base.Usage
+	o.Timing.TTFTMS = d.base.Timing.TTFTMS
 	return o
 }

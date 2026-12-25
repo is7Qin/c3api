@@ -90,7 +90,11 @@ func newConvertedCodexTestProxy(t *testing.T, credType credential.Type, accounts
 	// 出口池：调度器快照与 codex 适配层用**同一个**（M3 起 codex 客户端的
 	// transport 取自 sel.Egress.HTTP().Transport，两者不同源就等于没接线——
 	// 请求会绕过测试替身直接打真实 codex 端点）。
-	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
+	rt := newProxyOfficialRewriteTransportWithAssert(t, upstream)
+	if credType == credential.TypeSIWC {
+		rt = newFirstFrameGuardTransport(t, upstream)
+	}
+	egPool := testEgressPool(rt)
 	// 线程退役与配置批次（活跃集 + 账号删除）出口与生产同形：先构造共享表，再交给调度器与适配层。
 	codexClients := sdkbridge.NewClientTable()
 	schedCfg.Egress = egPool
@@ -120,12 +124,12 @@ func newConvertedCodexTestProxy(t *testing.T, credType credential.Type, accounts
 	wctx, wcancel := context.WithCancel(context.Background())
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
-	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
+	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	p := New(cfg, sched, rec, clients, auth, nil, nil, errlogW, Deps{Codex: codex})
 	return p, store
 }
 
-// doChat 向网关发 chat 请求（Bearer ck-1），返回 recorder。
+// postChatConv 经 AIRouter 发 chat 请求（Bearer ck-1），返回 recorder。
 func postChatConv(t *testing.T, p *Proxy, body string, hdr map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -135,7 +139,7 @@ func postChatConv(t *testing.T, p *Proxy, body string, hdr map[string]string) *h
 		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()
-	p.HandleChat(rec, req)
+	AIRouter(p).ServeHTTP(rec, req)
 	return rec
 }
 
@@ -286,6 +290,43 @@ func TestConvertedCodexAbortLogFormat(t *testing.T) {
 			require.Equal(t, tc.format, row.Format)
 		})
 	}
+}
+
+func requireConvertedChatUsage(t *testing.T, p *Proxy, logs *captureLogStore, count int, accountID int64) {
+	t.Helper()
+	require.NoError(t, p.rec.Close(t.Context()))
+	rows := storeRows(logs)
+	require.Equal(t, count, len(rows))
+	for _, row := range rows {
+		require.Equal(t, domain.ErrNone, row.ErrorType)
+		require.Equal(t, domain.FormatOpenAIChat, row.Format)
+		require.Equal(t, accountID, row.AccountID)
+		require.EqualValues(t, 30, row.TotalTokens)
+	}
+}
+
+func TestConvertedCodexTransportFailover(t *testing.T) {
+	testHealthSink.reset()
+	up, u := newConvUpstream(t, http.StatusServiceUnavailable, http.StatusOK)
+	logs := &captureLogStore{}
+	p := newConvTestProxy(t, up.URL, convTestOpts{
+		accs: []convTestAcc{
+			{id: 10, transport: domain.CodexResponsesTransportWS},
+			{id: 20, transport: domain.CodexResponsesTransportHTTP},
+		},
+		order: []int64{10, 20}, pcs: []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, logs: logs,
+	})
+	rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`, nil)
+	require.Equal(t, 2, u.n())
+	first, second := u.wire(t, 0), u.wire(t, 1)
+	require.True(t, first.ws && first.header.Get("Authorization") == "Bearer "+convPAT(10), "首跳必须尝试 WS 升级")
+	require.Zero(t, len(first.frames))
+	require.True(t, !second.ws && second.method == http.MethodPost && second.header.Get("Authorization") == "Bearer "+convPAT(20), "换号后须按第二个模板 POST")
+	require.True(t, gjson.GetBytes(second.body, `input.#(role=="user").content.0.text`).Str == "hi")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Empty(t, rec.Header().Get(headerUpstreamTransport))
+	requireConvertedCodexReply(t, rec, domain.ProtocolConvertChatToResp, "json")
+	requireConvertedChatUsage(t, p, logs, 1, 20)
 }
 
 func TestConvertedCodexGeminiRetryBeforeDelivery(t *testing.T) {

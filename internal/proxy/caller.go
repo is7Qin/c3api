@@ -73,7 +73,8 @@ func newReqID() string {
 //
 // 语义：
 //   - handled == true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
-//     已写出无记录），骨架直接 return（不可转移）
+//     已写出无记录），不可转移。仅已归因的流内 4xx 可携带 code + 原始读错
+//     （respBody=nil）供骨架观测后返回；其余终态直接返回。
 //   - handled == false → 上游未接受，骨架接手：
 //     code 429 → MarkResult(Kind429) + Release + 转移
 //     code >= 500 或 code == 0（连接级/凭据错）→ MarkResult(RuleKindOf(code)) + Release + 转移

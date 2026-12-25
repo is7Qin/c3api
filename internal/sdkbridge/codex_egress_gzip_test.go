@@ -81,7 +81,7 @@ func TestCodexEgressTransportNoAutoGzip(t *testing.T) {
 
 	prep, err := a.Prepare(transportTestCred())
 	require.NoError(t, err)
-	c, err := a.DialPrepared(ctx, prep, a.DirectEgress(), codexsdk.Identity{}, codexsdk.WithPingInterval(0))
+	c, err := a.DialPrepared(ctx, prep, a.DirectEgress(), codexsdk.Identity{})
 	require.NoError(t, err)
 	require.NoError(t, c.CloseNow())
 

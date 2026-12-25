@@ -78,10 +78,8 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 				// "usage": null 的帧（存在但为 null）不得清零元组：chatStreamUsage
 				// 内建 usage 存在性判定（值首字节 {/[；缺失与显式 null 均
 				// ok=false → 不更新——与原 gjson Type==JSON 前置检查等价）。
-				// 热路径预筛：bytes.Contains 零分配子串预筛 "usage" 键帧（与
-				// responses 面 `classifyResponsesData` 的 wire 前缀快路同一手法），
-				// 误命中回退全量扫描语义不变。
-				if len(ev.Event) == 0 && bytes.Contains(ev.Data, []byte(`"usage"`)) {
+				// bytes.Contains 零分配预筛 "usage"，误命中仍由 chatStreamUsage 精确判定。
+				if (len(ev.Event) == 0 || string(ev.Event) == "message") && bytes.Contains(ev.Data, []byte(`"usage"`)) {
 					if t, ok := chatStreamUsage(ev.Data); ok {
 						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
 					}
@@ -116,7 +114,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 			// 在补写前的真实事实，不是出口构造的常量），clientCancel 由出口归因派生。
 			commit := commitStateFor(framesSent, writeFailed, clientEnded(exit, f))
 			_ = p.reportChatOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, f, commit)
-			return 0, nil, true, nil
+			return f.handled(err)
 		}
 		// 流式成功：携带 TTFT 与已聚合的 usage 经 typed outcome 统一记录，保证 exactly-one 观测与记录归一。
 		base := mergeDispatchBase(ctx, chatDispatchedBase(sel, reqID, reqModel, start))

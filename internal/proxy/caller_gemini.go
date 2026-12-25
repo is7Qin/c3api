@@ -150,7 +150,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			outcome := chatOutcomeForAbort(base, framesSent, u, ttft, exit == streamExitClientCancel)
 			p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, f,
 				commitStateFor(framesSent, writeFailed, clientEnded(exit, f)))
-			return 0, nil, true, nil
+			return f.handled(err)
 		}
 		// 流式成功：TTFT + 已聚合 usage 经 typed outcome 统一记录（恰一次）。
 		outcome := chatOutcomeForSuccess(base, ttft, u)

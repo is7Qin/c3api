@@ -5,7 +5,6 @@
 package proxy
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,10 +57,8 @@ type wsRelayTransport interface {
 //     返回 nil = 原样转发（帧字节不变、不复制）；非 nil = 用返回值写出。静态 key
 //     车道的 request_patch 帧 hook 即挂此处（仅 response.create 帧 body patch，
 //     spec §7.2；response.cancel 等控制帧原样）。codex/BPS 车道显式 nil。
-//   - frameHook：上游→客户端方向，**读帧成功后、usage 嗅探
-//     （responsesTerminalUsage / info.usageTerminal）与 client.Write 之前调用**——
-//     codex 路径的判死帧 FatalAuth 钩子即挂此处（客户端写失败时判死帧仍触发
-//     FatalAuth）。
+//   - frameHook：上游→客户端方向，**读帧成功后、round.observeWS 按轮采样
+//     与 client.Write 之前调用**。Codex 判死帧先经 FatalPrepared 上报，不受下行写失败影响。
 func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrameHook func([]byte) []byte, frameHook func([]byte), r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, firstTyp websocket.MessageType, first []byte) (handled bool, fwErr error) {
 	// first == nil：首个客户端帧**已由调用方转发**（codex 分支的"首帧判死预读"
 	// 需要先转发再预读——上游只有收到 create 才会回第一帧；见 wsAttempt）。
@@ -270,7 +267,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// commitStateFor 的 writeFailed 入参。只在 up-loop 与主 goroutine 的收尾 flushing
 	// 写，读取前分别由 upLoopDone/wg 建立 happens-before。
 	var downstreamWriteFailed bool
-	wg.Go(func() { // 上游 → 客户端（热路径：预筛嗅探 response.completed 取 usage）
+	wg.Go(func() { // 上游 → 客户端（round.observeWS 分类并按轮采样）
 		defer close(upLoopDone)                   // 编排等本读者退出后再分类，保证记录可见性
 		defer relayRecover("up-loop", &clientErr) // panic 按身份入槽：本 goroutine 故障归客户端侧
 		resolveRaced := func(sent bool) {
@@ -362,7 +359,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				return
 			}
 			if frameHook != nil {
-				frameHook(f) // codex 路径：判死帧 → FatalAuth（唯一跨边界点，判死帧照常透传客户端）
+				frameHook(f)
 			}
 			// 成功终态按观测结算；静态续接的失败须先确认本轮暂存帧的交付。
 			var ack *wsContObservation
@@ -528,81 +525,6 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	return true, nil
 }
 
-// isResponsesCompleted 判定一帧是否是 response.completed（6 行、零分配）。
-//
-// 生产热路径已改由 classifyResponsesData/classifyResponsesFrame 一次分类给出
-// （spec §4.10；本函数不再被生产代码调用），保留为**等价性 oracle** 与既有调用
-// 点/测试的判据（responses_frame_test.go 逐项对照）。
-//
-// 不复用 responsesTerminalUsage：它的 ok 是
-// "是终态帧**且**解析到 usage"——无 usage 的终态帧会返 false，挂它等于把清零条件
-// 收窄成"带 usage 的终态"。这里自己走 scanKeyValue 的两道守卫（ok/越界/首字节必须
-// 是引号），否则非字符串值时 data[start+1:end-1] 会越界。**本方向只管 completed**
-// （oracle 语义冻结）：生产路径**不在任何帧分类处**清错误载荷（跨轮清零只在翻轮处
-// `cur.roll`，spec upstream-error-attribution §2 A3），故与这个只认 completed 的
-// oracle 无关。
-func isResponsesCompleted(data []byte) bool {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok || start >= len(data) || data[start] != '"' {
-		return false
-	}
-	return bytes.Equal(data[start+1:end-1], completedTypeBytes)
-}
-
-// isResponsesCreated 判定一帧是否是 response.created（轮边界判据，6 行、零分配）。
-//
-// created 仍可独立开轮；省略 created 的回复则必须有新 create 票据和足够的归属证据。
-// 无新请求的尾帧（response.done / output_item.done / 心跳 / 回声）不翻轮。
-// 实现照抄 isResponsesCompleted：scanKeyValue 精确取 type 后 bytes.Equal（不反序列化、
-// 不分配）；同样的两道守卫（ok/越界/首字节必须是引号）保证 data[start+1:end-1] 不越界。
-//
-// 生产热路径同样已改由 classifyResponsesData 一次分类（spec §4.10）；本函数保留
-// 为等价性 oracle。
-func isResponsesCreated(data []byte) bool {
-	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok || start >= len(data) || data[start] != '"' {
-		return false
-	}
-	return bytes.Equal(data[start+1:end-1], createdTypeBytes)
-}
-
-// isResponsesItemDone **已删除**（spec §4.10）：它唯一的调用点（WS 宿主工具
-// done 帧计数）改由 classifyResponsesData 一次分类提供；生产热路径不得再引入
-// 逐谓词 type 扫描。等价性 oracle 保留在 responses_frame_test.go。
-
-// isResponsesTerminal 判定一帧是否是 Responses 终态事件（completed / failed /
-// incomplete）——「客户端已收到终态」的口径定义（BASE 语义）。
-//
-// 生产热路径已改由 classifyResponsesFrame 一次分类给出 Terminal（不再逐帧调
-// 本函数）；本函数保留为**等价性 oracle**（responses_frame_test.go 逐项对照）
-// 与既有边界测试的判据。
-//
-// 客户端判据（pi-ai `processResponsesStream`）只认这三个事件之一：`event: error`
-// 与无 type 的裸错误载荷都不算终态，故「上游干净收流但没发终态」必须由本函数
-// 识别出来补一条。
-//
-// 两个来源都认：`event:` 名与 data 顶层 `type`。**不调 ev.EventName()**——缺
-// `event:` 行时它会走 InferEventName 反序列化（每帧一次分配），这里两次
-// bytes.Equal 就够。命中后还要确认帧**已完整收齐**：relay 会把 EOF 处的半截
-// 末行当空行派发（relay.go:454-475），若截断正好切在 `"type":"response.completed"`
-// 之后，只看名字就会把半截帧误判成已终态。完整性改看 ev.Raw 的空行后缀
-// （O(1)，见 endsWithBlankLine）而不再 json 解码整帧：终态帧可达 MB 级，逐字节
-// 校验是 O(帧体)，本机 1 MB 帧实测 ~0.97 ms，白烧在每条流的收尾处。
-func isResponsesTerminal(ev sserelay.Event) bool {
-	if !isResponsesTerminalType(ev.Event) {
-		start, end, ok := scanKeyValue(ev.Data, typeKeyBytes)
-		if !ok || start >= len(ev.Data) || ev.Data[start] != '"' {
-			return false
-		}
-		if !isResponsesTerminalType(ev.Data[start+1 : end-1]) {
-			return false
-		}
-	}
-	// 半截末行（EOF 截断）即便 type 已完整也不得算作已终态：完整性看 Raw 的
-	// 空行后缀（O(1)、零分配），不再对帧体做 json 校验。
-	return endsWithBlankLine(ev.Raw)
-}
-
 // endsWithBlankLine 报告 raw 是否以「空行」结束——即 relay 已把这帧完整收齐。
 //
 // 为什么看空行而不 json.Valid：帧体可达 MB 级，逐字节校验是 O(帧体)；空行后缀
@@ -631,13 +553,6 @@ func endsWithBlankLine(raw []byte) bool {
 	// 两个区分性后缀，顺序判定、最多看 3 字节。
 	return n >= 2 && raw[n-2] == '\n' && raw[n-1] == '\n' ||
 		n >= 3 && raw[n-3] == '\n' && raw[n-2] == '\r' && raw[n-1] == '\n'
-}
-
-// isResponsesTerminalType 事件名/type 值是否落在终态集合内（三种）。
-func isResponsesTerminalType(name []byte) bool {
-	return bytes.Equal(name, completedTypeBytes) ||
-		bytes.Equal(name, failedTypeBytes) ||
-		bytes.Equal(name, incompleteTypeBytes)
 }
 
 // siwcClientCreate 同连接只允许原客户端模型；仅显式/省略 type 的 create 复用首帧映射。

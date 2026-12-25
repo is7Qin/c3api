@@ -6,6 +6,7 @@ package quality
 // except the explicit smoke), fixed bucket, exact per-cell ChainCounts.
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -24,16 +25,13 @@ func foldVal(seed byte) domain.RouteClassIDVal {
 	return v
 }
 
-// foldOneRow folds one consumer row through the request walk.
-// the Submit queue is gone; a single-fact FoldChain call carries the
-// same row with identical counting.
+// foldOneRow folds one event through the request walk.
 func foldOneRow(t *testing.T, o *FlowOwner, minute int64, row qualitymodel.RoutingFlowRow) {
 	t.Helper()
 	foldRows(t, o, minute, row)
 }
 
-// foldRows folds rows through one request-walk call (Submit successor
-// for tests: same rows, same minute, identical counting).
+// foldRows offers one event per row to FoldChain, which derives transitions.
 func foldRows(t *testing.T, o *FlowOwner, minute int64, rows ...qualitymodel.RoutingFlowRow) {
 	t.Helper()
 	o.FoldChain(minute, len(rows), func(i int) (
@@ -51,12 +49,54 @@ func foldRows(t *testing.T, o *FlowOwner, minute int64, rows ...qualitymodel.Rou
 	})
 }
 
-// foldConsumerRows folds consumer rows through the live cell path
-// (: the synchronous EnqueueFlowMinute seam is deleted — zero
-// production callers — so tests drive the same rowToSeed/makeFact/addFact
-// primitive the request walk lands on, with identical facts, deltas, and
-// class counters. Post-seal folds land residual exactly like the sealed
-// consumer path did; closed/finalized recorders reject with ErrCapacity).
+// rowToSeed validates the test row's identity and explicit transition.
+// ChainCount supplies the event delta for one addFact call, with a minimum of one.
+func rowToSeed(row qualitymodel.RoutingFlowRow) (foldSeed, int64, error) {
+	delta := max(row.ChainCount, 1)
+	if row.Ordinal < 1 || row.Ordinal > foldMaxOrdinal {
+		return foldSeed{}, 0, errors.New("fold: ordinal out of bounds")
+	}
+	if row.IdentityVersion != int16(domain.RoutingIdentityVersion) {
+		return foldSeed{}, 0, errors.New("fold: identity version mismatch")
+	}
+	if row.Lane == "" || row.TransitionReason == "" || row.Outcome == "" {
+		return foldSeed{}, 0, errors.New("fold: lane/transition/outcome required")
+	}
+	if _, ok := foldLaneCode(row.Lane); !ok {
+		return foldSeed{}, 0, errors.New("fold: unknown lane")
+	}
+	if _, ok := foldOutcomeCode(row.Outcome); !ok {
+		return foldSeed{}, 0, errors.New("fold: unknown outcome")
+	}
+	if _, ok := foldTransitionCode(row.TransitionReason); !ok {
+		return foldSeed{}, 0, errors.New("fold: unknown transition")
+	}
+	if row.PreviousOutcome != "" {
+		if _, ok := foldOutcomeCode(row.PreviousOutcome); !ok {
+			return foldSeed{}, 0, errors.New("fold: unknown previous outcome")
+		}
+	}
+	seed := foldSeed{
+		route:       row.RouteClassID,
+		accountID:   row.AccountID,
+		generation:  row.Generation,
+		ordinal:     uint8(row.Ordinal),
+		lane:        row.Lane,
+		outcome:     row.Outcome,
+		prevOutcome: row.PreviousOutcome,
+		transition:  row.TransitionReason,
+		terminal:    row.IsTerminal,
+	}
+	if row.PreviousAccountID != nil {
+		seed.prevAccount = *row.PreviousAccountID
+		seed.hasPrev = true
+	}
+	return seed, delta, nil
+}
+
+// foldConsumerRows drives makeFact and addFact with explicit transitions and
+// event counts from test rows. Post-seal events are residual; closed or
+// finalized recorders reject the rows with ErrCapacity.
 func foldConsumerRows(o *FlowOwner, minute int64, rows []qualitymodel.RoutingFlowRow) error {
 	if o.closed.Load() || o.rec.finalized() {
 		return ErrCapacity
@@ -404,7 +444,7 @@ func TestFoldCounterFidelity_ConcurrentAddsAreExact(t *testing.T) {
 }
 
 // TestFoldCounterFidelity_ZeroOverflowAtGate is the provisioning proof: mixed
-// request-walk and consumer-seam traffic leaves every overflow counter at
+// request-walk and explicit test-row folds leave every overflow counter at
 // zero. (The edges and empty-marker halves have no live writer.)
 func TestFoldCounterFidelity_ZeroOverflowAtGate(t *testing.T) {
 	ResetFlowChainCountersForTest()

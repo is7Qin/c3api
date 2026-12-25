@@ -112,7 +112,8 @@ const (
 	// retry_delay.go 只借用请求、计划和等待额度，租约释放仍在 dispatch 骨架。
 	// finalizeEgress 增加一个契约位点；reserveRetry 定型失败时归还本次租约。
 	// requestEgressHint 供普通定型和 429 同线复核共用，增加一个 Selection 形参。
-	datapathScanFiles     = 73
+	// codex_ws_fallback.go 只接收派发观测和标量，不接触 Selection 或租约。
+	datapathScanFiles     = 74
 	datapathContractSites = 104
 	datapathReleaseSites  = 36
 	datapathHandleCalls   = 48

@@ -248,7 +248,7 @@ type Template struct {
 	// 无 ext 行 ⇒ nil（陈旧 ext 行的 Paths/Patch 都不生效）。map 8B → 指针 8B：
 	// Selection 尺寸不变（264B），快照/磁盘布局零新增字段。
 	Upstream *TemplateUpstream
-	// CodexResponsesTransport 原生 codex responses 车道的出站传输（模板级开关；
+	// CodexResponsesTransport Responses 出站传输（Codex 直连与转换、BPS 直连；
 	// template_ext.codex_responses_transport 快照合并值，热路径只读它）。
 	// 零值 = 默认 http。**不进 CandidateFingerprint**：指纹变化会击穿在途
 	// continuation 的候选缓存，而传输不影响候选集。
@@ -424,8 +424,8 @@ type TemplateExt struct {
 	// 一起装进 Template.Upstream（同一次构造，§5.3），数据面只读快照里的
 	// TemplateUpstream.Patch（P3-P5 消费）。
 	RequestPatch *RequestPatch
-	// CodexResponsesTransport 代码出站传输开关（仅 codex-oauth/codex-pat 有意义；
-	// 非 codex 只接受 ""）。非可空列："" = 未配置 = 默认 http。库里**能**区分
+	// CodexResponsesTransport Responses 出站传输开关（Codex 通道与 BPS 可配置，
+	// 其余只接受 ""）。非可空列："" = 未配置 = 默认 http。库里**能**区分
 	// `""` 与 `"http"`（两个不同的落库值）；不能区分的是「从未配置」与「显式写入
 	// `""`」——二者同形，故无法证明某模板曾设过 ws（spec §11.1 已登记）。
 	CodexResponsesTransport CodexResponsesTransport

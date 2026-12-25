@@ -4,8 +4,11 @@
 
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
+import { toast } from '@/components/ui/toast'
 import { fmtHitRate, fmtTps } from '@/components/fmt'
+import { copyText } from '@/components/key-box'
 import { latencyMetrics, type RowFields } from '@/lib/log-metrics'
+import { cn } from '@/lib/utils'
 import type { components } from '@/lib/api/schema'
 
 type ErrorType = components['schemas']['ErrorType']
@@ -105,6 +108,29 @@ export function LatencyMetricsLine({ row }: { row: RowFields }) {
   return <div className="mt-0.5 text-[11px] text-muted-foreground/60">{parts.join(' · ')}</div>
 }
 
+const LOG_CELL_BUTTON_CLASS = 'block max-w-full truncate rounded-sm text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+
+export function CopyLogValue({ value, className }: { value?: string | null; className?: string }) {
+  const { t } = useTranslation()
+  if (!value) return <span className="text-xs text-muted-foreground">—</span>
+  return (
+    <button
+      type="button"
+      onClick={async () => {
+        const copied = await copyText(value)
+        toast.add(copied
+          ? { title: t('keybox.copied'), type: 'success' }
+          : { title: t('keybox.copyFailed'), type: 'error' })
+      }}
+      title={value}
+      aria-label={`${t('keybox.copy')} ${value}`}
+      className={cn(LOG_CELL_BUTTON_CLASS, 'text-left', className)}
+    >
+      {value}
+    </button>
+  )
+}
+
 // REQUEST_ID_SHOWN_CHARS 请求 ID 的短展示长度（spec 2026-11-18 §4bis：日志页两个
 // Tab 的 request_id 列都截断到约 12 字符 + title 全文）。request_id 可能带 "#rK"
 // 轮次后缀，截断只影响展示——点击传出去的永远是完整值。
@@ -127,7 +153,7 @@ export function RequestIdCell({ id, onOpen }: { id?: string; onOpen?: (requestID
       onClick={() => onOpen(id)}
       title={id}
       aria-label={t('logs.chain.open')}
-      className="block max-w-full truncate rounded-sm font-mono text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      className={cn(LOG_CELL_BUTTON_CLASS, 'font-mono')}
     >
       {short}
     </button>

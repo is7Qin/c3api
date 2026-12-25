@@ -211,7 +211,7 @@ func sseFrames(t *testing.T, body string) []gjson.Result {
 			if !ok || payload == "[DONE]" {
 				continue
 			}
-			require.True(t, gjson.Valid(payload), "SSE 帧必须是合法 JSON：%s", payload)
+			require.True(t, gjson.Valid(payload), "SSE 帧必须是合法 JSON")
 			out = append(out, gjson.Parse(payload))
 		}
 	}

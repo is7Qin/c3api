@@ -11,9 +11,11 @@
     池派生的 `eg.Codex.Transport`（关闭自动压缩的独立连接池，`egressCodexTransport`）；
     `eg.Codex == nil` 时回退 `eg.HTTP.Transport`——只为测试里手写的 `egress.Client`
     字面量，生产不会出现。
-  - 每请求身份由 proxy 给出：`ResponsesPrepared`/`StreamBodyPrepared` 收 `codexsdk.Identity`
-    （会话路径由 SDK 会话簿 `Prepare` 合成，槽位路径为 `Selection.IdentityFor`）；WS 拨号
-    `DialPrepared` 透传 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`。
+  - proxy 传入 `CallRequest`，由本层组装身份。HTTP 会话路径经 SDK 会话簿 `Prepare`，
+    槽位路径由 `ThreadHandle.identity` 按 `Frame` 组装；WS 拨号
+    `DialCall` 经 `wsIdentity` 传入 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`，
+    `DialPrepared` 追加出口 `WithTransport`。只有网关 `relayWS` 定时发 Ping（30s，Pong 超时 10s）；
+    读帧空闲上限由 SDK 默认值控制，Ping/Pong 不续期。
   - **会话簿的取舍在选号侧，不在本层**（spec `platform-session-sticky-slots` §2.4）：
     SIWC 打平台面（`store=false`，原生 WS 仅同连接临时续接），SDK 对「平台面 +
     WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），且那个错误不是
@@ -220,33 +222,35 @@
 - **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
   `inband-input-error-kind` + `siwc-quota-error-semantics` + `upstream-failure-faces`）：
   `UpstreamStatusFrom(code, typ string) (int, bool)` 是「上游错误载荷 → HTTP 等价状态」的
-  **唯一归因入口**：`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的
+  **唯一归因入口**：先查 `code`，未命中时 `typ` **只查耗尽族**（`usage_limit_reached` 的
   实证承载就是 `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error`
-  之类静默升格成 429）。`UpstreamCodeStatus(code)` 保留为 `typ` 空载的旧名（薄包装，
-  签名与语义零变化）。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
+  之类静默升格成 429）。仅查码用 `UpstreamStatusFrom(code, "")`。
+  本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
   档位的第二套映射——码表只有 SDK 里的一份，现在是**两族**
-  （`upstreamInputStatusCodes`：12 个输入内容类码（含 6 个音频输入码）⇒ 400；
+  （`upstreamInputStatusCodes`：13 个输入内容类码（含订阅能力拒绝和 6 个音频输入码）⇒ 400；
   `upstreamQuotaStatusCodes`：**8** 个配额/限流族码 ⇒ 429，内含**耗尽族 4 码**），网关只
   消费结论。
-  `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本），唯一消费者是
-  `internal/domain` 的 `TestUsageFaceCodeParity`——双向一致门禁靠它遍历 SDK 侧，因此
+  `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本）。
+  `internal/domain` 的 `TestUsageFaceCodeParity` 双向一致门禁靠它遍历 SDK 侧，因此
   门禁本身**不需要** import `codexsdk`，`boundary_gate_test.go` 的白名单不变。
-  `QuotaExhaustionCodes() []string` / `IsQuotaExhaustion(code)` 转发 SDK 的**耗尽族子枚举**
-  （4 码；两组不交、并集 == `QuotaCodes()` 全集，由 SDK 侧分区用例钉住）。它同时驱动
-  「429 归因」与「相对冷却下限 10m」两件事——一个枚举两处消费，宿主不得自建码集。
+  `QuotaExhaustionCodes()` 转发 SDK 的耗尽族枚举供测试核对；生产的 `typ` 回退和
+  相对冷却下限 10m 都用 SDK 的 `IsQuotaExhaustion` 判断成员资格。
   `HTTPErrorCode(err) string` 是**首帧守卫路径的码回读口**：`errors.AsType[*codexsdk.HTTPError]`
   沿 `EnvelopeError.Unwrap` 链取 `HTTPError.Code`（无则空串）。`Code` 只在守卫路径非空——
-  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，这是网关
-  唯一能回读该码的转发点；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
+  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，网关
+  的冷却判据仍由它回读；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
   恒空 ⇒ 调用方按「无码」退回 BASE 规则档位冷却。
-  `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
+  该回读**不能证明事件来源**。`ResponsesCallEvent` 仅在 Responses 调用失败时接受直接的
+  `*EnvelopeError → *codexsdk.HTTPError`，通过 SDK `ResponsesEventPayload()` 借用守卫/WS
+  的事件原文或聚合器选定的裸错误对象；普通 HTTP 非 2xx、升级拒绝及嵌套历史错误均不算。
+  读体期只认 `MarkWSReadError` 的当次直接标记，`ResponsesReadPayload` 区分事件与惰性 HTTP 回退。
+  `ok=false` = `code` 未命中且 `typ` 也未命中耗尽族；**表内码的大小写变体照常命中**
   （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
   但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内
   `rate_limit_exceeded` 是两个键，照旧 `ok=false`）。
-  `ok=false` 是**正常返回值**，
-  调用方必须退回 BASE 口径（5xx + 保留换号），**不得**把 0 当成功状态、也不得把未知码
-  猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
-  允许本包 import `codexsdk`，proxy 要查码表只能经这里。
+  `ok=false` 由调用方兜底：流内载荷归因中 SSE 按 5xx 处理，原生 WS 可先用顶层
+  `status`（400..599）。不得把 0 当成功状态或从未知码猜测 4xx。生产代码仅本包
+  可 import `codexsdk`（`internal/sdkbridge/boundary_gate_test.go`）。
 
 ## Codex Responses 403 诊断
 
@@ -257,10 +261,10 @@
   REST 在尝试耗时采样、分类与失败明细投递点之后才观测；WS 在拨号失败时冻结资格，
   等终态错误帧和关闭处理完成后才观测。均不改变处置。
 - `entrypoint` = `rest_stream|rest_nonstream|ws_dial`。`selected_transport` 是调用选项
-  （转换钉 `http`、WS 拨号钉 `ws`），不是实际链路。`stage=ws_upgrade` 仅当错误链有
-  403 DialError；`dial_refreshed=yes|no` 仅指 SDK 重试标志，不代表刷新成功。
-  `sdk_http_error` 也可能是升级成功后 SDK 在预热或非流式调用中翻译的错误帧，
-  不能推断物理传输，刷新标志 `unknown`。
+  （REST 直连与协议转换均取本跳模板，入站 WS 拨号固定 `ws`），不是实际链路。
+  `stage=ws_upgrade` 仅当错误链有 403 DialError；`dial_refreshed=yes|no` 仅指 SDK
+  重试标志，不代表刷新成功。`sdk_http_error` 可来自 HTTP（含 SDK 回退），也可能是
+  升级后 SDK 在预热或非流式调用中翻译的错误帧，不能推断物理传输，刷新标志 `unknown`。
 - `source_identity_revision` / `source_failure_epoch` 冻结在请求的 Prepared；
   `entry_current` 是观测时来源条目指针是否仍在表中，`entry_rotation_committed` 是该条目
   是否已有本地轮转提交，都不能证明上游收到哪个令牌。`snapshot_row_xid` 是所选快照
@@ -268,8 +272,8 @@
   比较相等性：XID 可回绕，同一事务多次写可共用，非凭据编辑也能改变它。不同不证明令牌不同，
   相同也不证明 SDK 鉴权或连接新鲜。即使两个实例的 `dial_vs_snapshot` 都是 `same`，
   相等的非零 xmin 也只能佐证，不能单独证明跨实例 AT 相同。禁止用 xmin 排序或推定轮转时刻。
-- 只有普通 Codex OAuth 的直连升级 403 能提供七个 `dial_*` 新字段的实际值。其它场景均为
-  `unknown`。SDK 以最后一次物理握手为准（包括 401 后重拨），能核实的边界止于 Go 请求。
+- 只有未重定向的普通 OAuth WS 握手（含协议转换）返回 403 时，才能提供七个 `dial_*` 新字段的实际值。
+  其它场景均为 `unknown`。SDK 以最后一次物理握手为准（包括 401 后重拨），能核实的边界止于 Go 请求。
   `dial_vs_sdk` 比较握手 AT 与拒绝时的 SDK 缓存。`dial_vs_snapshot` 比较原租约冻结的 AT，
   旧租约可能正由更新的条目服务。`dial_vs_local_commit` 比较来源条目在桥接层比对时已发布的
   同 K 本地提交，空槽不回退到初始 AT。三项只比较 AT 字节，取 `same|different|unknown`。
@@ -301,11 +305,16 @@
 - `ConversationWorker.Stats()` 是 `handler.StatsProvider` 形态的**扁平数值快照**，
   json 键即前端 `ops.stats.<键>` 的 i18n key（缺 key 兜底显示原始字段名），也写在
   `openapi/openapi.yaml` 的 `WorkerStatus.stats` 注释里——三处必须同时更新。
-- **三个语义前缀**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住，新键必须
+- **四个语义前缀**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住，新键必须
   落进其中之一）：
   - `conv_*` = SDK 会话簿计数（`BookStats`）+ `conv_local_rejects`（转换面本地拒绝，
     计数所有权在 proxy 的转发面，经 `ConversationWorkerConfig.LocalRejects` 注入）；
   - `shape_*` = 进程级整形计数（`ShapeStats`）；
+  - `ws_fallback_*` = SDK 进程级 WS → HTTP 决策（`WSFallbackStatsSnapshot`，零值也返回）。
+    每次选用 WS 的 `StreamBody` / `Responses` 调用至多计一次：`local_oversize` 写前
+    本地判定超限，`peer_1009` 本条消息首个文本帧前对端以 1009 关闭，`upgrade_426`
+    本次握手返回 426，`cooldown_bypass` 命中 426 冷却而跳过握手。不是 HTTP 实发或
+    成功次数；网关只读快照，不按回调或 HTTP 重发另计；
   - `cap_*` = **端点能力边界拒绝**（spec `backlog-cleanup-2` §4 S2）：
     `cap_count_tokens_unsupported` 来自 `ConversationWorkerConfig.
     CountTokensUnsupported`（读口 `proxy.GeminiCountTokensUnsupported`），表示
@@ -504,8 +513,7 @@
 - 2026-12（`upstream-failure-faces`）：
   - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
     `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）与 `HTTPErrorCode(err)`（首帧守卫
-    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）；
-    `UpstreamCodeStatus` 成为 `typ` 空载的薄包装。
+    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）。
   - `siwc_cred.go` 在 `buildSIWCAuth` 里给条目置 `firstFrameGuard = true`（**唯一置位
     点**：凭据类型在那里已经定了），`codex.go` 的 `clientOnEgress` 据此对 SDK 客户端
     调 `EnableFirstFrameGuard()`——平台面的「200 之后、内容帧之前」错误声明因此在
@@ -522,9 +530,8 @@
     `TestFailureRetryWorkerRejectsEmptySource` / `TestQuotaExhaustionCodes` /
     `TestUpstreamStatusFrom`。
 - 2026-12（`siwc-quota-error-semantics`）：新增 `QuotaCodes()`（转发 SDK 配额族枚举，
-  排序副本；唯一消费者是 `internal/domain` 的双向一致门禁）；`upstream_status.go` 的
+  排序副本，供 `internal/domain` 的双向一致门禁使用）；`upstream_status.go` 的
   契约注释与本节从「输入内容类码 ⇒ 400」改为「输入族 400 + 配额族 429」。
-  `UpstreamCodeStatus` 签名与语义零变化（仍然只转发、不持有副本）。
 - 2026-12（`codex-siwc-login` S2a）：新增 `siwc_cred.go`（SIWC domain→SDK 映射 +
   `buildSIWCAuth`）；`codexEntry.expiresAt` 从裸字段改为 `atomic.Pointer[time.Time]`
   槽，`rotateWriteback` 读槽（codex 面仍是构造期旧值，SIWC 面是最近一次轮转的真实
@@ -582,7 +589,7 @@ go test ./internal/sdkbridge/ -run TestSDKImportsOnlyInBridge -count=1
 go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
-go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
+go test ./internal/sdkbridge/ ./internal/domain/ -run '^Test(UpstreamStatusFrom|QuotaCodes|QuotaExhaustionCodes|UsageFaceCodeParity)' -count=1
 go test ./internal/sdkbridge/ -run 'TestWarnPlatformGeneric|TestSIWCPlatformBody' -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestHandleFailureStale|TestClientTableRaisesFailureEpochOnReuse|TestCredentialFailureDroppedWarns' -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestCodexUnprepared|TestCodexCredentialMethodsDoNotBypassPrepare|TestCodexPrepared' -count=1 -v

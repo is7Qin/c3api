@@ -33,7 +33,7 @@ var (
 	frameTypeLaterData     = []byte("{\"id\":\"rsp_1\",\n \"type\":\"response.created\",\"response\":{\"id\":\"rsp_1\"}}")
 	frameTypeCompletedData = []byte(`{"response":{"id":"rsp_1","output":[]},"type":"response.completed","id":"rsp_1"}`)
 	// 重复 type 键病态帧（Minor-2）：type 非首键 ⇒ BASE EventName() 走 json.Unmarshal
-	// 回退（后写胜），与分类器/计数口径（scanKeyValue 首写胜）在 Completed 上不同。
+	// 回退（后写胜），与 HTTP 分类器（scanResponsesFrameType 取首个裸 type）在 Completed 上不同。
 	// 非法/歧义 JSON + 非规范上游才可达，登记为**已知有界分歧**而非假装等价。
 	frameDuplicateTypeDeltaFirst     = []byte(`{"foo":1,"type":"response.output_text.delta","type":"response.completed"}`)
 	frameDuplicateTypeCompletedFirst = []byte(`{"foo":1,"type":"response.completed","type":"response.output_text.delta"}`)
@@ -95,6 +95,52 @@ func crlfFrame(name string, data []byte) sserelay.Event {
 	return sserelay.Event{Event: []byte(name), Data: data, Raw: raw}
 }
 
+// classifyResponsesData 只按裸 type 对照分类，不合并 SSE 事件名、空行门或 WS 专用事件。
+func classifyResponsesData(data []byte) respFrameKind {
+	return respFrameKindOf(responsesDataType(data))
+}
+
+// isResponsesCompleted 只认顶层 response.completed，不要求存在 usage。
+func isResponsesCompleted(data []byte) bool {
+	start, end, ok := scanKeyValue(data, typeKeyBytes)
+	if !ok || start >= len(data) || data[start] != '"' {
+		return false
+	}
+	return bytes.Equal(data[start+1:end-1], completedTypeBytes)
+}
+
+// isResponsesCreated 单独扫描顶层 type，作为 response.created 的对照。
+func isResponsesCreated(data []byte) bool {
+	start, end, ok := scanKeyValue(data, typeKeyBytes)
+	if !ok || start >= len(data) || data[start] != '"' {
+		return false
+	}
+	return bytes.Equal(data[start+1:end-1], createdTypeBytes)
+}
+
+// isResponsesTerminal 按 BASE 口径检查事件名或 data.type，并要求 SSE 结尾空行。
+func isResponsesTerminal(ev sserelay.Event) bool {
+	if !isResponsesTerminalType(ev.Event) {
+		start, end, ok := scanKeyValue(ev.Data, typeKeyBytes)
+		if !ok || start >= len(ev.Data) || ev.Data[start] != '"' {
+			return false
+		}
+		if !isResponsesTerminalType(ev.Data[start+1 : end-1]) {
+			return false
+		}
+	}
+	// 半截末行（EOF 截断）即便 type 已完整也不得算作已终态：完整性看 Raw 的
+	// 空行后缀（O(1)、零分配），不再对帧体做 json 校验。
+	return endsWithBlankLine(ev.Raw)
+}
+
+// isResponsesTerminalType 事件名/type 值是否落在终态集合内（三种）。
+func isResponsesTerminalType(name []byte) bool {
+	return bytes.Equal(name, completedTypeBytes) ||
+		bytes.Equal(name, failedTypeBytes) ||
+		bytes.Equal(name, incompleteTypeBytes)
+}
+
 // --- BASE 谓词 oracle ---
 
 // oracle* 是 oracle 自带的 type 字面量：**不复用**生产的 `*TypeBytes` 常量
@@ -115,8 +161,7 @@ var (
 	oraclePartAddedType  = []byte("response.content_part.added")
 )
 
-// baseItemDone 是已删除的 BASE isResponsesItemDone 的逐字复制（等价性对照用；
-// 生产侧只有 classifyResponsesData 一份实现）。比的是 oracle 自带字面量。
+// baseItemDone 复现 BASE isResponsesItemDone，比的是 oracle 自带字面量。
 func baseItemDone(data []byte) bool {
 	start, end, ok := scanKeyValue(data, oracleTypeKey)
 	if !ok || start >= len(data) || data[start] != '"' {
@@ -177,7 +222,7 @@ func baseContent(data []byte) bool {
 //     （usage 口径，**不**吃空行门——截断末帧 token 照计）；唯一例外是重复 type
 //     键病态帧：两侧语义本就不同（已知有界分歧，Minor-2），这些行用
 //     frameCompletedDivergence 显式断言各自确定值，不套并集 oracle；
-//   - WS 裸 data 版 ⇔ BASE type 分类（无空行语义）。
+//   - 裸 data 测试投影 ⇔ BASE type 分类（无空行语义）。
 func TestClassifyResponsesFrameEquivalence(t *testing.T) {
 	cases := []struct {
 		name string
@@ -262,7 +307,7 @@ func TestClassifyResponsesFrameEquivalence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			info := classifyResponsesFrame(tc.ev)
-			rawKind := classifyResponsesData(tc.ev.Data) // 无空行门（WS 语义/分类源）
+			rawKind := classifyResponsesData(tc.ev.Data) // 裸 type，无空行门
 
 			// 源分类 ⇔ BASE type 分类；且与 BASE 三个保留谓词/一个删除谓词逐项一致。
 			require.Equal(t, baseKindOf(tc.ev.Data), rawKind,
@@ -392,7 +437,7 @@ func TestClassifyResponsesFrameDecodedDeclarations(t *testing.T) {
 
 // --- B3 零分配：分类器每条分支 ---
 // TestClassifyResponsesFrameZeroAlloc 快路（具名/data-only）/ 回退（type 非首键）/
-// 空行门早退 / event 名终态四分支（+ WS 裸 data 版回退）都必须 AllocsPerRun==0。
+// 空行门早退 / event 名终态四分支（+ 裸 data 测试投影）都必须 AllocsPerRun==0。
 func TestClassifyResponsesFrameZeroAlloc(t *testing.T) {
 	cases := []struct {
 		name string

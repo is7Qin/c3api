@@ -7955,7 +7955,12 @@ components:
         #     shape_prewarm_conn_failures（预热阶段连接错误，真实请求未发出）,
         #     shape_prewarm_rejections（预热收到 4xx/429，提交前返回）,
         #     shape_prewarm_redials（预热失败终态后重拨）, shape_prewarm_chained,
-        #     shape_prewarm_unchained（预热成功后真实帧带 / 不带 previous_response_id）
+        #     shape_prewarm_unchained（预热成功后真实帧带 / 不带 previous_response_id）;
+        #     进程级 WS → HTTP 决策计数（SDK 每次 StreamBody / Responses 调用至多一项 +1，
+        #     非 HTTP 实发或成功次数，零值也返回）: ws_fallback_local_oversize（写前本地判定超限）,
+        #     ws_fallback_peer_1009（本条消息首个文本帧前对端以 1009 关闭）,
+        #     ws_fallback_upgrade_426（本次 WS 握手返回 426）,
+        #     ws_fallback_cooldown_bypass（426 冷却期内直接选择 HTTP，未发起握手）
         #   quota-deadline（429 额度补拉 worker，设计 §5.4）: enqueued int64（成功
         #     入队累计）, dropped int64（队列满/已关闭丢弃累计——关闭排空是
         #     enqueued→dropped 的转移，故 enqueued+dropped == Enqueue 调用次数）,
