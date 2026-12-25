@@ -6,17 +6,271 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 )
+
+func newBPSConnections(t *testing.T, n int, transport domain.CodexResponsesTransport, tagged bool) (*egressConnections, *atomic.Int32) {
+	t.Helper()
+	id, token, refresh := "upstream-bps", preDeliveryBPSJWT("upstream-bps"), "rt-bps"
+	f := &egressConnections{}
+	var upgrades atomic.Int32
+	tr, proxies := f.startLines(t, nil, n, func(i int, w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			checkEgressCredentials(t, r.Header, "Bearer "+token)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, `event: response.completed`+"\n"+`data: {"type":"response.completed","response":{"id":"line-%c","status":"completed","output":[]}}`+"\n\n", 'A'+i)
+			return
+		}
+		checkEgressCredentials(t, r.Header, "")
+		if !strings.Contains(r.Header.Get("Sec-WebSocket-Protocol"), "openai-bearer."+token) {
+			t.Error("missing BPS websocket credential")
+		}
+		// A marked response identifies both the actual socket and the turn on it.
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"responses"}, OriginPatterns: []string{"bps.openai.com"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		conn := upgrades.Add(1)
+		for turn := 1; ; turn++ {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var tag string
+			if tagged {
+				tag = fmt.Sprintf(`"basispoints_request_id":%q,`, gjson.GetBytes(data, "basispoints_request_id").String())
+			}
+			frame := fmt.Sprintf(`{"type":"response.completed",%s"basispoints_replay_cursor":0,"response":{"id":"socket-%d-turn-%d","status":"completed","output":[]}}`, tag, conn, turn)
+			if c.Write(r.Context(), websocket.MessageText, []byte(frame)) != nil {
+				return
+			}
+		}
+	})
+	tpl, acc := preDeliveryBPSAccount(20, &domain.AccountExt{
+		AccountID: 20, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON),
+		CodexAccountID: &id, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh,
+	})
+	tpl.CodexResponsesTransport = transport
+	bindEgressLines(acc, proxies)
+	accs := map[int64][]*domain.Account{10: {acc}}
+	pool := testEgressPool(tr)
+	table := sdkbridge.NewBPSClientTable(pool)
+	_, rdb := newTestGateRedis(t)
+	bps := sdkbridge.NewBPSWithTable(rdb, table, nil)
+	t.Cleanup(func() { require.NoError(t, bps.Close()) })
+	p := newEgressAccountProxy(t, accs, scheduler.Config{Egress: pool, ClientResources: table}, Deps{BPS: bps})
+	f.observeConnections(t, p, accs)
+	return f, &upgrades
+}
+
+func testBPSConnections(t *testing.T) {
+	const body = `{"model":"gpt-4o","input":"hi"}`
+	const connect = "CONNECT bps.openai.com:443"
+	headers := map[string]string{"X-Api-Key": "ck-1", "X-Goog-Api-Key": "ck-1", "Cookie": "client=only"}
+	t.Run("http", func(t *testing.T) {
+		f, upgrades := newBPSConnections(t, 2, domain.CodexResponsesTransportHTTP, false)
+		var hits []string
+		for range 3 {
+			code, out := postConv(t, f.Proxy, "ck-1", body, headers)
+			require.Equal(t, http.StatusOK, code)
+			hits = append(hits, gjson.Get(out, "id").String())
+		}
+		require.Equal(t, []string{"line-A", "line-B", "line-A"}, hits)
+		require.Zero(t, upgrades.Load())
+		require.Equal(t, []int{1, 1}, f.dials())
+		for _, line := range f.lines {
+			require.Equal(t, []string{connect}, line.requested())
+		}
+	})
+	// Same client key and thread on B; only upstream turn attribution changes.
+	headers["Thread-Id"] = "a"
+	for _, tc := range []struct {
+		name   string
+		tagged bool
+		want   int
+		second string
+	}{
+		{"tagged", true, 1, "socket-1-turn-2"},
+		{"untagged", false, 2, "socket-2-turn-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, upgrades := newBPSConnections(t, 2, domain.CodexResponsesTransportWS, tc.tagged)
+			for _, want := range []string{"socket-1-turn-1", tc.second} {
+				code, out := postConv(t, f.Proxy, "ck-1", body, headers)
+				require.Equal(t, http.StatusOK, code)
+				require.Equal(t, want, gjson.Get(out, "id").String())
+			}
+			require.EqualValues(t, tc.want, upgrades.Load())
+			require.Equal(t, []int{0, tc.want}, f.dials())
+			requests := f.lines[1].requested()
+			require.Len(t, requests, tc.want)
+			for _, req := range requests {
+				require.Equal(t, connect, req)
+			}
+		})
+	}
+}
+
+func TestBPSReuseHTTPToWS(t *testing.T) {
+	f, upgrades := newBPSConnections(t, 1, domain.CodexResponsesTransportWS, true)
+	p := f.Proxy
+	meta := activeKey(1, 1, 10)
+	meta.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
+	p.auth.Upsert("ck-1", meta) // force a wire rewrite after scanning the original IDs
+	meta.KeyID++
+	p.auth.Upsert("ck-2", meta)
+
+	for _, tc := range []struct {
+		key    string
+		stream bool
+		fields string
+		want   string
+	}{
+		{"ck-1", true, "", "socket-1-turn-1"}, // the first borrow is unkeyed
+		{"ck-1", false, "", "socket-2-turn-1"},
+		{"ck-1", true, `,"prompt_cache_key":"public"`, "socket-3-turn-1"},
+		{"ck-1", false, `,"prompt_cache_key":"public"`, "socket-4-turn-1"},
+		{"ck-1", true, `,"prompt_cache_key":"public","conversation_id":"a"`, "socket-5-turn-1"},
+		{"ck-1", false, `,"prompt_cache_key":"other","conversation_id":"a"`, "socket-5-turn-2"},
+		{"ck-1", false, `,"prompt_cache_key":"public","conversation_id":"b"`, "socket-6-turn-1"},
+		{"ck-1", true, `,"conversation_id":"a"`, "socket-5-turn-3"},
+		{"ck-2", false, `,"conversation_id":"a"`, "socket-7-turn-1"},
+		{"ck-1", false, `,"conversation_id":"b"`, "socket-8-turn-1"}, // third idle key evicted b
+		{"ck-1", true, `,"conversation\u005fid":"x","session_id":"shared"`, "socket-9-turn-1"},
+		{"ck-1", false, `,"conversation\u005fid":"y","session_id":"shared"`, "socket-10-turn-1"},
+		{"ck-1", false, `,"conversation_id":"x"`, "socket-9-turn-2"},
+		{"ck-1", true, `,"conversation\u005fid":"x"`, "socket-9-turn-3"},
+		{"ck-1", true, `,"conversation\u005fid":"x","conversation_id":"y"`, "socket-11-turn-1"},
+		{"ck-1", false, `,"conversation\u005fid":"x","conversation_id":"y"`, "socket-12-turn-1"},
+	} {
+		r := contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"input":"hi"%s}`, tc.stream, tc.fields))
+		r.Header.Set("Authorization", "Bearer "+tc.key)
+		w := httptest.NewRecorder()
+		p.HandleResponses(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), tc.want)
+		if tc.stream {
+			require.Contains(t, w.Body.String(), "event: response.completed")
+		}
+	}
+	require.EqualValues(t, 12, upgrades.Load())
+}
+
+func TestBPSStreamPostOpenReplay(t *testing.T) {
+	for _, tc := range []struct {
+		mode                       string
+		status, upstream, upgrades int
+	}{
+		{"late", 502, 502, 1},
+		{"current", 200, 503, 2},
+		{"incomplete", 502, 0, 1},
+		{"heartbeat", 200, 0, 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			w := &gateWriter{header: http.Header{}, first: make(chan struct{}), release: make(chan struct{})}
+			close(w.release)
+			var upgrades, secondWrites atomic.Int32
+			f := &egressConnections{}
+			tr, proxies := f.startLines(t, nil, 2, func(_ int, rw http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(rw, r, &websocket.AcceptOptions{Subprotocols: []string{"responses"}, OriginPatterns: []string{"bps.openai.com"}})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				socket := upgrades.Add(1)
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				first := gjson.GetBytes(data, "basispoints_request_id").String()
+				done := fmt.Sprintf(`{"type":"response.completed","basispoints_request_id":%q,"basispoints_replay_cursor":0,"response":{"id":"socket-%d","status":"completed","output":[]}}`, first, socket)
+				if c.Write(ctx, websocket.MessageText, []byte(done)) != nil {
+					return
+				}
+				_, data, err = c.Read(ctx) // The second turn has actually been dispatched.
+				second := gjson.GetBytes(data, "basispoints_request_id").String()
+				if err != nil || first == "" || second == "" || second == first {
+					return
+				}
+				secondWrites.Add(1)
+				switch tc.mode {
+				case "heartbeat":
+					select {
+					case <-w.first:
+					case <-ctx.Done():
+					}
+					return
+				case "incomplete":
+					return
+				case "late":
+					second = first
+				}
+				_ = c.Write(ctx, websocket.MessageText, fmt.Appendf(nil, `{"type":"basispoints.response.server_draining","basispoints_request_id":%q}`, second))
+			})
+			accs := map[int64][]*domain.Account{}
+			for i := range proxies {
+				id, name, refresh := int64(20+i), fmt.Sprintf("upstream-%d", i), "rt-bps"
+				token := preDeliveryBPSJWT(name)
+				tpl, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON), CodexAccountID: &name, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh})
+				tpl.CodexResponsesTransport = domain.CodexResponsesTransportWS
+				bindEgressLines(a, proxies[i:i+1])
+				accs[10] = append(accs[10], a)
+			}
+			pool := testEgressPool(tr)
+			table := sdkbridge.NewBPSClientTable(pool)
+			_, rdb := newTestGateRedis(t)
+			bps := sdkbridge.NewBPSWithTable(rdb, table, nil)
+			t.Cleanup(func() { require.NoError(t, bps.Close()) })
+			p := newEgressAccountProxy(t, accs, scheduler.Config{Egress: pool, ClientResources: table}, Deps{BPS: bps})
+			f.observeConnections(t, p, accs)
+			code, out := postConv(t, p, "ck-1", `{"model":"gpt-4o","input":"hi"}`, map[string]string{"Thread-Id": "a"})
+			require.Equal(t, 200, code)
+			require.Contains(t, out, "socket-1")
+			if tc.mode == "heartbeat" {
+				p.cfg.StreamKeepaliveInterval = time.Millisecond
+			}
+			sink := &captureAttemptSink{}
+			p.SetAttemptLogs(sink)
+			r := contResponsesReq(`{"model":"gpt-4o","stream":true,"input":"hi"}`).WithContext(ctx)
+			r.Header.Set("Thread-Id", "a")
+			r.Header.Set("Authorization", "Bearer ck-1")
+			p.HandleResponses(w, r)
+			require.NoError(t, ctx.Err())
+			require.EqualValues(t, 1, secondWrites.Load())
+			rows := sink.snapshot()
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.upstream, rows[0].StatusCode)
+			require.EqualValues(t, tc.upgrades, upgrades.Load())
+			require.Equal(t, tc.status, w.status)
+			if tc.mode == "heartbeat" {
+				require.Contains(t, w.body.String(), "event: response.failed")
+			}
+			if tc.mode == "current" {
+				require.Contains(t, w.body.String(), "socket-2")
+			}
+		})
+	}
+}
 
 type bpsTestStatusError int
 

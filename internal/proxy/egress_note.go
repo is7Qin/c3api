@@ -5,11 +5,19 @@
 package proxy
 
 import (
+	"context"
 	"strconv"
+	"time"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
+
+// A cancelled request is never evidence against its account or proxy.
+func noteProxyFailure(ctx context.Context, plan *scheduler.AttemptPlan, err error) bool {
+	return err != nil && ctx.Err() == nil && scheduler.NoteProxyFailure(plan, err, time.Now())
+}
 
 // egressNote 出口失败注解（spec-proxy-pool §5.1/§5.2）：本次尝试绑定了出口代理
 // 时给出脱敏标识 `proxy_id=<id> <scheme://host:port>`，否则给空串。

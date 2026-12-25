@@ -52,9 +52,9 @@ func TestATOnlyRotationRebuildsCodexEntry(t *testing.T) {
 	require.Equal(t, p1.Owner(), p2.Owner(), "owner 不含 AT/RT：会话 ts 不清（同一条上游对话）")
 
 	eg := a.DirectEgress()
-	c1, err := a.clientForEntry(p1.entry, eg, domain.CodexResponsesTransportDefault)
+	c1, err := a.clientForEntry(p1, eg, domain.CodexResponsesTransportDefault)
 	require.NoError(t, err)
-	c2, err := a.clientForEntry(p2.entry, eg, domain.CodexResponsesTransportDefault)
+	c2, err := a.clientForEntry(p2, eg, domain.CodexResponsesTransportDefault)
 	require.NoError(t, err)
 	require.NotSame(t, c1, c2,
 		"ClientTable 换条目 ⇒ 换 client（桶挂在条目上）：只断言字段不同会漏掉'/旧连接池继续载旧 auth/'")

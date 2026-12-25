@@ -43,6 +43,8 @@ var batchStageTimeout = 10 * time.Second
 type batchState struct {
 	batch   loadport.GroupAccountBatch // nil = 装载源不支持批次（退回非 scoped 路径）
 	digests *templateDigestCache
+	// 最后一组已摘除，批内仍保留 byID 和槽位池作复用源，不能再沿用旧组归属。
+	ungrouped map[int64]struct{}
 }
 
 // newBatchState 是批次状态的**唯一**构造点：一次调用同时建会话与摘要表。
@@ -161,7 +163,7 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 		// batchStageTimeout（临界区入口派生一次，步骤之间不再叠加新预算）。
 		stepScope, nextPools, err := s.invalidateOneIntoLocked(ctx, m, byID, pools, gid, accs, st, reclaim)
 		if err != nil {
-			// 出口解析失败 = 装配违例（egressClientFor）：整批放弃，一次都不 stage
+			// 出口解析失败 = 装配违例（resolveAccountEgress）：整批放弃，一次都不 stage
 			// ——半成品快照比不发布更糟。工作根是私有副本，丢弃即可；已收集的锁外
 			// 副作用必须一起丢（它们属于一份不会发布的配置，照跑会退役旧快照仍在
 			// 引用的线程）。不置 reloadRequired：重试不会让装配回来。
@@ -175,6 +177,20 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	if !succeeded {
 		return
 	}
+	// 最后一个组也已摘除：组装载看不出账号是被删、变更了出口还是仍可探测。
+	// 仅此时在同一锁和预算内改走权威全集，失败沿用 reloadRequired，不发布半批。
+	if _, ok := s.loader.(AccountUniverseLoader); ok && len(st.ungrouped) > 0 {
+		reclaim.discard()
+		if err := s.reloadLocked(ctx, reclaim); err != nil {
+			s.log.Warn("account universe refresh failed", logx.Error(err))
+		}
+		return
+	}
+	// 无全集能力的装载源只摘路由与槽位，不能从离组推断删除。
+	for id := range st.ungrouped {
+		delete(byID, id)
+		delete(pools.Pools, id)
+	}
 	identitypool.CollectRetiredPools(prevPools, pools, reclaim.retireSink())
 	// 账号配置快照：以全量装载的全集为基线，用折叠后的工作根（byID）覆盖本次触达的
 	// 账号。从组里移除账号不是账号移除——它仍在全集里，资源保留；真正的删除由下一次
@@ -182,8 +198,8 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	cfg := s.accounts.mergedLocked(byID, s.clientAccounts())
 	sv := newStaticView(m, byID, pools)
 	s.publisher.stageLocked(sv)
-	// 传输资源（条目 + client 桶）的配置面回收：输入与全量 reload 同口径
-	// （账号全集 + 资源指令）。执行在锁外（reclaim.run）。
+	// 与全量重载使用同一批资源指令，锁内摘表、锁外关闭。
+	reclaim.egress = s.pruneEgress(cfg.batch)
 	reclaim.config = &cfg
 	// this staging touches exactly scope — the lane recomputes only their
 	// routes. Scope-first, then wake.
@@ -248,7 +264,7 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 	m[gid] = gs[gid]
 	scope = []int64{gid}
 	// 从组移除的账号（旧组有、新组无）：仍属其它组 → 保留实例并摘本组引用；
-	// 已不属于任何组 → 从 byID 删除（其它组引用随实例保留/删除，路由无需重建）。
+	// 已不属于任何组 → 延至本批结束从 byID 删除，避免先摘后加重置运行态。
 	// 先建 新组账号ID 索引再单遍扫描——嵌套循环对 50k 大组批量删
 	// 25k 是 ≈1.25e9 次比较 ≈1s 停顿（去抖单 goroutine 内拉大所有失效延迟/
 	// 新用户 402 窗口），索引后 O(旧组大小)。
@@ -269,7 +285,10 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 			}
 			newGids := removeGid(append([]int64(nil), ost.groupIDs...), gid)
 			if len(newGids) == 0 {
-				delete(byID, ost.acc.ID)
+				if st.ungrouped == nil {
+					st.ungrouped = make(map[int64]struct{})
+				}
+				st.ungrouped[ost.acc.ID] = struct{}{}
 				continue
 			}
 			// Changed account gets new immutable static leaf sharing separate runtime, old root stable.
@@ -277,9 +296,8 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 			// newGids 中（原 gid 恰为被移除组，且是当时的最小值）——
 			// 沿用 ost.gid 会让 gid ∉ groupIDs，破坏「gid = min(groupIDs)」
 			// 不变量，事件投递归组会指向一个该账号已不属于的组。
-			// 出口 client 直接沿用旧叶的指针（不查池）：acc.Proxy 未变 ⇒ 规格摘要未变
-			// ⇒ 池里必是同一个 client；组归属变化与出口无关，多一次池查找只是白白加锁。
-			newStatic := newSnapshotStatic(ost.acc, ost.tpl, newGids, ost.egress, st.digests)
+			// 只改组归属，整套已解析出口原样接续，不重新查池。
+			newStatic := newSnapshotStatic(ost.acc, ost.tpl, newGids, ost.accountEgress(), st.digests)
 			newLeaf := &accountSnapshot{accountID: ost.acc.ID, runtime: os.runtime}
 			newLeaf.static.Store(newStatic)
 			byID[ost.acc.ID] = newLeaf
@@ -321,7 +339,9 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 	for _, ns := range newAccs {
 		var otherGids []int64
 		nst := ns.static.Load()
-		if oa, ok := byID[nst.acc.ID]; ok {
+		if _, moved := st.ungrouped[nst.acc.ID]; moved {
+			delete(st.ungrouped, nst.acc.ID)
+		} else if oa, ok := byID[nst.acc.ID]; ok {
 			// Preserve other groupIDs from old immutable root.
 			for _, g := range oa.static.Load().groupIDs {
 				if g != gid {
@@ -336,7 +356,7 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 		}
 		// New leaf is local (not yet published), safe to mutate static before publish.
 		// 同款：出口指针随组归属重派生原样接续（本步只改 groupIDs，不动出口）。
-		ns.static.Store(newSnapshotStatic(nst.acc, nst.tpl, append([]int64{gid}, otherGids...), nst.egress, st.digests))
+		ns.static.Store(newSnapshotStatic(nst.acc, nst.tpl, append([]int64{gid}, otherGids...), nst.accountEgress(), st.digests))
 		byID[nst.acc.ID] = ns
 		for _, og := range otherGids {
 			if _, ok := otherRefs[og]; ok {

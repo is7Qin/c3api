@@ -62,6 +62,15 @@ type BPSAccountProbeRequest struct {
 	Input          string
 }
 
+// 账号探测与模型目录只读配置顺序，不经过业务选号。只有未绑定才能使用零值规格。
+func probeEgress(a *domain.Account) (egress.Spec, error) {
+	p, ok := a.FirstEnabledProxy()
+	if !ok {
+		return egress.Spec{}, fmt.Errorf("%w: 账号出口绑定不可用", ErrInvalidInput)
+	}
+	return p.EgressSpec(), nil
+}
+
 // AccountProbeRequest 是已解码的探测请求（协议无关：handler 从 openapi 生成
 // 类型搬运，service 只认 domain.RequestFormat）。Input/ImageMode/ImageURL 为
 // 三态投影：nil = 缺省或显式 null（同义）；非 nil = 显式值（**含空串**，必须
@@ -256,17 +265,12 @@ func (s *Service) probeAccountWith(ctx context.Context, id int64, req AccountPro
 		}
 	}
 
-	// 出口 fail-closed：绑定存在但不可用（行缺失/不可见/禁用）⇒ 400 且不发任何
-	// 上游请求，绝不回落直连。
-	var egressSpec egress.Spec
-	if acc.ProxyID != nil {
-		if acc.Proxy == nil || !acc.Proxy.Enabled {
-			return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: 账号出口绑定不可用", ErrInvalidInput)
-		}
-		egressSpec = acc.Proxy.EgressSpec()
-	}
+	egressSpec, err := probeEgress(acc)
 	if err := pctx.Err(); err != nil {
 		return ctxResult(err), domain.ProbeRawBody{}, echoSnapshot(), nil
+	}
+	if err != nil {
+		return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, err
 	}
 
 	var (
@@ -299,6 +303,10 @@ func (s *Service) probeAccountWith(ctx context.Context, id int64, req AccountPro
 				return bpsCtx(cerr), domain.ProbeRawBody{}, echoSnapshot(), nil
 			}
 			return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, cerr
+		}
+		// 账号（出口、模板）与凭据分两次读取，期间可能改绑、重登或恢复。
+		if acc.IdentityRevision != cred.IdentityRevision || acc.FailureEpoch != cred.FailureEpoch || acc.BPSAuthEpoch != cred.BPSAuthEpoch {
+			return nil, domain.ProbeRawBody{}, domain.ProbeEcho{}, fmt.Errorf("%w: BPS probe credential invalid", ErrInvalidInput)
 		}
 		transport := domain.CodexResponsesTransportDefault
 		ext, xerr := s.store.GetTemplateExt(pctx, tpl.ID)

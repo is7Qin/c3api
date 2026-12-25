@@ -137,13 +137,18 @@ func (s *ShardedTransport) CloseIdleConnections() {
 // 克隆出的分片**不与底座共享任何连接池**——否则同一条 keep-alive 连接会被跨出口
 // 复用，出口配置换了而实际走的连接没换。
 func (s *ShardedTransport) CloneWithProxy(proxy func(*http.Request) (*url.URL, error)) http.RoundTripper {
+	return s.CloneWithTransport(func(tr *http.Transport) { tr.Proxy = proxy })
+}
+
+// CloneWithTransport 仅在发布前配置每个分片的独立副本，不改底座。
+func (s *ShardedTransport) CloneWithTransport(configure func(*http.Transport)) http.RoundTripper {
 	if s == nil {
 		return nil
 	}
 	out := &ShardedTransport{shards: make([]shard, len(s.shards))}
 	for i := range s.shards {
 		tr := s.shards[i].tr.Clone()
-		tr.Proxy = proxy
+		configure(tr)
 		out.shards[i].tr = tr
 	}
 	return out
@@ -158,16 +163,7 @@ func (s *ShardedTransport) CloneWithProxy(proxy func(*http.Request) (*url.URL, e
 // Proxy）原样继承，所以对派生副本再调 CloneWithProxy 时关闭压缩的设置随 Clone 保留。
 // 因为配额是继承而非分摊，同一出口的连接上限实际翻倍（原底座一份 + 本副本一份）。
 func (s *ShardedTransport) CloneWithCompressionDisabled() http.RoundTripper {
-	if s == nil {
-		return nil
-	}
-	out := &ShardedTransport{shards: make([]shard, len(s.shards))}
-	for i := range s.shards {
-		tr := s.shards[i].tr.Clone()
-		tr.DisableCompression = true
-		out.shards[i].tr = tr
-	}
-	return out
+	return s.CloneWithTransport(func(tr *http.Transport) { tr.DisableCompression = true })
 }
 
 // countedBody 在 body 关闭时归还分片在飞计数。

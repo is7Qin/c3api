@@ -47,7 +47,7 @@ func (e *bpsAttemptError) Unwrap() error { return e.cause }
 
 var errBPSDispatched = &bpsAttemptError{noRetry: true}
 
-func bpsErrorResponse(err error) (int, error) {
+func bpsErrorResponse(err error) (int, *bpsAttemptError) {
 	failure := sdkbridge.ClassifyBPSFailure(err)
 	status := failure.Status
 	if status < 400 || status > 599 {

@@ -152,7 +152,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 硬续接（WS 面，Codex/BPS 除外）：首帧 previous_response_id 在计划就绪后解析绑定并钉选
 	// 账号（route class 取计划规范身份，与 create 侧绑定键同源）；解析失败
 	// fail-closed（错误帧承载，无 HTTP 码），零上游拨号。
-	contPrevID := gjson.GetBytes(first, "previous_response_id").String()
+	contPrevID, prevAmbiguous := firstPreviousResponseID(first)
 
 	// service_tier 归一化 + 转发策略（首帧读后、Select 前——与 HTTP
 	// handleFormat 的 strip/reject 同位置，均先于选号；codex 分流在后，首帧
@@ -191,7 +191,8 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
-	in.prevID, in.protocol, in.client = contPrevID, contProtocolWS, client
+	in.prevID, in.prevAmbiguous = contPrevID, prevAmbiguous
+	in.protocol, in.client = contProtocolWS, client
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
 		_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, err.Error())
@@ -209,7 +210,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		if d.local == errAdmissionCancelled {
 			return
 		}
-		if d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
+		if d.local == errContAmbiguous || d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
 			_ = writeWSLocalError(r.Context(), client, d.local.status, d.local.msg)
 			wsCloseAfterError(client, queued)
 			return

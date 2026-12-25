@@ -6,6 +6,7 @@ package scheduler
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"testing"
 
@@ -16,6 +17,176 @@ import (
 	"github.com/is7qin/c3api/internal/identitypool"
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
+
+func TestMultiEgressReconcile(t *testing.T) {
+	pool, table := newFakeEgressPool(), newRecordingResources(1)
+	cfg := testCfg()
+	cfg.Egress, cfg.ClientResources = pool, table
+	a := multiEgressAccount(t)
+	loader := newMemLoader(map[int64][]*domain.Account{10: {a}, 20: {a}})
+	s := newSchedWithCfg(t, cfg, loader)
+	direct := domain.EgressResourceKey{}
+	k7 := domain.EgressResourceKey(proxySpec("socks5", "10.1.2.3", 1080, "u", "p").Key())
+	k8 := domain.EgressResourceKey(proxySpec("http", "p8.example", 3128, "", "").Key())
+	k9 := domain.EgressResourceKey(proxySpec("http", "p9.example", 3128, "", "").Key())
+	require.Len(t, table.batch(0).Directives, 1)
+	d := table.batch(0).Directives[0]
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, d.Keep)
+	require.True(t, d.PrimaryOK)
+	require.Equal(t, k7, d.Primary)
+	require.Equal(t, int64(13), d.IdentityRevision)
+	require.Equal(t, int64(12), d.FailureEpoch)
+	require.Equal(t, int64(11), d.BPSAuthEpoch)
+	require.Equal(t, 2, pool.Size())
+
+	before := s.View().static.byID[1]
+	changed := multiEgressAccount(t)
+	changed.AdditionalProxies[0].Enabled = true
+	loader.set(10, []*domain.Account{changed})
+	s.InvalidateGroups([]int64{10})
+	s.compileOnce()
+	after := s.View().static.byID[1]
+	require.Same(t, before.runtime, after.runtime)
+	require.Same(t, after, s.View().static.groups[20].accounts[0])
+	require.True(t, after.static.Load().routable)
+	require.NotEqual(t, planKeyOf(before.static.Load()), planKeyOf(after.static.Load()))
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, table.batch(1).Directives[0].Keep)
+	require.Equal(t, 3, pool.Size())
+
+	// 只移除一个组的引用，重派生另一组叶时不能丢失成员。
+	loader.set(10, nil)
+	s.InvalidateGroups([]int64{10})
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, table.batch(2).Directives[0].Keep)
+	require.Equal(t, 3, pool.Size())
+	loader.set(20, []*domain.Account{a})
+	s.InvalidateGroups([]int64{20})
+	require.Equal(t, 2, pool.Size(), "组级重载也要摘除不再生效的规格")
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, d.Keep, "旧批次不变")
+}
+
+func TestMultiEgressReconcileAliases(t *testing.T) {
+	pool, table := newFakeEgressPool(), newRecordingResources(1)
+	cfg := testCfg()
+	cfg.Egress, cfg.ClientResources = pool, table
+	a := multiEgressAccount(t)
+	alias := *a.Proxy
+	alias.ID = 9
+	a.AdditionalProxies[1] = &alias
+	loader := newMemLoader(map[int64][]*domain.Account{10: {a}})
+	s := newSchedWithCfg(t, cfg, loader)
+	shared := pool.For(proxySpec("socks5", "10.1.2.3", 1080, "u", "p"))
+	key := domain.EgressResourceKey(shared.Spec.Key())
+	require.Equal(t, []domain.EgressResourceKey{key, {}}, table.batch(0).Directives[0].Keep)
+	require.Equal(t, 1, pool.Size())
+	set := s.View().static.byID[1].static.Load().egressSet
+	require.Len(t, set.members, 3)
+	require.Equal(t, []int{0}, set.active)
+	require.Equal(t, int64(7), set.members[0].id)
+	require.Equal(t, int64(9), set.members[2].id)
+	require.True(t, set.members[2].available, "后置同规格 ID 仍可核对旧硬绑定")
+	require.Equal(t, key, set.members[2].key)
+	require.Same(t, shared, set.members[2].client)
+
+	changed := multiEgressAccount(t)
+	changed.Proxy.Enabled = false
+	changed.AdditionalProxies[1] = &alias
+	changed.IdentityRevision, changed.FailureEpoch, changed.BPSAuthEpoch = 14, 15, 12
+	loader.set(10, []*domain.Account{changed})
+	require.NoError(t, s.InvalidateAllSync())
+	s.compileOnce()
+	next := s.View().static.byID[1].static.Load().egressSet
+	require.Equal(t, []int{2}, next.active)
+	require.Equal(t, key, next.members[0].key)
+	require.False(t, next.members[0].available, "旧 ID 7 不因同规格的 9 可用而恢复")
+	require.True(t, set.members[0].available, "旧快照不可变")
+	sel, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+	require.NoError(t, err)
+	require.Equal(t, new(int64(9)), sel.ProxyID)
+	require.Same(t, shared, sel.Egress)
+	sel.Handle.Release()
+	d := table.batch(1).Directives[0]
+	require.True(t, d.PrimaryOK)
+	require.Equal(t, key, d.Primary)
+	require.Equal(t, int64(14), d.IdentityRevision)
+	require.Equal(t, int64(15), d.FailureEpoch)
+	require.Equal(t, int64(12), d.BPSAuthEpoch)
+
+	off := multiEgressAccount(t)
+	off.Proxy.Enabled, off.AdditionalProxies[1].Enabled = false, false
+	loader.set(10, []*domain.Account{off})
+	s.InvalidateGroups([]int64{10})
+	s.compileOnce()
+	_, err = s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+	require.Error(t, err)
+	require.Zero(t, pool.Size())
+	require.Equal(t, []domain.EgressResourceKey{{}}, table.batch(2).Directives[0].Keep)
+	require.False(t, table.batch(2).Directives[0].PrimaryOK, "保留辅助直连并不授权业务直连")
+}
+
+func TestMultiEgressReconcilePrimaryAccess(t *testing.T) {
+	pool := newFakeEgressPool()
+	a := multiEgressAccount(t)
+	a.Proxy = nil
+	var r accountRuntime
+	cfg, err := r.fullLocked(nil, []*domain.Account{a}, pool, nil)
+	require.NoError(t, err)
+	require.Len(t, cfg.batch.Directives, 1, "未编组账号不能因首项未展开而跳过尾项")
+	d := cfg.batch.Directives[0]
+	require.True(t, d.PrimaryOK)
+	require.Equal(t, domain.EgressResourceKey(proxySpec("http", "p9.example", 3128, "", "").Key()), d.Primary)
+	require.Equal(t, int64(11), d.BPSAuthEpoch)
+
+	disabled := egressTestProxy()
+	disabled.Enabled = false
+	cfg, err = r.fullLocked(nil, []*domain.Account{proxyAcc(t, 1, a.Template, disabled)}, pool, nil)
+	require.NoError(t, err)
+	require.Len(t, cfg.batch.Directives, 1)
+	d = cfg.batch.Directives[0]
+	require.False(t, d.PrimaryOK)
+	require.Equal(t, []domain.EgressResourceKey{{}}, d.Keep)
+
+	cfg, err = r.fullLocked(nil, []*domain.Account{acc(1, a.Template, 4)}, nil, nil)
+	require.NoError(t, err)
+	d = cfg.batch.Directives[0]
+	require.True(t, d.PrimaryOK)
+	require.Zero(t, d.Primary)
+}
+
+type egressCloseCounter struct {
+	http.RoundTripper
+	closed int
+}
+
+func (c *egressCloseCounter) CloseIdleConnections() { c.closed++ }
+
+func TestMultiEgressReconcileLastReference(t *testing.T) {
+	pool := newFakeEgressPool()
+	cfg := testCfg()
+	cfg.Egress = pool
+	a, b, ungrouped := multiEgressAccount(t), multiEgressAccount(t), multiEgressAccount(t)
+	b.ID, ungrouped.ID = 2, 3
+	loader := &universeLoader{
+		memLoader: newMemLoader(map[int64][]*domain.Account{10: {a}, 20: {b}}),
+		ungrouped: []*domain.Account{ungrouped},
+	}
+	shared := pool.For(proxySpec("http", "p9.example", 3128, "", ""))
+	counter := &egressCloseCounter{}
+	shared.HTTP().Transport = counter
+	s := newSchedWithCfg(t, cfg, loader)
+	for _, gid := range []int64{10, 20} {
+		loader.set(gid, []*domain.Account{acc(gid/10, a.Template, 4)})
+		s.InvalidateGroups([]int64{gid})
+		require.Zero(t, counter.closed)
+		require.Equal(t, 2, pool.Size())
+	}
+	require.NoError(t, s.InvalidateAllSync())
+	require.Zero(t, counter.closed, "未编组尾项仍引用同一连接池")
+	require.Same(t, shared, pool.For(shared.Spec))
+	loader.setUngrouped(nil)
+	require.NoError(t, s.InvalidateAllSync())
+	require.Equal(t, 1, counter.closed)
+	require.Zero(t, pool.Size())
+}
 
 // TestReloadReconcilesClientEgress 配置面回收的**接线**：每次全量 reload / 组级批重载
 // 都把「账号全集 → 当前出口」翻译成**资源指令**交给传输资源表（§3.2 出口/transport
@@ -83,6 +254,7 @@ type universeLoader struct {
 	*memLoader
 	mu        sync.Mutex
 	ungrouped []*domain.Account
+	loadErr   error
 }
 
 func (l *universeLoader) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*domain.Account, []*domain.Account, error) {
@@ -92,6 +264,9 @@ func (l *universeLoader) LoadGroupsAccountsFull(ctx context.Context) (map[int64]
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.loadErr != nil {
+		return nil, nil, l.loadErr
+	}
 	seen := make(map[int64]struct{})
 	all := make([]*domain.Account, 0, len(m)+len(l.ungrouped))
 	for _, accs := range m {
@@ -119,12 +294,68 @@ func (l *universeLoader) setUngrouped(accs []*domain.Account) {
 	l.ungrouped = accs
 }
 
+func TestMultiEgressLastMembershipRefresh(t *testing.T) {
+	for _, mode := range []string{"ungroup-and-reorder", "delete", "read-failure"} {
+		t.Run(mode, func(t *testing.T) {
+			a := multiEgressAccount(t)
+			a.Template.CredentialType = credential.TypeBPS
+			loader := &universeLoader{memLoader: newMemLoader(map[int64][]*domain.Account{1: {a}})}
+			pool, table := newFakeEgressPool(), newRecordingResources(a.ID)
+			cfg := testCfg()
+			cfg.Egress, cfg.ClientResources = pool, table
+			s := newSchedWithCfg(t, cfg, loader)
+			first := table.batch(0).Directives[0]
+			loader.set(1, nil)
+			if mode != "delete" {
+				next := multiEgressAccount(t)
+				next.Template.CredentialType = credential.TypeBPS
+				next.Proxy, next.AdditionalProxies[1] = next.AdditionalProxies[1], next.Proxy
+				next.ProxyID, next.AdditionalProxyIDs[1] = &next.Proxy.ID, 7
+				next.IdentityRevision++
+				loader.setUngrouped([]*domain.Account{next})
+			}
+			if mode == "read-failure" {
+				loader.loadErr = context.DeadlineExceeded
+			}
+			c := loader.probeCounts()
+			s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
+			s.InvalidateGroups([]int64{1})
+			if mode == "read-failure" {
+				require.True(t, s.reloadRequired)
+				require.Equal(t, 1, table.count(), "no destructive partial resource batch")
+				require.Equal(t, 2, pool.Size())
+				loader.loadErr = nil
+				s.backstopTick(t.Context())
+			}
+			s.compileOnce()
+			require.NotContains(t, s.View().static.byID, a.ID)
+			require.Equal(t, 2, table.count())
+			require.Len(t, table.batch(1).Directives, 1)
+			d := table.batch(1).Directives[0]
+			require.Equal(t, a.ID, d.AccountID)
+			if mode == "delete" {
+				require.Equal(t, domain.ResourceDelete, d.Action)
+				require.Zero(t, pool.Size())
+				return
+			}
+			require.Equal(t, domain.ResourceRetain, d.Action)
+			require.EqualValues(t, 14, d.IdentityRevision)
+			require.EqualValues(t, 11, d.BPSAuthEpoch)
+			require.True(t, d.PrimaryOK)
+			require.Equal(t, []domain.EgressResourceKey{first.Keep[1], first.Primary, {}}, d.Keep)
+			require.Equal(t, first.Keep[1], d.Primary)
+			require.Equal(t, 2, pool.Size())
+			s.backstopTick(t.Context())
+			require.Equal(t, 2, table.count(), "quiet backstop, no future write needed")
+		})
+	}
+}
+
 // TestReconcileCoversUngroupedAccounts 配置面的输入是**账号全集**：未编组账号不进路由
 // 根（无组即无 route），但仍是账号全集的一部分——不给它们登记资源可见性，每次 reload
 // 都会把管理面 usage 刚建的条目/桶摘掉。没有会话池的账号（K=0）同样在集合里。
 //
-// 组级增量不重扫账号表：从组里移除**不是**账号移除（账号仍在全集/数据库里），资源
-// 保留；真正的删除只由下一次全量装载的全集差分发现（§3.3b-4）。
+// 最后一组移除时按全集确认账号仍存在；不涉及移除的普通组级增量不重扫账号表。
 func TestReconcileCoversUngroupedAccounts(t *testing.T) {
 	pool := newFakeEgressPool()
 	tplCodex := tpl(1, domain.FormatOpenAIResponses, []string{"gpt-5"})
@@ -148,8 +379,9 @@ func TestReconcileCoversUngroupedAccounts(t *testing.T) {
 	_, ok = table.retained(0, 2)
 	require.True(t, ok, "未编组账号也在账号全集里")
 
-	// 组级增量路径不重扫账号表：账号 1 从组里消失，但仍在账号全集 ⇒ 资源保留。
+	// 账号 1 从组里消失，但仍在账号全集 ⇒ 资源保留。
 	loader.set(10, nil)
+	loader.setUngrouped([]*domain.Account{grouped, ungrouped})
 	s.InvalidateGroups([]int64{10})
 	require.Equal(t, 2, table.count())
 	_, ok = table.retained(1, 1)

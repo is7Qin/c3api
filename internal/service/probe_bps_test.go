@@ -39,7 +39,7 @@ func bpsProbeTemplate() *domain.Template {
 
 func bpsProbeStore(t *testing.T, tpl *domain.Template) *probeReadOnlyStore {
 	t.Helper()
-	acc := &domain.Account{ID: 11, Name: "bps-acc", TemplateID: tpl.ID, Template: tpl, Enabled: true}
+	acc := &domain.Account{ID: 11, Name: "bps-acc", TemplateID: tpl.ID, Template: tpl, Enabled: true, IdentityRevision: 1}
 	return &probeReadOnlyStore{
 		acc:  acc,
 		ext:  &domain.TemplateExt{TemplateID: tpl.ID, CredentialType: credential.TypeBPS, CodexResponsesTransport: domain.CodexResponsesTransportWS},
@@ -67,6 +67,27 @@ func TestProbeAccountBPSDispatches(t *testing.T) {
 	require.NotNil(t, bps.req.Credential)
 	require.Equal(t, domain.FormatOpenAIResponses, res.Format)
 	require.Equal(t, "gpt-5.6-sol", res.RequestedModel)
+}
+
+type reauthorizingBPSStore struct{ *probeReadOnlyStore }
+
+func (s reauthorizingBPSStore) GetOwnedAccountCredential(ctx context.Context, id int64) (*domain.AccountCredential, error) {
+	// The first read returned a copy. Reauthorization commits before the
+	// credential JOIN, without changing the primary egress.
+	s.acc.IdentityRevision++
+	s.cred.IdentityRevision = s.acc.IdentityRevision
+	s.cred.OAuthToken = "replacement"
+	return s.probeReadOnlyStore.GetOwnedAccountCredential(ctx, id)
+}
+
+func TestProbeAccountBPSRejectsSplitRevision(t *testing.T) {
+	store := reauthorizingBPSStore{bpsProbeStore(t, bpsProbeTemplate())}
+	bps := &fakeBPSProbe{}
+	svc := newBPSProbeSvc(store, bps, nil)
+	_, err := svc.ProbeAccount(t.Context(), 11, AccountProbeRequest{Model: "gpt-5.6-sol", Format: domain.FormatOpenAIResponses})
+	require.EqualValues(t, 2, store.cred.IdentityRevision)
+	require.Zero(t, bps.calls, "old account facts must not be paired with a new credential")
+	require.ErrorIs(t, err, ErrInvalidInput)
 }
 
 func TestProbeAccountBPSFormatGate(t *testing.T) {
@@ -192,7 +213,7 @@ func TestProbeAccountDispatchesByCredentialType(t *testing.T) {
 			tpl.CredentialType = tc.ct
 			tpl.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIResponses}
 			tpl.Models = []string{"gpt-5.6-sol"}
-			acc := &domain.Account{ID: 11, Name: "a", TemplateID: tpl.ID, Template: tpl, Enabled: true}
+			acc := &domain.Account{ID: 11, Name: "a", TemplateID: tpl.ID, Template: tpl, Enabled: true, IdentityRevision: 1}
 			if tc.ct == credential.TypeAPIKey {
 				acc.UpstreamKey = "sk-x"
 			}

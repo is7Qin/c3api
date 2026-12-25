@@ -110,10 +110,12 @@ const (
 	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
 	// files_admission.go、files.go 和 files_upload.go 复用 firstDispatch 和现有租约释放点。
 	// retry_delay.go 只借用请求、计划和等待额度，租约释放仍在 dispatch 骨架。
+	// finalizeEgress 增加一个契约位点；reserveRetry 定型失败时归还本次租约。
+	// requestEgressHint 供普通定型和 429 同线复核共用，增加一个 Selection 形参。
 	datapathScanFiles     = 73
-	datapathContractSites = 102
-	datapathReleaseSites  = 35
-	datapathHandleCalls   = 47
+	datapathContractSites = 104
+	datapathReleaseSites  = 36
+	datapathHandleCalls   = 48
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

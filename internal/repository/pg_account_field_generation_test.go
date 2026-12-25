@@ -7,9 +7,93 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
+
+func seedBPSProxyAccount(t *testing.T, repos *repository.Repository) (int64, int64) {
+	t.Helper()
+	tpl := u39CreateTemplate(t, repos, "bps-egress", credential.TypeBPS, domain.FormatOpenAIResponses)
+	id := u39CreateAccount(t, repos, tpl.ID, "bps-egress")
+	u39InsertExt(t, pgSharedConn(t), u39ExtRow{AccountID: id, Type: credential.TypeBPS, Identity: u39BPSIdentity("initial"),
+		OAuthToken: "at", OAuthRefresh: "rt", Email: "bps@example.com", CodexAccountID: "bps-1"})
+	require.NoError(t, repos.Client.Account.UpdateOneID(id).SetIdentityRevision(7).Exec(t.Context()))
+	g := seedPGGroup(t, repos, "bps-egress")
+	require.NoError(t, repos.SetAccountGroups(t.Context(), id, []int64{g.ID}))
+	return id, g.ID
+}
+
+func TestPGBPSAuthEpoch(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	id, gid := seedBPSProxyAccount(t, r)
+	a := seedPGProxyNamed(t, r, "a")
+	b, err := r.Proxies.CreateProxy(ctx, createOf(domain.Proxy{Name: "b", Scheme: domain.ProxySchemeHTTP, Host: "second.example", Port: 3128, Enabled: true}))
+	require.NoError(t, err)
+	patch := func(p repository.AccountPatch) {
+		t.Helper()
+		_, err := r.UpdateAccountsBatch(ctx, []int64{id}, p)
+		require.NoError(t, err)
+	}
+	check := func(k, epoch int64) int64 {
+		t.Helper()
+		row, err := r.Client.Account.Get(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, k, row.IdentityRevision)
+		if epoch == 0 {
+			require.Nil(t, row.BpsAuthEpoch)
+		} else {
+			require.Equal(t, &epoch, row.BpsAuthEpoch)
+		}
+		return row.LifecycleRevision
+	}
+	check(7, 0)
+	patch(repository.AccountPatch{ProxyID: &a})
+	check(8, 7)
+	patch(repository.AccountPatch{ProxyIDs: &[]int64{a, b}, Name: new("renamed")})
+	check(9, 7)
+	patch(repository.AccountPatch{Name: new("C-only")})
+	c := check(9, 7)
+	cred, err := r.GetOwnedAccountCredential(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, int64(9), cred.IdentityRevision)
+	require.Equal(t, int64(7), cred.BPSAuthEpoch)
+	all, err := r.Groups.LoadGroupsAccounts(ctx)
+	require.NoError(t, err)
+	group, err := r.Groups.LoadGroupAccounts(ctx, gid)
+	require.NoError(t, err)
+	for _, rows := range [][]*domain.Account{all[gid], group} {
+		require.Len(t, rows, 1)
+		got := rows[0]
+		require.Equal(t, []int64{a, b}, got.ProxyIDs())
+		require.Len(t, got.AdditionalProxies, 1)
+		require.Equal(t, b, got.AdditionalProxies[0].ID)
+		require.Equal(t, int64(9), got.IdentityRevision)
+		require.Equal(t, int64(7), got.BPSAuthEpoch)
+	}
+	ext, err := r.GetOwnedAccountExt(ctx, id)
+	require.NoError(t, err)
+	_, err = r.AdminUpsertAccountExtCAS(ctx, ext, c)
+	require.NoError(t, err)
+	c = check(9, 7) // 幂等凭据写只动 C，不能丢掉此前冻结的代际。
+	ext.CodexOAuthRefreshToken = new("rt2")
+	require.NoError(t, r.AdminReimportAccountExtCAS(ctx, ext, c, nil))
+	check(10, 0)
+	patch(repository.AccountPatch{ProxyIDs: &[]int64{a}})
+	c = check(11, 10)
+	require.NoError(t, r.Proxies.DeleteProxy(ctx, a))
+	require.Equal(t, c+1, check(12, 10))
+	ext.CodexOAuthRefreshToken = new("rt3")
+	_, err = r.AdminUpsertAccountExtCAS(ctx, ext, c+1)
+	require.NoError(t, err)
+	check(13, 0)
+	patch(repository.AccountPatch{ProxyID: &b})
+	check(14, 13)
+	alt := u39CreateTemplate(t, r, "alt", credential.TypeBPS, domain.FormatOpenAIResponses)
+	patch(repository.AccountPatch{TemplateID: &alt.ID, ProxyID: new(int64(0))})
+	check(15, 0)
+}
 
 // seedPGTemplateNamed 建指定名的模板（accounts.template_id 有外键，必先建；
 // 模板名唯一，故表驱动的每个子用例用自己的模板名）。

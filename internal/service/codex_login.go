@@ -81,7 +81,7 @@ func (s *Service) prepareLogin(ctx context.Context, groupID *int64, binding *dom
 		}
 	}
 	if binding != nil {
-		cfg.ProxyID = binding.ProxyID
+		cfg.ProxyID, cfg.ProxyIDs = binding.ProxyID, binding.ProxyIDs
 		cfg.SupplierUserID = binding.SupplierUserID
 	}
 	resolved, err := s.prepareCodexImport(ctx, cfg)

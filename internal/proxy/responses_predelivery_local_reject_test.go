@@ -103,7 +103,7 @@ func preDeliveryCodexAccount(id int64) (*domain.Template, *domain.Account) {
 // 要求 `source.Egress.HTTP().Transport != nil`（否则回 ErrBPSEgressRequired）——
 // 生产池的 client 恒由 pkg/egress 派生、Transport 非 nil。errlog worker 未 Start，
 // preDeliveryNativeRows 同步排空两条队列（零等待）。
-func preDeliveryMixedProxy(t *testing.T, upstream string, secondTpl *domain.Template, secondAcc *domain.Account, logs *captureLogStore) (*Proxy, *captureAttemptSink) {
+func preDeliveryMixedProxy(t *testing.T, upstream string, secondTpl *domain.Template, secondAcc *domain.Account, logs *captureLogStore) (*Proxy, *captureAttemptSink, *sdkbridge.BPSClientTable) {
 	t.Helper()
 	apiTpl := preDeliveryNativeTemplate(upstream, 1)
 	accs := map[int64][]*domain.Account{10: {
@@ -123,9 +123,10 @@ func preDeliveryMixedProxy(t *testing.T, upstream string, secondTpl *domain.Temp
 	}
 	re := rule.New(rule.Config{}, &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}, nil, testHealthSink, nil)
 	require.NoError(t, re.Reload(context.Background()))
+	pool := testEgressPool(http.DefaultTransport)
+	table := sdkbridge.NewBPSClientTable(pool)
 	sched := scheduler.New(scheduler.Config{
-		SyncInterval: time.Hour,
-		Egress:       testEgressPool(http.DefaultTransport),
+		SyncInterval: time.Hour, Egress: pool, ClientResources: table,
 	}, noopLoader{accs: accs}, re, nil, nil, nil, nil)
 	require.NoError(t, sched.InvalidateAllSync())
 	publishTestRoutes(t, sched)
@@ -143,7 +144,7 @@ func preDeliveryMixedProxy(t *testing.T, upstream string, secondTpl *domain.Temp
 	p := New(cfg, sched, rec, clients, auth, nil, nil, errlogW, Deps{})
 	sink := &captureAttemptSink{}
 	p.SetAttemptLogs(sink)
-	return p, sink
+	return p, sink, table
 }
 
 // preDeliveryLogBuffer 线程安全日志缓冲（net/http server ErrorLog 的写入在其
@@ -220,7 +221,7 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			AccountID: 20, CredentialType: credential.TypeBPS,
 			BPSProfile: []byte(`{"profile_id":"p","device_id":"d"}`),
 		})
-		p, sink := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, sink, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		pinPreDeliveryRoute(p, 10, 20) // 账号 10（api_key）先出网，账号 20（BPS）第二跳
 		require.Nil(t, p.bps, "本子用例钉 p.bps == nil（未装配面）")
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)
@@ -247,9 +248,9 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			AccountID: 20, CredentialType: credential.TypeBPS,
 			BPSProfile: []byte(`{"profile_id":"p","device_id":"d"}`),
 		})
-		p, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
-		// NewBPS(nil) ⇒ storeErr 非空 ⇒ Prepare 恒回 ErrBPSStoreUnavailable（零 I/O）。
-		p.bps = sdkbridge.NewBPS(nil)
+		p, _, table := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		// NewBPSWithTable(nil, ...) ⇒ storeErr 非空 ⇒ Prepare 恒回 ErrBPSStoreUnavailable（零 I/O）。
+		p.bps = sdkbridge.NewBPSWithTable(nil, table, nil)
 		require.NotNil(t, p.bps, "本子用例走 Prepare 失败面（adapter 已装配但不可用）")
 		pinPreDeliveryRoute(p, 10, 20)
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)
@@ -276,11 +277,11 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			CodexAccountID: &upstreamAccount, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh,
 			BPSProfile: []byte(preDeliveryBPSProfileJSON),
 		})
-		p, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, _, table := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		mr := miniredis.RunT(t)
 		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
 		t.Cleanup(func() { _ = rdb.Close() })
-		adapter := sdkbridge.NewBPS(rdb)
+		adapter := sdkbridge.NewBPSWithTable(rdb, table, nil)
 		t.Cleanup(func() { _ = adapter.Close() })
 		p.bps = adapter
 		pinPreDeliveryRoute(p, 10, 20)
@@ -309,7 +310,7 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			preDeliveryReply{status: 200, body: preDeliveryPreludeScript})
 		store := &captureLogStore{}
 		tpl, acc := preDeliveryCodexAccount(20)
-		p, sink := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, sink, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		// 本地拒绝在拨号前（SDK 整形拒绝，零出网）：适配层只需可构造，不注入重写传输。
 		p.codex = sdkbridge.NewCodex(nil, testEgressPool(nil), sdkbridge.NewClientTable(), sdkbridge.RotationDeps{})
 		pinPreDeliveryRoute(p, 10, 20)
@@ -340,7 +341,7 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			preDeliveryReply{status: 200, body: preDeliveryPreludeScript})
 		store := &captureLogStore{}
 		tpl, acc := preDeliveryCodexAccount(20)
-		p, sink := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, sink, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		require.Nil(t, p.codex, "本子用例钉 p.codex == nil（codex 未装配面，501）")
 		pinPreDeliveryRoute(p, 10, 20)
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)
@@ -369,7 +370,7 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			AccountID: 20, CredentialType: credential.TypeBPS,
 			BPSProfile: []byte(`{"profile_id":"p","device_id":"d"}`),
 		})
-		p, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, _, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		pinPreDeliveryRoute(p, 10, 20)
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)
 
@@ -396,11 +397,12 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			CodexAccountID: &upstreamAccount, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh,
 			BPSProfile: []byte(preDeliveryBPSProfileJSON),
 		})
-		p, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, _, table := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		mr := miniredis.RunT(t)
 		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
 		t.Cleanup(func() { _ = rdb.Close() })
-		p.bps = sdkbridge.NewBPS(rdb)
+		p.bps = sdkbridge.NewBPSWithTable(rdb, table, nil)
+		t.Cleanup(func() { _ = p.bps.Close() })
 		pinPreDeliveryRoute(p, 10, 20)
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)
 
@@ -420,7 +422,7 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 			preDeliveryReply{status: 200, body: preDeliveryNoCommitScript})
 		store := &captureLogStore{}
 		tpl, acc := preDeliveryCodexAccount(20)
-		p, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+		p, _, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
 		p.codex = sdkbridge.NewCodex(nil, testEgressPool(nil), sdkbridge.NewClientTable(), sdkbridge.RotationDeps{})
 		pinPreDeliveryRoute(p, 10, 20)
 		srv, serverLogs := newPreDeliveryObservedServer(t, p)

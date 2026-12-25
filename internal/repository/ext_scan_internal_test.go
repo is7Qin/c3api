@@ -120,20 +120,19 @@ func accountExtProjectionColumnNames(t *testing.T) []string {
 }
 
 // accountExtProjectionRow 按**清单声明顺序**把"列名 → 值"摊平成一行，并在末尾
-// 追加父行 identity_revision、failure_epoch 与快照专用的 ext 行 xmin。
+// 追加父行 K、E、BPS 持久代际、C、完整出口集合与快照专用的 ext 行 xmin。
 func accountExtProjectionRow(t *testing.T, values map[string]any, identityRevision, failureEpoch int64) *singleRowScanner {
 	t.Helper()
 	columns := accountExtProjectionColumnNames(t)
-	row := make([]any, 0, len(columns)+3)
+	row := make([]any, 0, len(columns)+7)
 	for _, column := range columns {
 		value, ok := values[column]
 		require.Truef(t, ok, "投影列 %q 没有测试值（清单新增了列，用例需同步）", column)
 		row = append(row, value)
 	}
-	row = append(row, identityRevision, failureEpoch, int64(4_000_000_000))
-	cols := make([]string, 0, len(columns)+3)
-	cols = append(cols, columns...)
-	cols = append(cols, "identity_revision", "failure_epoch", "xmin")
+	row = append(row, identityRevision, failureEpoch, sql.NullInt64{Int64: 11, Valid: true},
+		int64(23), new(int64(13)), []byte(`[19,17]`), int64(4_000_000_000))
+	cols := append(columns, "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin")
 	return &singleRowScanner{cols: cols, row: row}
 }
 
@@ -243,6 +242,11 @@ func TestAccountExtProjectionOrderMatchesScanner(t *testing.T) {
 	require.NoError(t, err)
 	ext := row.ext
 	require.Equal(t, int64(29), row.identityRevision, "父行 K 必须来自紧随投影列的那一列")
+	require.Equal(t, int64(7), row.failureEpoch)
+	require.Equal(t, int64(11), row.bpsAuthEpoch)
+	require.Equal(t, int64(23), row.lifecycleRevision)
+	require.Equal(t, new(int64(13)), row.proxyID)
+	require.Equal(t, []int64{19, 17}, row.additionalProxyIDs)
 	require.Equal(t, int64(7), ext.AccountID, "account_id 落错列会撞上同为 int64 的 K")
 	require.Equal(t, int64(4_000_000_000), ext.SnapshotRowXID)
 	require.Equal(t, credential.TypeCodexOAuth, row.extCredentialType)

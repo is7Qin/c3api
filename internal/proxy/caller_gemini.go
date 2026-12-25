@@ -342,7 +342,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 		status := geminiTransportStatus(errors.Is(err, errGatewayUpstreamTimeout))
 		writeGeminiEnvelope(w, status, "upstream request failed")
 		sel.HandleOrDetached().Release() // 终态出口归还并发槽（同上，幂等）
-		return 0, nil, nil, true, nil
+		return 0, nil, nil, true, err    // terminal: only propagate first-hop evidence
 	}
 	if code != 0 {
 		// 上游非 200：**不写出**，交给骨架（4xx 终止 + 原文透传；429/5xx 可重试）。

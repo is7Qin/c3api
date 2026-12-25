@@ -26,6 +26,7 @@ type firstRoute struct {
 	execution        scheduler.Execution
 	direct           scheduler.Eligibility
 	nonInference     bool // countTokens and Files have no conversion/tier decision to recheck
+	prevAmbiguous    bool // no unambiguous ID to resolve; only an SDK may handle it
 	size             int
 	media            mediaInput
 	files            []continuation.FileRecord // exact owner snapshot; revalidated after waiting
@@ -72,6 +73,7 @@ type firstDispatch struct {
 	local      *formatError
 	wait       *admissionWait // remains live through conversion, binding and final handoff
 	rejected   scheduler.RejectionSet
+	promoted   bool
 }
 
 func (d *firstDispatch) dropLease() {
@@ -89,8 +91,16 @@ func (d *firstDispatch) finishWait() {
 // The provisional lease may change after conversion. Always release the current
 // owner, including on a conversion panic or a failed binding lookup.
 func (d *firstDispatch) release() {
-	d.dropLease()
+	d.releaseReservation()
 	d.finishWait()
+}
+
+func (d *firstDispatch) releaseReservation() {
+	if d.sel != nil && !d.promoted {
+		d.plan.AbandonLastAttempt()
+		d.attempt = api.Attempt{}
+	}
+	d.dropLease()
 }
 
 // A wake is never permission to deliver a response to a disconnected client.
@@ -207,6 +217,10 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 		if !in.skipDirect || d.conversion != "" {
 			d.plan, d.err = p.newPlan(in.identity, ref, in.execution, in.eligibility(ref, d.conversion))
 			if d.err == nil {
+				if in.prevAmbiguous && d.plan.BindingOnly() {
+					d.local = errContAmbiguous // no SDK lane can win, even after waiting
+					return first
+				}
 				if in.pin != nil && d.plan.CanonicalClass() != ref.RouteClassID {
 					d.local = errContStale
 					return first
@@ -218,7 +232,8 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 					d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
-					d.sel, d.attempt, d.err = validatedReservation(p.sched.ReserveFirst(&d.plan, &first))
+					sel, attempt, err := p.sched.ReserveFirst(&d.plan, &first)
+					d.sel, d.attempt, d.err = validatedReservation(&d.plan, sel, attempt, err)
 				}
 			}
 		}
@@ -254,6 +269,11 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 			d.err, d.local = nil, errFileHeaders
 		case ref.Model != "" && in.media.needs != 0 && errors.Is(directErr, api.ErrTransportUnsupported):
 			d.err, d.local = nil, errMediaUnsupported
+		case rejected == scheduler.RejectEgress && (in.pin != nil || in.prevID != "" && d.plan.BindingOnly()):
+			d.err, d.local = nil, errContUnavailable
+			if in.direct.Scope.Mode == domain.TemplateOnly {
+				d.local = errFileUnavailable
+			}
 		case in.pin != nil:
 			d.err = nil
 			if first.Contended || (first.Busy && p.waiting == nil) {
@@ -383,7 +403,7 @@ func (in *firstRoute) pinTo(class string, d *firstDispatch) {
 }
 
 func (in *firstRoute) pinBinding(class string, b *continuation.Binding) {
-	in.pin = &scheduler.AdmissionPin{AccountID: b.AccountID, Fingerprint: hex.EncodeToString(b.Fingerprint[:]), IdentityRevision: b.IdentityRevision}
+	in.pin = &scheduler.AdmissionPin{AccountID: b.AccountID, Fingerprint: hex.EncodeToString(b.Fingerprint[:]), IdentityRevision: b.IdentityRevision, Egress: b.Egress}
 	in.ref.RouteClassID = class
 }
 
@@ -391,24 +411,33 @@ func (in *firstRoute) pinBinding(class string, b *continuation.Binding) {
 // Resolve at most once; on mismatch discard the provisional lease and constrain
 // a fresh plan BEFORE its first CAS. An early pin is already fully validated.
 func (p *Proxy) admitContinuation(in *firstRoute, d *firstDispatch) {
-	if in.prevID == "" || d.binding != nil || len(in.files) != 0 || bpsSkipsContinuation(d.sel) {
+	if in.prevID == "" && !in.prevAmbiguous || d.binding != nil || len(in.files) != 0 {
 		return
 	}
-	if !d.checkWait(in) {
-		return
+	if !bpsSkipsContinuation(d.sel) {
+		if !d.checkWait(in) {
+			return
+		}
+		d.binding, d.local = p.resolveContinuationBinding(in, d.sel, &d.plan, d.attempt)
+		if !d.checkWait(in) || d.local != nil {
+			return
+		}
 	}
-	d.binding, d.local = p.resolveContinuationBinding(in.r.Context(), in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, d.sel, &d.plan, d.attempt)
-	if !d.checkWait(in) || d.binding == nil {
+	if d.binding == nil {
+		scheduler.ExcludeUnboundStatic(&d.plan)
 		return
 	}
 	if d.attempt.AccountID == d.binding.AccountID {
 		if d.attempt.CandidateFingerprint != hex.EncodeToString(d.binding.Fingerprint[:]) || d.attempt.IdentityRevision != d.binding.IdentityRevision {
 			d.local = errContStale
+			return
 		}
-		return
+		if scheduler.PinReservedEgress(&d.plan, d.binding.Egress) {
+			return
+		}
 	}
 	in.pinTo(d.attempt.RouteClassID, d)
-	d.dropLease()
+	d.releaseReservation()
 	if d.wait != nil {
 		d.wait.finalSpill = false // the grace exception never authorizes a second scan
 	}
@@ -431,6 +460,20 @@ func (p *Proxy) promoteFirst(in *firstRoute, d *firstDispatch) bool {
 			return false
 		}
 	}
+	if in.nonInference && in.direct.Scope.Mode == domain.TemplateOnly && scheduler.NeedsEgressChoice(&d.plan) {
+		// Only an upload has no file pin. Do not turn owner affinity into an account preference.
+		hint := scheduler.EgressHint{Hash: fileOwnerHash(fileOwner(in.rm)), Set: true}
+		if scheduler.FinalizeEgress(&d.plan, d.sel, hint) != nil {
+			d.local = errFileUnavailable
+		}
+	} else {
+		d.local = p.finalizeEgress(in.r, &d.plan, d.sel)
+	}
+	if d.local != nil {
+		d.release()
+		return false
+	}
+	d.promoted = true
 	if a := d.wait; a != nil && a.parked {
 		p.admission.admitted.Add(1)
 		if a.delayed {
@@ -468,7 +511,7 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 		if w != nil {
 			writeErr(w, e)
 		}
-	case errMediaUnsupported, errFileHeaders:
+	case errContAmbiguous, errMediaUnsupported, errFileHeaders:
 		if w != nil {
 			writeInvalidRequestError(w, rm.format, e.status, e.msg)
 		}

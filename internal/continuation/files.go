@@ -54,7 +54,17 @@ func (r FileRecord) valid() bool {
 	const lastUnixSecond = 253402300799 // 9999-12-31, also exact as a Lua number
 	return domain.ValidManagedFileID(r.ID) && ValidFileName(r.Filename) && r.Bytes > 0 && r.TemplateID > 0 &&
 		r.CreatedAt > 0 && r.ExpiresAt > r.CreatedAt && r.ExpiresAt <= lastUnixSecond &&
-		validateBind(r.Binding.AccountID, r.Binding.IdentityRevision, r.Binding.Fingerprint) == nil
+		r.Binding.validate() == nil
+}
+
+// Revoke compares exact bytes. Reject even signed partial/duplicate pins or
+// noncanonical arrays that JSON decoding alone could normalize or discard.
+func (r *FileRecord) decode(body string) bool {
+	if json.Unmarshal([]byte(body), r) != nil || !r.valid() || !r.Binding.RedisAcked {
+		return false
+	}
+	canonical, _ := json.Marshal(r)
+	return string(canonical) == body
 }
 
 // The global ID key is independent of owner and secret rotation. Authenticate
@@ -166,7 +176,9 @@ func (s *Store) readFiles(ctx context.Context, owner FileOwner, ids []string) ([
 	if len(ids) > 0 && len(rows) != len(ids) {
 		return nil, ErrFileNotFound
 	}
-	records := make([]FileRecord, 0, len(rows))
+	// Decode directly into the result to avoid a separate escaping record per row.
+	records := make([]FileRecord, len(rows))
+	n := 0
 	for i, raw := range rows {
 		row, ok := raw.([]any)
 		if !ok || len(row) != 4 {
@@ -176,9 +188,9 @@ func (s *Store) readFiles(ctx context.Context, owner FileOwner, ids []string) ([
 		wire, _ := row[1].(string)
 		expiry, _ := row[2].(int64)
 		ttl, _ := row[3].(int64)
-		var rec FileRecord
+		rec := &records[n]
 		if len(wire) <= 16 || !hmac.Equal([]byte(wire[:16]), s.fileTag(index, wire[16:])) ||
-			json.Unmarshal([]byte(wire[16:]), &rec) != nil || !rec.valid() || !rec.Binding.RedisAcked ||
+			!rec.decode(wire[16:]) ||
 			rec.ID != id || (len(ids) > 0 && id != ids[i]) ||
 			expiry <= rec.CreatedAt || expiry > rec.ExpiresAt || ttl <= 0 || ttl > TTL.Milliseconds() {
 			return nil, errFileData
@@ -188,9 +200,10 @@ func (s *Store) readFiles(ctx context.Context, owner FileOwner, ids []string) ([
 			if len(ids) > 0 {
 				return nil, ErrFileNotFound
 			}
+			*rec = FileRecord{} // the next row may omit Egress
 			continue
 		}
-		records = append(records, rec)
+		n++
 	}
-	return records, nil
+	return records[:n], nil
 }

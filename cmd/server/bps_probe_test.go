@@ -20,20 +20,32 @@ import (
 )
 
 // TestBPSAdapterSingleInstance pins the shared-instance wiring: the only
-// sdkbridge.NewBPS call lives in the billing stage, the codex stage consumes
+// sdkbridge.NewBPSWithTable call lives in the billing stage, the codex stage consumes
 // the injected instance, and the probe adapter is built in billing.
 func TestBPSAdapterSingleInstance(t *testing.T) {
 	for file, want := range map[string]int{
+		"wiring_infra.go":   0,
+		"wiring_health.go":  0,
 		"wiring_billing.go": 1,
 		"wiring_codex.go":   0,
 		"main.go":           0,
 	} {
 		src, err := os.ReadFile(file)
 		require.NoError(t, err)
-		require.Equal(t, want, strings.Count(string(src), "sdkbridge.NewBPS("), file)
+		require.Equal(t, want, strings.Count(string(src), "sdkbridge.NewBPSWithTable("), file)
+		wantTables := 0
+		if file == "wiring_infra.go" {
+			wantTables = 1
+			require.Contains(t, string(src), "f.bpsClients = sdkbridge.NewBPSClientTable(egressPool)")
+		}
+		require.Equal(t, wantTables, strings.Count(string(src), "sdkbridge.NewBPSClientTable("), file)
 	}
+	health, err := os.ReadFile("wiring_health.go")
+	require.NoError(t, err)
+	require.Contains(t, string(health), "clientResources{codex: codexClients, bps: d.bpsClients}")
 	billing, err := os.ReadFile("wiring_billing.go")
 	require.NoError(t, err)
+	require.Contains(t, string(billing), "sdkbridge.NewBPSWithTable(rdb, d.bpsClients, bpsFailure)")
 	require.Contains(t, string(billing), "bpsProbe := &bpsProber{bps: bpsAdapter")
 	require.Contains(t, string(billing), "BPSProbe:           bpsProbe")
 	codex, err := os.ReadFile("wiring_codex.go")
@@ -42,6 +54,7 @@ func TestBPSAdapterSingleInstance(t *testing.T) {
 	require.Contains(t, string(codex), "bpsAdapter := d.bps")
 	mainSrc, err := os.ReadFile("main.go")
 	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(string(mainSrc), "bpsClients: in.bpsClients"))
 	require.Contains(t, string(mainSrc), "bps: bl.bps")
 }
 
@@ -52,11 +65,15 @@ func TestBPSProberMapsPrepareFatalToInvalidInput(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
 	t.Cleanup(func() { _ = rdb.Close() })
-	adapter := sdkbridge.NewBPS(rdb)
+	table := sdkbridge.NewBPSClientTable(egress.NewPool(&http.Client{Transport: http.DefaultTransport}))
+	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{{
+		AccountID: 1, IdentityRevision: 1, Action: domain.ResourceRetain, PrimaryOK: true, Keep: []domain.EgressResourceKey{{}},
+	}}})
+	adapter := sdkbridge.NewBPSWithTable(rdb, table, nil)
 	t.Cleanup(func() { _ = adapter.Close() })
 	profile, err := sdkbridge.NewBPSLogin(nil).GenerateProfile()
 	require.NoError(t, err)
-	p := &bpsProber{bps: adapter, pool: egress.NewPool(http.DefaultClient)}
+	p := &bpsProber{bps: adapter}
 
 	_, err = p.ProbeAccount(ctx, service.BPSAccountProbeRequest{
 		Credential: &domain.AccountCredential{

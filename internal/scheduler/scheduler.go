@@ -31,7 +31,7 @@ var (
 	// 五条运行期选号哨兵（ErrGroupNotFound 一族）也不在本块，且**本包已不再留别名**：
 	// P5 收口删掉了 errors_compat.go，全仓引用一律直指 internal/api/errors.go。
 	// ErrEgressNotWired 是**装配违例**（不是运行期故障）：账号绑定了出口代理，
-	// 但 Config.Egress 从未注入。装载期由**唯一的出口解析点**（egressClientFor，
+	// 但 Config.Egress 从未注入。装载期由**唯一的出口解析点**（resolveAccountEgress，
 	// egress_port.go）直接报错并保留旧快照——绝不静默退化成直连（那会让"配了
 	// 代理"的账号从别人的 IP 出栈，且没人知道）。启动期由 main 的 "proxy 表有
 	// enabled 条目 + 池未注入 ⇒ fatalf" 兜住（spec §4.7）。
@@ -285,7 +285,7 @@ func (s *Scheduler) ProbeAccount(id int64) (*domain.Account, bool) {
 // cfg.Egress 为 nil 是**合法装配**（未接出口，见 Config.Egress）：未绑定账号照常
 // 直连，绑定账号则在装载期成为装配违例（ErrEgressNotWired）。**"没注入"不再被补成
 // 一个空池**——补池会让装配缺失看起来像装配完成。快照的 egress 字段仍**恒非 nil**：
-// 解析器（egressClientFor）要么给出 client、要么让整次装载失败，热路径因此不需要
+// 解析器（resolveAccountEgress）要么给出 client、要么让整次装载失败，热路径因此不需要
 // 任何 nil 判断。
 func New(cfg Config, loader Loader, ruleEngine *rule.RuleEngine, h *RuntimeHealth, log *logx.Logger, latchStore *latch.LatchStore, hub *latch.Hub) *Scheduler {
 	if latchStore == nil {
@@ -484,7 +484,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	digests := newTemplateDigestCache()
 	groups, byID, err := buildSnapshots(m, oldByID, s.cfg.Egress, digests)
 	if err != nil {
-		// 出口解析失败 = 装配违例（见 egressClientFor）：此时快照只能给出直连出口，
+		// 出口解析失败 = 装配违例（见 resolveAccountEgress）：此时快照只能给出直连出口，
 		// 等于静默改道。直接报错并保留旧快照；**不**置 reloadRequired（重试不会让
 		// 装配回来，粘性重试只是空转；启动期由 main 的 fatalf 兜住）。
 		s.log.Warn("reload aborted; keeping previous snapshot", logx.Error(err))
@@ -562,7 +562,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	// **账号配置**引用的规格 client 摘出注册表。输入与传输资源表的配置批次是同一份
 	// 快照（账号全集）——两级资源同口径。关闭动作进 reclaim（**锁外**执行）：
 	// CloseIdleConnections 会等在途连接收尾，留在 publisher.mu 里会拖住整条控制面。
-	reclaim.egress = s.pruneEgress(cfg.egress)
+	reclaim.egress = s.pruneEgress(cfg.batch)
 	// 传输资源（条目 + client 桶）的配置面回收：同一份快照（账号全集 → 当前出口）
 	// 交给 ClientTable；执行在锁外（reclaim.run）——terminate 可能在 socket 写闸上等待。
 	reclaim.config = &cfg
@@ -711,7 +711,7 @@ func (s *Scheduler) warnDirtyCodexTransports(accounts map[int64][]*domain.Accoun
 // old root stable。oldByID 来自旧 StaticView 的 byID（持 publisher.mu 读取安全）。
 //
 // pool 是出口 client 池（**可为 nil**：未接出口是合法装配）：规格解析经
-// egressClientFor（**唯一解析点**）完成——快照上存的是解析好的 `*egressapi.Client`，
+// resolveAccountEgress（**唯一解析点**）完成——快照上存的是解析好的 `*egressapi.Client`，
 // 热路径只读指针。解析失败（绑定账号 + 池未注入）返回 ErrEgressNotWired 而不是
 // nil ——**没有**"给个 nil 当直连"的分支。仍保持包级函数（不为了 pool 改成方法）：
 // 复用/发布的调用面太多，改接收者等于改一片。
@@ -756,7 +756,7 @@ func buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSna
 		// 出口解析：**只在这里发生一次**（快照期，非热路径）。未绑定 = 直连
 		// 单例；已绑定 = 按规格摘要取/建（同规格跨重载复用同一 client）。
 		// 解析器要么给出非 nil client、要么报装配违例 ⇒ 热路径无需任何 nil 判断。
-		eg, err := egressClientFor(pool, &acc)
+		eg, err := resolveAccountEgress(pool, &acc)
 		if err != nil {
 			return nil, nil, err
 		}

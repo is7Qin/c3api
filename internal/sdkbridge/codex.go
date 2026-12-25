@@ -170,7 +170,9 @@ type codexEntry struct {
 	owner [16]byte
 	// clients 本条目私有的 HTTPClient 桶（出口 × responses 传输）。**只由 ClientTable
 	// 在表锁内访问**——条目一旦离开表就不可达，迟到写入自然落空。
-	clients map[clientKey]*codexsdk.HTTPClient
+	clients map[clientKey]clientBucket
+	// 仍连续保留的出口及其起始批次（只在 ClientTable 锁内访问）。
+	routeSince map[domain.EgressResourceKey]uint64
 	// firstFrameGuard 该条目的 HTTPClient 是否打开 **首帧守卫**（SDK 侧 opt-in）。
 	//
 	// 只有 siwc 打开，且**唯一置位点**在 `buildSIWCAuth`（凭据类型在那里已经定了）：
@@ -412,7 +414,7 @@ func (a *Codex) ResponsesPrepared(ctx context.Context, p Prepared, eg *egress.Cl
 	if p.entry == nil {
 		return nil, errUnprepared
 	}
-	client, err := a.clientForEntry(p.entry, eg, transport)
+	client, err := a.clientForEntry(p, eg, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +459,7 @@ func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.C
 	if p.entry == nil {
 		return nil, errUnprepared
 	}
-	client, err := a.clientForEntry(p.entry, eg, transport)
+	client, err := a.clientForEntry(p, eg, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -505,7 +507,8 @@ func (a *Codex) entryFor(cred *domain.AccountCredential) (*codexEntry, error) {
 // 条目之后被替换/删除时它仍是合法指针（在飞请求照常完成），owner/auth 恒为它自己
 // 那一版。
 type Prepared struct {
-	entry *codexEntry
+	entry       *codexEntry
+	resourceGen uint64 // 准备时的配置批次；仅约束传输缓存，不参与凭据或会话身份。
 	// srcRev 这条请求**准备时冻结**的来源身份代际 K（`AccountCredential.IdentityRevision`）。
 	// 它是本句柄产生的**请求级证据**（errors.As 补报、构造失败）的唯一来源版本：条目按
 	// 签名复用、条目上的 `srcRev` 会被后来的同签名 Prepare 单调抬升，所以"此刻条目上
@@ -530,12 +533,14 @@ var errUnprepared = errors.New("sdkbridge: codex request prepared without entry"
 // K 取自**请求自己的凭据快照**（不是条目上的当前值）：条目可以被同签名的后到请求
 // 抬升，而这条请求的事件永远属于它准备时的那一代身份。
 func (a *Codex) Prepare(cred *domain.AccountCredential) (Prepared, error) {
+	gen := a.clients.appliedGen.Load()
 	e, err := a.entryFor(cred)
 	if err != nil {
 		return Prepared{}, err
 	}
 	return Prepared{
 		entry:        e,
+		resourceGen:  gen,
 		srcRev:       cred.IdentityRevision,
 		failureEpoch: cred.FailureEpoch,
 	}, nil
@@ -616,29 +621,34 @@ func (a *Codex) clientForEgress(cred *domain.AccountCredential, eg *egress.Clien
 	if err != nil {
 		return nil, nil, err
 	}
-	e, err := a.entryFor(cred)
+	p, err := a.Prepare(cred)
 	if err != nil {
 		return nil, nil, err
 	}
-	return e, a.clientOnEgress(e, eg, transport), nil
+	return p.entry, a.clientOnEgress(p, eg, transport), nil
 }
 
 // clientForEntry 已取得条目句柄后的取 client 面（Prepared 路径用它，**不再查条目**
 // ——请求准备与取 client 必须是同一个句柄，否则替换窗口里 owner 与实际 auth 又会
 // 分叉）。eg 由 resolveEgress 归一（nil → 池直连；池未装配 ⇒ 错误）。
-func (a *Codex) clientForEntry(e *codexEntry, eg *egress.Client, transport domain.CodexResponsesTransport) (*codexsdk.HTTPClient, error) {
+func (a *Codex) clientForEntry(p Prepared, eg *egress.Client, transport domain.CodexResponsesTransport) (*codexsdk.HTTPClient, error) {
 	eg, err := a.resolveEgress(eg)
 	if err != nil {
 		return nil, err
 	}
-	return a.clientOnEgress(e, eg, transport), nil
+	return a.clientOnEgress(p, eg, transport), nil
 }
 
 // clientOnEgress 出口已归一后的取/建 client 本体（条目私有桶；miss 时按该条目的
 // auth 构造）。
-func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domain.CodexResponsesTransport) *codexsdk.HTTPClient {
+func (a *Codex) clientOnEgress(p Prepared, eg *egress.Client, transport domain.CodexResponsesTransport) *codexsdk.HTTPClient {
 	key := clientKey{proxy: egressDigest(eg), transport: transport.Key()}
-	return a.clients.Client(e, key, func() *codexsdk.HTTPClient {
+	return a.clients.Client(p, key, eg, func(reusable bool) *codexsdk.HTTPClient {
+		e := p.entry
+		cache := a.wsCache
+		if !reusable {
+			cache = 0 // 退役线路只允许在途工作排空，不能留下无人回收的 idle WS。
+		}
 		c := codexsdk.NewHTTPClient(e.auth,
 			// 出口 transport（spec §4.6）：eg 恒非 nil（resolveEgress 保证），用该出口
 			// 的 Codex 底座（关闭自动压缩的独立连接池，egressCodexTransport）。底座是
@@ -658,7 +668,7 @@ func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domai
 			// 重新拨号。所以这里**不要**再传 WithWSIdleTimeout 放宽（上游自己 5 分钟就断），
 			// 也不要用 WithTimeout 替代——那是整段请求的硬上限，会切断长流。缓存里的空闲
 			// 连接不在等待、不计时；取用时才开始算。
-			codexsdk.WithWSConnCache(a.wsCache),
+			codexsdk.WithWSConnCache(cache),
 		)
 		// 首帧守卫（SDK 侧 opt-in，默认关闭）：开关只由条目的 `firstFrameGuard`
 		// 决定，而它只由 `buildSIWCAuth` 置位 ⇒ 作用域恒等于「siwc 凭据」，这里的

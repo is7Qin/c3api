@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/is7qin/c3api/internal/config"
@@ -30,6 +31,7 @@ import (
 // hook，Job 跑的时候老副本仍在服务；`internal/db/migrate/migrate.go` 的
 // `db_head > binary_head ⇒ serve + WARN` 更证明旧二进制会在新库上继续跑。所以默认
 // 拒绝、由运维显式承认（`-allow-live-members`）或先缩到 0。
+// 0025 虽只加列，旧实例仍会忽略出口尾项、按 K 而非独立代际读 BPS 凭据，也必须停机。
 //
 // 为什么可以**绕过**：滚动升级/回滚演练场景里运维可能知道那些 member 是刚被杀掉的
 // pod 的残留心跳（keyTTL=20s 内）。闸门只保证「不默认放行」，不剥夺人的判断权——
@@ -57,7 +59,9 @@ func exclusiveUpPreflight(ctx context.Context, cfg *config.Config, db *sql.DB, o
 	// 设置项里的金额默认值可能不是整数串（迁移会原样保留它们，那两行因此仍是旧单位）。
 	// 提示放这里而不是 SQL 里：迁移文本 lint 禁止 `DO $…` 块（RAISE NOTICE 的载体），
 	// 见 0016 up 文件尾部的说明。
-	reportUnscalableSettings(ctx, db)
+	if slices.Contains(pending, 16) {
+		reportUnscalableSettings(ctx, db)
+	}
 
 	if opt.AllowLiveMembers {
 		fmt.Printf("preflight: -allow-live-members passed; skipping the live-instance check for %v\n", pending)
@@ -65,17 +69,15 @@ func exclusiveUpPreflight(ctx context.Context, cfg *config.Config, db *sql.DB, o
 	}
 	live, err := liveMembers(ctx, cfg)
 	if err != nil {
-		// fail-closed：拿不到在线实例清单就**不能**证明可以安全缩放。Redis 不可达时
-		// 放行等于把「停机」这个唯一保证交给运气；运维要么修 Redis，要么显式
-		// -allow-live-members 承认自己知道后果。
-		return fmt.Errorf("read c3api:cluster:members from Redis %s: %w (refusing to scale money units blind; fix Redis or pass -allow-live-members if you know no instance is serving)", cfg.Redis.Addr, err)
+		// 拿不到在线实例清单就不能证明可以安全迁移。
+		return fmt.Errorf("read c3api:cluster:members from Redis %s: %w (refusing to apply %v blind; fix Redis or pass -allow-live-members if you know no instance is serving)", cfg.Redis.Addr, err, pending)
 	}
 	if len(live) > 0 {
 		return fmt.Errorf("refusing to apply %v while %d instance(s) are still heartbeating: %v\n"+
-			"金额单位变更必须先把实例缩到 0: scale to replicas=0, wait >= 20s so the discovery key expires (keyTTL), retry `-migrate up`, then scale back up (deploy/helm/README.md)\n"+
+			"这些迁移必须先把实例缩到 0: scale to replicas=0, wait >= 20s so the discovery key expires (keyTTL), retry `-migrate up`, then scale back up (deploy/helm/README.md)\n"+
 			"if you are certain those members are dead heartbeats, pass -allow-live-members", pending, len(live), live)
 	}
-	fmt.Printf("preflight: no live instance in Redis discovery; safe to apply the money-unit migration %v\n", pending)
+	fmt.Printf("preflight: no live instance in Redis discovery; proceeding with migrations %v\n", pending)
 	return nil
 }
 

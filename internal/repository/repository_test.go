@@ -300,7 +300,7 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`INSERT INTO "accounts"`)).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
 			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			pgxmock.AnyArg()).
+			json.RawMessage(`[]`), pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(2)))
 	tr.pool.ExpectCommit()
 
@@ -359,7 +359,7 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 			"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "xmin"}))
+			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}))
 	// 出口代理全表扫描（spec-proxy-pool §4.1：`Account.ProxyID` → `Account.Proxy`
 	// 展开）。代理是小表，零参数全扫描；空结果 ⇒ 全部直连（Proxy 留 nil）。
 	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
@@ -403,15 +403,15 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.expectDone(t)
 }
 
-// accountExtRowFixture ext 投影行（列序 = accountExtProjectionColumns + 父行 K + 父行 E + ext 行 xmin）。
+// accountExtRowFixture 与首次扫描的配置代际 C=1 一致，K/E 取凭据扫描时的值。
 // revision / epoch 刻意与 accounts 行的 identity_revision / failure_epoch 取不同值：
 // 快照里"凭据 + (K, E)"必须成对来自同一条语句。
 func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
 	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "xmin"}).
+		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}).
 		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, int64(47))
+			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, nil, int64(1), nil, []byte(`[]`), int64(47))
 }
 
 // TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
@@ -798,11 +798,11 @@ func TestUpdateAccountsBatch(t *testing.T) {
 			AddRow(int64(5), nil))
 	// 行锁 SELECT 取回按值比较所需的**全部**旧值（字段集见 domain 声明表）：
 	// 身份类字段与配置类字段都从这一行读出，写入侧不再另行读旧值。
-	tr.pool.ExpectQuery(q(`SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), COALESCE(proxy_id, 0) FROM accounts WHERE`)).
+	tr.pool.ExpectQuery(q(`SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), proxy_id, additional_proxy_ids, lifecycle_revision, identity_revision, COALESCE(bps_auth_epoch, 0) FROM accounts WHERE`)).
 		WithArgs(int64(2), int64(5)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "base_url", "upstream_key", "name", "max_concurrency", "enabled", "cache_domain", "upstream_cost_multiplier_bp", "supplier_user_id", "proxy_id"}).
-			AddRow(int64(2), int64(1), nil, "sk-a", "acc-a", 4, true, nil, 10000, 0, 0).
-			AddRow(int64(5), int64(1), nil, "sk-b", "acc-b", 4, true, nil, 10000, 0, 0))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "base_url", "upstream_key", "name", "max_concurrency", "enabled", "cache_domain", "upstream_cost_multiplier_bp", "supplier_user_id", "proxy_id", "additional_proxy_ids", "lifecycle_revision", "identity_revision", "bps_auth_epoch"}).
+			AddRow(int64(2), int64(1), nil, "sk-a", "acc-a", 4, true, nil, 10000, 0, nil, []byte(`[]`), int64(1), int64(1), 0).
+			AddRow(int64(5), int64(1), nil, "sk-b", "acc-b", 4, true, nil, 10000, 0, nil, []byte(`[]`), int64(1), int64(1), 0))
 	tr.pool.ExpectExec(q(`SELECT pg_advisory_xact_lock`)).WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 	tr.pool.ExpectQuery(q(`FROM "templates" WHERE`)).WithArgs(int64(1)).WillReturnRows(templateRow())
 	// 批量配置写入：每 id 一条 UPDATE_ONE（UpdateOneID + Save 回显新 C，共 6
@@ -868,10 +868,10 @@ func TestUpdateAccountsBatchAdvancesIdentityRevisionOnlyOnValueChange(t *testing
 			tr.pool.ExpectQuery(q(`SELECT "accounts"."id", "accounts"."supplier_user_id" FROM "accounts" WHERE`)).
 				WithArgs(int64(2)).
 				WillReturnRows(pgxmock.NewRows([]string{"id", "supplier_user_id"}).AddRow(int64(2), nil))
-			tr.pool.ExpectQuery(q(`SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), COALESCE(proxy_id, 0) FROM accounts WHERE`)).
+			tr.pool.ExpectQuery(q(`SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), proxy_id, additional_proxy_ids, lifecycle_revision, identity_revision, COALESCE(bps_auth_epoch, 0) FROM accounts WHERE`)).
 				WithArgs(int64(2)).
-				WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "base_url", "upstream_key", "name", "max_concurrency", "enabled", "cache_domain", "upstream_cost_multiplier_bp", "supplier_user_id", "proxy_id"}).
-					AddRow(int64(2), int64(1), nil, "sk-a", "acc-a", 4, true, nil, 10000, 0, 0))
+				WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "base_url", "upstream_key", "name", "max_concurrency", "enabled", "cache_domain", "upstream_cost_multiplier_bp", "supplier_user_id", "proxy_id", "additional_proxy_ids", "lifecycle_revision", "identity_revision", "bps_auth_epoch"}).
+					AddRow(int64(2), int64(1), nil, "sk-a", "acc-a", 4, true, nil, 10000, 0, nil, []byte(`[]`), int64(1), int64(1), 0))
 			tr.pool.ExpectExec(q(`SELECT pg_advisory_xact_lock`)).WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 			tr.pool.ExpectQuery(q(`FROM "templates" WHERE`)).WithArgs(int64(1)).WillReturnRows(templateRow())
 			update := q(`UPDATE "accounts" SET`)

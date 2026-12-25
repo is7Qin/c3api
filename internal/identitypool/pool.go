@@ -250,8 +250,14 @@ func (r *Registry) Lookup(accountID int64) *Pool {
 // Claim 认领一个空闲会话（无锁：旋转游标 + 逐槽 CAS）。全忙（理论不可达——gate
 // 保证 ≤K 在途）返回 nil，由调用方兜底临时身份（不落池）。
 func (p *Pool) Claim() *Session {
-	if p == nil || len(p.slots) == 0 {
-		return nil
+	s, _ := p.ClaimIndexed()
+	return s
+}
+
+// ClaimIndexed 同 Claim，返回实际 CAS 成功的槽位；未命中返回 nil, -1。
+func (p *Pool) ClaimIndexed() (*Session, int) {
+	if p.Len() == 0 {
+		return nil, -1
 	}
 	return p.claimFrom(p.cursor.Add(1))
 }
@@ -266,8 +272,14 @@ func (p *Pool) Claim() *Session {
 // 0 alloc：只读切片 + 原子 CAS（与 Claim 同款；`BenchmarkClaimRelease` 的那条判据
 // 对两个入口都成立）。
 func (p *Pool) ClaimAffine(hash uint64) *Session {
-	if p == nil || len(p.slots) == 0 {
-		return nil
+	s, _ := p.ClaimAffineIndexed(hash)
+	return s
+}
+
+// ClaimAffineIndexed 同 ClaimAffine，顺延时也返回实际槽位；未命中返回 nil, -1。
+func (p *Pool) ClaimAffineIndexed(hash uint64) (*Session, int) {
+	if p.Len() == 0 {
+		return nil, -1
 	}
 	return p.claimFrom(hash % uint64(len(p.slots)))
 }
@@ -280,15 +292,16 @@ func (p *Pool) TryClaimSlot(hash uint64) *Session {
 	return nil
 }
 
-// claimFrom 从旋转游标或显式亲和起点绕池一周，全忙返回 nil。
-func (p *Pool) claimFrom(base uint64) *Session {
+// claimFrom 从旋转游标或显式亲和起点绕池一周，全忙返回 nil, -1。
+func (p *Pool) claimFrom(base uint64) (*Session, int) {
 	k := uint64(len(p.slots))
 	for i := range k {
-		if s := p.trySlot((base + i) % k); s != nil {
-			return s
+		index := (base + i) % k
+		if s := p.trySlot(index); s != nil {
+			return s, int(index)
 		}
 	}
-	return nil
+	return nil, -1
 }
 
 // trySlot 是三个认领入口共用的独占点。测试可在空闲判断和 CAS 之间设屏障。

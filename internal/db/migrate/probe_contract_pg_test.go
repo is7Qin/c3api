@@ -249,13 +249,17 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NoError(t, err)
 
 	// 0023（订阅四表 + orders 四列）与 0024（契约步）分两步升：0024 是 contract，
-	// 默认 `UpOptions` 会拒；at0023 是 0024 的 down 锚，atHead 是 head（24）。
+	// 默认 `UpOptions` 会拒；at0023 和 at0024 分别是 0024、0025 的 down 锚。
 	_, err = Up(ctx, db, UpOptions{Target: 23})
 	require.NoError(t, err)
 	at0023, err := Inspect(ctx, db)
 	require.NoError(t, err)
 
-	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	_, err = Up(ctx, db, UpOptions{Target: 24, AllowContract: true})
+	require.NoError(t, err)
+	at0024, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	_, err = Up(ctx, db, UpOptions{})
 	require.NoError(t, err)
 	atHead, err := Inspect(ctx, db)
 	require.NoError(t, err)
@@ -263,7 +267,16 @@ VALUES (0, 'down-probe', 'm', 'p', 60, 'answer', 7,
 	require.NotEmpty(t, catalog.Missing(at0021, at0020), "前提：0021 真的加了一张表 + 两个索引")
 	require.NotEmpty(t, catalog.Missing(at0022, at0021), "前提：0022 真的加了一条部分索引")
 	require.NotEmpty(t, catalog.Missing(at0023, at0022), "前提：0023 真的加了四表 + orders 四列")
-	require.NotEmpty(t, catalog.Missing(atHead, at0023), "前提：0024 真的加了三条索引")
+	require.NotEmpty(t, catalog.Missing(at0024, at0023), "前提：0024 真的加了三条索引")
+	require.NotEmpty(t, catalog.Missing(atHead, at0024), "前提：0025 真的加了账号出口列")
+
+	rolled25, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled25.Rolled, 1)
+	require.Equal(t, int64(25), rolled25.Rolled[0].Version)
+	after0025, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, at0024.Static, after0025.Static, "0025 的 down 必须逐字节回到 at0024")
 
 	// —— down 段（负八）：回滚 0024（契约步）⇒ 逐字节回到 at0023 ——
 	rolled24, err := Down(ctx, db, DownOptions{AllowDestructive: true})

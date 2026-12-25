@@ -14,7 +14,38 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
 )
+
+func TestSelectionCredentialFreezesBPSAuthEpoch(t *testing.T) {
+	tp := tpl(10, domain.FormatOpenAIResponses, []string{"m"})
+	tp.CredentialType = credential.TypeBPS
+	a := acc(1, tp, 2)
+	a.IdentityRevision, a.FailureEpoch, a.BPSAuthEpoch = 9, 3, 7
+	a.Ext = &domain.AccountExt{AccountID: a.ID, CredentialType: credential.TypeBPS,
+		CodexAccountID: new("upstream"), CodexOAuthToken: new("at"), CodexOAuthRefreshToken: new("rt"),
+		BPSProfile: []byte(`{"profile_id":"test"}`)}
+	s := newTestScheduler(t, []*domain.Account{a})
+	sel, err := s.Select(10, domain.FormatOpenAIResponses, "m")
+	require.NoError(t, err)
+	defer sel.Handle.Release()
+	a.IdentityRevision, a.BPSAuthEpoch = 10, 0 // reauthorization clears the independent epoch
+	require.NoError(t, s.reload(t.Context()))
+	s.compileOnce()
+	fresh, err := s.Select(10, domain.FormatOpenAIResponses, "m")
+	require.NoError(t, err)
+	defer fresh.Handle.Release()
+	next := fresh.Handle.Credential()
+	require.EqualValues(t, 10, next.IdentityRevision)
+	require.Zero(t, next.BPSAuthEpoch)
+	c := sel.Handle.Credential()
+	require.EqualValues(t, 9, c.IdentityRevision)
+	require.EqualValues(t, 3, c.FailureEpoch)
+	require.EqualValues(t, 7, c.BPSAuthEpoch)
+	require.Zero(t, domain.CredentialFromExt(a.Ext).BPSAuthEpoch, "the source Ext is not owned by the leaf")
+}
 
 // 静态读闭包门禁：把"键覆盖消费面"从人工核验变成机械断言。
 //
@@ -65,9 +96,9 @@ var staticReaderFuncs = map[string]string{
 	"deriveCompilerAccountFacts":  "编译事实派生（决策输入）",
 	"eventGID":                    "事件组 ID（group_ids 的确定性派生）",
 	"failureEvent":                "失效事件构造：K、template_id、事件组",
-	"fullLocked":                  "账号配置快照（全量）：账号全集 → 当前出口（读叶子 egress）",
+	"accountEgress":               "从同一叶投影首个出口、完整集合、可用位及 K/E/凭据代际",
 	"indexRoutesForAccount":       "账号的组引用集登记",
-	"mergedLocked":                "账号配置快照（组级增量）：用工作根叶子 egress 覆盖基线",
+	"mergeGroupedEgress":          "全量及组级重载共用：用工作根叶子覆盖账号配置基线",
 	"newAccountSnapshot":          "叶子构造：账号 ID",
 	"newSnapshotStatic":           "唯一构造函数：一次派生并持有 planKey 与载荷摘要（读全部源字段，写 $S.key / $S.payload）",
 	"reconcileAccounts":           "并发视图发布后，按当前叶的 MaxConcurrency 和本地在途值限量唤醒",
@@ -98,13 +129,20 @@ type staticReadSpec struct {
 // 里没有消费者读不到的冗余字段。
 var staticReadPaths = map[string]staticReadSpec{
 	// --- 整结构体/指针/切片读取 ---
-	"$S.acc":         {staticPathContainer, "整账号：深路径前缀、整体交给候选指纹权威（ProbeAccount 的 &av.acc）"},
-	"$S.tpl":         {staticPathContainer, "模板指针：nil 检查与前缀"},
-	"$S.acc.Ext":     {staticPathContainer, "凭据扩展指针：nil 检查 + 装配到 Selection.Ext 的穿透把手（收窄属计划 fence 消费面收口的范围）"},
-	"$S.acc.Proxy":   {staticPathContainer, "出口代理展开指针：**只有构造/判据期**读它（newSnapshotStatic 定型 routable、staticKeyOf 重算出口摘要），整交给 specOfDomain；消费期不得下钻（摘要入键后由 proxyDigest 承载）"},
-	"$S.acc.ProxyID": {staticPathField, "proxyDigest"}, // 绑定关系（nil = 直连）与 $S.acc.Proxy 同源承载：绑定变化 ⇒ 摘要变；可用性位另见 $S.routable
-	"$S.routable":    {staticPathField, "flags"},       // 唯一可用性决策位（**快照事实**，不是领域字段）：构造期一次定型（enabled ∧（未绑定 ∨ 绑定可用）），候选过滤只读它；承载位 = planKeyFlags 里的一位
-	"$S.cacheDomain": {staticPathField, "cacheDomain"}, // 生效缓存域（构造期由 $S.acc.ID + $S.acc.CacheDomain 定型）：预留只拷进 Selection.CacheDomain
+	"$S.acc":                  {staticPathContainer, "整账号：深路径前缀、整体交给候选指纹权威（ProbeAccount 的 &av.acc）"},
+	"$S.tpl":                  {staticPathContainer, "模板指针：nil 检查与前缀"},
+	"$S.acc.Ext":              {staticPathContainer, "凭据扩展指针：nil 检查 + 装配到 Selection.Ext 的穿透把手（收窄属计划 fence 消费面收口的范围）"},
+	"$S.acc.Proxy":            {staticPathContainer, "出口代理展开指针：仅构造和判据期读取；消费期不得下钻"},
+	"$S.acc.ProxyID":          {staticPathField, "proxyDigest"},
+	"$S.acc.BPSAuthEpoch":     {staticPathField, "proxyDigest"}, // 与身份、失败代际同源的资源配置
+	"$S.acc.Ext.BPSAuthEpoch": {staticPathDerived, "newSnapshotStatic 从 $S.acc.BPSAuthEpoch（proxyDigest）冻结到 BPS 叶独有的 Ext"},
+	"$S.egressOK":             {staticPathField, "flags"},
+	"$S.egressSet":            {staticPathContainer, "仅多项持有的完整有序集合"},
+	"$S.egressSet.active":     {staticPathDerived, "由绑定顺序、可用位及规格键构造期去重"},
+	"$S.egressSet.members":    {staticPathContainer, "原始配置顺序，含不可用及同规格成员"},
+	"$S.egressSet.members.id": {staticPathField, "proxyDigest"},
+	"$S.routable":             {staticPathField, "flags"},       // 唯一可用性决策位（**快照事实**，不是领域字段）：构造期一次定型（enabled ∧（未绑定 ∨ 绑定可用）），候选过滤只读它；承载位 = planKeyFlags 里的一位
+	"$S.cacheDomain":          {staticPathField, "cacheDomain"}, // 生效缓存域（构造期由 $S.acc.ID + $S.acc.CacheDomain 定型）：预留只拷进 Selection.CacheDomain
 	// installationID：构造期由 installationIDOf 定型（**仅 codex 通道**），此后有两个
 	// 读者——预留拷进 Selection.InstallationID，构造器把同一个值送进 factsDigest 的
 	// installation 段。键里承载它的是 factsDigest，不是独立字段（U40）。
@@ -201,17 +239,22 @@ var staticReadPaths = map[string]staticReadSpec{
 	// 「路径集相等」会红——这正是"新增一个静态读点必须说明它读的是哪一枚派生位"。
 	"$S.payload.payloadDigest": {staticPathDerived, "冻结的载荷摘要单字段读回（selection 包装随租借持有）：消费期只读摘要，不读凭据原文"},
 
-	// --- planKey 的**逐字段**消费（buildRoutes 的路由事实去重键） ---
-	//
-	// 基线里 `$S.key` 只有整结构体一条派生登记（planKeyOf 读回整枚键比较）。buildRoutes
-	// 把 5 项模板侧投影逐字段读进 tplRouteFactsKey，读点于是从"整体交出去比较"变成
-	// "逐字段消费"——必须逐条登记，这是门禁正确履职，不是绕开：少一条即红。
-	// detail 写成对应的 planKey 字段名，于是 ③（键字段集 ≡ 消费字段集）仍然成立。
-	"$S.key.credentialType":   {staticPathField, "credentialType"},
-	"$S.key.modelsDigest":     {staticPathField, "modelsDigest"},
-	"$S.key.formatModelsKey":  {staticPathField, "formatModelsKey"},
-	"$S.key.supportedFormats": {staticPathField, "supportedFormats"},
-	"$S.key.modelMappingKey":  {staticPathField, "modelMappingKey"},
+	// planKeyOf 从缓存及同一片叶的账号值拼出完整键；buildRoutes 仍只许读取
+	// 最后五项（独立的 buildRoutesPlanKeyReadWhitelist），不放宽路由去重边界。
+	"$S.key.baseURL":                  {staticPathField, "baseURL"},
+	"$S.key.cacheDomain":              {staticPathField, "cacheDomain"},
+	"$S.key.codexResponsesTransport":  {staticPathField, "codexResponsesTransport"},
+	"$S.key.factsDigest":              {staticPathField, "factsDigest"},
+	"$S.key.flags":                    {staticPathField, "flags"},
+	"$S.key.groupIDsDigest":           {staticPathField, "groupIDsDigest"},
+	"$S.key.proxyDigest":              {staticPathField, "proxyDigest"},
+	"$S.key.upstreamCostMultiplierBp": {staticPathField, "upstreamCostMultiplierBp"},
+	"$S.key.upstreamPathsKey":         {staticPathField, "upstreamPathsKey"},
+	"$S.key.credentialType":           {staticPathField, "credentialType"},
+	"$S.key.modelsDigest":             {staticPathField, "modelsDigest"},
+	"$S.key.formatModelsKey":          {staticPathField, "formatModelsKey"},
+	"$S.key.supportedFormats":         {staticPathField, "supportedFormats"},
+	"$S.key.modelMappingKey":          {staticPathField, "modelMappingKey"},
 }
 
 // payloadProjectionFuncs 是允许读**凭据原文**的函数全集：载荷只用于上游鉴权，任何
@@ -318,12 +361,22 @@ func payloadReaderViolations(pathFuncs map[string]map[string]bool, payloadFields
 // 任何改变结论的过滤器都会让它们红。两边合起来才是完整判据：门禁管形状，用例管结论。
 var proxyMaterialPathFuncs = map[string]map[string]string{
 	"$S.acc.Proxy": {
-		"newSnapshotStatic": "构造期：展开的代理整交给 routableFor 与 specOfDomain（可用性与摘要都在此时定型）",
-		"staticKeyOf":       "判据期：重算出口摘要（proxyDigest），叶子是否复用取决于它",
+		"newSnapshotStatic": "构造期：单项展开规格交给 digestEgress",
+		"staticKeyOf":       "判据期：普通直连沿用原规格校验",
 	},
 	"$S.acc.ProxyID": {
-		"newSnapshotStatic": "构造期：区分「未绑定（nil）」与「绑定但展开缺失」，routableFor 的输入之一",
-		"reserveOnView":     "消费期：把**同一片叶子**上的 proxy_id 抄进 Selection 作审计证据（与 Selection.Egress 同代，不会指错出口）",
+		"newSnapshotStatic": "构造期：原始 ID 是出口摘要的组成部分",
+		"staticKeyOf":       "判据期：只在普通直连路径检查原规格",
+		"reserveOnView":     "消费期：单项 ID 与 client 同源；多项只取已编译成员",
+	},
+	"$S.acc.AdditionalProxyIDs": {}, // 原始尾项仅由解析器读取，不得在静态叶重新解析。
+	"$S.acc.AdditionalProxies":  {},
+	"$S.acc.Ext.BPSAuthEpoch": {
+		"newSnapshotStatic": "构造期：仅在本叶的 Ext 副本上写入持久代际",
+	},
+	"$S.acc.BPSAuthEpoch": {
+		"newSnapshotStatic": "构造期：完整资源配置摘要",
+		"staticKeyOf":       "判据期：独立代际不能按普通直连规格覆盖",
 	},
 	"$S.acc.Enabled": {
 		"newSnapshotStatic": "构造期：routable 的输入（enabled ∧（未绑定 ∨ 绑定可用）），决策的唯一派生点",
@@ -844,6 +897,12 @@ func TestProxyMaterialGateRejectsConsumptionTimeRead(t *testing.T) {
 	if !routableFor(av.acc.Enabled, av.acc.ProxyID, av.acc.Proxy) {
 		return
 	}`, "$S.acc.Proxy", "$S.acc.Enabled")
+	})
+
+	t.Run("不得在派发时重读尾项", func(t *testing.T) {
+		rejects(t, `
+	_ = av.acc.AdditionalProxyIDs
+	_ = av.acc.AdditionalProxies`, "$S.acc.AdditionalProxyIDs", "$S.acc.AdditionalProxies")
 	})
 
 	t.Run("整账号逃逸到闭包", func(t *testing.T) {

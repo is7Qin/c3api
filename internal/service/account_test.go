@@ -6,14 +6,183 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/testsupport/pgtest"
 )
+
+func TestProxyVisibleMerge(t *testing.T) {
+	require.Equal(t, []int64{7, 2, 8}, domain.MergeProxyIDs([]int64{1, 2, 3}, []int64{7, 8}, func(id int64) bool { return id != 2 }))
+}
+
+func TestAccountPatchIfMatchIsInternal(t *testing.T) {
+	var p repository.AccountPatch
+	require.NoError(t, json.Unmarshal([]byte(`{"ExpectedLifecycleRevision":3,"expected_lifecycle_revision":4}`), &p))
+	require.Nil(t, p.ExpectedLifecycleRevision)
+	p.ExpectedLifecycleRevision = new(int64(7))
+	require.ErrorIs(t, validateAccountPatch(p), ErrInvalidInput, "前置条件不是写入意图")
+	require.Zero(t, repository.ChangedFields(p, repository.AccountFieldValues{}))
+	body, err := json.Marshal(p)
+	require.NoError(t, err)
+	empty, err := json.Marshal(repository.AccountPatch{})
+	require.NoError(t, err)
+	require.JSONEq(t, string(empty), string(body))
+}
+
+// 先持有账号锁，让两个 PATCH 都通过同一 C 的服务层预检，再同时放行到写事务。
+func TestPGMultiProxyPatchIfMatchRace(t *testing.T) {
+	ctx := t.Context()
+	pool := pgtest.OpenPool(t, pgtest.Clone(t))
+	svc, r := codexImportOnPool(t, pool)
+	tpl, _, _ := seedCodexImportTemplates(t, r)
+	owner := seedSupplierUserSvc(t, r, "match@example.com")
+	supplier := supplierScopeCtx(owner.ID)
+	p := seedBindingProxy(t, svc, "hidden")
+	a := seedPrivateProxy(t, svc, owner.ID, "a")
+	b := seedPrivateProxy(t, svc, owner.ID, "b")
+	acc, err := svc.CreateAccount(ctx, repository.AccountPatch{Name: new("match"), TemplateID: &tpl, SupplierUserID: &owner.ID, ProxyID: &p})
+	require.NoError(t, err)
+	// 先把 C 和 K 分开，不能错用身份代际检查 If-Match。
+	acc, err = svc.PatchAccount(supplier, acc.ID, repository.AccountPatch{Name: new("renamed")}, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), acc.LifecycleRevision)
+	require.Equal(t, int64(1), acc.IdentityRevision)
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `SELECT id FROM accounts WHERE id=$1 FOR UPDATE`, acc.ID)
+	require.NoError(t, err)
+	type result struct {
+		ids []int64
+		err error
+	}
+	done := make(chan result, 2)
+	for _, ids := range [][]int64{{a, b}, {b, a}} {
+		go func() {
+			_, err := svc.PatchAccount(supplier, acc.ID, repository.AccountPatch{ProxyIDs: &ids}, &acc.LifecycleRevision)
+			done <- result{ids, err}
+		}()
+	}
+	wait, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for {
+		var blocked int
+		require.NoError(t, pool.QueryRow(wait, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0`).Scan(&blocked))
+		if blocked == 2 {
+			break
+		}
+	}
+	require.NoError(t, tx.Commit(ctx))
+	won, lost := <-done, <-done
+	if won.err != nil {
+		won, lost = lost, won
+	}
+	require.NoError(t, won.err)
+	require.ErrorIs(t, lost.err, ErrPreconditionFailed)
+	got, err := r.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, append([]int64{p}, won.ids...), got.ProxyIDs())
+	require.Equal(t, int64(3), got.LifecycleRevision)
+	require.Equal(t, int64(2), got.IdentityRevision)
+	// 缺席 If-Match 仍允许无条件改写，批量同理。
+	_, err = svc.PatchAccount(supplier, acc.ID, repository.AccountPatch{ProxyIDs: &lost.ids, ExpectedLifecycleRevision: &acc.LifecycleRevision}, nil)
+	require.NoError(t, err)
+	_, err = svc.UpdateAccountsBatch(supplier, []int64{acc.ID}, repository.AccountPatch{ProxyIDs: &won.ids, ExpectedLifecycleRevision: &acc.LifecycleRevision})
+	require.NoError(t, err)
+	got, err = r.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Equal(t, append([]int64{p}, won.ids...), got.ProxyIDs())
+	require.Equal(t, int64(5), got.LifecycleRevision)
+	require.Equal(t, int64(4), got.IdentityRevision)
+}
+
+func TestPGMultiProxyWrite(t *testing.T) {
+	ctx := t.Context()
+	svc, repos := newCodexImportPG(t)
+	tpl, _, _ := seedCodexImportTemplates(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "multi@example.com")
+	other := seedSupplierUserSvc(t, repos, "other@example.com")
+	supplier := supplierScopeCtx(owner.ID)
+	p := seedBindingProxy(t, svc, "hidden")
+	a := seedPrivateProxy(t, svc, owner.ID, "own-a")
+	b := seedPrivateProxy(t, svc, owner.ID, "own-b")
+	foreign := seedPrivateProxy(t, svc, other.ID, "foreign")
+	create := func(name string) int64 {
+		t.Helper()
+		acc, err := svc.CreateAccount(ctx, repository.AccountPatch{Name: &name, TemplateID: &tpl, SupplierUserID: &owner.ID, ProxyID: &p})
+		require.NoError(t, err)
+		return acc.ID
+	}
+	for _, mode := range []string{"single", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			ids := []int64{create(mode)}
+			if mode == "batch" {
+				ids = append(ids, create("batch-2"))
+			}
+			write := func(patch repository.AccountPatch) error {
+				if mode == "single" {
+					_, err := svc.PatchAccount(supplier, ids[0], patch, nil)
+					return err
+				}
+				_, err := svc.UpdateAccountsBatch(supplier, ids, patch)
+				return err
+			}
+			check := func(k int64, want ...int64) {
+				t.Helper()
+				for _, id := range ids {
+					got, err := repos.GetAccount(ctx, id)
+					require.NoError(t, err)
+					require.Equal(t, want, got.ProxyIDs())
+					require.Equal(t, k, got.IdentityRevision)
+					require.Zero(t, got.BPSAuthEpoch)
+				}
+			}
+			clear := repository.AccountPatch{ProxyID: new(int64(0))}
+			require.NoError(t, write(clear))
+			check(1, p)
+			require.NoError(t, write(repository.AccountPatch{ProxyIDs: &[]int64{}}))
+			check(1, p)
+			require.NoError(t, write(repository.AccountPatch{ProxyID: &a}))
+			check(2, p, a)
+			require.NoError(t, write(repository.AccountPatch{ProxyIDs: &[]int64{a}}))
+			check(2, p, a)
+			require.NoError(t, write(repository.AccountPatch{ProxyIDs: &[]int64{a, b}}))
+			check(3, p, a, b)
+			require.ErrorIs(t, write(clear), ErrConflict)
+			require.ErrorIs(t, write(repository.AccountPatch{ProxyID: &a}), ErrConflict)
+			for _, forbidden := range []int64{p, foreign, 999999} {
+				require.ErrorIs(t, write(repository.AccountPatch{ProxyIDs: &[]int64{a, forbidden}}), ErrNotFound)
+			}
+			check(3, p, a, b)
+			require.NoError(t, write(repository.AccountPatch{ProxyIDs: &[]int64{b, a}}))
+			check(4, p, b, a)
+			require.NoError(t, write(repository.AccountPatch{ProxyIDs: &[]int64{}}))
+			check(5, p)
+		})
+	}
+	for _, bad := range []repository.AccountPatch{
+		{ProxyID: &a, ProxyIDs: &[]int64{}}, {ProxyIDs: &[]int64{a, 0}}, {ProxyIDs: &[]int64{a, a}},
+	} {
+		require.ErrorIs(t, validateAccountPatch(bad), ErrInvalidInput)
+	}
+	first, second := create("transfer-1"), create("transfer-2")
+	_, err := svc.PatchAccount(ctx, second, repository.AccountPatch{ProxyIDs: &[]int64{p, a}}, nil)
+	require.NoError(t, err)
+	_, err = svc.UpdateAccountsBatch(ctx, []int64{first, second}, repository.AccountPatch{SupplierUserID: &other.ID})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	for _, id := range []int64{first, second} {
+		got, err := repos.GetAccount(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, owner.ID, got.SupplierUserID)
+	}
+}
 
 // seedBindingProxy 建一个启用的代理条目并返回其 id（名字唯一 ⇒ 各用例自带名字）。
 func seedBindingProxy(t *testing.T, svc *Service, name string) int64 {

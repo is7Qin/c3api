@@ -5,9 +5,15 @@
 package egress
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"sync"
+	"syscall"
 
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
@@ -111,6 +117,7 @@ func (p *Pool) Detach(active map[[16]byte]struct{}) []*Client {
 		if _, ok := active[key]; ok {
 			continue
 		}
+		c.MarkDetached()
 		out = append(out, c)
 		delete(p.byKey, key)
 	}
@@ -178,7 +185,7 @@ func NewClient(base *http.Client, spec Spec) *http.Client {
 		base = http.DefaultClient
 	}
 	hc := *base
-	hc.Transport = cloneTransport(base, http.ProxyURL(proxyURL(spec)))
+	hc.Transport = cloneTransport(base, spec)
 	return &hc
 }
 
@@ -230,12 +237,20 @@ type proxyCloner interface {
 
 // cloneTransport 克隆底座 transport 并覆盖 Proxy。
 //
-// 优先认 proxyCloner（分片底座走这条，否则"经代理"的交易会退回单连接，等于把上行
-// BDP 分摊在绑了代理的账号上整体丢掉，spec-upstream-h2-sharding G5）；其次是
-// *http.Transport 的常规克隆；底座没给 transport（nil，或给了个不懂 Proxy 的包装
-// RoundTripper）时退回 http.DefaultTransport 的克隆——代理装配是"加一层 Proxy"，
-// 不该因底座类型未知而放弃。
-func cloneTransport(base *http.Client, proxy func(*http.Request) (*url.URL, error)) http.RoundTripper {
+// 分片与普通 Transport 用同一装配函数；只能覆盖 Proxy 的第三方底座仍走原能力，
+// 看不到拨号或握手就不推断故障归属。未知底座仍克隆 http.DefaultTransport。
+func cloneTransport(base *http.Client, spec Spec) http.RoundTripper {
+	u, key := proxyURL(spec), spec.Key()
+	proxy := http.ProxyURL(u)
+	configure := func(tr *http.Transport) {
+		tr.Proxy = proxy
+		installProxyEvidence(tr, u.Host, key)
+	}
+	if c, ok := base.Transport.(interface {
+		CloneWithTransport(func(*http.Transport)) http.RoundTripper
+	}); ok {
+		return c.CloneWithTransport(configure)
+	}
 	if c, ok := base.Transport.(proxyCloner); ok {
 		return c.CloneWithProxy(proxy)
 	}
@@ -246,6 +261,54 @@ func cloneTransport(base *http.Client, proxy func(*http.Request) (*url.URL, erro
 		tr = http.DefaultTransport.(*http.Transport)
 	}
 	c := tr.Clone()
-	c.Proxy = proxy
+	configure(c)
 	return c
+}
+
+// 只在固定代理的克隆上安装。拨号与 CONNECT 都在上游请求之前；普通 HTTP 状态不经过这里。
+func installProxyEvidence(tr *http.Transport, proxyAddr string, key [16]byte) {
+	dial := tr.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+		if legacy := tr.Dial; legacy != nil {
+			dial = func(_ context.Context, network, addr string) (net.Conn, error) { return legacy(network, addr) }
+		}
+	}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		// Windows 的 connectex 返回 WSAECONNREFUSED (10061)，不同于 syscall.ECONNREFUSED。
+		if err != nil && addr == proxyAddr && (errors.Is(err, syscall.ECONNREFUSED) ||
+			runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(10061))) {
+			err = fmt.Errorf("dial tcp %s: %w", addr, &egressapi.ProxyFailure{Key: key, Err: err})
+		}
+		return conn, err
+	}
+	onConnect := tr.OnProxyConnectResponse
+	tr.OnProxyConnectResponse = func(ctx context.Context, proxy *url.URL, req *http.Request, resp *http.Response) error {
+		code := resp.StatusCode
+		var err error
+		if onConnect != nil {
+			err = onConnect(ctx, proxy, req, resp)
+		}
+		if code != http.StatusProxyAuthRequired {
+			return err
+		}
+		// 代理可以自填状态短语；只展示标准文案，回调原错留在 Unwrap 链中。
+		reason := http.StatusText(code)
+		if err == nil {
+			err = errors.New(reason)
+		}
+		return fmt.Errorf("%s: %w", reason, &egressapi.ProxyFailure{Key: key, Err: err})
+	}
+}
+
+// Lookup 仅供配置批次解析已登记的资源键。缺失的代理不能重建，也不回落直连。
+func (p *Pool) Lookup(key [16]byte) (*Client, bool) {
+	if key == ([16]byte{}) {
+		return p.direct, true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, ok := p.byKey[key]
+	return c, ok
 }

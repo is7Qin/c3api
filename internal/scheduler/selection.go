@@ -156,5 +156,10 @@ func (s *Scheduler) Select(groupID int64, format domain.RequestFormat, model str
 	if err != nil {
 		return nil, err
 	}
+	if err := FinalizeEgress(&plan, sel, EgressHint{}); err != nil {
+		sel.Handle.Release()
+		plan.AbandonLastAttempt()
+		return nil, err
+	}
 	return sel, nil
 }

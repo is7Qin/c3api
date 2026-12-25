@@ -258,7 +258,7 @@ type Account struct {
 	FailureSource *string `json:"FailureSource"`
 	ID            *int64  `json:"ID,omitempty"`
 
-	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
+	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
 	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
 	LastError        *string    `json:"LastError"`
 	LastUsedAt       *time.Time `json:"LastUsedAt"`
@@ -278,11 +278,17 @@ type Account struct {
 	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 	Health *AccountHealth `json:"health,omitempty"`
 
-	// ProxyId 出口代理 id（null = 直连/未绑定；非 null = 绑定的代理对当前调用方可见）。写面 PATCH /accounts/{id} 的 proxy_id（供应商面亦可写，落 §3.6 绑定谓词，越界 404）
+	// ProxyId 兼容单值：仅当可见代理恰好一项时返回其 ID，否则为 null。
 	ProxyId *int64 `json:"proxy_id"`
 
-	// ProxyName 绑定的代理名（与 proxy_id 同生共死：对调用方不可见 ⇒ null。供应商面只回显 owner_uid = 本人的条目；平台代理即使被管理员绑到该供应商账号上也不回显）
+	// ProxyIds 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。
+	ProxyIds AccountProxyIDs `json:"proxy_ids"`
+
+	// ProxyName 兼容单值：仅当可见代理恰好一项时返回其名称，否则与 proxy_id 同为 null。
 	ProxyName *string `json:"proxy_name"`
+
+	// ProxyNames 与 proxy_ids 等长、同序的可见代理名称；无可见项时为 []。
+	ProxyNames []string `json:"proxy_names"`
 
 	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
 	SupplierUserId *int64 `json:"supplier_user_id"`
@@ -294,22 +300,27 @@ type AccountBatchUpdateResponse struct {
 	Updated int               `json:"updated"`
 }
 
-// AccountConfigPatch 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；集合 null = 不变、[] = 清空；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
+// AccountConfigPatch 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；group_ids 的 null = 不变、[] = 清空；proxy_ids 的 [] = 清空可管理集合，null = 400；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
 type AccountConfigPatch struct {
-	BaseUrl                nullable.Nullable[string]  `json:"base_url,omitempty"`
-	CacheDomain            nullable.Nullable[string]  `json:"cache_domain,omitempty"`
-	Enabled                nullable.Nullable[bool]    `json:"enabled,omitempty"`
-	GroupIds               *[]int64                   `json:"group_ids,omitempty"`
-	MaxConcurrency         nullable.Nullable[int]     `json:"max_concurrency,omitempty"`
-	Name                   nullable.Nullable[string]  `json:"name,omitempty"`
-	ProxyId                nullable.Nullable[int64]   `json:"proxy_id,omitempty"`
+	BaseUrl        nullable.Nullable[string] `json:"base_url,omitempty"`
+	CacheDomain    nullable.Nullable[string] `json:"cache_domain,omitempty"`
+	Enabled        nullable.Nullable[bool]   `json:"enabled,omitempty"`
+	GroupIds       *[]int64                  `json:"group_ids,omitempty"`
+	MaxConcurrency nullable.Nullable[int]    `json:"max_concurrency,omitempty"`
+	Name           nullable.Nullable[string] `json:"name,omitempty"`
+
+	// ProxyId 兼容单值：null 等同 proxy_ids: []，正值等同单项数组，只替换可管理集合。 非正值或与 proxy_ids 同传返回 400；可管理集合已有多项时显式修改（含 null）返回 409。
+	ProxyId nullable.Nullable[int64] `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds               AccountProxyIDsInput       `json:"proxy_ids,omitempty"`
 	SupplierUserId         nullable.Nullable[int64]   `json:"supplier_user_id,omitempty"`
 	TemplateId             nullable.Nullable[int64]   `json:"template_id,omitempty"`
 	UpstreamCostMultiplier nullable.Nullable[float64] `json:"upstream_cost_multiplier,omitempty"`
 	UpstreamKey            nullable.Nullable[string]  `json:"upstream_key,omitempty"`
 }
 
-// AccountCreate 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；集合 null = 不变、[] = 清空；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
+// AccountCreate 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；group_ids 的 null = 不变、[] = 清空；proxy_ids 的 [] = 清空可管理集合，null = 400；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
 type AccountCreate = AccountConfigPatch
 
 // AccountExt defines model for AccountExt.
@@ -366,6 +377,12 @@ type AccountListResponse struct {
 	Rows  []AccountView `json:"rows"`
 	Total int64         `json:"total"`
 }
+
+// AccountProxyIDs 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。
+type AccountProxyIDs = []int64
+
+// AccountProxyIDsInput 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+type AccountProxyIDsInput = nullable.Nullable[[]int64]
 
 // AccountRecoverBody defines model for AccountRecoverBody.
 type AccountRecoverBody struct {
@@ -503,7 +520,7 @@ type AccountView struct {
 	FailureSource *string `json:"FailureSource"`
 	ID            *int64  `json:"ID,omitempty"`
 
-	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
+	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
 	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
 	LastError        *string    `json:"LastError"`
 	LastUsedAt       *time.Time `json:"LastUsedAt"`
@@ -526,11 +543,17 @@ type AccountView struct {
 	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 	Health *AccountHealth `json:"health,omitempty"`
 
-	// ProxyId 出口代理 id（null = 直连/未绑定；非 null = 绑定的代理对当前调用方可见）。写面 PATCH /accounts/{id} 的 proxy_id（供应商面亦可写，落 §3.6 绑定谓词，越界 404）
+	// ProxyId 兼容单值：仅当可见代理恰好一项时返回其 ID，否则为 null。
 	ProxyId *int64 `json:"proxy_id"`
 
-	// ProxyName 绑定的代理名（与 proxy_id 同生共死：对调用方不可见 ⇒ null。供应商面只回显 owner_uid = 本人的条目；平台代理即使被管理员绑到该供应商账号上也不回显）
+	// ProxyIds 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。
+	ProxyIds AccountProxyIDs `json:"proxy_ids"`
+
+	// ProxyName 兼容单值：仅当可见代理恰好一项时返回其名称，否则与 proxy_id 同为 null。
 	ProxyName *string `json:"proxy_name"`
+
+	// ProxyNames 与 proxy_ids 等长、同序的可见代理名称；无可见项时为 []。
+	ProxyNames []string `json:"proxy_names"`
 
 	// SupplierUserId 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
 	SupplierUserId *int64 `json:"supplier_user_id"`
@@ -563,7 +586,7 @@ type BatchDeleteResponse struct {
 
 // BatchUpdateAccountsBody defines model for BatchUpdateAccountsBody.
 type BatchUpdateAccountsBody struct {
-	// Fields 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；集合 null = 不变、[] = 清空；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
+	// Fields 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；group_ids 的 null = 不变、[] = 清空；proxy_ids 的 [] = 清空可管理集合，null = 400；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。
 	Fields AccountConfigPatch `json:"fields"`
 	Ids    []int64            `json:"ids"`
 }
@@ -1180,6 +1203,7 @@ type ProxyListResponse struct {
 }
 
 // SIWCLoginPending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+// pending 不保存归属或代理绑定；完成登录（含再次授权）时须重新提交，以当次校验为准。
 // `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
 // 不贴工单、不进错误文案。
 type SIWCLoginPending struct {
@@ -1229,6 +1253,7 @@ type SIWCLoginResult struct {
 	Imported *bool `json:"imported,omitempty"`
 
 	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+	// pending 不保存归属或代理绑定；完成登录（含再次授权）时须重新提交，以当次校验为准。
 	// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
 	// 不贴工单、不进错误文案。
 	Pending *SIWCLoginPending `json:"pending,omitempty"`
@@ -1270,8 +1295,11 @@ type SupplierCodexDeviceLoginCompleteBody struct {
 	// Provider 登录上游；省略 = codex。
 	Provider *DeviceLoginProvider `json:"provider,omitempty"`
 
-	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
 	TemplateId int64 `json:"template_id"`
@@ -1292,8 +1320,11 @@ type SupplierCodexOAuthImportBody struct {
 	GroupId *int64                 `json:"group_id"`
 	Items   []CodexOAuthImportItem `json:"items"`
 
-	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
 	TemplateId int64 `json:"template_id"`
@@ -1314,8 +1345,11 @@ type SupplierCodexPATImportBody struct {
 	GroupId *int64               `json:"group_id"`
 	Items   []CodexPATImportItem `json:"items"`
 
-	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
 	TemplateId int64 `json:"template_id"`
@@ -1377,12 +1411,16 @@ type SupplierSIWCLoginCompleteBody struct {
 	GroupId *int64 `json:"group_id"`
 
 	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+	// pending 不保存归属或代理绑定；完成登录（含再次授权）时须重新提交，以当次校验为准。
 	// `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
 	// 不贴工单、不进错误文案。
 	Pending SIWCLoginPending `json:"pending"`
 
-	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
 	TemplateId int64 `json:"template_id"`
@@ -1393,8 +1431,11 @@ type SupplierSIWCLoginStart struct {
 	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
 	GroupId *int64 `json:"group_id"`
 
-	// ProxyId 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
+
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
 	TemplateId int64 `json:"template_id"`
@@ -1829,7 +1870,7 @@ type ServerInterface interface {
 	// 批量创建自己的条目（1..100 行；私网行 → 该行 invalid，其余照建）
 	// (POST /api/user/supplier/proxies/import)
 	PostSupplierProxiesImport(w http.ResponseWriter, r *http.Request)
-	// 软删自己的条目 + 同事务解绑（只解绑该供应商自己的账号）
+	// 软删自己的代理（单出口同事务解绑直连；被多出口账号引用时返回 409，须先改绑）
 	// (DELETE /api/user/supplier/proxies/{id})
 	DeleteSupplierProxiesId(w http.ResponseWriter, r *http.Request, id int64)
 	// 自己的单个代理条目（不存在/已软删/属于别人或平台 → 404）
@@ -2057,7 +2098,7 @@ func (_ Unimplemented) PostSupplierProxiesImport(w http.ResponseWriter, r *http.
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 软删自己的条目 + 同事务解绑（只解绑该供应商自己的账号）
+// 软删自己的代理（单出口同事务解绑直连；被多出口账号引用时返回 409，须先改绑）
 // (DELETE /api/user/supplier/proxies/{id})
 func (_ Unimplemented) DeleteSupplierProxiesId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)

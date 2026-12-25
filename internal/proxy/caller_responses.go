@@ -52,7 +52,10 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			return 0, nil, true, nil
 		}
 		var err error
-		prepared, err = p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{Credential: sel.HandleOrDetached().Credential(), Format: sel.Format, Egress: sel.Egress, Transport: sel.CodexResponsesTransport})
+		prepared, err = p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{
+			Credential: sel.HandleOrDetached().Credential(), Format: sel.Format, Egress: sel.Egress,
+			Transport: sel.CodexResponsesTransport, ReuseKey: bpsHTTPReuseKey(r, sel.CodexResponsesTransport),
+		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, nil, false, ctx.Err()
@@ -196,6 +199,13 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		if err != nil {
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
+			// BPS HTTP→WS 也会在读体期才报告禁止重放。保留这条事实给两个交接出口，
+			// 不把 relay 的普通载荷/截断错误改写为 SDK 拒绝。
+			if prepared != nil && !out.BusinessFrameSent() {
+				if _, failure := bpsErrorResponse(err); failure.noRetry {
+					err = failure
+				}
+			}
 			if exit == streamExitUncommitted {
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 				// body 带上游原文（PayloadError.RawJSON，与 codex 车道同契约，spec §14 F2）：

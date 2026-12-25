@@ -138,6 +138,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 	case http.MethodPost:
 		resp, err := p.clients.FilesCreate(ctx, base, key, upload.name, upload.seconds, upload.file, upload.size, hc)
 		if err != nil {
+			noteProxyFailure(ctx, &d.plan, err)
 			return errFileUpstream
 		}
 		defer resp.Body.Close()
@@ -147,7 +148,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		}
 		created.TemplateID = d.attempt.TemplateID
 		created.Binding = continuation.Binding{AccountID: d.attempt.AccountID, IdentityRevision: d.attempt.IdentityRevision,
-			Fingerprint: domain.CandidateFingerprintVal(pipelineID(d.attempt.CandidateFingerprint))}
+			Fingerprint: domain.CandidateFingerprintVal(pipelineID(d.attempt.CandidateFingerprint)), Egress: scheduler.SelectedPin(&d.plan)}
 		if err := p.cont.PublishFile(ctx, fileOwner(rm), created); err != nil {
 			// Even a definitive cap refusal leaves no ID fence. Another owner
 			// can already hold the ID; rely on provider expiry, never DELETE.
@@ -161,6 +162,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		}
 		resp, err := p.clients.FilesDelete(ctx, base, key, rec.ID, hc)
 		if err != nil {
+			noteProxyFailure(ctx, &d.plan, err)
 			return errFileUpstream
 		}
 		defer resp.Body.Close()
@@ -175,6 +177,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 	case http.MethodGet:
 		resp, err := p.clients.FilesContent(ctx, base, key, rec.ID, hc)
 		if err != nil {
+			noteProxyFailure(ctx, &d.plan, err)
 			return errFileUpstream
 		}
 		defer resp.Body.Close()

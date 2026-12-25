@@ -156,7 +156,7 @@ func bumpAccountGeneration(ctx context.Context, u *ent.AccountUpdate, accountID,
 		AddLifecycleRevision(1)
 	u = accountOwnerUpdate(ctx, u)
 	if advanceIdentity {
-		u = u.AddIdentityRevision(1)
+		u = u.AddIdentityRevision(1).ClearBpsAuthEpoch()
 	}
 	return u.Save(ctx)
 }
@@ -786,43 +786,54 @@ func nullStrPtr(v sql.NullString) *string {
 }
 
 // scanAccountExtRevision 按 accountExtProjectionColumns 的列序读一行 ext 投影，
-// 并读出紧随其后的 `a.identity_revision, a.failure_epoch`（两条使用方都按
-// "投影列 + 父行 K + 父行 E"选列——事件以 (K, E) 围栏，必须与凭据内容同一次读）。
+// 两个使用方都在同一行带出父行的 K、E、BPS 持久凭据代际；仅快照还读 C 和完整出口集合。
 // codex_identity 是 jsonb：NULL → nil，坏 json → 报错原样上抛（与 ent 生成层扫描器
 // 同语义）。
 //
 // **不做身份投影**：投影分支要模板类型（spec J1），扫描器手上只有 ext 列值；投影
 // 统一由 projectExtIdentity 在拿到模板上下文后完成。
 //
-// extra 是投影列与父行 (K, E) **之后**的额外扫描目标（额度面用它同一条语句读出
-// 模板类型）。快照路径不传 extra，末列读 ext 行 xmin，不另建 dest 切片。
+// extra 是投影列与父行 (K, E, bps_auth_epoch) 之后的额外扫描目标（额度面同源读
+// 模板类型）。快照路径不传 extra，改读完整出口集合与 ext 行 xmin，不另建 dest 切片。
 func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
 	var (
-		ext              domain.AccountExt
-		credentialType   string
-		identity         []byte
-		oauthToken       sql.NullString
-		oauthRefresh     sql.NullString
-		oauthExpires     sql.NullTime
-		patKey           sql.NullString
-		email            sql.NullString
-		codexAccountID   sql.NullString
-		identityRevision int64
-		failureEpoch     int64
+		ext                domain.AccountExt
+		credentialType     string
+		identity           []byte
+		oauthToken         sql.NullString
+		oauthRefresh       sql.NullString
+		oauthExpires       sql.NullTime
+		patKey             sql.NullString
+		email              sql.NullString
+		codexAccountID     sql.NullString
+		identityRevision   int64
+		failureEpoch       int64
+		authEpoch          sql.NullInt64
+		lifecycleRevision  int64
+		proxyID            *int64
+		additionalProxyIDs []int64
 	)
 	if len(extra) == 0 {
+		var tail []byte
 		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &ext.SnapshotRowXID); err != nil {
+			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch,
+			&lifecycleRevision, &proxyID, &tail, &ext.SnapshotRowXID); err != nil {
 			return nil, err
 		}
+		if err := json.Unmarshal(tail, &additionalProxyIDs); err != nil {
+			return nil, fmt.Errorf("read account proxy bindings: %w", err)
+		}
 	} else {
-		dest := make([]any, 0, 11+len(extra))
+		dest := make([]any, 0, 12+len(extra))
 		dest = append(dest, &ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch)
+			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch)
 		dest = append(dest, extra...)
 		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
+	}
+	if authEpoch.Valid && (authEpoch.Int64 <= 0 || authEpoch.Int64 > identityRevision) {
+		return nil, fmt.Errorf("invalid BPS auth epoch")
 	}
 	ext.CredentialType = credential.Type(credentialType)
 	ext.CodexOAuthToken = nullStrPtr(oauthToken)
@@ -846,11 +857,15 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 		}
 	}
 	return &accountExtSnapshotRow{
-		ext:               &ext,
-		extCredentialType: credential.Type(credentialType),
-		env:               env,
-		identityRevision:  identityRevision,
-		failureEpoch:      failureEpoch,
+		ext:                &ext,
+		extCredentialType:  credential.Type(credentialType),
+		env:                env,
+		identityRevision:   identityRevision,
+		failureEpoch:       failureEpoch,
+		bpsAuthEpoch:       authEpoch.Int64,
+		lifecycleRevision:  lifecycleRevision,
+		proxyID:            proxyID,
+		additionalProxyIDs: additionalProxyIDs,
 	}, nil
 }
 
@@ -870,7 +885,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 // 决定，不许拿 ext 列冒充。模板行缺失（外键保证不会发生）⇒ 显式错误，不用
 // INNER JOIN 把它静默变成 ErrNotFound。
 func (r *AccountExtRepo) GetOwnedAccountCredential(ctx context.Context, accountID int64) (*domain.AccountCredential, error) {
-	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, t.credential_type
+	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, a.bps_auth_epoch, t.credential_type
 FROM account_exts e JOIN accounts a ON a.id = e.account_id
 LEFT JOIN templates t ON t.id = a.template_id
 WHERE e.account_id = $1`
@@ -906,6 +921,7 @@ WHERE e.account_id = $1`
 	cred := domain.CredentialFromExt(row.ext)
 	cred.IdentityRevision = row.identityRevision
 	cred.FailureEpoch = row.failureEpoch
+	cred.BPSAuthEpoch = row.bpsAuthEpoch
 	return &cred, nil
 }
 

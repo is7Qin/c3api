@@ -50,33 +50,50 @@ type EgressPool interface {
 // 两个口味本来就是同一个 http.DefaultClient。代理规格的 transport 派生仍然只有实现
 // 包一处；这里只是一个**没有底座**时的零值出口。
 //
-// 边界（写死）：只服务**未绑定**账号。绑定账号在 egressClientFor 里直接 fail closed，
+// 边界（写死）：只服务**未绑定**账号。绑定账号在 resolveAccountEgress 里直接 fail closed，
 // 绝不到这里——那正是"未接出口"不能静默变成"直连"的地方。
 var unwiredDirectEgress = egressapi.NewClient(egressapi.Spec{}, [egressapi.NumFlavours]*http.Client{
 	egressapi.FlavourHTTP:          http.DefaultClient,
 	egressapi.FlavourNoCompression: http.DefaultClient,
 })
 
-// accountEgressBound 报告账号是否**绑定了**出口：ProxyID 是落库的绑定事实（代理被
-// 软删/展开失败时 Proxy 为空而绑定仍在），Proxy 是装载器展开后的规格。两者任一非空
-// 即绑定——只看 Proxy 会把"绑定但展开缺失"误判成直连（那正是 spec §4.7 的 L8）。
-func accountEgressBound(acc *domain.Account) bool {
-	return acc != nil && (acc.ProxyID != nil || acc.Proxy != nil)
+// accountEgress 只在配置面流转；代际和出口来自同一次账号读取。
+// client 恒非 nil，但 primaryOK=false 时只是占位，不得用于业务出站。
+type accountEgress struct {
+	client    *egressapi.Client
+	set       *egressSet // 直连和单项不分配集合
+	primaryOK bool
+
+	identityRevision, failureEpoch, bpsAuthEpoch int64
 }
 
-// egressConfigSkip 报告账号在**配置面**（accountRuntime 的 universe）上是否该被跳过：
-// 绑定但未展开（ProxyID 在、Proxy 为空；spec §4.7 L8），**且池已注入**。
-//
-// 为什么是"跳过"而不是"报错"：这个形状是**运行期数据事实**——代理被软删/缺失时
-// 装载器会保留 ProxyID、把 Proxy 留空（repository 的 expandAccountProxy），一次软删
-// 就会造出来，它不是装配错误。报错意味着一个陈旧绑定把整批装载打掉（fullLocked 返回
-// error ⇒ 整组配置不发布），是可用性回退。而跳过与 routableFor 的结论一致：它本来就
-// 不可派发，永远不会成为请求出口，所以"配置面上没有出口"才是这个账号的真话。
-//
-// 池未注入时**不跳过**：那一侧的判据是"有绑定就必须有池"，由 egressClientFor 报
-// ErrEgressNotWired——陈旧绑定不能把既有判据吃掉。
-func egressConfigSkip(pool EgressPool, acc *domain.Account) bool {
-	return pool != nil && accountEgressBound(acc) && acc.Proxy == nil
+// members 保留原始顺序、停用项和同规格别名，硬绑定仍可逐 ID 验证。
+// active 只含每个规格首个可用成员的下标；不可用成员不向池申请 client。
+type egressSet struct {
+	members []egressMember
+	active  []int
+}
+
+type egressMember struct {
+	id        int64
+	key       domain.EgressResourceKey
+	available bool
+	client    *egressapi.Client
+}
+
+func versionedEgress(a *domain.Account, client *egressapi.Client, set *egressSet, ok bool) accountEgress {
+	return accountEgress{client: client, set: set, primaryOK: ok,
+		identityRevision: a.IdentityRevision, failureEpoch: a.FailureEpoch, bpsAuthEpoch: a.BPSAuthEpoch}
+}
+
+// 重派生组成员或构造资源批次时，只投影同一片不可变叶，不重新查池。
+func (av *snapshotStatic) accountEgress() accountEgress {
+	return versionedEgress(&av.acc, av.egress, av.egressSet, av.egressOK)
+}
+
+// 单项绑定未展开仍按 L8 从配置全集排除。多项首行缺失不能排除尾项。
+func egressConfigSkip(a *domain.Account) bool {
+	return a.ProxyID != nil && a.Proxy == nil && len(a.AdditionalProxyIDs) == 0
 }
 
 // egressNotWiredErr 是装配违例的**唯一**错误构造点：账号 + 绑定代理 id（ProxyID 为
@@ -91,48 +108,77 @@ func egressNotWiredErr(acc *domain.Account) error {
 	return fmt.Errorf("%w: account %d → proxy spec", ErrEgressNotWired, acc.ID)
 }
 
-// egressClientFor 是账号出口的**唯一解析点**：快照期（buildSnapshots）与配置期
-// （accountRuntime.fullLocked）都走这里，两条路径不可能对"绑定/未装配"给出不同结论。
-//
-// 池未注入（nil）不是"补一个空池"，而是两条不同的事实：
-//
-//   - 未绑定账号：直连是**确定状态**，用 unwiredDirectEgress（默认传输，与删掉的空
-//     底座池同形）——"没配代理"的部署照常工作；
-//   - 绑定账号：**装配违例**，返回 ErrEgressNotWired，绝不退化成直连（那会让"配了
-//     代理"的账号从别人的 IP 出栈，且没人知道）。
-//
-// 池在、但给不出 client（接口契约违约）同样按装配违例处理：数据面 `sel.Egress.HTTP()`
-// 是裸调用，宁可装载期报错，也不把 nil 指针发给热路径。
-//
-// **"绑定但未展开"（ProxyID != nil && Proxy == nil，spec §4.7 L8）的可达性边界**——
-// 这个形状在真实数据里会出现（`repository` 的 expandAccountProxy 在代理被软删/缺失时
-// 保留 ProxyID、把 Proxy 留成 nil）。谁见得到它：
-//
-//   - 快照面（buildSnapshots）：**见得到**。它按组枚举**全部**账号、不过滤 routable，
-//     所以这里会给该账号解析出一个直连 client。但结果落在一片 routable=false 的叶子上
-//     （routableFor 对这个形状恒 false），候选过滤永不选中它 ⇒ 这个指针**永远不会成为
-//     任何请求的出口**，危害面为零。快照面因此不额外处置：跳过它要在快照面再复制一份
-//     "L8 ⇒ 无出口"的策略，而那里唯一的消费者是请求路径。
-//   - 配置面（accountRuntime.fullLocked）：**见得到，且必须处置**。它的 universe 直接
-//     变成传输资源表的保留键与 prune 的 active 集，"绑定账号持直连"会作为**配置事实**
-//     被登记（见 egressConfigSkip：池已注入时跳过该账号；池未注入时不跳过，仍报
-//     ErrEgressNotWired）。
-//
-// 两条规则不冲突，因为它们回答两个不同的问题：叶子需要一片可读的出口指针（哪怕永不
-// 使用），配置需要一句真话（这个账号此刻没有出口）。
-func egressClientFor(pool EgressPool, acc *domain.Account) (*egressapi.Client, error) {
+// resolveAccountEgress 是路由快照和未编组配置的唯一解析点。缺池是装配错误，
+// 绑定缺失、禁用或损坏只影响本账号。FirstEnabledProxy 同时校验完整 ID 序列。
+func resolveAccountEgress(pool EgressPool, a *domain.Account) (accountEgress, error) {
+	if a == nil {
+		a = &domain.Account{}
+	}
+	first, ok := a.FirstEnabledProxy()
 	if pool == nil {
-		if accountEgressBound(acc) {
-			return nil, egressNotWiredErr(acc)
+		if !ok || first != nil {
+			return accountEgress{}, egressNotWiredErr(a)
 		}
-		return unwiredDirectEgress, nil
+		return versionedEgress(a, unwiredDirectEgress, nil, true), nil
 	}
-	eg := pool.Direct()
-	if acc != nil && acc.Proxy != nil {
-		eg = pool.For(specOfDomain(acc.Proxy))
+	client := pool.Direct()
+	if client == nil {
+		return accountEgress{}, egressNotWiredErr(a)
 	}
-	if eg == nil {
-		return nil, egressNotWiredErr(acc)
+	if len(a.AdditionalProxyIDs) == 0 {
+		if first != nil {
+			spec := first.EgressSpec()
+			client = pool.For(spec)
+			if client == nil {
+				return accountEgress{}, egressNotWiredErr(a)
+			}
+		}
+		return versionedEgress(a, client, nil, ok), nil
 	}
-	return eg, nil
+	if len(a.AdditionalProxyIDs) >= domain.MaxAccountProxies {
+		return versionedEgress(a, client, nil, false), nil
+	}
+	ids := a.ProxyIDs()
+	set := &egressSet{members: make([]egressMember, len(ids)), active: make([]int, 0, len(ids))}
+	for i, id := range ids {
+		m := &set.members[i]
+		m.id = id
+		p := a.Proxy
+		if i > 0 {
+			if i > len(a.AdditionalProxies) {
+				continue
+			}
+			p = a.AdditionalProxies[i-1]
+		}
+		if p == nil || p.ID != id {
+			continue
+		}
+		spec := p.EgressSpec()
+		if spec == (egressapi.Spec{}) {
+			continue
+		}
+		m.key = spec.Key()
+		if !ok || !p.Enabled {
+			continue
+		}
+		m.available = true
+		for _, j := range set.active {
+			if set.members[j].key == m.key {
+				m.client = set.members[j].client
+				break
+			}
+		}
+		if m.client != nil {
+			continue
+		}
+		m.client = pool.For(spec)
+		if m.client == nil {
+			return accountEgress{}, egressNotWiredErr(a)
+		}
+		set.active = append(set.active, i)
+	}
+	if len(set.active) != 0 {
+		client = set.members[set.active[0]].client
+	}
+	return versionedEgress(a, client, set, len(set.active) != 0), nil
 }

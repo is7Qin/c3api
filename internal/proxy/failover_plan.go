@@ -35,12 +35,13 @@ func (p *Proxy) newPlan(identity api.AttemptPlanIdentity, route api.RouteRef, ex
 // route/quality/model identity, so the lease is released and the selection
 // fails closed as format-unavailable — never dispatched under a fabricated
 // identity.
-func validatedReservation(sel *api.Selection, attempt api.Attempt, err error) (*api.Selection, api.Attempt, error) {
+func validatedReservation(plan *scheduler.AttemptPlan, sel *api.Selection, attempt api.Attempt, err error) (*api.Selection, api.Attempt, error) {
 	if err != nil {
 		return nil, api.Attempt{}, err
 	}
 	if attempt.Validate() != nil {
 		sel.HandleOrDetached().Release()
+		plan.AbandonLastAttempt()
 		return nil, api.Attempt{}, api.ErrFormatUnavailable
 	}
 	// 财务上下文随选中固定（spec 2026-10-09 §4.2/§4.6）：供给准入门放行候选时
@@ -103,7 +104,8 @@ func (p *Proxy) shouldRetryWithPlan(ctx context.Context, o AttemptOutcome, hard 
 // selection lane and fails closed. The settled Attempt threads alongside the
 // selection (session-local projection).
 func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection, api.Attempt, error) {
-	return validatedReservation(p.sched.ReserveAttempt(plan))
+	sel, attempt, err := p.sched.ReserveAttempt(plan)
+	return validatedReservation(plan, sel, attempt, err)
 }
 
 // The loop has already released the previous lease and checked CanRetry and
@@ -129,20 +131,42 @@ func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *a
 		}
 	}
 	var err error
+	var repeat bool
 	if earliest.IsZero() {
 		next, attempt, err = p.selectNextWithPlan(plan)
-		if err == nil || !a.Unsent || limit.punish || !errors.Is(err, api.ErrAttemptsExhausted) {
-			return next, attempt, nil
+		if err != nil && (!a.Unsent || limit.punish || !errors.Is(err, api.ErrAttemptsExhausted)) {
+			return nil, api.Attempt{}, nil
 		}
 	}
-	if ok, local := p.waitRetry(r, st, model, scheduler.PreviousTarget(plan), started, earliest); !ok {
+	if next == nil {
+		if ok, local := p.waitRetry(r, st, model, scheduler.PreviousTarget(plan), started, earliest); !ok {
+			return nil, api.Attempt{}, local
+		}
+		if !earliest.IsZero() {
+			next, attempt, err = p.selectNextWithPlan(plan)
+		}
+		if !limit.punish && errors.Is(err, api.ErrAttemptsExhausted) {
+			next, attempt, err = p.sched.ReservePrevious(plan)
+			next, attempt, _ = validatedReservation(plan, next, attempt, err)
+			repeat = true
+		}
+	}
+	if next != nil {
+		// 换号即换一份 SDK 派生结果，包含从多出口换到单出口的情况。
+		if rm, ok := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta); ok {
+			rm.bookKey = sdkbridge.BookKey{}
+		}
+		if repeat {
+			if scheduler.SamePreviousEgress(plan, limit.previous, requestEgressHint(r, plan, next)) {
+				return next, attempt, nil
+			}
+			// No new attempt: exhaust the original 429 with its own body and hint.
+		} else if local = p.finalizeEgress(r, plan, next); local == nil {
+			return next, attempt, nil
+		}
+		next.HandleOrDetached().Release()
+		plan.AbandonLastAttempt()
 		return nil, api.Attempt{}, local
-	}
-	if !earliest.IsZero() {
-		next, attempt, err = p.selectNextWithPlan(plan)
-	}
-	if !limit.punish && errors.Is(err, api.ErrAttemptsExhausted) {
-		next, attempt, _ = validatedReservation(p.sched.ReservePrevious(plan))
 	}
 	return next, attempt, nil
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/continuation"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -241,6 +242,160 @@ func TestContFrameID(t *testing.T) {
 }
 
 // --- REST create side ---
+
+func multiEgressRoute(t *testing.T, upstream string, formats ...domain.RequestFormat) (*admissionFixture, []*egressForwardProxy, *contHook) {
+	t.Helper()
+	p := newEgressPathProxy(t, upstream, formats, "", false)
+	f := &admissionFixture{Proxy: p, accounts: p.sched.Loader().(noopLoader).accs[10]}
+	f.accounts[0].MaxConcurrency = 1
+	lines := installTestEgresses(t, p)
+	mr, store, hook := contFixture(t)
+	mr.SetTime(fileTime)
+	f.cont, f.waiting, f.cfg.ConcurrencyWaitTimeout = store, admission.New(4), 5*time.Second
+	return f, lines, hook
+}
+
+func testEgressPin(line *domain.Proxy) domain.EgressPin {
+	return domain.EgressPin{ProxyID: line.ID, Key: line.EgressSpec().Key()}
+}
+
+func bindPreviousEgress(t *testing.T, f *admissionFixture, protocol, id string, pin domain.EgressPin) {
+	t.Helper()
+	format, op := domain.FormatOpenAIResponses, domain.OperationTag(domain.OpResponses)
+	if protocol == contProtocolWS {
+		format, op = domain.FormatOpenAIResponsesWS, domain.OpResponsesWS
+	}
+	a := f.accounts[0]
+	fp, err := domain.AccountCandidateFingerprint(a)
+	require.NoError(t, err)
+	status, err := f.cont.Bind(t.Context(), continuation.BindRequest{
+		UserID: 1, GroupID: 10, RouteClassID: contRouteID(t, format, "gpt-4o", op), ProtocolTag: protocol,
+		ContinuationID: id, AccountID: a.ID, IdentityRevision: a.IdentityRevision, Fingerprint: fp, Egress: pin,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "created", status)
+}
+
+func TestMultiEgressBindingDispatch(t *testing.T) {
+	for _, how := range []string{"sync", "async after wait"} {
+		t.Run(how, func(t *testing.T) {
+			up := newEgressFaceUpstream(t)
+			f, lines, _ := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+			want := testEgressPin(f.accounts[0].Proxy)
+			if how == "sync" {
+				w := postMedia(f.Proxy, "/v1/responses", mediaUserAudio)
+				require.Equal(t, 200, w.Code, w.Body.String())
+			} else {
+				f.contBinder = NewContBindWorker(f.cont, nil, ContBindConfig{})
+				holder, _ := f.hold(t, domain.FormatOpenAIResponses)
+				done := f.follow(t, `{"stream":true,`+mediaUserAudio[1:])
+				holder.Handle.Release()
+				w := <-done
+				require.Equal(t, 200, w.Code, w.Body.String())
+				require.Equal(t, 1, f.contBinder.Queued())
+				require.NoError(t, f.contBinder.Close(t.Context()))
+			}
+			b, ok := contLookupBinding(t, f.cont, contProtocolREST, "rsp_1")
+			require.True(t, ok)
+			require.Equal(t, want, b.Egress)
+			w := postMedia(f.Proxy, "/v1/responses", `{"previous_response_id":"rsp_1",`+mediaUserAudio[1:])
+			require.Equal(t, 200, w.Code, w.Body.String())
+			require.Len(t, lines[0].requested(), 2)
+			// Another independent call must spend the next turn, not a third one.
+			f.cont = nil // fake upstream always returns the same ID
+			require.Equal(t, 200, postMedia(f.Proxy, "/v1/responses", mediaUserAudio).Code)
+			require.Len(t, lines[1].requested(), 1)
+			require.Empty(t, lines[2].requested())
+		})
+	}
+}
+
+func TestMultiEgressFirstHopHardPin(t *testing.T) {
+	up := newEgressFaceUpstream(t)
+	f, lines, _ := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+	f.SetAttemptLogs(&f.attempts)
+	line := f.accounts[0].AdditionalProxies[0]
+	bindPreviousEgress(t, f, contProtocolREST, "resp_prev", testEgressPin(line))
+	lines[1].Close()
+	require.Equal(t, 502, postMedia(f.Proxy, "/v1/responses", admissionFollowUp).Code)
+	require.Len(t, f.attempts.snapshot(), 1)
+	w := postMedia(f.Proxy, "/v1/responses", admissionFollowUp)
+	require.Equal(t, 503, w.Code)
+	require.Contains(t, w.Body.String(), errContUnavailable.msg)
+	require.Len(t, f.attempts.snapshot(), 1, "an avoided pin must fail before another dispatch")
+	hits, _ := up.counts()
+	require.Zero(t, hits)
+	ri, _ := f.sched.Runtime(1)
+	require.Zero(t, ri.Concurrency)
+}
+
+func TestMultiEgressBindingExact(t *testing.T) {
+	for _, how := range []string{"cold pin", "alias", "legacy", "disabled", "removed", "changed on wake"} {
+		t.Run(how, func(t *testing.T) {
+			up := newEgressFaceUpstream(t)
+			f, lines, hook := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+			a := f.accounts[0]
+			line := a.AdditionalProxies[0]
+			if how == "alias" {
+				line.Host, line.Port = a.Proxy.Host, a.Proxy.Port
+				a.AdditionalProxies[1].Enabled = false
+				f.reload(t)
+			}
+			pin := testEgressPin(line)
+			if how == "legacy" {
+				pin = domain.EgressPin{}
+			}
+			bindPreviousEgress(t, f, contProtocolREST, "resp_prev", pin)
+			hook.n.Store(0)
+			var w *httptest.ResponseRecorder
+			switch how {
+			case "cold pin", "changed on wake":
+				holder, _ := f.hold(t, domain.FormatOpenAIResponses)
+				done := f.follow(t, admissionFollowUp)
+				if how == "changed on wake" {
+					line.Port = a.Proxy.Port
+					f.reload(t)
+				}
+				holder.Handle.Release()
+				w = <-done
+			default:
+				if how == "disabled" {
+					line.Enabled = false
+				} else if how == "removed" {
+					a.AdditionalProxyIDs, a.AdditionalProxies = a.AdditionalProxyIDs[1:], a.AdditionalProxies[1:]
+				}
+				f.reload(t)
+				scans := 0
+				if how == "alias" {
+					f.cfg.FailoverAttempts = 1
+					f.sched.SetInstancesProvider(gateOnN(func() { scans++ }))
+				}
+				w = postMedia(f.Proxy, "/v1/responses", admissionFollowUp)
+				if how == "alias" {
+					require.Equal(t, 2, scans, "discard the resolved representative and repin, not overwrite it")
+				}
+			}
+			hits, marked := up.counts()
+			if how == "cold pin" || how == "alias" {
+				require.Equal(t, 200, w.Code, w.Body.String())
+				require.Equal(t, 1, marked)
+				require.EqualValues(t, 2, hook.n.Load(), "one lookup, one bind")
+				b, ok := contLookupBinding(t, f.cont, contProtocolREST, "rsp_1")
+				require.True(t, ok)
+				require.Equal(t, pin, b.Egress, "exact alias ID, even with a single active spec")
+				if how == "cold pin" {
+					require.Len(t, lines[1].requested(), 1)
+				}
+			} else {
+				require.Equal(t, 409, w.Code, w.Body.String())
+				require.Zero(t, hits)
+				require.EqualValues(t, 1, hook.n.Load())
+			}
+			ri, _ := f.sched.Runtime(a.ID)
+			require.Zero(t, ri.Concurrency)
+		})
+	}
+}
 
 func TestContinuationRESTCreateACKCanonicalIdentity(t *testing.T) {
 	_, s, hook := contFixture(t)

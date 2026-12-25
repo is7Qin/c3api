@@ -76,6 +76,49 @@ func TestReconcileStaleBatchPreservesNewEntry(t *testing.T) {
 		"旧批次的账号缺失必须与新批次共享 gen 准入（不得删掉新配置的条目）")
 }
 
+func TestApplyBatchRemovalOverlappingPublication(t *testing.T) {
+	for _, order := range []string{"after_held_read", "third_overtakes_second"} {
+		t.Run(order, func(t *testing.T) {
+			table := sdkbridge.NewClientTable()
+			adapter := sdkbridge.NewCodex(nil, nil, table, sdkbridge.RotationDeps{})
+			s := &Scheduler{publisher: &routingPublisher{}, cfg: Config{ClientResources: table}}
+			// Inline the two halves of withPublisherLock so a paused lock-external
+			// reclaim can be resumed at a precise point in the next publication.
+			issue := func(all []*domain.Account, afterRead func()) *poolReclaim {
+				b := s.newReclaim()
+				s.publisher.mu.Lock()
+				defer s.publisher.mu.Unlock()
+				held := s.clientAccounts()
+				if afterRead != nil {
+					afterRead()
+				}
+				cfg, err := s.accounts.fullLocked(nil, all, nil, held)
+				require.NoError(t, err)
+				b.config = &cfg
+				return b
+			}
+			first := issue([]*domain.Account{{ID: 7}}, nil)
+			resume := func() {
+				first.run()
+				_, err := adapter.Prepare(&domain.AccountCredential{AccountID: 7, PATKey: "test"})
+				require.NoError(t, err)
+				require.NotNil(t, table.Get(7))
+			}
+			if order == "after_held_read" {
+				issue(nil, resume).run()
+			} else {
+				second := issue(nil, nil)
+				third := issue(nil, nil)
+				resume()
+				third.run()
+				second.run()
+			}
+			require.Empty(t, table.Accounts(), "a late resource must be removed by the winning batch")
+			require.Empty(t, issue(nil, nil).config.batch.Directives, "completed removals must stop repeating")
+		})
+	}
+}
+
 // TestPoolDisappearanceOnlyRetiresThreads 池消失 ≠ 账号移除（§3.3b-4）：K 变 0 让池
 // 从注册表消失时，只退役会话线程；账号的传输资源（Auth/usage/client 桶）不动——
 // 它仍在账号全集里，资源回收只由全集差分决定。

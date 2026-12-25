@@ -677,6 +677,28 @@ func TestEmptyInstallationSkipsStore(t *testing.T) {
 	require.NotEmpty(t, sessionIDOf(pool.Slot(0)), "本地随机持久 session 仍非空")
 }
 
+func TestClaimIndexed(t *testing.T) {
+	pool := newTestPool(3, testPolicy())
+	for _, i := range []int{2, 0} {
+		s, index := pool.ClaimAffineIndexed(5)
+		require.Equal(t, i, index)
+		require.Same(t, pool.Slot(i), s)
+		defer s.Release()
+	}
+	s, i := pool.ClaimIndexed()
+	require.Equal(t, 1, i)
+	require.Same(t, pool.Slot(i), s)
+	defer s.Release()
+	for _, p := range []*Pool{pool, nil, {}} {
+		s, i = p.ClaimIndexed()
+		require.Nil(t, s)
+		require.Equal(t, -1, i)
+		s, i = p.ClaimAffineIndexed(0)
+		require.Nil(t, s)
+		require.Equal(t, -1, i)
+	}
+}
+
 // TestClaimAffineSticksAndSpreads V3：同 affinity 串行（释放后）⇒ 同槽位；两个
 // `h % K` 不同的 affinity ⇒ 不同槽位。
 func TestClaimAffineSticksAndSpreads(t *testing.T) {

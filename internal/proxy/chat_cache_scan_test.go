@@ -59,7 +59,11 @@ func checkChatCacheIngress(t *testing.T, body []byte) {
 		for i := range got {
 			got[i] = []byte("stale")
 		}
-		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &got, chat)
+		var bps *[2][]byte
+		if !chat {
+			bps = new([2][]byte)
+		}
+		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &got, chat, bps)
 		require.Equal(t, wantDup, dup)
 		if dup == "" {
 			require.Equal(t, want, got)
@@ -94,9 +98,9 @@ func TestChatCacheIngressParity(t *testing.T) {
 	checkChatCacheIngress(t, []byte(`{"x":`+strings.Repeat(`[`, 9000)+`{"model":1}`+strings.Repeat(`]`, 9000)+`,"model":"m"}`))
 	body := []byte(`{"stream":true,"model":"m","service_tier":null,"prompt_cache_key":"k","conversation_id":"c","session_id":"s","model":"late"}`)
 	var vals [6][]byte
-	bad, _ := scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+	bad, _ := scanRequestFields(body, sensitiveBodyKeys, &vals, true, nil)
 	require.Equal(t, "model", bad)
-	bad, _ = scanRequestFields([]byte(chatCacheSix+`,"session_id":"late","service_tier":"flex"}`), sensitiveBodyKeys, &vals, true)
+	bad, _ = scanRequestFields([]byte(chatCacheSix+`,"session_id":"late","service_tier":"flex"}`), sensitiveBodyKeys, &vals, true, nil)
 	require.Empty(t, bad)
 	require.Equal(t, [6][]byte{[]byte(`true`), []byte(`"m"`), []byte(`null`), []byte(`"k"`), []byte(`"c"`), []byte(`"s"`)}, vals)
 
@@ -165,17 +169,17 @@ func TestChatCacheMessageBorrow(t *testing.T) {
 		`{"conversation_id":"c","messages":[],"conversation_id":"c"}`,
 		chatCacheSix + `,"messages":[],"session_id":null}`,
 	} {
-		dup, messages := scanRequestFields([]byte(raw), sensitiveBodyKeys, &vals, true)
+		dup, messages := scanRequestFields([]byte(raw), sensitiveBodyKeys, &vals, true, nil)
 		require.Empty(t, dup, raw)
 		require.Nil(t, messages, raw)
 		checkChatCacheIngress(t, []byte(raw))
 	}
 	body := []byte(`{"prompt_cache_key":null,"conversation_id":"","session_id":1,"service_tier":null,"service_tier":"flex","messages":[],"x":"a\\b"}`)
-	dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+	dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true, nil)
 	require.Empty(t, dup)
 	require.Equal(t, `[]`, string(messages))
 	require.Zero(t, testing.AllocsPerRun(500, func() {
-		scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+		scanRequestFields(body, sensitiveBodyKeys, &vals, true, nil)
 	}))
 	r, rd := entryRequest(raw, nil)
 	w, rm := httptest.NewRecorder(), &reqMeta{}

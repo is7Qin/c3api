@@ -266,7 +266,7 @@ func Head() (version int64, phase string) {
 //     （`{16}`：0023 是纯 DDL、无数据回填、无需停机滚升）。
 //   - 24 = `0024_subscription_contract`（契约步：`temp_balances → users` 外键改
 //     ON DELETE CASCADE + `orders` 的两条部分唯一 + 一条同槽部分索引）。
-//     **不抬 `RequiredVersion`**（仍 23）：0024 只收紧约束、不加表/列，新二进制在
+//     **不抬 `RequiredVersion`**（仍 23）：0024 只收紧约束、不加表/列，head=24 的二进制在
 //     head=23 / contract=13 的库上**静默** serve，两条判据分开读——head 闸门是
 //     `db_head < RequiredVersion`，`db_head(23) >= 23` 通过（`db_head(23) <
 //     binary_head(24)` 本身**不**判 readonly，head=22 才 readonly）；contract 闸门
@@ -280,6 +280,9 @@ func Head() (version int64, phase string) {
 //     下一个 expand 版本会让两者重新分叉。
 //     `needsZeroInstances()` 仍 `{16}`：0024 不是数据缩放（`decide_test.go` 要求停机
 //     清单里的版本必须是 **expand** 阶段，而 contract 的闸门是 `-allow-contract`）。
+//   - 25 = `0025_account_egress`（expand）：ent 查询账号时会读 additional_proxy_ids 和
+//     bps_auth_epoch，head<25 会报 42703。contract 仍为 24；旧实例不认识尾项与独立
+//     凭据代际，需停机切换。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -288,7 +291,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 23
+const RequiredVersion int64 = 25
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -329,12 +332,13 @@ const LegacyFixture = "aba8042e.sql"
 //     `subscription_events`（含两条部分唯一索引与五个普通索引）与 `orders` 的
 //     kind/subscription_id/cycle_index/segment 四列 + 三条 CHECK + 一条 FK +
 //     一条 (kind, status, created_at) 索引）。
-//   - "0024" 是当前 head 的完整 shape（0001 … 0024：在 0023 之上把
+//   - "0024" 是上一版 head 的历史 shape（0001 … 0024：在 0023 之上把
 //     `temp_balances → users` 外键改成 ON DELETE CASCADE，并给 `orders` 加两条部分唯一
 //     （orders_one_pending_subscription_per_user / orders_one_pending_segment）与一条
 //     部分索引 orders_subscription_slot）。这是**第一份记录 contract 之后形状的 head
 //     快照**：它比 0023 快照少了旧外键定义、多了三条索引——逐字节比对因此是「契约真的
 //     落地」的机械证据。
+//   - "0025" 是当前 head 的完整 shape：accounts 新增出口尾项与 BPS 凭据代际列和约束。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -506,7 +510,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0023" 历史冻结、"0024" 当前 head；"0012"/"0014" 与
+	// "0003" … "0024" 历史冻结、"0025" 当前 head；停机清单里的版本不可收养；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。
@@ -598,8 +602,8 @@ func Verify(ctx context.Context, db *sql.DB) (Verdict, error) {
 	return newRunner(db, migrationFS, LockOptions{}).verify(ctx)
 }
 
-// needsZeroInstances 是「必须先把所有实例缩到 0 才能应用」的版本清单（当前只有
-// 0016 金额单位整体缩放）。
+// needsZeroInstances 是「必须先把所有实例缩到 0 才能应用」的版本清单。
+// 0025 加列虽属 expand，旧实例却只会使用首项、按 K 查找 BPS 凭据，不能混跑。
 //
 // 为什么是代码常量而不是从迁移文件头推断：与 RequiredVersion 同一条纪律——「这条
 // 迁移要求在线实例数为 0」不是 schema 的形状，把它编码进文件名/SQL 注释只会多出一处
@@ -612,7 +616,7 @@ func Verify(ctx context.Context, db *sql.DB) (Verdict, error) {
 //
 // 新增一条这样的迁移 = 在这里加一行 + 在 cmd/server/migrate_preflight.go 写明理由；
 // TestNeedsZeroInstances 会钉住「清单里的版本真的存在、且不高于 head」。
-func needsZeroInstances() []int64 { return []int64{16} }
+func needsZeroInstances() []int64 { return []int64{16, 25} }
 
 // NeedsZeroInstances 返回「必须先把实例缩到 0 才能应用」的版本清单（拷贝，防调用方
 // 改到内部清单）。给 `-migrate up` 的 preflight 用（cmd/server）。

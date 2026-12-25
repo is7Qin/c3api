@@ -47,11 +47,11 @@ func (h *AdminAPI) PostAccountsCodexDeviceLogin(w http.ResponseWriter, r *http.R
 // only the device grant, template and optional creation settings.
 func (h *AdminAPI) PostAccountsCodexDeviceLoginComplete(w http.ResponseWriter, r *http.Request) {
 	var in CodexDeviceLoginCompleteBody
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.SupplierUserId)
+	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.ProxyIds, in.SupplierUserId)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return

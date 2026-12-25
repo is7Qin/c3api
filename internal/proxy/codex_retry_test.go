@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/aiclient"
+	"github.com/is7qin/c3api/pkg/egressapi"
 )
 
 const (
@@ -136,6 +139,107 @@ func retryRefusal(r *http.Request, hint string) *http.Response {
 		h.Set("Retry-After", hint)
 	}
 	return &http.Response{Request: r, StatusCode: 429, Header: h, Body: io.NopCloser(strings.NewReader(retryTurn)), ContentLength: int64(len(retryTurn))}
+}
+
+// Exercise the real SDK upgrade refusal without allowing even a direct connection.
+type retryLineTransport struct {
+	ports []string
+}
+
+func (*retryLineTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("unexpected direct request")
+}
+
+func (tr *retryLineTransport) CloneWithProxy(proxy func(*http.Request) (*url.URL, error)) http.RoundTripper {
+	return roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		u, err := proxy(r)
+		if err != nil {
+			return nil, err
+		}
+		tr.ports = append(tr.ports, u.Port())
+		if len(tr.ports) == 1 {
+			return retryRefusal(r, "2"), nil
+		}
+		return retryRefusal(r, "19"), nil
+	})
+}
+
+func TestRetryPreviousEgress(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		slots          int
+		single, change bool
+		want           int
+	}{
+		{"different slot", 2, false, false, 1},
+		{"unavailable", 1, false, false, 1},
+		{"different spec", 1, false, true, 1},
+		{"different spec single", 1, true, true, 1},
+		{"same line", 1, false, false, 2},
+		{"same line single", 1, true, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tr := &retryLineTransport{}
+				f := newRetryFixture(t, tr, domain.CodexResponsesTransportWS, 1, false)
+				a := f.accounts[0]
+				a.MaxConcurrency = tc.slots
+				a.Proxy = &domain.Proxy{ID: 7, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7007, Enabled: true}
+				a.ProxyID = &a.Proxy.ID
+				if !tc.single {
+					a.AdditionalProxyIDs = []int64{8}
+					a.AdditionalProxies = []*domain.Proxy{{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7008, Enabled: true}}
+				}
+				f.reload(t)
+				q, flow := wireObserverHarness(t, f.Proxy)
+				started := time.Now()
+				result := make(chan *httptest.ResponseRecorder, 1)
+				go func() { result <- f.serve(contResponsesReq(retryRequest)) }()
+				synctest.Wait()
+				n, _ := f.waiting.Depth()
+				require.Equal(t, 1, n)
+				require.Len(t, f.attempts.snapshot(), 1)
+				ri, ok := f.sched.Runtime(a.ID)
+				require.True(t, ok)
+				require.Zero(t, ri.Concurrency)
+				require.Zero(t, q.GlobalInflight())
+				if tc.name == "unavailable" {
+					sel, plan, _, err := f.selectWithPlan(10, domain.FormatOpenAIResponses, "gpt-4o", scheduler.AttemptPlanIdentity{}, scheduler.Execution{})
+					require.NoError(t, err)
+					require.NoError(t, scheduler.FinalizeEgress(&plan, sel, scheduler.EgressHint{}))
+					require.True(t, scheduler.NoteProxyFailure(&plan, &egressapi.ProxyFailure{Key: a.Proxy.EgressSpec().Key()}, time.Now()))
+					sel.Handle.Release()
+				}
+				if tc.change {
+					changed := *a.Proxy
+					changed.Port += 10
+					a.Proxy = &changed
+					f.reload(t)
+				}
+				w := <-result
+				require.Equal(t, 429, w.Code)
+				require.GreaterOrEqual(t, time.Since(started), 2*time.Second)
+				require.Less(t, time.Since(started), 3*time.Second)
+				require.Len(t, tr.ports, tc.want)
+				if tc.slots == 2 {
+					require.Equal(t, "7008", tr.ports[0]) // ClaimIndexed starts at slot 1.
+				} else {
+					require.Equal(t, "7007", tr.ports[0])
+				}
+				require.Len(t, flow.snapshot(), tc.want)
+				require.Zero(t, q.GlobalInflight())
+				require.Zero(t, f.sched.RuleEventsSubmitted())
+				if tc.want == 1 {
+					require.Equal(t, "1", w.Header().Get("Retry-After"), "elapsed original hint uses the normal fallback")
+				} else {
+					require.Equal(t, "7007", tr.ports[1])
+					require.Equal(t, "19", w.Header().Get("Retry-After"))
+				}
+				row := f.drain(t, tc.want, 429)
+				require.EqualValues(t, tc.want, *row.AttemptOrdinal)
+			})
+		})
+	}
 }
 
 func TestCodexRetryTurn(t *testing.T) {
@@ -531,6 +635,43 @@ func TestCodexRetryRawReaderHint(t *testing.T) {
 			require.Equal(t, 429, w.Code)
 			require.Equal(t, "1", w.Header().Get("Retry-After"))
 			f.drain(t, 1, 429)
+		})
+	}
+}
+
+func TestCodexRetryConversationWaitCapacity(t *testing.T) {
+	id := strings.Repeat("x", 64<<10)
+	for _, source := range []string{"body", "frame", "header"} {
+		t.Run(source, func(t *testing.T) {
+			var calls atomic.Int32
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return retryRefusal(r, "1"), nil
+			}), domain.CodexResponsesTransportWS, 1, false)
+			f.conversations = newMiniredisBook(t, miniredis.RunT(t))
+			// Room for one unmodified body/frame and the refusal, not a second 64 KiB string.
+			other := f.waiting.Begin(2, 2, 1, 1, (64<<20)-(96<<10))
+			require.NotNil(t, other)
+			defer other.Close()
+			withID := func(body string) string { return strings.TrimSuffix(body, "}") + `,"conversation_id":"` + id + `"}` }
+			want := 1
+			if source == "frame" {
+				client, done := f.openWS(t, withID(wsRoundCreate))
+				require.Contains(t, string(readResponsesWSFrame(t, client)), `"error"`)
+				_ = client.CloseNow()
+				waitAdmissionWSDone(t, done)
+			} else {
+				r := contResponsesReq(withID(retryRequest))
+				if source == "header" {
+					r.Header.Set("Thread-Id", id) // borrowed, even with a body key
+					want = 2
+				}
+				require.Equal(t, http.StatusTooManyRequests, f.serve(r).Code)
+			}
+			require.EqualValues(t, want, calls.Load())
+			n, bytes := f.waiting.Depth()
+			require.Equal(t, 1, n)
+			require.Equal(t, (64<<20)-(96<<10), bytes)
 		})
 	}
 }

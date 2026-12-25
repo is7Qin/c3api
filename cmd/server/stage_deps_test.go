@@ -20,9 +20,9 @@ import (
 // billing 三个来源，「比哪个 Face 小」都恒真，那种断言不可证伪。冻结字段数至少
 // 让「悄悄把整个 Face 塞回来」或「顺手多接一个依赖」必须显式改这张表。
 var stageDepsBaseline = map[string]int{
-	"healthDeps":  11,
+	"healthDeps":  12, // BPS 资源表与 Codex 同批发布。
 	"notifyDeps":  3,
-	"billingDeps": 17,
+	"billingDeps": 18, // 注入同一个 BPS 资源表构造适配器。
 	"codexDeps":   23, // +1: bl.inv.Rotation 方法值，SDK 回调不再同步装载调度快照。
 }
 

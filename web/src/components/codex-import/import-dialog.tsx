@@ -16,7 +16,7 @@ import { PreviewTable } from './preview-table'
 import { ResultView } from './result-view'
 import { getAdapter, type SourceId } from '@/lib/codex-import/adapters'
 import { parseMultiplier, validCacheDomain } from '@/lib/account-config'
-import { PROXY_DIRECT_VALUE, parseProxySelectValue } from '@/lib/account-proxy'
+import { buildAccountPatch, type ProxySelection } from '@/lib/account-proxy'
 import { ProxyPicker } from '@/components/proxy-picker'
 import { importSequential } from '@/lib/codex-import/chunk'
 import type { CredentialKind, NormalizedRow } from '@/lib/codex-import/normalize'
@@ -51,9 +51,12 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
   const [cfgEnabled, setCfgEnabled] = useState<'default' | 'true' | 'false'>('default')
   const [cfgDomain, setCfgDomain] = useState('')
   const [cfgMultiplier, setCfgMultiplier] = useState('')
-  // 出口代理（同上：body 级、只作用于本次新建账号）。哨兵值 = 直连（不发 proxy_id）。
-  const [cfgProxy, setCfgProxy] = useState(PROXY_DIRECT_VALUE)
+  const [cfgProxy, setCfgProxy] = useState<ProxySelection>([])
   const [ownerId, setOwnerId] = useState('')
+  const changeOwner = (next: string) => {
+    if (next !== ownerId) setCfgProxy([])
+    setOwnerId(next)
+  }
   const ownerFields = creationOwnerFields(useAccountSurface().kind, useFeatures().supplier, ownerId)
   const [parseState, setParseState] = useState<{ rows: NormalizedRow[]; parseError?: string }>({ rows: [] })
   const [isPending, setIsPending] = useState(false)
@@ -72,7 +75,7 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
   useEffect(() => {
     setOwnerId('')
     if (!open) return
-    setStep(1); setKind('codex-oauth'); setSource('cpa'); setTab('text'); setRawText(''); setFileName(''); setTemplateId(''); setGroupId(''); setParseState({ rows: [] }); setResult(null); setProgress(null); setCfgEnabled('default'); setCfgDomain(''); setCfgMultiplier(''); setCfgProxy(PROXY_DIRECT_VALUE)
+    setStep(1); setKind('codex-oauth'); setSource('cpa'); setTab('text'); setRawText(''); setFileName(''); setTemplateId(''); setGroupId(''); setParseState({ rows: [] }); setResult(null); setProgress(null); setCfgEnabled('default'); setCfgDomain(''); setCfgMultiplier(''); setCfgProxy([])
   }, [open])
   useEffect(() => { setTemplateId(''); setSource('cpa'); setParseState({ rows: [] }) }, [kind])
   useEffect(() => {
@@ -162,14 +165,11 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
   }
   const importConfig = () => {
     const d = cfgDomain.trim()
-    const cfg: { enabled?: boolean; cache_domain?: string; upstream_cost_multiplier?: number; proxy_id?: number } = {}
+    const cfg: { enabled?: boolean; cache_domain?: string; upstream_cost_multiplier?: number } = {}
     if (cfgEnabled !== 'default') cfg.enabled = cfgEnabled === 'true'
     if (d) cfg.cache_domain = d
     if (cfgMultiplier.trim()) cfg.upstream_cost_multiplier = parseMultiplier(cfgMultiplier)!
-    // 直连（默认）不发键：服务端缺省即不绑定。
-    const proxy = parseProxySelectValue(cfgProxy)
-    if (proxy.kind === 'bind') cfg.proxy_id = proxy.id
-    return { ...cfg, ...ownerFields }
+    return { ...cfg, ...buildAccountPatch([], cfgProxy), ...ownerFields }
   }
   const canNext = step === 1 ? true : step === 2 ? !!source : step === 3 ? validRows.length > 0 && !!templateId && configError() === null : false
   const doImport = async () => {
@@ -242,7 +242,8 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
               <SourceSelect value={source} kind={kind} onChange={setSource} />
               <Alert className="border-primary/20 bg-primary/5"><AlertDescription className="text-sm">{t('accounts.import.infer', { hint: kind === 'codex-oauth' ? t('accounts.import.inferHint.oauth') : t('accounts.import.inferHint.pat') })}</AlertDescription></Alert>
             </div>}
-            {step === 3 && <div className="space-y-5" data-od-id="import-input-step">
+            {/* 来回切换步骤时保留已选代理的离页名称和停用状态，不重复渲染预览表。 */}
+            {(step === 3 || (cfgProxy.length > 0 && !result)) && <div hidden={step !== 3} className="space-y-5" data-od-id="import-input-step">
               <div>
                 <h3 className="text-base font-semibold">{t('accounts.import.step.input')}</h3>
                 <p className="mt-1 text-sm text-muted-foreground">{t('accounts.import.stepDesc.input')}</p>
@@ -334,19 +335,18 @@ export function CodexImportDialog({ open, onOpenChange, onDone }: { open: boolea
                     <Input id="import-domain" className="h-10" value={cfgDomain} placeholder={t('accounts.cacheDomain.placeholder')} onChange={e => setCfgDomain(e.target.value)} />
                     <p className="text-xs text-muted-foreground">{cfgDomain.trim() === '' ? t('accounts.cacheDomain.currentPrivate') : t('accounts.cacheDomain.currentShared')}</p>
                   </div>
-                  {/* 出口代理（body 级，仅作用于本次新建账号；默认直连 = 不发 proxy_id） */}
-                  <div className="space-y-2">
-                    <Label className="text-sm">{t('accounts.proxy.label')}</Label>
-                    {open && <ProxyPicker value={cfgProxy} onValueChange={setCfgProxy} disabled={isPending} />}
-                    <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
-                  </div>
+                  {ownerFields && <CreationOwnerPicker id="import-owner" value={ownerId} onChange={changeOwner} disabled={isPending} />}
                 </div>
-                {ownerFields && <CreationOwnerPicker id="import-owner" value={ownerId} onChange={setOwnerId} disabled={isPending} />}
+                <div className="space-y-2">
+                  <Label className="text-sm">{t('accounts.proxy.label')}</Label>
+                  {open && <ProxyPicker value={cfgProxy} disabled={isPending} ownerId={ownerFields?.supplier_user_id} onValueChange={v => { if (v !== null) setCfgProxy(v) }} />}
+                  <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
+                </div>
                 {configError() && <p className="text-xs text-destructive">{configError()}</p>}
               </div>
               {parseState.parseError && <Alert variant="destructive"><AlertDescription className="text-sm">{parseState.parseError === 'adapterComingSoon' ? t('accounts.import.source.comingSoon') : parseState.parseError}</AlertDescription></Alert>}
               <div className="flex items-center gap-2 rounded-lg border bg-card px-4 py-3 text-sm"><span className="font-medium">{t('accounts.import.stats.valid')} {validRows.length}</span><span className="text-muted-foreground">/</span><span className={invalidCount ? 'font-medium text-destructive' : 'text-muted-foreground'}>{t('accounts.import.stats.invalid')} {invalidCount}</span><span className="text-muted-foreground">/ {t('accounts.import.stats.total')} {parseState.rows.length}</span></div>
-              {parseState.rows.length > 0 && <PreviewTable rows={parseState.rows} kind={kind} />}
+              {step === 3 && parseState.rows.length > 0 && <PreviewTable rows={parseState.rows} kind={kind} />}
             </div>}
             {step === 4 && (result ? <ResultView result={result} /> : <div className="space-y-5">
               <div>

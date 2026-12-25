@@ -47,6 +47,113 @@ func fileRoute(t *testing.T, formats ...domain.RequestFormat) *admissionFixture 
 	return f
 }
 
+func TestFilesEgressPin(t *testing.T) {
+	var uploads atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v1/files":
+			id := []string{"file-A", "file-B"}[uploads.Add(1)-1]
+			_, _ = w.Write([]byte(filesMetadata(id, 86400)))
+		case "POST /v1/responses":
+			_, _ = w.Write([]byte(`{"model":"gpt-4o","output":[],"usage":{"input_tokens":3,"output_tokens":2}}`))
+		case "GET " + filesPath + "/content":
+			_, _ = w.Write([]byte("WAVE"))
+		case "DELETE " + filesPath:
+			_, _ = w.Write([]byte(`{"object":"file","id":"file-A","deleted":true}`))
+		default:
+			t.Errorf("unexpected operation: %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	t.Cleanup(up.Close)
+	f, lines, _ := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+	f.cfg.FilesModel, f.cfg.FilesTemplateID = "gpt-4o", 1
+	for range 2 {
+		filesStatus(t, f.Proxy, filesUpload(t, "file=audio.wav", "purpose=user_data"), 200)
+	}
+	recs, err := f.cont.LookupFiles(t.Context(), issuingOwner, []string{"file-A", "file-B"})
+	require.NoError(t, err)
+	pin := recs[0].Binding.Egress
+	require.NotZero(t, pin)
+	require.Equal(t, pin, recs[1].Binding.Egress)
+	want := int(pin.ProxyID - 7)
+	require.Len(t, lines[want].requested(), 2)
+	both := strings.Replace(fileInput, `"content":[`, `"content":[{"type":"input_file","file_id":"file-B"},`, 1)
+	require.Equal(t, 200, postMedia(f.Proxy, "/v1/responses", both).Code)
+	filesStatus(t, f.Proxy, httptest.NewRequest(http.MethodGet, filesPath+"/content", nil), 200)
+	filesStatus(t, f.Proxy, httptest.NewRequest(http.MethodDelete, filesPath, nil), 200)
+	require.Len(t, lines[want].requested(), 5)
+}
+
+func TestMultiEgressFirstHopFiles(t *testing.T) {
+	for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			up := newEgressFaceUpstream(t)
+			f, lines, _ := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+			f.cfg.FilesModel, f.cfg.FilesTemplateID = "gpt-4o", 1
+			a := f.accounts[0]
+			idx := fileOwnerHash(issuingOwner) % uint64(len(lines))
+			lines[idx].Close()
+			rec := fileRecordFor(t, a, "file-A")
+			rec.Binding.Egress = testEgressPin(append([]*domain.Proxy{a.Proxy}, a.AdditionalProxies...)[idx])
+			require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+			switch method {
+			case http.MethodPost:
+				filesStatus(t, f.Proxy, filesUpload(t, "file=audio.wav", "purpose=user_data"), 502)
+			case http.MethodGet:
+				filesStatus(t, f.Proxy, httptest.NewRequest(method, filesPath+"/content", nil), 502)
+			case http.MethodDelete:
+				filesStatus(t, f.Proxy, httptest.NewRequest(method, filesPath, nil), 502)
+			}
+			rec.ID = "file-B"
+			require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+			filesStatus(t, f.Proxy, httptest.NewRequest(http.MethodGet, "/v1/files/file-B/content", nil), 503)
+			hits, _ := up.counts()
+			require.Zero(t, hits)
+			require.Zero(t, f.sched.RuleEventsSubmitted())
+		})
+	}
+}
+
+func TestFilesEgressStale(t *testing.T) {
+	for _, how := range []string{"mixed files", "previous conflict", "legacy", "changed on wake"} {
+		t.Run(how, func(t *testing.T) {
+			up := newEgressFaceUpstream(t)
+			f, _, _ := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponses)
+			f.cfg.FilesModel, f.cfg.FilesTemplateID = "gpt-4o", 1
+			a := f.accounts[0]
+			rec := fileRecordFor(t, a, "file-A")
+			if how != "legacy" {
+				rec.Binding.Egress = testEgressPin(a.AdditionalProxies[0])
+			}
+			require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+			body := fileInput
+			switch how {
+			case "mixed files":
+				rec.ID, rec.Binding.Egress = "file-B", testEgressPin(a.Proxy)
+				require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+				body = strings.Replace(body, `"content":[`, `"content":[{"type":"input_file","file_id":"file-B"},`, 1)
+			case "previous conflict":
+				bindPreviousEgress(t, f, contProtocolREST, "resp_prev", testEgressPin(a.Proxy))
+				body = `{"previous_response_id":"resp_prev",` + body[1:]
+			}
+			var w *httptest.ResponseRecorder
+			if how == "changed on wake" {
+				holder, _ := f.hold(t, domain.FormatOpenAIResponses)
+				done := f.follow(t, body)
+				a.AdditionalProxies[0].Port = a.Proxy.Port
+				f.reload(t)
+				holder.Handle.Release()
+				w = <-done
+			} else {
+				w = postMedia(f.Proxy, "/v1/responses", body)
+			}
+			require.Equal(t, 409, w.Code, w.Body.String())
+			hits, _ := up.counts()
+			require.Zero(t, hits)
+		})
+	}
+}
+
 func TestFileOwnershipBeforeReservation(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	for _, tc := range []struct {

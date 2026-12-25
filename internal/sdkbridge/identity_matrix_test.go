@@ -160,9 +160,9 @@ func TestIdentityMatrixEgressOnlyChangesBucket(t *testing.T) {
 	egB := *a.DirectEgress()
 	egB.Spec = egress.New("http", "localhost", 8101, "", "")
 
-	cA, err := a.clientForEntry(p.entry, &egA, domain.CodexResponsesTransportDefault)
+	cA, err := a.clientForEntry(p, &egA, domain.CodexResponsesTransportDefault)
 	require.NoError(t, err)
-	cB, err := a.clientForEntry(p.entry, &egB, domain.CodexResponsesTransportDefault)
+	cB, err := a.clientForEntry(p, &egB, domain.CodexResponsesTransportDefault)
 	require.NoError(t, err)
 
 	require.NotSame(t, cA, cB, "换出口 ⇒ 换桶")
@@ -170,7 +170,7 @@ func TestIdentityMatrixEgressOnlyChangesBucket(t *testing.T) {
 	require.Len(t, testEntryBuckets(a, p.entry), 2, "两个出口各一个桶，互不覆盖")
 
 	// 同出口再取一次命中同一个桶（身份维度不参与 clientKey）。
-	again, err := a.clientForEntry(p.entry, &egA, domain.CodexResponsesTransportDefault)
+	again, err := a.clientForEntry(p, &egA, domain.CodexResponsesTransportDefault)
 	require.NoError(t, err)
 	require.Same(t, cA, again)
 }

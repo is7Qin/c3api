@@ -63,24 +63,15 @@ func toAPIModelMapping(m domain.ModelMapping) *map[string]ModelMappingEntry {
 }
 
 // toAPIAccount 账号领域对象 → 契约类型（Template 字段由仓库预加载）。
-//
-// **只看输入、只做投影**：本函数不再判定任何可见性，也不再需要 ctx（C2/S6 删掉了
-// 这里第二份 owner 判断）。出口代理的两个字段是纯粹的"有没有"投影——
-// `ProxyID != nil && Proxy != nil` ⇒ 两个字段一起出；否则都为 null（解绑、绑定缺失、
-// 以及"调用了看不见的那条代理"在领域对象里是**同一个形状**）。
-//
-// 契约来源（唯一一处）：`AccountRepo` 的读方法（CreateAccount 返回体 / GetAccount /
-// GetAccountWithTemplate / ListAccounts）保证 `Proxy` 已按调用方 scope 展开，看不见
-// 的代理不会出现——规则在 repository/account_repo.go 的 `expandProxies`，门禁在
-// `TestPGAccountReadExpandsProxy`。
-func toAPIAccount(a *domain.Account) Account {
+// 可见性由仓储 expandProxies 决定；仅可见集合恰有一项时回显旧标量。
+func toAPIAccount(scope domain.AccountScope, a *domain.Account) Account {
 	var tpl *Template
 	if a.Template != nil {
 		t := toAPITemplate(a.Template)
 		tpl = &t
 	}
-	proxyID, proxyName := proxyEcho(a)
-	return Account{
+	ids, names := proxyEcho(a)
+	out := Account{
 		ID:             &a.ID,
 		Name:           &a.Name,
 		TemplateID:     &a.TemplateID,
@@ -98,26 +89,41 @@ func toAPIAccount(a *domain.Account) Account {
 		IdentityRevision:       &a.IdentityRevision,
 		UpstreamCostMultiplier: new(multToNormal(domain.MultBp(a.UpstreamCostMultiplierBp))), // bp → 正常值（组倍率边界换算同构）
 		CacheDomain:            a.CacheDomain,
-		// 出口代理（spec-proxy-pool §3.6）投影：两字段同生共死，判定只有
-		// 「仓储展开了吗」一条（见本函数注释）。
-		ProxyId:        proxyID,
-		ProxyName:      proxyName,
-		SupplierUserId: supplierUserIDPtr(a.SupplierUserID), // 0 = 平台自有 ⇒ null
-		CreatedAt:      &a.CreatedAt,
-		UpdatedAt:      &a.UpdatedAt,
-		DeletedAt:      a.DeletedAt, // 软删除时间戳（只读字段，入参不接收）
+		ProxyIds:               ids,
+		ProxyNames:             names,
+		SupplierUserId:         supplierUserIDPtr(a.SupplierUserID), // 0 = 平台自有 ⇒ null
+		CreatedAt:              &a.CreatedAt,
+		UpdatedAt:              &a.UpdatedAt,
+		DeletedAt:              a.DeletedAt, // 软删除时间戳（只读字段，入参不接收）
 	}
+	if scope.Set {
+		// 历史诊断可含已解绑的平台代理 ID/地址，不能据当前绑定推断可见性。
+		out.LastError = nil
+	}
+	if len(ids) == 1 {
+		out.ProxyId, out.ProxyName = &ids[0], &names[0]
+	}
+	return out
 }
 
-// proxyEcho 出口代理回显的两字段投影（**不再做可见性判定**）：绑定列与展开条目
-// 同时存在才回显，否则两字段都为 nil。据此两字段同生共死——不可能出现「有 id
-// 没名字」的半截回显，也不可能靠置空名字掩盖一条调用方看不见的代理。
-func proxyEcho(a *domain.Account) (*int64, *string) {
-	if a.ProxyID == nil || a.Proxy == nil {
-		return nil, nil
+// proxyEcho 只取仓储按作用域展开的条目，跳过缺失或不可见的槽位（不按 enabled 过滤）。
+func proxyEcho(a *domain.Account) (ids []int64, names []string) {
+	if a.ProxyID == nil {
+		return []int64{}, []string{}
 	}
-	id, name := *a.ProxyID, a.Proxy.Name
-	return &id, &name
+	ids = make([]int64, 0, 1+len(a.AdditionalProxies))
+	names = make([]string, 0, cap(ids))
+	add := func(p *domain.Proxy) {
+		if p != nil {
+			ids = append(ids, p.ID)
+			names = append(names, p.Name)
+		}
+	}
+	add(a.Proxy)
+	for _, p := range a.AdditionalProxies {
+		add(p)
+	}
+	return ids, names
 }
 
 // supplierUserIDPtr 归属只读回显：0（平台自有）⇒ nil（契约 null）；非 0 ⇒ 地址。
@@ -130,8 +136,8 @@ func supplierUserIDPtr(uid int64) *int64 {
 
 // toAPIAccountView 账号运行时视图 → 契约类型（AccountView 是平铺结构，
 // 非 allOf 嵌入：所有 Account 字段内联 + concurrency/err_rate/err_count）。
-func toAPIAccountView(v *service.AccountView) AccountView {
-	base := toAPIAccount(v.Account)
+func toAPIAccountView(scope domain.AccountScope, v *service.AccountView) AccountView {
+	base := toAPIAccount(scope, v.Account)
 	return AccountView{
 		ID:         base.ID,
 		Name:       base.Name,
@@ -151,8 +157,10 @@ func toAPIAccountView(v *service.AccountView) AccountView {
 		IdentityRevision:       base.IdentityRevision,
 		UpstreamCostMultiplier: base.UpstreamCostMultiplier,
 		CacheDomain:            base.CacheDomain,
-		ProxyId:                base.ProxyId,        // 代理绑定回显（平铺逐字段拷贝，同款教训）
-		ProxyName:              base.ProxyName,      // 不可见的代理两者都 nil
+		ProxyIds:               base.ProxyIds,
+		ProxyNames:             base.ProxyNames,
+		ProxyId:                base.ProxyId,
+		ProxyName:              base.ProxyName,
 		SupplierUserId:         base.SupplierUserId, // 归属回显（列表展示/清空入口依赖）
 		CreatedAt:              base.CreatedAt,
 		UpdatedAt:              base.UpdatedAt,

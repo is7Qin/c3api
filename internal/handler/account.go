@@ -6,6 +6,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,12 +20,43 @@ import (
 	"github.com/is7qin/c3api/internal/inputmodel"
 )
 
+// 导入/登录的 *int64 无法区分缺席和显式 null。用与生成类型相同的键匹配规则
+// 只判两键是否同传；值仍由严格解码和 service 的统一绑定判据处理。
+func decodeAccountProxyBody(r *http.Request, dst any, batch bool) error {
+	raw, err := httpface.DecodeRaw(r)
+	if err != nil {
+		return err
+	}
+	if err := httpface.Decode(r, dst); err != nil {
+		return err
+	}
+	type proxyKeys struct {
+		ID  json.RawMessage `json:"proxy_id"`
+		IDs json.RawMessage `json:"proxy_ids"`
+	}
+	var body struct {
+		proxyKeys
+		Fields proxyKeys `json:"fields"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return err
+	}
+	keys := body.proxyKeys
+	if batch {
+		keys = body.Fields
+	}
+	if keys.ID != nil && keys.IDs != nil {
+		return errors.New("proxy_id and proxy_ids are mutually exclusive")
+	}
+	return nil
+}
+
 // PostAccounts 创建账号（ServerInterface）。创建体是唯一字段模型的别名
 // （AccountCreate = AccountConfigPatch + required[name,template_id]），直接复用
 // 同一个三态转换；Name/TemplateID 必填由 service 收口判定。
 func (h *AdminAPI) PostAccounts(w http.ResponseWriter, r *http.Request) {
 	var in AccountConfigPatch
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -38,7 +70,7 @@ func (h *AdminAPI) PostAccounts(w http.ResponseWriter, r *http.Request) {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(created))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(domain.AccountScopeFrom(r.Context()), created))
 }
 
 // GetAccounts 账号列表（分页/筛选/排序，含运行时视图，ServerInterface）。
@@ -64,8 +96,9 @@ func (h *AdminAPI) GetAccounts(w http.ResponseWriter, r *http.Request, params Ge
 		return
 	}
 	out := make([]AccountView, 0, len(rows))
+	scope := domain.AccountScopeFrom(r.Context())
 	for _, v := range rows {
-		out = append(out, toAPIAccountView(v))
+		out = append(out, toAPIAccountView(scope, v))
 	}
 	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out})
 }
@@ -81,7 +114,7 @@ func (h *AdminAPI) GetAccountsId(w http.ResponseWriter, r *http.Request, id int6
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	out := toAPIAccount(acc)
+	out := toAPIAccount(domain.AccountScopeFrom(r.Context()), acc)
 	out.Health = toAPIAccountHealth(h.svc.GetAccountHealth(id))
 	httpface.WriteJSON(w, http.StatusOK, out)
 }
@@ -102,7 +135,7 @@ func (h *AdminAPI) GetAccountsIdGroups(w http.ResponseWriter, r *http.Request, i
 // 语法非法 → 400。
 func (h *AdminAPI) PatchAccountsId(w http.ResponseWriter, r *http.Request, id int64, params PatchAccountsIdParams) {
 	var in AccountConfigPatch
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -121,7 +154,7 @@ func (h *AdminAPI) PatchAccountsId(w http.ResponseWriter, r *http.Request, id in
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(domain.AccountScopeFrom(r.Context()), acc))
 }
 
 // parseIfMatch 解析 If-Match 前置条件：nil = 缺席（不做前置条件检查）。接受裸
@@ -178,7 +211,7 @@ func (h *AdminAPI) PostAccountsBatchDelete(w http.ResponseWriter, r *http.Reques
 // 代际。
 func (h *AdminAPI) PostAccountsBatchUpdate(w http.ResponseWriter, r *http.Request) {
 	var in BatchUpdateAccountsBody
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, true); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -217,7 +250,7 @@ func (h *AdminAPI) PostAccountsIdRecover(w http.ResponseWriter, r *http.Request,
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(domain.AccountScopeFrom(r.Context()), acc))
 }
 
 // 创建/导入/登录时 null 与缺席同义，但供应商面必须先判原始键是否在场（含 null）。
@@ -303,23 +336,17 @@ func accountConfigFromBody(ctx context.Context, f *AccountConfigPatch) (inputmod
 		p.CacheDomain = v
 	}
 	p.GroupIDs = f.GroupIds
-	// 出口代理绑定（spec-proxy-pool §3.6 / §6.2 第 6 条）：投影与 supplier_user_id
-	// **同一份** nullableInt64（三态语义不另立一套）；但与归属不同，这一字段在供应商面
-	// **可写**——供应商绑自己的代理是合法写。越界不由 handler 判：绑定谓词只有一处
-	// 实现（service.resolveBindableProxy），它把「平台代理仅管理员可分配 / 私池代理只能
-	// 承载其主的账号」一并兜住并一律回 404（不泄露「别人有这条代理」）。在这里再 400
-	// 一次会把那条谓词劈成两半，且会把「绑自己的代理」误杀。
-	if v, err := nullableInt64(f.ProxyId, "proxy_id"); err != nil {
+	// 两种写法都允许供应商使用。保留标量意图（null → &0），数组仅 [] 表示清空。
+	p.ProxyID, err = nullableInt64(f.ProxyId, "proxy_id")
+	if err != nil {
 		return p, err
-	} else {
-		p.ProxyID = v
 	}
-	return p, nil
+	p.ProxyIDs, err = requiredScalar(f.ProxyIds, "proxy_ids")
+	return p, err
 }
 
-// nullableInt64 可空整数标量的三态投影（归属专用）：缺席 → nil；显式 null → &0
-// （repo 层「清空 = 回平台自有」编码，落 NULL）；正值 → &v；0 → 400（清空只有
-// 一个拼法 null）。
+// nullableInt64 归属与旧代理标量的三态投影：缺席 → nil；显式 null → &0（清空）；
+// 正值 → &v；非正值 → 400。
 func nullableInt64(f interface {
 	IsSpecified() bool
 	IsNull() bool

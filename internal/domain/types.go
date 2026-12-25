@@ -359,6 +359,8 @@ type Account struct {
 	// （失效持久化/latch/健康门槛/continuation）以 (指纹, K) 判定，纯配置写入
 	// 只动 C，不得作废在途判断。
 	IdentityRevision int64
+	// BPSAuthEpoch 只用于 BPS 持久凭据的 Owner 版本；0 = SQL NULL，沿用 K。
+	BPSAuthEpoch int64 `json:"-"`
 	// UpstreamCostMultiplierBp 采购成本倍率（basis points：10000 = 1.0x；0 = 免费）。
 	// 指针即**写入意图**（与 AccountPatch 同款存在性语义）：nil = 未显式提供 →
 	// 落存储默认 ×1（10000）；非 nil = 精确落值——含 0（免费），0 与"未提供"必须
@@ -371,19 +373,15 @@ type Account struct {
 	// **供给准入门**（§4.6）的静态判据：带归属账号在财务快照未就绪时不得入选
 	// 调度 ⇒ 落在静态键（planKey.supplierUserID）内，归属变更即换新叶子。
 	SupplierUserID int64
-	// ProxyID 出口代理绑定（spec-proxy-pool §3.2 持久列 account.proxy_id）：
-	// nil = 直连；非 nil = 绑定该代理条目。指针即"有/无绑定"这一正交事实，
-	// 与可用性（Proxy.Enabled）分开存放——可用性决策位在调度快照里派生
-	// （`snapshotStatic.routable`，spec §4.7），**不是领域对象的一部分**：
-	// 普通读路径不计算它，字段留在对象上会让含义依赖对象来历（C2/S7）。
-	ProxyID *int64
-	// Proxy 绑定展开（装载期按 ProxyID 回填，供回显/排障）。绑定缺失——未绑定，
-	// 或绑定的代理已软删/不存在——时为 nil。本阶段（M1a）恒 nil：装载在 M2
-	// 接线，写入面只搬 ProxyID。
-	Proxy     *Proxy
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	DeletedAt *time.Time // 软删除时间戳；nil = 存活（列表/消费路径过滤；GET 单个可查已删）
+	// ProxyID 沿用单出口列存首项，AdditionalProxyIDs 只存有序尾项；无首项则必须无尾项。
+	ProxyID            *int64
+	AdditionalProxyIDs []int64 `json:"-"`
+	// 代理展开与绑定 ID 同序，缺失/不可见的成员留 nil，不据此判定直连。
+	Proxy             *Proxy
+	AdditionalProxies []*Proxy `json:"-"`
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	DeletedAt         *time.Time // 软删除时间戳；nil = 存活（列表/消费路径过滤；GET 单个可查已删）
 	// GroupIDs 写路径（创建/更新）专用：nil = 不设置/不变；非 nil = 替换账号
 	// 全部分组（含空数组 = 清空）。读路径忽略——编辑回显走 GetAccountGroups
 	// 独立查询（toDomainAccount 不填充该字段）。
@@ -470,6 +468,8 @@ type AccountExt struct {
 	// BPSProfile is the opaque bps-sdk DeviceProfile JSON stored in the identity
 	// envelope. A nil write retains the stored profile; it is not an API response.
 	BPSProfile json.RawMessage `json:"-"`
+	// BPSAuthEpoch 是叶子构造时从账号行冻结的投影，不是 account_exts 列。
+	BPSAuthEpoch int64 `json:"-"`
 	// SIWCProfile is the opaque `codex_identity.siwc` subtree (client_id /
 	// device_id / redirect_uri / scope / subject / id_token / earliest_refresh_at)
 	// projected verbatim from the envelope. A nil write retains the stored
@@ -492,7 +492,8 @@ type CodexImportConfig struct {
 	CacheDomain              *string
 	UpstreamCostMultiplierBp *int // 万分数（10000 = ×1）
 	ProxyID                  *int64
-	SupplierUserID           *int64 // 管理面显式目标；重导时只校验匹配，不转属
+	ProxyIDs                 *[]int64 // 与 ProxyID 互斥；nil = 未提供，显式空数组 = 直连
+	SupplierUserID           *int64   // 管理面显式目标；重导时只校验匹配，不转属
 }
 
 // CodexOAuthImportItem 批量导入 codex-oauth 单行（组合幂等键

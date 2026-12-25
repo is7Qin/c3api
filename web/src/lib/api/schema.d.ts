@@ -1473,7 +1473,7 @@ export interface paths {
         /** 全量更新非密字段 + 凭据三态（不改 last_probe_*：探测结论只由 probe 端点写） */
         put: operations["PutProxiesId"];
         post?: never;
-        /** 软删 + 同事务解绑（绑定该代理的账号回落直连） */
+        /** 软删代理（单出口同事务解绑直连；被多出口账号引用时返回 409，须先改绑） */
         delete: operations["DeleteProxiesId"];
         options?: never;
         head?: never;
@@ -3648,7 +3648,7 @@ export interface paths {
         /** 全量更新自己的条目 + 凭据三态（不改 last_probe_*；改地址同样拒私网） */
         put: operations["PutSupplierProxiesId"];
         post?: never;
-        /** 软删自己的条目 + 同事务解绑（只解绑该供应商自己的账号） */
+        /** 软删自己的代理（单出口同事务解绑直连；被多出口账号引用时返回 409，须先改绑） */
         delete: operations["DeleteSupplierProxiesId"];
         options?: never;
         head?: never;
@@ -4355,6 +4355,10 @@ export interface components {
              */
             DeletedAt?: string | null;
         };
+        /** @description 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。 */
+        AccountProxyIDs: number[];
+        /** @description 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。 */
+        AccountProxyIDsInput: components["schemas"]["AccountProxyIDs"];
         /** @description 创建体 = 唯一字段模型 + 创建必填（name/template_id）；upstream_key 依模板凭据类型条件必填（service 校验）。 */
         AccountCreate: WithRequired<components["schemas"]["AccountConfigPatch"], "name" | "template_id">;
         Account: {
@@ -4388,7 +4392,7 @@ export interface components {
             LifecycleRevision?: number;
             /**
              * Format: int64
-             * @description 身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
+             * @description 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
              */
             IdentityRevision?: number;
             /**
@@ -4403,13 +4407,16 @@ export interface components {
              * @description 供应商归属（null = 平台自有；非空 = 归属该 supplier uid；可在管理面创建时指定，转属走 PATCH /accounts/{id}）
              */
             supplier_user_id?: number | null;
+            proxy_ids: components["schemas"]["AccountProxyIDs"];
+            /** @description 与 proxy_ids 等长、同序的可见代理名称；无可见项时为 []。 */
+            proxy_names: string[];
             /**
              * Format: int64
-             * @description 出口代理 id（null = 直连/未绑定；非 null = 绑定的代理对当前调用方可见）。写面 PATCH /accounts/{id} 的 proxy_id（供应商面亦可写，落 §3.6 绑定谓词，越界 404）
+             * @description 兼容单值：仅当可见代理恰好一项时返回其 ID，否则为 null。
              */
-            proxy_id?: number | null;
-            /** @description 绑定的代理名（与 proxy_id 同生共死：对调用方不可见 ⇒ null。供应商面只回显 owner_uid = 本人的条目；平台代理即使被管理员绑到该供应商账号上也不回显） */
-            proxy_name?: string | null;
+            proxy_id: number | null;
+            /** @description 兼容单值：仅当可见代理恰好一项时返回其名称，否则与 proxy_id 同为 null。 */
+            proxy_name: string | null;
             /** Format: date-time */
             CreatedAt?: string;
             /** Format: date-time */
@@ -4711,9 +4718,10 @@ export interface components {
             upstream_cost_multiplier?: number;
             /**
              * Format: int64
-             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+             * @description 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
              */
             proxy_id?: number;
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         CodexPATImportBody: components["schemas"]["SupplierCodexPATImportBody"] & components["schemas"]["CodexCreationOwner"];
         /** @description 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
@@ -4740,9 +4748,10 @@ export interface components {
             upstream_cost_multiplier?: number;
             /**
              * Format: int64
-             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400 整批拒绝）
+             * @description 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
              */
             proxy_id?: number;
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         /**
          * @description 登录上游；省略 = codex。
@@ -4784,9 +4793,10 @@ export interface components {
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         /** @description 完成调用的结果；pending = 用户尚未授权（可再次调用），其余为终态 */
         CodexDeviceLoginResult: {
@@ -4824,12 +4834,14 @@ export interface components {
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         /**
          * @description 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
+         *     pending 不保存归属或代理绑定；完成登录（含再次授权）时须重新提交，以当次校验为准。
          *     `verifier` 是 PKCE 校验值，可与回调里的 code 换令牌——按凭据处理：不写日志、
          *     不贴工单、不进错误文案。
          */
@@ -4867,9 +4879,10 @@ export interface components {
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 可选：新建账号的出口代理绑定（缺省/0 = 直连；>0 = 绑定该代理；<0 → 400）
+             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         /**
          * @description 发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
@@ -5527,7 +5540,7 @@ export interface components {
                 [key: string]: components["schemas"]["ModelMappingEntry"];
             };
         };
-        /** @description 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；集合 null = 不变、[] = 清空；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。 */
+        /** @description 账号写面唯一字段模型（创建 / PATCH / 批量共用）。三态：字段缺席 = 不变（永不清空）； 可空标量 null = 清空；group_ids 的 null = 不变、[] = 清空；proxy_ids 的 [] = 清空可管理集合，null = 400；不可空标量 null = 400； 可空标量 "" = 400（空串哨兵已取消——清空只有一个拼法 null）。 */
         AccountConfigPatch: {
             name?: string;
             /** Format: int64 */
@@ -5542,7 +5555,11 @@ export interface components {
             upstream_cost_multiplier?: number;
             /** Format: int64 */
             supplier_user_id?: number | null;
-            /** Format: int64 */
+            proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
+            /**
+             * Format: int64
+             * @description 兼容单值：null 等同 proxy_ids: []，正值等同单项数组，只替换可管理集合。 非正值或与 proxy_ids 同传返回 400；可管理集合已有多项时显式修改（含 null）返回 409。
+             */
             proxy_id?: number | null;
         };
         GroupPatch: {

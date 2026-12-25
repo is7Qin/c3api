@@ -180,9 +180,10 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// 零 Redis，回写由会话簿 worker 异步批量完成），不在此处。解析在计划就绪后
 	// 执行（route class 取计划规范身份，与 create 侧绑定键同源），失败一律
 	// fail-closed（missing/expired→410、Redis 不可用→503），零上游拨号。
-	contPrevID := ""
+	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
 	if format == domain.FormatOpenAIResponses {
-		contPrevID = gjson.GetBytes(body, "previous_response_id").String()
+		in.prevID, in.prevAmbiguous = firstPreviousResponseID(body)
+		in.protocol = contProtocolREST
 	}
 
 	// 路由信息：格式 + 调用器 + 请求体。默认 = 客户端格式直连（零转换）；
@@ -193,8 +194,6 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		route.caller = p.imagesCallerFor(r)
 	}
 
-	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
-	in.prevID, in.protocol = contPrevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	var err error
 	in.media, err = inspectMedia(body, format, p.filesEnabled())
@@ -286,17 +285,22 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 			}
 		}
 	}
-	// 续接和派发后的退避都按实际保留容量计。改写后只有 convBody 还会独立持有原体。
+	// 续接与派发后退避按实际容量计。两种标识借用同一原体，改写后最多加计一次。
 	in.size = cap(route.body)
-	if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
+	if (rm.convBody != nil || rm.bpsBody != nil) && len(route.body) > 0 && &route.body[0] != &body[0] {
 		in.size += cap(body)
 	}
-	if contPrevID != "" {
+	if in.prevID != "" || in.prevAmbiguous {
 		p.admitContinuation(&in, &d)
 	}
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(w, &in, &d, start)
 		return
+	}
+	if in.size > cap(route.body) && !rm.hasConv {
+		// 改写后只有 BPS 标识借用原体：续接等待已结束，留摘要供换号，不让长流挂住两份体。
+		rm.bpsReuseKey()
+		in.size = cap(route.body)
 	}
 
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=true（chat/resp/
@@ -363,8 +367,12 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		// 绕过。放在这里而不是各 caller：这是唯一的 JSON 入口，流式/非流式、原生/
 		// 转换、codex 与图片 JSON 一次覆盖（multipart 分支在 if 外，形态无此问题）。
 		var vals [6][]byte
+		var bps *[2][]byte
+		if format == domain.FormatOpenAIResponses {
+			bps = new([2][]byte)
+		}
 		var dup string
-		dup, messages = scanRequestFields(body, sensitiveBodyKeys, &vals, format == domain.FormatOpenAIChat)
+		dup, messages = scanRequestFields(body, sensitiveBodyKeys, &vals, format == domain.FormatOpenAIChat, bps)
 		if dup != "" {
 			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: duplicate "+dup+" key")
 			return
@@ -376,7 +384,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		affinityHash, hasAffinity := affinityIdentity(ch, vals[3], vals[4], vals[5])
 		rm.AffinityHash = affinityHash
 		rm.HasAffinity = hasAffinity
-		rm.setConversation(ch, vals[3], vals[4], vals[5])
+		rm.setConversation(ch, vals[3], vals[4], vals[5], bps)
 		switch {
 		case streamRaw == nil || bytes.Equal(streamRaw, falseBytes) || bytes.Equal(streamRaw, nullBytes):
 			stream = false
@@ -445,15 +453,21 @@ func mayRequireBinding(prevID string, plan api.AttemptPlan) bool {
 // 判据读的是计划上的**构造期政策位**（plan.ContinuationIncompatible），不是控制面
 // 谓词：结论在编译期按逐 Type 能力位算好、构造期一次拷进计划，数据面只读一位
 // （spec §9：政策构造期定型，数据面不回调控制面）。
-func (p *Proxy) resolveContinuationBinding(ctx context.Context, userID, groupID int64, protocolTag, prevID string, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
-	if !mayRequireBinding(prevID, plan) {
+func (p *Proxy) resolveContinuationBinding(in *firstRoute, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
+	if in.prevAmbiguous {
+		if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+			return nil, nil // let the SDK validate the original body; no static retry
+		}
+		return nil, errContAmbiguous
+	}
+	if !mayRequireBinding(in.prevID, plan) {
 		return nil, nil
 	}
 	codexFirst := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
 	if codexFirst && p.cont == nil {
 		return nil, nil
 	}
-	b, ferr := p.contResolve(ctx, userID, groupID, protocolTag, prevID, attempt)
+	b, ferr := p.contResolve(in.r.Context(), in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, attempt)
 	if ferr == errContNotFound && codexFirst {
 		return nil, nil
 	}

@@ -23,6 +23,7 @@ package scheduler
 
 import (
 	"maps"
+	"sync/atomic"
 
 	"github.com/is7qin/c3api/internal/domain"
 	// 出口的值类型与端口都在中立侧：本包只认 egressapi.Client 与 EgressPool。
@@ -33,10 +34,20 @@ import (
 // 批次代号，以及派生出的资源指令。
 type accountConfig struct {
 	gen    uint64
-	egress map[int64]*egressapi.Client
+	egress map[int64]accountEgress
 	// batch 交给传输资源表的指令（账号动作 + 保留键 + 批次代号）。表不认识账号
 	// 全集与"直连必须保留"——那些判断已经在本文件里做完。
-	batch domain.ResourceBatch
+	batch   domain.ResourceBatch
+	applied *atomic.Uint64
+}
+
+// 锁外完成可能乱序。较新的批次已覆盖所有未确认删除，旧回执不能倒退水位。
+func (c *accountConfig) markApplied() {
+	for prev := c.applied.Load(); prev < c.gen; prev = c.applied.Load() {
+		if c.applied.CompareAndSwap(prev, c.gen) {
+			return
+		}
+	}
 }
 
 // accountRuntime 账号配置权威（guarded by publisher.mu）。
@@ -45,7 +56,9 @@ type accountRuntime struct {
 	// universe 上一批的账号全集（id → 当前 responses 出口）。issue 之后归快照
 	// 所有、调用方只读；mergedLocked 每次克隆后覆盖，绝不原地改写——上一批的 map
 	// 可能仍在锁外的 reclaim/ApplyBatch 手里。
-	universe map[int64]*egressapi.Client
+	universe       map[int64]accountEgress
+	pendingDeletes map[int64]uint64 // 等待锁外应用确认的显式删除：账号 → 发出代号
+	applied        atomic.Uint64
 }
 
 // fullLocked 全量装载的批次。`all` 是账号全集（含未编组、`MaxConcurrency=0`、
@@ -55,75 +68,81 @@ type accountRuntime struct {
 // `held` 是传输资源表当前持有的账号 id 快照（配置权威向表要；表不自己差分）。
 // 账号删除由这份全集的差分判定：表里持有、全集里没有 ⇒ 点名 ResourceDelete。
 //
-// 出口解析经 egressClientFor（与 buildSnapshots **同一个**解析点）：绑定账号 + 池
-// 未注入 ⇒ 返回装配违例，整批配置不取号（调用方在 stage 之前就返回）。
-//
-// **绑定但未展开**（ProxyID 在、Proxy 为空；spec §4.7 L8）的账号在池已注入时**不进
-// universe**：它已由 routableFor 判为不可路由，永远不会成为请求出口，给它登记一个直连
-// 出口只会制造"绑定账号持直连"的假事实（并让传输资源表按直连键保留一个用不到的桶）。
-// 池未注入时**不跳过**——那一侧的判据是"有绑定就必须有池"（ErrEgressNotWired），陈旧
-// 绑定不能把它吃掉。两处 universe（全集分支与 byID 回退分支）同一条规则，否则这条
-// 不变量会随装载源能力而变。可达性边界见 egressClientFor 的注释。
+// 编组账号复用静态叶，只有未编组账号需要在这里解析。解析早于 L8 排除：
+// 即使绑定未展开，未接出口池仍是装配违例，本批不取号。
 func (r *accountRuntime) fullLocked(byID map[int64]*accountSnapshot, all []*domain.Account, pool EgressPool, held []int64) (accountConfig, error) {
-	var universe map[int64]*egressapi.Client
-	if all == nil {
-		universe = make(map[int64]*egressapi.Client, len(byID))
-		for id, as := range byID {
-			av := as.static.Load()
-			if av == nil || egressConfigSkip(pool, &av.acc) {
-				continue
-			}
-			universe[id] = av.egress
+	universe := make(map[int64]accountEgress, max(len(byID), len(all)))
+	for _, acc := range all {
+		if acc == nil || byID[acc.ID] != nil {
+			continue
 		}
-	} else {
-		universe = make(map[int64]*egressapi.Client, len(all))
-		for _, acc := range all {
-			if acc == nil || egressConfigSkip(pool, acc) {
-				continue
-			}
-			// 与 buildSnapshots 同一个解析点：未编组账号也要过装配违例判定
-			// （buildSnapshots 只看得到编组账号）。
-			eg, err := egressClientFor(pool, acc)
-			if err != nil {
-				return accountConfig{}, err
-			}
+		eg, err := resolveAccountEgress(pool, acc)
+		if err != nil {
+			return accountConfig{}, err
+		}
+		if !egressConfigSkip(acc) {
 			universe[acc.ID] = eg
 		}
 	}
+	mergeGroupedEgress(universe, byID)
 	return r.issue(universe, held), nil
 }
 
 // mergedLocked 组级增量批次：组级路径不重扫账号表，所以以上一批的账号全集为基线，
 // 再用本次工作根（byID 是折叠后的全量路由根）覆盖其中的账号。
 //
-// 它**不解析出口**（universe 全部取自已发布叶的 av.egress，那些出口是 buildSnapshots
-// 在同一个锁内解析好的）——所以它既不需要池形参，也不可能产生装配违例。此前那个
-// 形参从未被读过：装配违例的判定只应有一处（egressClientFor）。
-//
-// 由此得到的语义（§3.3b-4）：从组里移除账号**不是**账号移除——它仍在账号全集里，
-// 资源保留；真正的删除只由下一次全量装载的账号全集差分发现（与池注册表差分无关）。
+// 离组不等于删除：真正的删除由下一次全量装载的账号全集差分发现。
 func (r *accountRuntime) mergedLocked(byID map[int64]*accountSnapshot, held []int64) accountConfig {
-	universe := make(map[int64]*egressapi.Client, len(r.universe)+len(byID))
+	universe := make(map[int64]accountEgress, max(len(r.universe), len(byID)))
 	maps.Copy(universe, r.universe)
-	for id, as := range byID {
-		if av := as.static.Load(); av != nil {
-			universe[id] = av.egress
-		}
-	}
+	mergeGroupedEgress(universe, byID)
 	return r.issue(universe, held)
+}
+
+func mergeGroupedEgress(universe map[int64]accountEgress, byID map[int64]*accountSnapshot) {
+	for id, as := range byID {
+		av := as.static.Load()
+		if av == nil || egressConfigSkip(&av.acc) {
+			delete(universe, id) // 组级重载不能遗留上批已失效的绑定。
+			continue
+		}
+		universe[id] = av.accountEgress()
+	}
 }
 
 // issue 取号并把快照定型为当前配置。调用方持 publisher.mu —— 代号因此按锁内顺序
 // 单调，传输资源表用"只接受更新的号"拒绝迟到的旧批次。
-func (r *accountRuntime) issue(universe map[int64]*egressapi.Client, held []int64) accountConfig {
+func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) accountConfig {
 	r.gen++
+	// 旧批可能在本批采样 held 之后才建立成员。即使此刻已收到旧批回执，
+	// 上一份全集刚消失的账号仍须点名；后续批次重复携带，直到有删除回执或账号恢复。
+	applied := r.applied.Load()
+	for id, gen := range r.pendingDeletes {
+		if _, restored := universe[id]; restored || gen <= applied {
+			delete(r.pendingDeletes, id)
+		}
+	}
+	removeIfMissing := func(id int64) {
+		if _, ok := universe[id]; !ok {
+			if r.pendingDeletes == nil {
+				r.pendingDeletes = make(map[int64]uint64)
+			}
+			r.pendingDeletes[id] = r.gen
+		}
+	}
+	for id := range r.universe {
+		removeIfMissing(id)
+	}
+	for _, id := range held {
+		removeIfMissing(id)
+	}
 	r.universe = universe
-	return accountConfig{gen: r.gen, egress: universe, batch: resourceBatch(r.gen, universe, held)}
+	return accountConfig{gen: r.gen, egress: universe, applied: &r.applied, batch: resourceBatch(r.gen, universe, r.pendingDeletes)}
 }
 
 // resourceBatch 把「账号全集 → 当前出口」翻译成**资源指令**（策略的唯一定义点）：
 //
-//   - 全集内的账号：ResourceRetain，保留键 = 该账号当前出口（若它不是直连）+ 直连。
+//   - 全集内的账号：ResourceRetain，保留键 = 该账号全部可用代理规格（去重）+ 直连。
 //     **直连恒保留**是这里的策略而不是传输表的特例：usage 快照面没有 Selection、
 //     恒走直连，它的桶必须在配置批次之后仍然可用（否则每批 reload 都会摘掉它、
 //     "跨窗口不重连"当场失效）。
@@ -131,25 +150,32 @@ func (r *accountRuntime) issue(universe map[int64]*egressapi.Client, held []int6
 //     账号全集差分，在这里落实成点名删除；传输表不做任何"没被提到就删"的推断）。
 //
 // 没有会话池的账号同样在全集里（池注册表差分看不见它们）。
-func resourceBatch(gen uint64, universe map[int64]*egressapi.Client, held []int64) domain.ResourceBatch {
+func resourceBatch(gen uint64, universe map[int64]accountEgress, removed map[int64]uint64) domain.ResourceBatch {
 	direct := domain.EgressResourceKey{}
-	directives := make([]domain.AccountResourceDirective, 0, len(universe)+len(held))
+	directives := make([]domain.AccountResourceDirective, 0, len(universe)+len(removed))
 	for id, eg := range universe {
-		keep := make([]domain.EgressResourceKey, 0, 2)
-		if k := domain.EgressResourceKey(egressapi.ResourceKey(eg)); k != direct {
-			keep = append(keep, k)
+		d := domain.AccountResourceDirective{
+			AccountID: id, Action: domain.ResourceRetain, PrimaryOK: eg.primaryOK,
+			IdentityRevision: eg.identityRevision, FailureEpoch: eg.failureEpoch, BPSAuthEpoch: eg.bpsAuthEpoch,
 		}
-		// 直连键恒入列（同上：策略在这里，不在表里）。代理出口 ⇒ 两项；直连出口
-		// ⇒ 只有它自己（保留集是集合语义，同一键不重复）。
-		keep = append(keep, direct)
-		directives = append(directives, domain.AccountResourceDirective{
-			AccountID: id, Action: domain.ResourceRetain, Keep: keep,
-		})
+		if set := eg.set; set != nil {
+			d.Keep = make([]domain.EgressResourceKey, 0, len(set.active)+1)
+			for _, i := range set.active {
+				d.Keep = append(d.Keep, set.members[i].key)
+			}
+		} else if eg.primaryOK {
+			if k := domain.EgressResourceKey(egressapi.ResourceKey(eg.client)); k != direct {
+				d.Keep = make([]domain.EgressResourceKey, 1, 2)
+				d.Keep[0] = k
+			}
+		}
+		if len(d.Keep) != 0 {
+			d.Primary = d.Keep[0]
+		}
+		d.Keep = append(d.Keep, direct) // 辅助直连不改变 PrimaryOK。
+		directives = append(directives, d)
 	}
-	for _, id := range held {
-		if _, ok := universe[id]; ok {
-			continue
-		}
+	for id := range removed {
 		directives = append(directives, domain.AccountResourceDirective{
 			AccountID: id, Action: domain.ResourceDelete,
 		})
@@ -186,19 +212,18 @@ func (r *accountRuntime) hasDropped(held []int64) bool {
 //
 // **只摘不关**：返回被摘除的 client，由调用方在 publisher.mu 之外关闭
 // （EgressPool.Detach 的纪律：CloseIdleConnections 可能在连接收尾上等待）。
-func (s *Scheduler) pruneEgress(universe map[int64]*egressapi.Client) []*egressapi.Client {
+func (s *Scheduler) pruneEgress(batch domain.ResourceBatch) []*egressapi.Client {
 	pool := s.cfg.Egress
 	if pool == nil || pool.Size() == 0 {
 		return nil
 	}
 	active := make(map[[16]byte]struct{}, pool.Size())
-	for _, eg := range universe {
-		if eg == nil {
-			continue
+	for _, d := range batch.Directives {
+		for _, key := range d.Keep {
+			if key != (domain.EgressResourceKey{}) {
+				active[key] = struct{}{}
+			}
 		}
-		// 直连（零值 Spec）也进集合：它的摘要不在注册表里，多这一项无害，
-		// 却让"直连"与"某个真实规格"不靠特例区分。
-		active[eg.Spec.Key()] = struct{}{}
 	}
 	return pool.Detach(active)
 }

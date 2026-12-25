@@ -10,7 +10,7 @@ import { CatalogSelect } from '@/components/account-choices'
 import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
 import { nameChoice } from '@/lib/account-choices'
 import { copyText } from '@/components/key-box'
-import { PROXY_DIRECT_VALUE, parseProxySelectValue } from '@/lib/account-proxy'
+import { buildAccountPatch, type ProxySelection } from '@/lib/account-proxy'
 import { ProxyPicker } from '@/components/proxy-picker'
 import { ApiError } from '@/lib/api/client'
 import { useAccountSurface, useScopedApi } from '@/lib/api/scope'
@@ -87,9 +87,12 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
   const [templateId, setTemplateId] = useState('')
   const [target, setTarget] = useState<LoginTarget | null>(null)
   const [groupId, setGroupId] = useState('')
-  // 出口代理：哨兵值 = 直连（complete 体不带 proxy_id）
-  const [proxyId, setProxyId] = useState(PROXY_DIRECT_VALUE)
+  const [proxyIds, setProxyIds] = useState<ProxySelection>([])
   const [ownerId, setOwnerId] = useState('')
+  const changeOwner = (next: string) => {
+    if (next !== ownerId) setProxyIds([])
+    setOwnerId(next)
+  }
   const ownerFields = creationOwnerFields(useAccountSurface().kind, useFeatures().supplier, ownerId)
   const [challenge, setChallenge] = useState<Challenge | null>(null)
   const [phase, setPhase] = useState<Phase>('idle')
@@ -109,7 +112,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
     inFlight.current = false
     setTemplateId('')
     setGroupId('')
-    setProxyId(PROXY_DIRECT_VALUE)
+    setProxyIds([])
     setOwnerId('')
     setTarget(null)
     setChallenge(null)
@@ -187,14 +190,12 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
     setPendingHint(false)
     setError('')
     try {
-      // 代理：直连（默认）时**不发键**——后端缺省即不绑定；选具体代理才发 id。
-      const proxy = parseProxySelectValue(proxyId)
       const res = await api.completeCodexDeviceLogin({
         device_auth_id: challenge.device_auth_id,
         user_code: challenge.user_code,
         template_id: target.templateId,
         group_id: groupId ? Number(groupId) : null,
-        proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...buildAccountPatch([], proxyIds),
         ...ownerFields,
         provider: target.provider,
       })
@@ -256,11 +257,10 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
     setTarget(selectedTarget)
     setSiwc(s => ({ ...s, phase: 'starting', errorKey: '', callbackProblem: '' }))
     try {
-      const proxy = parseProxySelectValue(proxyId)
       const res = await api.startCodexSIWCLogin({
         template_id: selectedTarget.templateId,
         group_id: groupId ? Number(groupId) : null,
-        proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...buildAccountPatch([], proxyIds),
         ...ownerFields,
       })
       if (gen !== genRef.current) return
@@ -294,14 +294,13 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
     inFlight.current = true
     setSiwc(s => ({ ...s, phase: 'completing', callbackProblem: '', errorKey: '' }))
     try {
-      const proxy = parseProxySelectValue(proxyId)
       const res = await api.completeCodexSIWCLogin({
         template_id: target.templateId,
         // pending 原样回传：服务端不存会话，state/verifier 全靠这一次请求体。
         pending: siwc.pending,
         callback_url: check.url,
         group_id: groupId ? Number(groupId) : null,
-        proxy_id: proxy.kind === 'bind' ? proxy.id : undefined,
+        ...buildAccountPatch([], proxyIds),
         ...ownerFields,
       })
       if (siwcResultAction(res.status) === 'authorized') {
@@ -327,6 +326,7 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
   const restartSiwc = () => {
     setSiwc(initialSiwcState())
     setTarget(null)
+    setProxyIds([]) // 终态已释放归属，旧私池选择不能带入下一轮。
   }
 
   // Template/provider are frozen once the upstream device grant has started.
@@ -388,11 +388,10 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
                 disabled={pickersBusy}
               />
             </div>
-            {ownerFields && <CreationOwnerPicker id="login-owner" value={ownerId} onChange={setOwnerId} disabled={!templateEditable} />}
-            {/* 出口代理：与 group 同层（都只影响 complete 时的落库）；默认直连 = 不绑定。 */}
+            {ownerFields && <CreationOwnerPicker id="login-owner" value={ownerId} onChange={changeOwner} disabled={!templateEditable} />}
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>
-              {open && <ProxyPicker value={proxyId} onValueChange={setProxyId} disabled={pickersBusy} />}
+              {open && <ProxyPicker value={proxyIds} disabled={pickersBusy} ownerId={ownerFields?.supplier_user_id} onValueChange={v => { if (v !== null) setProxyIds(v) }} />}
               <p className="text-xs text-muted-foreground">{t('accounts.proxy.createHint')}</p>
             </div>
             <Alert>

@@ -16,6 +16,12 @@ package domain
 // 直连是零值——"直连也是一条出口"，由**配置权威**显式列入保留集，不是表的特例。
 type EgressResourceKey [16]byte
 
+// EgressPin 冻结多出口实际选中的代理及其规格。零值表示旧形（直连或单出口）。
+type EgressPin struct {
+	ProxyID int64
+	Key     EgressResourceKey
+}
+
 // AccountResourceAction 配置权威对某账号传输资源的动作。
 type AccountResourceAction uint8
 
@@ -35,6 +41,12 @@ type AccountResourceDirective struct {
 	// Keep 该账号要保留的出口资源键（仅 ResourceRetain 有意义）。**配置权威负责**
 	// 把"直连恒保留"之类的策略折进来——表不认识这条策略。
 	Keep []EgressResourceKey
+	// Primary 为首个可用业务出口。只有 PrimaryOK 且 Primary 为零才允许业务直连；
+	// Keep 中的直连键也可仅供辅助面使用，不能据此授权。
+	Primary   EgressResourceKey
+	PrimaryOK bool
+	// 与出口配置取自同一账号版本；BPSAuthEpoch 为零时由凭据面沿用 K。
+	IdentityRevision, FailureEpoch, BPSAuthEpoch int64
 }
 
 // ResourceBatch 一个配置批次的不可变资源指令：`Gen` 是批次代号（配置权威在

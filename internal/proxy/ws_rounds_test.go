@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -381,6 +382,113 @@ func TestWSRoundBackendNormalizedCreate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStaticWSPreviousEgress(t *testing.T) {
+	for _, how := range []string{"direct", "single", "multi with files"} {
+		t.Run(how, func(t *testing.T) {
+			var wrongWrites atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				for n := 0; ; n++ {
+					typ, data, err := c.Read(t.Context())
+					if err != nil {
+						return
+					}
+					switch {
+					case n == 0:
+						data = []byte(`{"type":"response.completed","response":{"id":"resp_one","usage":{"input_tokens":1}}}`)
+					case gjson.GetBytes(data, "input").Str == "second":
+						data = []byte(`{"type":"response.completed","response":{"id":"resp_two","usage":{"input_tokens":1}}}`)
+					case gjson.GetBytes(data, "reject").Bool():
+						wrongWrites.Add(1)
+					}
+					if c.Write(t.Context(), typ, data) != nil {
+						return
+					}
+				}
+			}))
+			t.Cleanup(up.Close)
+			f, lines, hook := multiEgressRoute(t, up.URL, domain.FormatOpenAIResponsesWS, domain.FormatOpenAIResponses)
+			a := f.accounts[0]
+			var pin domain.EgressPin
+			wrong := testEgressPin(a.Proxy)
+			if how == "multi with files" {
+				pin = testEgressPin(a.AdditionalProxies[0])
+				f.cfg.FilesModel, f.cfg.FilesTemplateID = "gpt-4o", 1
+				rec := fileRecordFor(t, a, "file-A")
+				rec.Binding.Egress = pin
+				require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+				rec.ID, rec.Binding.Egress = "file-B", wrong
+				require.NoError(t, f.cont.PublishFile(t.Context(), issuingOwner, rec))
+			} else {
+				a.AdditionalProxies, a.AdditionalProxyIDs = nil, nil
+				if how == "direct" {
+					a.Proxy, a.ProxyID = nil, nil
+				}
+				f.reload(t)
+			}
+			bindPreviousEgress(t, f, contProtocolWS, "resp_prev", pin)
+			bindPreviousEgress(t, f, contProtocolWS, "wrong", wrong)
+			c, _ := f.openWS(t, `{"type":"response.create",`+admissionFollowUp[1:])
+			require.Equal(t, "resp_one", gjson.GetBytes(readResponsesWSFrame(t, c), "response.id").Str)
+			check := func(frame string, status int, commands int64) {
+				t.Helper()
+				hook.n.Store(0)
+				require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(frame)))
+				got := readResponsesWSFrame(t, c)
+				require.Zero(t, wrongWrites.Load(), frame)
+				if status == 0 {
+					require.JSONEq(t, frame, string(got))
+				} else {
+					requireFileWSError(t, got, status)
+				}
+				require.Equal(t, commands, hook.n.Load(), frame)
+			}
+			check(`{"type":"response.cancel","previous_response_id":"wrong"}`, 0, 0)
+			check(`{"type":"response.create","metadata":{"previous_response_id":"wrong"}}`, 0, 0)
+			check(`{"previous_response_id":"wrong","reject":true}`, 409, 1)
+			check(`{"ty\u0070e":"response.\u0063reate","previous_\u0072esponse_id":"wrong","reject":true}`, 409, 1)
+			check(`{"previous_response_id":"absent","reject":true}`, 410, 1)
+			check(`{"previous_response_id":null,"reject":true}`, 400, 0)
+			check(`{"previous_response_id":"resp_one","previous_response_id":"wrong","reject":true}`, 400, 0)
+			check(`{"previous_response_id":"resp_one"}`, 0, 1)
+			if how == "multi with files" {
+				require.Len(t, lines[1].requested(), 1)
+				check(`{"previous_response_id":null,"reject":true,`+fileInput[1:], 400, 0)
+				check(`{"previous_response_id":"wrong","reject":true,`+fileInput[1:], 409, 2)
+				check(`{"reject":true,`+strings.Replace(fileInput[1:], "file-A", "file-B", 1), 409, 1)
+				check(`{"previous_response_id":"resp_one",`+fileInput[1:], 0, 2)
+				a.AdditionalProxies[0].Enabled = false
+				f.reload(t) // the open socket and later ACKs must keep their dispatch identity
+			}
+			require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(`{"type":"response.create","previous_response_id":"resp_one","input":"second"}`)))
+			require.Equal(t, "resp_two", gjson.GetBytes(readResponsesWSFrame(t, c), "response.id").Str)
+			for _, id := range []string{"resp_one", "resp_two"} {
+				b, ok := contLookupBinding(t, f.cont, contProtocolWS, id)
+				require.True(t, ok)
+				require.Equal(t, pin, b.Egress)
+			}
+		})
+	}
+	t.Run("store unavailable and SDK bypass", func(t *testing.T) {
+		mr, store, hook := contFixture(t)
+		p := &Proxy{cont: store}
+		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: activeKey(1, 1, 10)})
+		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{})
+		frame := []byte(admissionFollowUp)
+		mr.SetError("ERR unavailable")
+		for _, provider := range []credential.Type{credential.TypeBPS, credential.TypeSIWC, credential.TypeCodexPAT} {
+			require.Nil(t, p.checkWSFollowup(ctx, frame, provider, nil))
+		}
+		require.Zero(t, hook.n.Load())
+		require.Same(t, errContUnavailable, p.checkWSFollowup(ctx, frame, credential.TypeAPIKey, nil))
+		require.EqualValues(t, 1, hook.n.Load())
+	})
 }
 
 func TestWSRoundStaticEscapedCreate(t *testing.T) {

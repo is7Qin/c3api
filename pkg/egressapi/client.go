@@ -4,7 +4,10 @@
 
 package egressapi
 
-import "net/http"
+import (
+	"net/http"
+	"sync/atomic"
+)
 
 // Client 是一条出口：连接规格 + 每种口味一个专属 *http.Client。
 //
@@ -22,9 +25,16 @@ import "net/http"
 // 本包只**持有**槽位表，不派生它：怎么由底座克隆出"经这条出口出网"的 client 是实现
 // 侧的事（代理 URL、transport 派生、连接配额都在 pkg/egress），本包不知道它们存在。
 type Client struct {
-	Spec    Spec // 零值 = 直连
-	clients [NumFlavours]*http.Client
+	Spec     Spec // 零值 = 直连
+	clients  [NumFlavours]*http.Client
+	detached uint32
 }
+
+// MarkDetached 只由池摘表时调用。旧租约仍可使用本连接池排空，但不得再缓存它。
+func (c *Client) MarkDetached() { atomic.StoreUint32(&c.detached, 1) }
+
+// Detached 标记的是这一个池实例，同规格重建也不会复活旧句柄。
+func (c *Client) Detached() bool { return c != nil && atomic.LoadUint32(&c.detached) != 0 }
 
 // NewClient 组装一条出口：规格 + 每种口味一个 client（槽位表按值拷入，nil 槽位原样
 // 保留）。**唯一构造点**：槽位表归本类型所有，"每个口味各一份连接池、关的时候全关"

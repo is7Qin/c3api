@@ -89,6 +89,43 @@ func siwcCred(email, subject, clientID string) domain.SIWCCredential {
 	}
 }
 
+func TestPGMultiProxySIWCLogin(t *testing.T) {
+	_, repos := newCodexImportPG(t)
+	ctx := t.Context()
+	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{Name: "siwc", CredentialType: credential.TypeSIWC, SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses}, ModelMapping: domain.ModelMapping{}})
+	require.NoError(t, err)
+	_, _, provider := siwcLoginFixture(t)
+	svc := New(Deps{Store: repos, Invalidate: NopInvalidator{}, SIWCLogin: provider, EmailCodeStore: testEmailCodes})
+	owner := seedSupplierUserSvc(t, repos, "login@example.com")
+	a := seedPrivateProxy(t, svc, owner.ID, "a")
+	b := seedPrivateProxy(t, svc, owner.ID, "b")
+	p := seedBindingProxy(t, svc, "platform")
+	ctx = supplierScopeCtx(owner.ID)
+	cb := "http://127.0.0.1:1455/auth/callback?code=c&state=state-1"
+	cfg := &domain.CodexImportConfig{ProxyIDs: &[]int64{a, p}}
+	_, err = svc.StartSIWCLogin(ctx, tpl.ID, nil, cfg)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = svc.CompleteSIWCLogin(ctx, provider.pending, cb, tpl.ID, nil, cfg)
+	require.ErrorIs(t, err, ErrNotFound)
+	require.Zero(t, provider.startHits)
+	require.Zero(t, provider.completeHits)
+	cred := siwcCred("user@example.com", "sub-1", "first")
+	provider.status, provider.cred = domain.SIWCLoginAuthorized, &cred
+	cfg.ProxyIDs = &[]int64{b, a}
+	first, err := svc.CompleteSIWCLogin(ctx, provider.pending, cb, tpl.ID, nil, cfg)
+	require.NoError(t, err)
+	require.True(t, first.Imported)
+	cred = siwcCred("user@example.com", "sub-1", "second")
+	cfg.ProxyIDs = &[]int64{}
+	second, err := svc.CompleteSIWCLogin(ctx, provider.pending, cb, tpl.ID, nil, cfg)
+	require.NoError(t, err)
+	require.False(t, second.Imported)
+	got, err := repos.GetAccount(ctx, first.AccountID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{b, a}, got.ProxyIDs())
+	require.Equal(t, int64(2), got.IdentityRevision)
+}
+
 // TestSIWCLoginStartValidatesBeforeUpstream 发起阶段的校验顺序是契约：非法模板/
 // 分组/代理都在**生成授权态之前**失败（不给用户一个必然落库失败的授权 URL）。
 func TestSIWCLoginStartValidatesBeforeUpstream(t *testing.T) {

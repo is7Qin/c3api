@@ -352,18 +352,154 @@ func TestAdmissionContinuationAffinityRepin(t *testing.T) {
 }
 
 func TestAdmissionContinuationRetainsBothBodies(t *testing.T) {
-	f := newAdmissionRoute(t, domain.FormatOpenAIResponses, domain.FormatOpenAIResponses)
-	m := activeKey(1, 1, 10)
-	m.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
-	f.auth.Upsert("ck-1", m)
-	target, a := f.hold(t, domain.FormatOpenAIResponses)
-	f.bind(t, a)
-	const body = `{"model":"gpt-4o","previous_response_id":"resp_prev","prompt_cache_key":"keep-original","input":"hi"}`
-	done := f.follow(t, body)
-	_, size := f.waiting.Depth()
-	require.GreaterOrEqual(t, size, 512+len(body), "original ReadAll backing array plus the rewritten wire body")
-	target.Handle.Release()
-	require.Equal(t, 200, (<-done).Code)
+	for name, field := range map[string]string{
+		"cache":    `"prompt_cache_key":"keep-original"`,
+		"BPS only": `"conversation\u005fid":"keep-original"`,
+		"both":     `"prompt_cache_key":"public","conversation\u005fid":"keep-original"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdmissionRoute(t, domain.FormatOpenAIResponses, domain.FormatOpenAIResponses)
+			m := activeKey(1, 1, 10)
+			m.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
+			f.auth.Upsert("ck-1", m)
+			target, a := f.hold(t, domain.FormatOpenAIResponses)
+			f.bind(t, a)
+			body := `{"model":"gpt-4o","previous_response_id":"resp_prev",` + field + `,"input":"hi"}`
+			done := f.follow(t, body)
+			_, size := f.waiting.Depth()
+			require.GreaterOrEqual(t, size, 512+len(body), "original ReadAll backing array plus the rewritten wire body")
+			require.Less(t, size, 1024, "the two views share the original ReadAll backing array")
+			target.Handle.Release()
+			require.Equal(t, 200, (<-done).Code)
+		})
+	}
+}
+
+const duplicatePrevious = `{"model":"gpt-4o","previous_response_id":"","previous_response_id":"resp_prev"}`
+const escapedDuplicatePrevious = `{"model":"gpt-4o","previous_response_id":"","previous_` + string(byte(92)) + `u0072esponse_id":"resp_prev"}`
+
+func TestAdmissionContinuationDuplicatePrevious(t *testing.T) {
+	for _, format := range []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS} {
+		for _, tc := range []struct{ name, body string }{
+			{"empty first", duplicatePrevious},
+			{"busy", duplicatePrevious},
+			{"mixed static first", duplicatePrevious},
+			{"escaped", escapedDuplicatePrevious},
+			{"both escaped", `{"model":"gpt-4o","previous_` + string(byte(92)) + `u0072esponse_id":"","previous_response_` + string(byte(92)) + `u0069d":"resp_prev"}`},
+			{"nonempty first", `{"model":"gpt-4o","previous_response_id":"resp_prev","previous_response_id":"other"}`},
+		} {
+			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
+				formats := []domain.RequestFormat{format}
+				if tc.name == "mixed static first" {
+					formats = append(formats, format)
+				}
+				f := newAdmissionRoute(t, formats...)
+				if tc.name == "mixed static first" {
+					f.accounts[1].Template.CredentialType, f.accounts[1].Ext = credential.TypeCodexPAT, codexPATExt(2, "pat")
+					f.reload(t)
+				}
+				if tc.name == "busy" {
+					f.hold(t, format)
+					ticket := f.waiting.Begin(1, 1, 1, 1, 0)
+					require.NotNil(t, ticket)
+					defer ticket.Close()
+				}
+				_, store, hook := contFixture(t)
+				f.cont = store
+				f.chatAttempt, f.wsAttempt = rejectedPipelineAttempt{code: 500}, rejectedPipelineAttempt{code: 500}
+				if format == domain.FormatOpenAIResponsesWS {
+					c, done := f.openWS(t, `{"type":"response.create",`+tc.body[1:])
+					requireFileWSError(t, readResponsesWSFrame(t, c), 400)
+					_ = c.CloseNow()
+					waitAdmissionWSDone(t, done)
+				} else {
+					require.Equal(t, 400, postMedia(f.Proxy, "/v1/responses", tc.body).Code)
+				}
+				require.Empty(t, f.attempts.snapshot(), "ambiguous predecessor must not reach static dispatch")
+				require.Zero(t, hook.n.Load())
+			})
+		}
+	}
+}
+
+func TestAdmissionContinuationDuplicateOnWake(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	f := newAdmissionRoute(t, resp, resp)
+	f.accounts[1].Template.CredentialType, f.accounts[1].Ext = credential.TypeCodexPAT, codexPATExt(2, "pat")
+	f.reload(t)
+	static, _ := f.hold(t, resp)
+	f.hold(t, resp)
+	_, store, hook := contFixture(t)
+	f.cont = store
+	done := f.follow(t, escapedDuplicatePrevious)
+	static.Handle.Release()
+	w := <-done
+	require.Equal(t, 400, w.Code, w.Body.String())
+	require.Empty(t, f.calls)
+	require.Zero(t, hook.n.Load())
+}
+
+func TestAdmissionContinuationOrdinaryNoAllocs(t *testing.T) {
+	body := []byte(`{"model":"gpt-4o","input":"hi","metadata":{"previous_response_id":"nested"}}`)
+	require.Zero(t, testing.AllocsPerRun(1000, func() {
+		if id, duplicate := firstPreviousResponseID(body); id != "" || duplicate {
+			t.Fatal("nested predecessor should not affect routing")
+		}
+	}))
+}
+
+func TestMixedPreviousNoStaticRetry(t *testing.T) {
+	for _, format := range []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS} {
+		for _, tc := range []struct {
+			name, body  string
+			first, tail *domain.AccountExt
+			lookups     int
+		}{
+			{"bps", admissionFollowUp, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, siwcGuardExt(3, "at", "rt"), 0},
+			{"siwc", admissionFollowUp, siwcGuardExt(1, "at", "rt"), &domain.AccountExt{AccountID: 3, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, 0},
+			{"codex miss", admissionFollowUp, codexPATExt(1, "pat"), nil, 1},
+			{"ordinary", `{"model":"gpt-4o","input":"hi"}`, codexPATExt(1, "pat"), nil, 0},
+			{"bps duplicate", duplicatePrevious, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, nil, 0},
+			{"siwc duplicate", escapedDuplicatePrevious, siwcGuardExt(1, "at", "rt"), nil, 0},
+			{"codex duplicate", duplicatePrevious, codexPATExt(1, "pat"), nil, 0},
+		} {
+			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
+				formats := []domain.RequestFormat{format, format}
+				if tc.tail != nil {
+					formats = append(formats, format)
+				}
+				f := newAdmissionRoute(t, formats...)
+				for _, ext := range []*domain.AccountExt{tc.first, tc.tail} {
+					if ext != nil {
+						a := f.accounts[ext.AccountID-1]
+						a.Template.CredentialType, a.Ext = ext.CredentialType, ext
+					}
+				}
+				f.reload(t)
+				_, store, hook := contFixture(t)
+				f.cont, f.cfg.FailoverAttempts = store, 2
+				f.chatAttempt, f.wsAttempt = rejectedPipelineAttempt{code: 500}, rejectedPipelineAttempt{code: 500}
+				if format == domain.FormatOpenAIResponsesWS {
+					c, done := f.openWS(t, `{"type":"response.create",`+tc.body[1:])
+					require.Contains(t, string(readResponsesWSFrame(t, c)), `"error"`)
+					_ = c.CloseNow()
+					waitAdmissionWSDone(t, done)
+				} else {
+					require.Equal(t, 502, postMedia(f.Proxy, "/v1/responses", tc.body).Code)
+				}
+				require.NotEmpty(t, f.attempts.snapshot(), "SDK must still receive the first attempt")
+				require.EqualValues(t, tc.lookups, hook.n.Load())
+				first, _ := f.sched.Runtime(1)
+				require.NotNil(t, first.LastUsedAt)
+				static, _ := f.sched.Runtime(2)
+				require.Equal(t, tc.name == "ordinary", static.LastUsedAt != nil, "unverified previous must not reserve a static account")
+				if tc.tail != nil {
+					tail, _ := f.sched.Runtime(3)
+					require.NotNil(t, tail.LastUsedAt, "bypass remains eligible after a skipped static account")
+				}
+			})
+		}
+	}
 }
 
 func TestAdmissionContinuationMixedBypass(t *testing.T) {

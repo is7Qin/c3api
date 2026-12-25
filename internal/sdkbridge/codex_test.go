@@ -263,7 +263,7 @@ func testCachedClient(a *Codex, e *codexEntry, key clientKey) *codexsdk.HTTPClie
 	}
 	a.clients.mu.Lock()
 	defer a.clients.mu.Unlock()
-	return e.clients[key]
+	return e.clients[key].client
 }
 
 // testEntryBuckets 条目私有桶的键快照（测试断言用；与生产同表锁读，-race 下才有意义）。

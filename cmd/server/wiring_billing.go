@@ -114,6 +114,7 @@ type billingDeps struct {
 	pub           *notify.Publisher
 	hc            *http.Client
 	egress        *egress.Pool
+	bpsClients    *sdkbridge.BPSClientTable
 	settingsSnap  *settingssnap.Snapshot
 	svcLoc        *time.Location
 	sched         *scheduler.Scheduler
@@ -306,9 +307,9 @@ func newBillingFace(d billingDeps) *billingFace {
 	bpsFailure := sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{
 		Store: repos.Accounts, Failer: sched, Log: log, Latch: latchStore, Publisher: schedGroupPub{pub},
 	})
-	bpsAdapter := sdkbridge.NewBPS(rdb, bpsFailure)
+	bpsAdapter := sdkbridge.NewBPSWithTable(rdb, d.bpsClients, bpsFailure)
 	f.bps = bpsAdapter
-	bpsProbe := &bpsProber{bps: bpsAdapter, pool: egressPool}
+	bpsProbe := &bpsProber{bps: bpsAdapter}
 	// 人机验证（CAPTCHA，spec captcha-provider §2.9）：**一次入站换一次出站，1:1**
 	// ——没有熔断/预算/准入槽，唯一护栏是 5s 超时。出站走认证关键路径，因此
 	// Proxy 显式 nil（与上游传输同一纪律：HTTP_PROXY 不得劫持校验流量），
@@ -473,8 +474,7 @@ func newBillingFace(d billingDeps) *billingFace {
 // It resolves the account egress spec and maps local SDK credential errors to a
 // fixed 400; upstream failures are returned in the ProbeResult by the SDK.
 type bpsProber struct {
-	bps  *sdkbridge.BPS
-	pool *egress.Pool
+	bps *sdkbridge.BPS
 }
 
 func (p *bpsProber) ProbeAccount(ctx context.Context, in service.BPSAccountProbeRequest) (domain.ProbeResult, error) {
@@ -484,7 +484,7 @@ func (p *bpsProber) ProbeAccount(ctx context.Context, in service.BPSAccountProbe
 	if in.Credential == nil {
 		return domain.ProbeResult{}, fmt.Errorf("%w: BPS probe credential missing", service.ErrInvalidInput)
 	}
-	client := p.pool.For(in.Egress)
+	client := p.bps.ProbeEgress(in.Credential.AccountID, in.Egress)
 	res, err := p.bps.ProbeAccount(ctx, sdkbridge.BPSProbeRequest{
 		Credential: *in.Credential, Egress: client, Transport: in.Transport,
 		Format: in.Format, RequestedModel: in.RequestedModel, UpstreamModel: in.UpstreamModel, Input: in.Input,

@@ -5,12 +5,47 @@
 // 账号表单的「稀疏草稿」模型：键缺席 = 用户没表态；清空只有 null（标量）/ []（集合）。
 // 为什么：PATCH 契约本身就是三态（缺席=不变、null=清空、有值=落值），
 // 而表单快照把「还没加载出来」和「用户清空」都表示成空值——线上因此清空过两次数据。
-import type { components } from '@/lib/api/schema'
-import { buildAccountPatch, proxyDirect, proxySelectionOf, type ProxySelection } from './account-proxy.ts'
+import type { components } from './api/schema.d.ts'
+import { buildAccountPatch, proxySelectionOf, type ProxySelection } from './account-proxy.ts'
 import { parseMultiplier } from './account-config.ts'
 
 export type AccountConfigPatch = components['schemas']['AccountConfigPatch']
 export type AccountView = components['schemas']['AccountView']
+type AccountExt = components['schemas']['AccountExt']
+
+// RFC3339（API）→ datetime-local 'YYYY-MM-DDTHH:mm'（本地时区；DateTimePicker 值格式，'' = 未设置）
+function toLocalDT(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export function codexFieldsOf(d?: AccountExt) {
+  return {
+    codex_oauth_token: d?.codex_oauth_token ?? '',
+    codex_oauth_refresh_token: d?.codex_oauth_refresh_token ?? '',
+    codex_oauth_expires_at: d?.codex_oauth_expires_at ? toLocalDT(d.codex_oauth_expires_at) : '',
+    codex_pat_key: d?.codex_pat_key ?? '',
+    codex_email: d?.codex_email ?? '',
+    codex_account_id: d?.codex_account_id ?? '',
+  }
+}
+
+// 按控件可编辑的值比较。只改账号配置时不回写旧凭据（开窗后可能已轮转）。
+export function codexExtForSave(cur: AccountExt | null | undefined, next: AccountExt): AccountExt | null {
+  if (!cur || cur.credential_type !== next.credential_type) return next
+  const before = codexFieldsOf(cur)
+  const after = codexFieldsOf(next)
+  if (before.codex_oauth_expires_at !== after.codex_oauth_expires_at) return next
+  for (const key of Object.keys(before) as (keyof typeof before)[]) {
+    if (before[key].trim() !== after[key].trim()) {
+      // 编辑其它凭据列也不把分钟回显写回秒级时间。
+      return { ...next, codex_oauth_expires_at: cur.codex_oauth_expires_at ?? null }
+    }
+  }
+  return null
+}
 
 // 回显基线：可直接展示的全部字段（可空字段保留契约的 null，展示时再 ?? ''）
 export interface AccountValues {
@@ -40,8 +75,8 @@ export const FIELD_KINDS = {
   cost_multiplier: 'scalar',
   cache_domain: 'nullable',
   supplier_user_id: 'nullable',
-  proxy: 'choice',
-} satisfies Record<keyof AccountValues, 'scalar' | 'nullable' | 'collection' | 'choice'>
+  proxy: 'collection',
+} satisfies Record<keyof AccountValues, 'scalar' | 'nullable' | 'collection'>
 
 // 纯写入原语（页面只经 update/clear 调用；update 不接受 undefined = 从源头不打洞）
 export function withField<K extends keyof BatchDraft>(d: BatchDraft, k: K, v: Exclude<BatchDraft[K], undefined>): BatchDraft {
@@ -75,7 +110,7 @@ export function defaults(): AccountValues {
     cost_multiplier: '1',
     cache_domain: null,
     supplier_user_id: null,
-    proxy: proxyDirect(),
+    proxy: [],
   }
 }
 
@@ -95,9 +130,7 @@ export function fromAccountView(a: AccountView, groupIds: number[]): AccountValu
     cost_multiplier: String(a.UpstreamCostMultiplier ?? 1),
     cache_domain: a.CacheDomain ?? null,
     supplier_user_id: a.supplier_user_id ?? null,
-    // proxy_id 非 null ⇒ 该代理对当前调用方可见；null ⇒ 直连**或**绑着一条对调用方
-    // 不可见的代理——两种情形在 UI 上无法区分，故投影侧只认草稿（buildAccountPatch）。
-    proxy: proxySelectionOf(a.proxy_id),
+    proxy: proxySelectionOf(a),
   }
 }
 
@@ -111,10 +144,10 @@ export function draftToPatch(
   d: BatchDraft,
   ctx: {
     tpl: TplCtx
-    echoProxyId: number | null
+    echoProxyIds: ProxySelection
     isSupplierScope: boolean
     /** 批量：调用方已用 buildBatchProxyFields 算好；提供时优先于草稿+echo 的投影 */
-    proxyFields?: Pick<AccountConfigPatch, 'proxy_id'>
+    proxyFields?: Pick<AccountConfigPatch, 'proxy_ids'>
   },
 ): AccountConfigPatch {
   const p: AccountConfigPatch = {}
@@ -163,7 +196,7 @@ export function draftToPatch(
   }
   if (d.supplier_user_id !== undefined && !ctx.isSupplierScope) p.supplier_user_id = d.supplier_user_id
   if (ctx.proxyFields !== undefined) Object.assign(p, ctx.proxyFields)
-  else if (d.proxy !== undefined) Object.assign(p, buildAccountPatch(ctx.echoProxyId, d.proxy))
+  else if (d.proxy !== undefined) Object.assign(p, buildAccountPatch(ctx.echoProxyIds, d.proxy))
   if (d.enabled !== undefined) p.enabled = d.enabled
   return p
 }

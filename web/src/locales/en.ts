@@ -1022,19 +1022,28 @@ export default {
     "owner": {
       "label": "Owning supplier (search by email)",
       "placeholder": "Search supplier by email",
-      "creationHint": "New accounts only. Leave blank for platform ownership. If you select a different owner for an existing account, its credentials won’t be updated.",
-      "hint": "Search an active supplier/platform_admin by email; empty keeps platform-owned / leaves ownership unchanged.",
+      "creationHint": "Leave blank for platform ownership. Changing the owner resets the proxy selection. Existing accounts with a different owner won’t be updated.",
+      "hint": "Search for an active supplier or administrator. Leave blank to keep the current owner. Choose proxies again after changing the owner.",
       "clear": "Clear ownership (back to platform-owned)"
     },
     "proxy": {
-      "label": "Egress proxy",
-      "direct": "Direct (no proxy)",
+      "label": "Egress proxies",
+      "add": "Add a proxy",
+      "selected": "{{count}} of {{limit}} selected",
+      "limit": "Limit of {{limit}} reached. Remove a proxy to add another.",
+      "direct": "Use direct connection (clear all)",
+      "clearOwned": "Clear my proxies",
+      "noOwned": "None of my proxies selected",
       "unchanged": "Unchanged",
+      "moveUp": "Move {{name}} up",
+      "moveDown": "Move {{name}} down",
+      "remove": "Remove {{name}}",
       "disabledSuffix": " · disabled",
-      "hint": "Only proxies visible to you are listed. Leaving this untouched keeps the account's binding exactly as it is.",
-      "invisibleHint": "Shown as direct when no proxy is visible to you — an administrator may have bound a platform proxy. Leaving it untouched never unbinds that.",
-      "createHint": "The new account egresses through this proxy from its very first request. Direct binds no proxy.",
-      "batchHint": "Unchanged keeps each account's binding; Direct unbinds; a specific proxy binds every selected account to it."
+      "reselect": "The owner changed. Choose proxies again or select a direct connection before saving.",
+      "hint": "Requests rotate through available proxies in order. If none are available, requests fail instead of connecting directly.",
+      "invisibleHint": "You can only view and change your own proxies. Clearing them leaves any platform proxies in place and does not guarantee a direct connection.",
+      "createHint": "New accounts only. Requests rotate through available proxies in the order shown. Disabled proxies are skipped.",
+      "batchHint": "Unchanged keeps each account’s proxies. Otherwise, this list replaces the proxies you manage on every selected account."
     }
   },
   "proxies": {
@@ -1093,8 +1102,9 @@ export default {
     "batchProbeTimedOut": "Timed out waiting for the server ({{seconds}}s)",
     "batchProbeSelected": "{{count}} selected",
     "deleteTitle": "Delete proxy",
-    "deleteDescPlatform": "Delete proxy \"{{name}}\"? Accounts bound to it fall back to direct connection.",
-    "deleteDescPrivate": "Delete proxy \"{{name}}\"? Only your own accounts bound to it fall back to direct connection.",
+    "deleteDesc": "Delete “{{name}}”? Accounts using only this proxy will connect directly. If any account uses it alongside other proxies, deletion is blocked for everyone.",
+    "deleteConflict": "Deletion blocked (409). Remove this proxy from every multi-proxy account first. No bindings changed.",
+    "disableHint": "To pause traffic through this proxy, disable it instead. Bindings stay in place and requests won’t switch to a direct connection.",
     "emptyTitle": "No proxies yet",
     "emptyDescAdmin": "Add a proxy to route account traffic through a fixed egress IP",
     "emptyDescSupplier": "Add your own proxy (private and loopback addresses are rejected)",

@@ -94,6 +94,27 @@ type codexDeps struct {
 	rotation      func(accountID int64) // 仅本地失效标记，不持有整个去抖器
 }
 
+// bpsHealthProbe 将已过健康围栏的同一份账号快照投影给 BPS 访问探测。
+func bpsHealthProbe(primary func(int64, egress.Spec) *egress.Client, probe func(context.Context, domain.AccountCredential, *egress.Client) error) func(context.Context, *domain.Account) error {
+	return func(ctx context.Context, acct *domain.Account) error {
+		if acct.Template == nil || acct.Template.CredentialType != credential.TypeBPS || acct.Ext == nil {
+			return fmt.Errorf("BPS credential unavailable")
+		}
+		p, ok := acct.FirstEnabledProxy()
+		if !ok {
+			return fmt.Errorf("BPS egress unavailable")
+		}
+		cred := domain.CredentialFromExt(acct.Ext)
+		cred.AccountID, cred.IdentityRevision = acct.ID, acct.IdentityRevision
+		cred.FailureEpoch, cred.BPSAuthEpoch = acct.FailureEpoch, acct.BPSAuthEpoch
+		eg := primary(acct.ID, p.EgressSpec())
+		if eg == nil {
+			return fmt.Errorf("BPS egress unavailable")
+		}
+		return probe(ctx, cred, eg)
+	}
+}
+
 // newCodexFace 装配阶段 5（只依赖 codexDeps）。
 func newCodexFace(d codexDeps) *codexFace {
 	cfg, log := d.cfg, d.log
@@ -267,19 +288,7 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 裁决：/v1/models 与流量无关，已删除——探测视为通过，恢复由时间窗+真实
 	// 流量判定）。超时同上游请求预算。probe 经 healthWorker 在 Start 期一次性
 	// 交给 runtimeHealth（Start 前记录 fail-closed 停在 OPEN/PROBING，绝不 READY）。
-	probe := newHealthProber(sched.ProbeAccount, sched.Runtime, codexAdapter, cfg.Proxy.UpstreamTimeout, func(ctx context.Context, acct *domain.Account) error {
-		cred := domain.CredentialFromExt(acct.Ext)
-		cred.AccountID = acct.ID
-		cred.IdentityRevision = acct.IdentityRevision
-		if acct.Template == nil || acct.Template.CredentialType != credential.TypeBPS || acct.Ext == nil {
-			return fmt.Errorf("BPS credential unavailable")
-		}
-		eg := egressPool.Direct()
-		if acct.Proxy != nil {
-			eg = egressPool.For(acct.Proxy.EgressSpec())
-		}
-		return bpsAdapter.Probe(ctx, cred, eg)
-	})
+	probe := newHealthProber(sched.ProbeAccount, sched.Runtime, codexAdapter, cfg.Proxy.UpstreamTimeout, bpsHealthProbe(bpsAdapter.ProbeEgress, bpsAdapter.Probe))
 	f.probe = probe
 	// 多实例集群 N 注入（discovery 接管，consumer spec §2.2）：gate 预算
 	// ceil(剩余/N) + limit RPM ceil(rpm/N)。N = Redis 心跳活体数（disco 实时读

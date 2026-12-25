@@ -40,7 +40,7 @@ func (c *admissionCounters) noAccount(rejected scheduler.RejectionSet) {
 		c.noAccountEmpty.Add(1)
 	case scheduler.RejectStale:
 		c.noAccountStale.Add(1)
-	case scheduler.RejectHealth:
+	case scheduler.RejectHealth, scheduler.RejectEgress:
 		c.noAccountHealth.Add(1)
 	case scheduler.RejectSupplier:
 		c.noAccountSupplier.Add(1)

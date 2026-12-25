@@ -11,9 +11,12 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { toRFC3339 } from '../components/fmt.ts'
 import {
   FIELD_KINDS,
   assertCreate,
+  codexExtForSave,
+  codexFieldsOf,
   draftToPatch,
   defaults,
   fromAccountView,
@@ -22,7 +25,7 @@ import {
   withoutField,
 } from './account-draft.ts'
 
-const ctx = { tpl: 'nonCodex', echoProxyId: null, isSupplierScope: false }
+const ctx = { tpl: 'nonCodex', echoProxyIds: [], isSupplierScope: false }
 
 // 逐字段三态：[字段, 有值草稿, patch 期望值, 清空草稿, 清空期望]。
 // clear.want = 'absent'（非法瞬时值，投影不发）/ 'throws'（投影拒绝）/ 具体值。
@@ -36,9 +39,46 @@ const rows = [
   { key: 'cost_multiplier', patchKey: 'upstream_cost_multiplier', draft: { cost_multiplier: '2.5' }, want: 2.5, clear: { draft: { cost_multiplier: '' }, want: 'throws' } },
   { key: 'cache_domain', draft: { cache_domain: ' a.example.com ' }, want: 'a.example.com', clear: { draft: { cache_domain: null }, want: null } },
   { key: 'supplier_user_id', draft: { supplier_user_id: 9 }, want: 9, clear: { draft: { supplier_user_id: null }, want: null } },
-  // proxy 两种取值都看回显：绑定 = 有值，直连 = 解绑可见的那条（回显 null 时仍不发）
-  { key: 'proxy', patchKey: 'proxy_id', draft: { proxy: { kind: 'bind', id: 7 } }, want: 7, ctx: { ...ctx, echoProxyId: 3 }, clear: { draft: { proxy: { kind: 'direct' } }, want: null, ctx: { ...ctx, echoProxyId: 5 } } },
+  { key: 'proxy', patchKey: 'proxy_ids', draft: { proxy: [7, 8] }, want: [7, 8], ctx: { ...ctx, echoProxyIds: [3] }, clear: { draft: { proxy: [] }, want: [], ctx: { ...ctx, echoProxyIds: [5] } } },
 ]
+
+describe('账号表单链式扩展写', () => {
+  const opened = {
+    credential_type: 'codex-oauth' as const,
+    codex_oauth_token: 'open', codex_oauth_refresh_token: 'open-refresh',
+    codex_oauth_expires_at: '2026-08-01T12:34:56Z',
+  }
+  const form = codexFieldsOf(opened)
+  const echo = { ...opened, codex_oauth_expires_at: toRFC3339(form.codex_oauth_expires_at), codex_pat_key: null }
+  const pat = { credential_type: 'codex-pat' as const, codex_pat_key: 'local-pat' }
+
+  it('只换出口：分钟回显不触发 PUT，不覆盖开窗后轮转的凭据', () => {
+    assert.notEqual(echo.codex_oauth_expires_at, opened.codex_oauth_expires_at)
+    const server = { ...opened, codex_oauth_token: 'rotated', codex_oauth_refresh_token: 'rotated-refresh' }
+    const patch = draftToPatch({ proxy: [8, 7] }, { ...ctx, tpl: 'codex', echoProxyIds: [7, 8] })
+    assert.deepEqual(patch.proxy_ids, [8, 7])
+    const write = codexExtForSave(opened, echo)
+    if (write) Object.assign(server, write)
+    assert.equal(server.codex_oauth_token, 'rotated')
+    assert.equal(server.codex_oauth_refresh_token, 'rotated-refresh')
+    assert.equal(server.codex_oauth_expires_at, opened.codex_oauth_expires_at)
+    assert.equal(write, null)
+    assert.equal(codexExtForSave(pat, { ...pat, codex_oauth_token: null }), null)
+  })
+
+  it('创建、类型切换和显式编辑仍写；未改过期时间保留原秒数', () => {
+    assert.equal(codexExtForSave(null, echo), echo)
+    assert.equal(codexExtForSave(opened, pat), pat)
+    assert.equal(codexExtForSave(pat, echo), echo)
+    assert.ok(codexExtForSave(pat, { ...pat, codex_pat_key: 'changed' }))
+    for (const key of ['codex_oauth_token', 'codex_oauth_refresh_token', 'codex_email', 'codex_account_id']) {
+      const write = codexExtForSave(opened, { ...echo, [key]: 'changed' })
+      assert.equal(write?.codex_oauth_expires_at, opened.codex_oauth_expires_at, key)
+    }
+    const expiry = '2026-08-01T12:36:00Z'
+    assert.equal(codexExtForSave(opened, { ...echo, codex_oauth_expires_at: expiry })?.codex_oauth_expires_at, expiry)
+  })
+})
 
 describe('draftToPatch：逐字段三态', () => {
   it('草稿为空 ⇒ 空补丁（一个键都不带）', () => {
@@ -143,29 +183,21 @@ describe('draftToPatch：作用域与代理', () => {
     assert.equal(Object.hasOwn(draftToPatch({ supplier_user_id: 9 }, { ...ctx, isSupplierScope: true }), 'supplier_user_id'), false)
   })
 
-  it('回显 null + 直连 ⇒ 不出现 proxy_id（看不见的绑定不得被覆盖成 null）', () => {
-    assert.deepEqual(draftToPatch({ proxy: { kind: 'direct' } }, { ...ctx, echoProxyId: null }), {})
+  it('供应商：回显为空或只改其它字段不清空绑定；显式改序只提交可见集合', () => {
+    const supplier = { ...ctx, isSupplierScope: true }
+    assert.deepEqual(draftToPatch({ proxy: [] }, supplier), {})
+    assert.deepEqual(draftToPatch({ name: 'x' }, { ...supplier, echoProxyIds: [7, 8] }), { name: 'x' })
+    assert.deepEqual(draftToPatch({ proxy: [8, 7], supplier_user_id: 99 }, { ...supplier, echoProxyIds: [7, 8] }), { proxy_ids: [8, 7] })
   })
 
-  it('绑定 ⇒ proxy_id = id', () => {
-    assert.deepEqual(draftToPatch({ proxy: { kind: 'bind', id: 7 } }, { ...ctx, echoProxyId: null }), { proxy_id: 7 })
+  it('新建：缺省不发键；显式选择按顺序提交', () => {
+    assert.deepEqual(draftToPatch({ proxy: [] }, ctx), {})
+    assert.deepEqual(draftToPatch({ proxy: [8, 7] }, ctx), { proxy_ids: [8, 7] })
   })
 
-  // 批量面没有回显基线：「不变」必须由调用方显式表达，直连必须发 null（解绑语义）。
-  // 投影因此允许注入已算好的 proxyFields——优先于草稿 + echo 的规则。
-  it('注入 proxyFields ⇒ 以注入为准（批量直连发 null，忽略草稿的 bind）', () => {
-    assert.deepEqual(
-      draftToPatch({ proxy: { kind: 'bind', id: 7 } }, { ...ctx, echoProxyId: 7, proxyFields: { proxy_id: null } }),
-      { proxy_id: null },
-    )
-  })
-
-  it('注入空 proxyFields（批量「不变」）⇒ 不发 proxy_id，即使草稿里有 bind', () => {
-    assert.deepEqual(draftToPatch({ proxy: { kind: 'bind', id: 7 } }, { ...ctx, echoProxyId: 3, proxyFields: {} }), {})
-  })
-
-  it('未注入 proxyFields ⇒ 仍走单条的 buildAccountPatch（回显 null 不发键）', () => {
-    assert.deepEqual(draftToPatch({ proxy: { kind: 'direct' } }, { ...ctx, echoProxyId: null }), {})
+  it('批量清空与不变不依赖单条回显规则', () => {
+    assert.deepEqual(draftToPatch({ proxy: [] }, { ...ctx, proxyFields: { proxy_ids: [] } }), { proxy_ids: [] })
+    assert.deepEqual(draftToPatch({ proxy: [7] }, { ...ctx, proxyFields: {} }), {})
   })
 })
 
@@ -273,7 +305,16 @@ describe('fromAccountView：回显 → 基线', () => {
     assert.equal(base.cost_multiplier, '2.5')
     assert.equal(base.cache_domain, 'a.example')
     assert.equal(base.supplier_user_id, 7)
-    assert.deepEqual(base.proxy, { kind: 'bind', id: 3 })
+    assert.deepEqual(base.proxy, [3])
+    assert.deepEqual(draftToPatch({ name: 'other' }, { ...ctx, echoProxyIds: base.proxy }), { name: 'other' })
+  })
+
+  it('新数组优先于兼容标量，空数组也不回退；转属不隐式写清空', () => {
+    const base = fromAccountView({ ...view, proxy_ids: [8, 7] }, [])
+    assert.deepEqual(base.proxy, [8, 7])
+    assert.deepEqual(fromAccountView({ ...view, proxy_ids: [] }, []).proxy, [])
+    assert.deepEqual(fromAccountView({ ...view, proxy_id: null }, []).proxy, [])
+    assert.deepEqual(draftToPatch({ supplier_user_id: 20 }, { ...ctx, echoProxyIds: base.proxy }), { supplier_user_id: 20 })
   })
 
   it('codex 模板的 base_url 恒为 null（SDK 默认端点，非空禁用）', () => {
@@ -468,6 +509,12 @@ describe('accounts.tsx：接线形状', () => {
     const body = fnBody(page, 'const saveCodexExt')
     assert.match(body, /codex_oauth_refresh_token: codexFields\.codex_oauth_refresh_token\.trim\(\) \|\| cur\?\.codex_oauth_refresh_token \|\| null/)
     assert.match(body, /codex_email: codexFields\.codex_email\.trim\(\) \|\| cur\?\.codex_email \|\| null/)
+  })
+
+  it('账号编辑仅在扩展字段变化时 PUT；创建没有回显基线', () => {
+    const body = fnBody(page, 'const saveCodexExt')
+    assert.match(body, /const write = codexExtForSave\(editing \? cur : null, extBody\)\s*if \(write\) await api\.putAccountExt\(id, write\)/)
+    assert.equal(body.match(/api\.putAccountExt\(/g)?.length, 1)
   })
 
   // 空补丁不发：后端 validateAccountPatch 拒绝无字段补丁（service.go:894-901），

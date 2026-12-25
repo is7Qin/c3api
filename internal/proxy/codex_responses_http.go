@@ -181,9 +181,8 @@ func (p *Proxy) codexRequestPrep(ctx context.Context, sel *api.Selection, cred *
 // 路径：本次预留不是会话路径，或尝试 ctx 里取不到 reqMeta / 对话标识（按无对话
 // 标识处理）。
 //
-// 这里刻意只给原料（缓存域、API key 行号、对话标识、安装号、owner）：会话键的派生
-// 算法与 payload 的形状判定都在 sdkbridge 内，宿主既不知道键长什么样，也无法伪造一个
-// 看起来合法的请求。对话标识只在这里物化，且只进 ConversationKey（SHA-256）。
+// 与出口提示共用同一份原料和本跳 SDK 派生结果。安装号与 owner 仅在调用阶段补齐；
+// 会话键的派生算法与 payload 的形状判定均留在 sdkbridge 内。
 func (p *Proxy) bookRequest(ctx context.Context, sel *api.Selection, prep sdkbridge.Prepared) (sdkbridge.BookRequest, bool) {
 	if !sel.Conversation || p.conversations == nil {
 		return sdkbridge.BookRequest{}, false
@@ -192,13 +191,9 @@ func (p *Proxy) bookRequest(ctx context.Context, sel *api.Selection, prep sdkbri
 	if !ok || !rm.hasConv {
 		return sdkbridge.BookRequest{}, false
 	}
-	return sdkbridge.BookRequest{
-		CacheDomain:    sel.CacheDomain,
-		APIKeyID:       rm.meta.KeyID,
-		ConversationID: rm.conversation(),
-		InstallationID: sel.InstallationID,
-		Owner:          prep.Owner(),
-	}, true
+	req := rm.bookIdentity(sel.CacheDomain)
+	req.InstallationID, req.Owner = sel.InstallationID, prep.Owner()
+	return req, true
 }
 
 // codex403Failure 只从 SDK 调用失败出口把本跳证据交给循环，和读流后的

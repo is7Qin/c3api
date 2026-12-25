@@ -14,6 +14,8 @@ package sdkbridge
 
 import (
 	"fmt"
+	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,6 +25,58 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/egress"
 )
+
+type bpsCloseCounter struct {
+	http.RoundTripper
+	closed atomic.Int32
+}
+
+func (rt *bpsCloseCounter) CloseIdleConnections() { rt.closed.Add(1) }
+
+func TestBPSEgressOnlyBatchAuthorizesResources(t *testing.T) {
+	pool, egA, egB := bpsTestPool()
+	cred := bpsCredential(t)
+	cred.FailureEpoch, cred.BPSAuthEpoch = 3, 7
+	adapter := configuredBPS(t, bpsRedisClient(t), pool, nil)
+	source := BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: egA}
+	_, err := adapter.Prepare(t.Context(), source)
+	require.ErrorIs(t, err, ErrBPSEgressRequired)
+	d := bpsRetain(cred, egA, egB)
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{d}})
+	first := prepareBPS(t, adapter, cred, egA, source.Format)
+	require.ErrorIs(t, adapter.Probe(t.Context(), cred, egB), ErrBPSEgressRequired, "probe must use primary")
+	for _, field := range []string{"K", "E", "epoch", "AT", "RT", "upstream account"} {
+		stale := cred
+		switch field {
+		case "K":
+			stale.IdentityRevision--
+		case "E":
+			stale.FailureEpoch--
+		case "epoch":
+			stale.BPSAuthEpoch--
+		case "AT":
+			stale.OAuthToken = bpsJWTWithExpiry(cred.CodexAccountID, 1)
+		case "RT":
+			stale.OAuthRefreshToken = "stale"
+		case "upstream account":
+			stale.CodexAccountID = "other"
+		}
+		require.ErrorIs(t, adapter.Probe(t.Context(), stale, egA), ErrBPSIdentityMismatch, field)
+	}
+	require.Same(t, first.client, prepareBPS(t, adapter, cred, egA, source.Format).client)
+	source.Egress = pool.Direct()
+	_, err = adapter.Prepare(t.Context(), source)
+	require.ErrorIs(t, err, ErrBPSEgressRequired, "auxiliary direct key is not a business route")
+	pool.Detach(nil)
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{d}})
+	require.ErrorIs(t, adapter.Probe(t.Context(), cred, egA), ErrBPSEgressRequired)
+	require.Zero(t, pool.Size(), "missing membership cannot create a pool client")
+	require.NoError(t, adapter.Close())
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 4, Directives: []domain.AccountResourceDirective{bpsRetain(cred, pool.Direct())}})
+	_, err = adapter.Prepare(t.Context(), source)
+	require.Error(t, err)
+	require.Empty(t, adapter.table.Accounts())
+}
 
 // TestClientTableStaleEntryCannotSeedLiveBucket 凭据替换窗口内的旧条目句柄不得把 client
 // 写进**活桶**（永久用例）。
@@ -50,7 +104,7 @@ func TestClientTableStaleEntryCannotSeedLiveBucket(t *testing.T) {
 	require.Same(t, eNew, a.clients.Get(9), "当前条目已是新条目")
 
 	// 请求 A 恢复执行：迟到写入只落在死条目自己的桶里。
-	stale := a.clients.Client(eOld, clientKey{}, func() *codexsdk.HTTPClient {
+	stale := a.clients.Client(Prepared{entry: eOld}, clientKey{}, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
 		return codexsdk.NewHTTPClient(eOld.auth)
 	})
 	require.NotNil(t, stale, "在飞句柄仍可完成本次工作（不把在飞请求打断）")
@@ -58,7 +112,7 @@ func TestClientTableStaleEntryCannotSeedLiveBucket(t *testing.T) {
 		"死句柄的写入不得进活桶（否则新凭据的请求会被旧 auth 的 client 送出去）")
 
 	built := false
-	fresh := a.clients.Client(eNew, clientKey{}, func() *codexsdk.HTTPClient {
+	fresh := a.clients.Client(Prepared{entry: eNew}, clientKey{}, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
 		built = true
 		return codexsdk.NewHTTPClient(eNew.auth)
 	})
@@ -82,7 +136,7 @@ func TestClientTableRemovedAccountCannotRecreateBucket(t *testing.T) {
 	require.NoError(t, err)
 	applyUniverse(t, a.clients, 1, map[int64]*egress.Client{})
 
-	stale := a.clients.Client(e, keyWS, func() *codexsdk.HTTPClient {
+	stale := a.clients.Client(Prepared{entry: e}, keyWS, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
 		return codexsdk.NewHTTPClient(e.auth)
 	})
 	require.NotNil(t, stale, "在飞句柄仍可完成本次工作")
@@ -96,7 +150,7 @@ func TestClientTableRemovedAccountCannotRecreateBucket(t *testing.T) {
 	require.Empty(t, testEntryBuckets(a, revived), "旧句柄预留的桶不得出现在新条目里")
 
 	built := false
-	fresh := a.clients.Client(revived, keyWS, func() *codexsdk.HTTPClient {
+	fresh := a.clients.Client(Prepared{entry: revived}, keyWS, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
 		built = true
 		return codexsdk.NewHTTPClient(revived.auth)
 	})

@@ -76,6 +76,10 @@ func init() {
 	accountDescCreatedAt := accountFields[20].Descriptor()
 	// account.DefaultCreatedAt holds the default value on creation for the created_at field.
 	account.DefaultCreatedAt = accountDescCreatedAt.Default.(func() time.Time)
+	// accountDescAdditionalProxyIds is the schema descriptor for additional_proxy_ids field.
+	accountDescAdditionalProxyIds := accountFields[21].Descriptor()
+	// account.DefaultAdditionalProxyIds holds the default value on creation for the additional_proxy_ids field.
+	account.DefaultAdditionalProxyIds = accountDescAdditionalProxyIds.Default.([]int64)
 	balancelogFields := schema.BalanceLog{}.Fields()
 	_ = balancelogFields
 	// balancelogDescOperatorID is the schema descriptor for operator_id field.

@@ -3,6 +3,7 @@
 package ent
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -58,6 +59,10 @@ type Account struct {
 	DeletedAt *time.Time `json:"deleted_at,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
 	CreatedAt time.Time `json:"created_at,omitempty"`
+	// AdditionalProxyIds holds the value of the "additional_proxy_ids" field.
+	AdditionalProxyIds []int64 `json:"additional_proxy_ids,omitempty"`
+	// BpsAuthEpoch holds the value of the "bps_auth_epoch" field.
+	BpsAuthEpoch *int64 `json:"bps_auth_epoch,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the AccountQuery when eager-loading is set.
 	Edges        AccountEdges `json:"edges"`
@@ -111,9 +116,11 @@ func (*Account) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
+		case account.FieldAdditionalProxyIds:
+			values[i] = new([]byte)
 		case account.FieldEnabled:
 			values[i] = new(sql.NullBool)
-		case account.FieldID, account.FieldTemplateID, account.FieldMaxConcurrency, account.FieldFailureEpoch, account.FieldLifecycleRevision, account.FieldIdentityRevision, account.FieldUpstreamCostMultiplierBp, account.FieldSupplierUserID, account.FieldProxyID:
+		case account.FieldID, account.FieldTemplateID, account.FieldMaxConcurrency, account.FieldFailureEpoch, account.FieldLifecycleRevision, account.FieldIdentityRevision, account.FieldUpstreamCostMultiplierBp, account.FieldSupplierUserID, account.FieldProxyID, account.FieldBpsAuthEpoch:
 			values[i] = new(sql.NullInt64)
 		case account.FieldName, account.FieldBaseURL, account.FieldUpstreamKey, account.FieldLastError, account.FieldFailureSource, account.FieldCacheDomain:
 			values[i] = new(sql.NullString)
@@ -269,6 +276,21 @@ func (_m *Account) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CreatedAt = value.Time
 			}
+		case account.FieldAdditionalProxyIds:
+			if value, ok := values[i].(*[]byte); !ok {
+				return fmt.Errorf("unexpected type %T for field additional_proxy_ids", values[i])
+			} else if value != nil && len(*value) > 0 {
+				if err := json.Unmarshal(*value, &_m.AdditionalProxyIds); err != nil {
+					return fmt.Errorf("unmarshal field additional_proxy_ids: %w", err)
+				}
+			}
+		case account.FieldBpsAuthEpoch:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field bps_auth_epoch", values[i])
+			} else if value.Valid {
+				_m.BpsAuthEpoch = new(int64)
+				*_m.BpsAuthEpoch = value.Int64
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -397,6 +419,14 @@ func (_m *Account) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("created_at=")
 	builder.WriteString(_m.CreatedAt.Format(time.ANSIC))
+	builder.WriteString(", ")
+	builder.WriteString("additional_proxy_ids=")
+	builder.WriteString(fmt.Sprintf("%v", _m.AdditionalProxyIds))
+	builder.WriteString(", ")
+	if v := _m.BpsAuthEpoch; v != nil {
+		builder.WriteString("bps_auth_epoch=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -100,6 +101,165 @@ func newAccountProxyFixture(t *testing.T) accountProxyFixture {
 		private:     private,
 		platformRow: platformRow,
 		privateRow:  privateRow,
+	}
+}
+
+func TestAccountProxyIDsWire(t *testing.T) {
+	const path = "/api/admin/accounts"
+	for _, route := range []struct{ method, suffix, prefix, end string }{
+		{http.MethodPost, "", `{"name":"new","template_id":1,`, `}`},
+		{http.MethodPatch, "/42", `{"name":"changed",`, `}`},
+		{http.MethodPost, "/batch-update", `{"ids":[42],"fields":{"name":"changed",`, `}}`},
+	} {
+		t.Run(route.method+route.suffix, func(t *testing.T) {
+			h, store, _, _ := codexImportTestAPI(t)
+			seedHandlerAccount(store, 42, "original", 0)
+			store.proxies[7] = &fakeProxyRow{p: domain.Proxy{ID: 7}}
+			for _, fields := range []string{
+				`"proxy_ids":null`, `"proxy_ids":[0]`, `"proxy_ids":[-1]`, `"proxy_ids":[7,null]`,
+				`"proxy_ids":[7,7]`, `"proxy_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]`,
+				`"proxy_ids":[9223372036854775808]`, `"proxy_ids":["7"]`, `"proxy_ids":7`,
+				`"proxy_id":0`, `"proxy_id":7,"proxy_ids":[]`, `"proxy_ids":[7],"proxy_id":null`,
+				`"expected_lifecycle_revision":1`,
+			} {
+				rec := doImport(t, h, route.method, path+route.suffix, route.prefix+fields+route.end)
+				require.Equal(t, 400, rec.Code, fields)
+				require.Len(t, store.accs, 1)
+				require.Zero(t, store.lastPatch)
+				require.Equal(t, int64(1), store.accs[42].LifecycleRevision)
+			}
+		})
+	}
+}
+
+// 只比较代理相关的完整键集，区分 null / 缺键 / []，也不允许额外泄露位置、总数或纪元。
+func requireProxyEcho(t *testing.T, raw []byte, want string) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	for k := range fields {
+		require.NotContains(t, k, "epoch")
+		if !strings.Contains(k, "prox") {
+			delete(fields, k)
+		}
+	}
+	got, err := json.Marshal(fields)
+	require.NoError(t, err)
+	require.JSONEq(t, want, string(got))
+}
+
+func proxyWireSupplier(api *AdminAPI) proxySupplierHarness {
+	iss := auth.NewIssuer("s")
+	users := fakeUsers{sn: domain.UserSnapshot{Status: domain.UserStatusActive, Role: domain.RoleSupplier}}
+	return proxySupplierHarness{iss: iss, supplier: NewSupplierSurface(api, iss, fakeSnapshot{users, fakeMgmt{}})}
+}
+
+func TestAccountProxyIDsWirePG(t *testing.T) {
+	ctx := context.Background()
+	repos, pool := probePGBase(t)
+	tpl := probePGTemplate(t, repos)
+	uid := probePGUser(t, repos, "wire@example.com").ID
+	_, err := pool.Exec(ctx, `INSERT INTO proxies(id,name,owner_uid,scheme,host,port,enabled,created_at,updated_at) VALUES
+		(91,'hidden-first',NULL,'http','p.example',9091,true,now(),now()),
+		(92,'hidden-middle',NULL,'http','p.example',9092,true,now(),now()),
+		(7,'seven',$1,'http','p.example',9007,true,now(),now()),
+		(8,'eight',$1,'http','p.example',9008,false,now(),now())`, uid)
+	require.NoError(t, err)
+	api := New(service.New(service.Deps{Store: repos, EmailCodeStore: testEmailCodes, Invalidate: service.NopInvalidator{}}))
+	sup := proxyWireSupplier(api)
+	const empty = `{"proxy_ids":[],"proxy_names":[],"proxy_id":null,"proxy_name":null}`
+	const one = `{"proxy_ids":[7],"proxy_names":["seven"],"proxy_id":7,"proxy_name":"seven"}`
+	const many = `{"proxy_ids":[8,7],"proxy_names":["eight","seven"],"proxy_id":null,"proxy_name":null}`
+	create := `{"template_id":` + itoa(tpl.ID) + `,"upstream_key":"example","name":`
+	rec := doImport(t, api, http.MethodPost, "/api/admin/accounts", create+`"direct"}`)
+	require.Equal(t, 200, rec.Code)
+	requireProxyEcho(t, rec.Body.Bytes(), empty)
+	rec = doImport(t, api, http.MethodPost, "/api/admin/accounts", create+`"mixed","supplier_user_id":`+itoa(uid)+`,"proxy_ids":[91,8,92,7]}`)
+	require.Equal(t, 200, rec.Code)
+	requireProxyEcho(t, rec.Body.Bytes(), `{"proxy_ids":[91,8,92,7],"proxy_names":["hidden-first","eight","hidden-middle","seven"],"proxy_id":null,"proxy_name":null}`)
+	var acc Account
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &acc))
+	require.NotNil(t, acc.ID)
+	id := itoa(*acc.ID)
+	check := func(want string, stored []int64) {
+		t.Helper()
+		a, err := repos.GetAccount(ctx, *acc.ID)
+		require.NoError(t, err)
+		require.Equal(t, stored, a.ProxyIDs())
+		detail := sup.call(t, uid, http.MethodGet, "/accounts/"+id, "")
+		require.Equal(t, 200, detail.Code)
+		requireProxyEcho(t, detail.Body.Bytes(), want)
+		list := sup.call(t, uid, http.MethodGet, "/accounts", "")
+		require.Equal(t, 200, list.Code)
+		var page struct {
+			Rows []json.RawMessage `json:"rows"`
+		}
+		require.NoError(t, json.Unmarshal(list.Body.Bytes(), &page))
+		require.Len(t, page.Rows, 1)
+		requireProxyEcho(t, page.Rows[0], want)
+	}
+	check(many, []int64{91, 8, 92, 7})
+	for _, batch := range []bool{false, true} {
+		write := func(fields string, status int) {
+			t.Helper()
+			method, path := http.MethodPatch, "/accounts/"+id
+			if batch {
+				method, path = http.MethodPost, "/accounts/batch-update"
+				fields = `{"ids":[` + id + `],"fields":` + fields + `}`
+			}
+			r := sup.call(t, uid, method, path, fields)
+			require.Equal(t, status, r.Code, "%s %s", method, fields)
+		}
+		write(`{"proxy_id":7}`, 409)
+		write(`{"proxy_id":null}`, 409)
+		write(`{"proxy_ids":[8,91]}`, 404)
+		write(`{"enabled":true}`, 200)
+		if !batch {
+			check(many, []int64{91, 8, 92, 7})
+		} else {
+			check(many, []int64{91, 92, 8, 7})
+		}
+		write(`{"proxy_ids":[]}`, 200)
+		check(empty, []int64{91, 92})
+		write(`{"proxy_ids":[7]}`, 200)
+		check(one, []int64{91, 92, 7})
+		write(`{"proxy_id":null}`, 200)
+		check(empty, []int64{91, 92})
+		write(`{"proxy_ids":[8,7]}`, 200)
+		check(many, []int64{91, 92, 8, 7})
+	}
+	rec = doPatch(api.Router(), id, `{"proxy_ids":[]}`, `"1"`, true)
+	require.Equal(t, 412, rec.Code)
+	check(many, []int64{91, 92, 8, 7})
+
+	// An admin-only exit recorded by a network rule can predate the current binding.
+	a, err := repos.GetAccount(ctx, *acc.ID)
+	require.NoError(t, err)
+	const reason = "unexpected EOF (proxy_id=91 http://p.example:9091)"
+	require.NoError(t, repos.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch,
+		domain.FailureSourceRule, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC), reason))
+	for _, state := range []string{"mixed", "rebound"} {
+		if state == "rebound" {
+			rec = doImport(t, api, http.MethodPatch, "/api/admin/accounts/"+id, `{"proxy_ids":[7]}`)
+			require.Equal(t, 200, rec.Code)
+			check(one, []int64{7})
+		}
+		for _, op := range []struct{ name, method, path, body string }{
+			{"list", http.MethodGet, "/accounts", ""},
+			{"detail", http.MethodGet, "/accounts/" + id, ""},
+			{"patch", http.MethodPatch, "/accounts/" + id, `{"name":"owner-` + state + `"}`},
+		} {
+			t.Run(state+"/"+op.name, func(t *testing.T) {
+				r := sup.call(t, uid, op.method, op.path, op.body)
+				require.Equal(t, 200, r.Code)
+				raw := r.Body.String()
+				require.True(t, strings.Contains(raw, `"FailureSource":"rule"`))
+				require.False(t, strings.Contains(raw, "proxy_id=") || strings.Contains(raw, "p.example"), "supplier saw historical exit diagnostics")
+			})
+		}
+		rec = doImport(t, api, http.MethodGet, "/api/admin/accounts/"+id, "")
+		require.Equal(t, 200, rec.Code)
+		require.True(t, strings.Contains(rec.Body.String(), reason), "admin diagnostics must survive projections and rebinding")
 	}
 }
 
@@ -299,7 +459,7 @@ func TestAccountProxySupplierSurface(t *testing.T) {
 		// 创建面的响应体走的是 toAPIAccount（与单读同一函数），故"仓储未展开 ⇒ 两个
 		// null"在此按投影本身钉住：POST 面不可能绕过那份契约（它没有第二条装配路径）。
 		pid := f.platform
-		created := toAPIAccount(&domain.Account{ID: 99, Name: "acc-created", ProxyID: &pid})
+		created := toAPIAccount(domain.SupplierAccountScope(proxyTestSupplierUID), &domain.Account{ID: 99, Name: "acc-created", ProxyID: &pid})
 		require.Nil(t, created.ProxyId, "创建响应：仓储未展开 ⇒ proxy_id 为 null")
 		require.Nil(t, created.ProxyName, "创建响应：仓储未展开 ⇒ proxy_name 为 null")
 	})

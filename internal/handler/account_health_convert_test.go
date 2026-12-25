@@ -17,7 +17,7 @@ import (
 // **不**编造 ready——「无记录」与「READY 记录存在」必须是两种线格式。
 func TestToAPIAccountViewMapsHealth(t *testing.T) {
 	until := time.Date(2026, 11, 14, 13, 30, 0, 0, time.UTC)
-	out := toAPIAccountView(&service.AccountView{
+	out := toAPIAccountView(domain.PlatformAccountScope(), &service.AccountView{
 		Account: &domain.Account{ID: 7, Name: "acc-7"},
 		Health:  &service.AccountHealthView{State: "retry_after", Until: &until, Routes: 2},
 	})
@@ -43,7 +43,7 @@ func TestToAPIAccountViewMapsHealth(t *testing.T) {
 	require.Equal(t, 2, wire.Health.Routes)
 
 	// 无 cooling 记录：字段缺席（omitempty），不是 {"state":null}。
-	plain := toAPIAccountView(&service.AccountView{Account: &domain.Account{ID: 8, Name: "acc-8"}})
+	plain := toAPIAccountView(domain.PlatformAccountScope(), &service.AccountView{Account: &domain.Account{ID: 8, Name: "acc-8"}})
 	require.Nil(t, plain.Health)
 	raw, err = json.Marshal(plain)
 	require.NoError(t, err)

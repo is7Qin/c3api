@@ -54,11 +54,11 @@ func siwcPendingToWire(p domain.SIWCPending) SIWCLoginPending {
 // 缺 body / 缺 template_id 都由 service 归到 400。
 func (h *AdminAPI) PostAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Request) {
 	var in SIWCLoginStart
-	if err := httpface.Decode(r, &in); err != nil && !errors.Is(err, io.EOF) {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil && !errors.Is(err, io.EOF) {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.SupplierUserId)
+	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.ProxyIds, in.SupplierUserId)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -84,11 +84,11 @@ func (h *AdminAPI) PostAccountsCodexSiwcLogin(w http.ResponseWriter, r *http.Req
 // 三个终态或错误）。
 func (h *AdminAPI) PostAccountsCodexSiwcLoginComplete(w http.ResponseWriter, r *http.Request) {
 	var in SIWCLoginCompleteBody
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
-	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.SupplierUserId)
+	cfg, err := codexBindingFromBody(r.Context(), in.ProxyId, in.ProxyIds, in.SupplierUserId)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return

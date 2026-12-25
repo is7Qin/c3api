@@ -5,8 +5,7 @@
 // 出口代理池页面（spec proxy-pool §7）：**管理面与供应商面复用同一组件**，
 // 差异只由作用域（lib/api/scope 的 kind）决定——与账号页（pages/accounts.tsx）同款惯例，
 // 不复制页面、不建平行字段清单：
-// - 管理面（/app/proxies，base /api/admin）：供应商功能开启时多一列 `owner_uid`（null = 平台代理），
-//   删除文案按归属分流（平台代理解绑所有引用；私池代理只解绑该供应商自己的账号）。
+// - 管理面（/app/proxies，base /api/admin）：供应商功能开启时多一列 `owner_uid`（null = 平台代理）。
 // - 供应商面（/user/supplier/proxies，base /api/user/supplier）：没有归属列（都是自己的）、
 //   没有「分配给账号」动作；出口地址旁只挂一句**固定说明**（不得用内网/回环/链路本地，
 //   后端会拒绝），前端**不判定**某个地址是不是私网——判据只有后端一份（C3）。
@@ -204,6 +203,11 @@ export default function ProxyPoolPage() {
       toast.add({ title: t('proxies.deleteSuccess'), type: 'success' })
     },
   })
+  const closeDelete = () => {
+    if (remove.isPending) return
+    remove.reset()
+    setDeleting(null)
+  }
   // 探测：拨不通**不是** API 错误（200 + last_probe_ok=false），所以这里不按失败处理——
   // 只把服务端写回的结论刷新到行内。
   const probe = useMutation({
@@ -711,22 +715,20 @@ export default function ProxyPoolPage() {
         </DialogContent>
       </Dialog>
 
-      {/* —— 删除确认：文案随归属分流（spec §3.6 的连坐范围） —— */}
-      <Dialog open={!!deleting} onOpenChange={o => { if (!o && !remove.isPending) setDeleting(null) }}>
+      <Dialog open={!!deleting} onOpenChange={o => { if (!o) closeDelete() }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
             <DialogTitle>{t('proxies.deleteTitle')}</DialogTitle>
-            <DialogDescription>
-              {isSupplier || deleting?.owner_uid != null
-                ? t('proxies.deleteDescPrivate', { name: deleting?.name ?? '' })
-                : t('proxies.deleteDescPlatform', { name: deleting?.name ?? '' })}
-            </DialogDescription>
+            <DialogDescription>{t('proxies.deleteDesc', { name: deleting?.name ?? '' })}</DialogDescription>
           </DialogHeader>
-          {remove.isError && errMsg(remove.error) && (
-            <p className="text-sm text-destructive">{errMsg(remove.error)}</p>
+          <p className="text-sm text-muted-foreground">{t('proxies.disableHint')}</p>
+          {remove.isError && !(remove.error instanceof ApiUnauthorized) && (
+            <p role="alert" className="text-sm text-destructive">
+              {remove.error instanceof ApiError && remove.error.status === 409 ? t('proxies.deleteConflict') : errMsg(remove.error)}
+            </p>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleting(null)} disabled={remove.isPending}>{t('common.cancel')}</Button>
+            <Button variant="outline" onClick={closeDelete} disabled={remove.isPending}>{t('common.cancel')}</Button>
             <Button variant="destructive" onClick={() => deleting && remove.mutate(deleting.id)} disabled={remove.isPending}>
               {remove.isPending ? t('common.deleting') : t('common.confirmDelete')}
             </Button>

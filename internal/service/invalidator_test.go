@@ -33,7 +33,7 @@ type invRecorder struct {
 }
 
 func (r *invRecorder) Users()     { r.record("users", nil, false) }
-func (r *invRecorder) Templates() { r.record("templates", nil, false) }
+func (r *invRecorder) Templates() { r.record("templates", nil, true) } // Debouncer.Templates 同时标记 KindClients。
 func (r *invRecorder) Multipliers() {
 	r.record("multipliers", nil, false)
 }

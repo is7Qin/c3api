@@ -6,6 +6,7 @@ package repository_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,85 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
+
+func TestPGMultiProxyWriteConstraints(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	tpl := seedPGTemplateNamed(t, r, "constraints")
+	u := seedSupplierUser(t, r, "proxy@example.com")
+	other := seedSupplierUser(t, r, "other@example.com")
+	supplier := scopeCtx(u.ID)
+	p := seedPGProxyNamed(t, r, "hidden-platform")
+	own := make([]int64, 16)
+	for i := range own {
+		id, err := r.Proxies.CreateProxy(supplier, createOf(domain.Proxy{
+			Name: fmt.Sprintf("own-%d", i), Scheme: domain.ProxySchemeHTTP, Host: "::1", Port: 3000 + i, Enabled: i != 0,
+		}))
+		require.NoError(t, err)
+		own[i] = id
+	}
+	alias, err := r.Proxies.CreateProxy(supplier, createOf(domain.Proxy{
+		Name: "alias", Scheme: domain.ProxySchemeHTTP, Host: "[::1]", Port: 3000, Enabled: true,
+	}))
+	require.NoError(t, err)
+	seed := func(name string, owner, first int64, tail ...int64) (*domain.Account, error) {
+		return r.Accounts.CreateAccount(ctx, &domain.Account{Name: name, TemplateID: tpl.ID, SupplierUserID: owner,
+			Enabled: true, MaxConcurrency: 8, ProxyID: &first, AdditionalProxyIDs: tail})
+	}
+	t.Run("create and scoped expansion", func(t *testing.T) {
+		acc, err := seed("bound", u.ID, own[1], p, own[0])
+		require.NoError(t, err)
+		require.Equal(t, []int64{own[1], p, own[0]}, acc.ProxyIDs())
+		require.Len(t, acc.AdditionalProxies, 2)
+		require.Equal(t, p, acc.AdditionalProxies[0].ID)
+		require.False(t, acc.AdditionalProxies[1].Enabled)
+		rows, _, err := r.Accounts.ListAccounts(supplier, repository.ListQuery{Name: "bound"})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		got := rows[0]
+		require.Equal(t, []int64{own[1], p, own[0]}, got.ProxyIDs())
+		require.Equal(t, own[1], got.Proxy.ID)
+		require.Len(t, got.AdditionalProxies, 2)
+		require.Nil(t, got.AdditionalProxies[0])
+		require.Equal(t, own[0], got.AdditionalProxies[1].ID)
+		_, err = r.Accounts.UpdateAccountsBatch(supplier, []int64{acc.ID}, repository.AccountPatch{ProxyIDs: &[]int64{own[2], own[3], own[4]}})
+		require.NoError(t, err)
+		got, err = r.Accounts.GetAccountWithTemplate(ctx, acc.ID)
+		require.NoError(t, err)
+		require.Equal(t, []int64{own[2], p, own[3], own[4]}, got.ProxyIDs())
+	})
+	t.Run("creation cannot bypass owner or alias checks", func(t *testing.T) {
+		_, err := seed("cross", other.ID, p, own[0])
+		require.ErrorIs(t, err, repository.ErrNotFound)
+		_, err = seed("alias", u.ID, own[0], alias)
+		require.ErrorIs(t, err, repository.ErrInvalidInput)
+	})
+	t.Run("merge validation and rollback", func(t *testing.T) {
+		hiddenAlias, err := r.Proxies.CreateProxy(supplier, createOf(domain.Proxy{
+			Name: "hidden-alias", Scheme: domain.ProxySchemeSOCKS5, Host: "127.0.0.1", Port: 1080, Enabled: true,
+		}))
+		require.NoError(t, err)
+		first, err := seed("platform", u.ID, p)
+		require.NoError(t, err)
+		second, err := seed("private", u.ID, p, own[0])
+		require.NoError(t, err)
+		for _, ids := range [][]int64{own, {own[0], own[0]}, {own[0], alias}, {hiddenAlias}, {0}, {-1}} {
+			_, err := r.Accounts.UpdateAccountsBatch(supplier, []int64{first.ID}, repository.AccountPatch{ProxyIDs: &ids})
+			require.ErrorIs(t, err, repository.ErrInvalidInput)
+		}
+		_, err = r.Accounts.UpdateAccountsBatch(supplier, []int64{first.ID}, repository.AccountPatch{ProxyID: &p})
+		require.ErrorIs(t, err, repository.ErrNotFound)
+		_, err = r.Accounts.UpdateAccountsBatch(ctx, []int64{first.ID, second.ID}, repository.AccountPatch{SupplierUserID: &other.ID})
+		require.ErrorIs(t, err, repository.ErrInvalidInput)
+		for _, initial := range []*domain.Account{first, second} {
+			got, err := r.GetAccount(ctx, initial.ID)
+			require.NoError(t, err)
+			require.Equal(t, initial.ProxyIDs(), got.ProxyIDs())
+			require.Equal(t, u.ID, got.SupplierUserID)
+			require.Equal(t, int64(1), got.LifecycleRevision)
+		}
+	})
+}
 
 // TestPGBatchProxyIDTriState 钉住 AccountPatch.ProxyID 的三态落值（spec §3.5 第 6
 // 条 / §6.2 第 3 条）：nil = 不变；&0 = 解绑（落 NULL）；&id>0 = 绑定。三者必须

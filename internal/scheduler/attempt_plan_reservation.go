@@ -210,6 +210,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
+	var pinned *egressMember
 	var rejected RejectionSet
 	var visited, excluded, incompatible int
 	var first *FirstReservation
@@ -222,6 +223,9 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			if c.AccountID != pin.AccountID || c.IdentityRevision != pin.IdentityRevision || c.Fingerprint != pin.Fingerprint {
 				return c, false
 			}
+		}
+		if plan.excludeUnboundStatic && needsStaticBinding(c.PlanKey.credentialType) {
+			return c, false
 		}
 		visited++
 		if c.Leaf == nil || c.Static == nil {
@@ -247,6 +251,14 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			rejected |= RejectStale
 			return c, false
 		}
+		// A stale line must neither consume a slot nor subscribe to a busy account.
+		if first != nil && first.Pin != nil {
+			pinned, ok = av.egressSet.pinned(first.Pin.Egress)
+			if !ok {
+				rejected |= RejectStale
+				return c, false
+			}
+		}
 		// Only current leaves can prove exclusion. Outside candidates offer
 		// no evidence about the capabilities of this request's pool.
 		scope := plan.eligibility.Scope
@@ -261,6 +273,10 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 		// 空地址等原因可使指纹缺失，影响预留但不影响静态能力。
 		if c.Fingerprint == "" {
 			rejected |= rejectUnknown
+			return c, false
+		}
+		if av.egressSet != nil && !av.egressSet.usable(a.runtime, pinned) {
+			rejected |= RejectEgress
 			return c, false
 		}
 		if s.latch != nil && s.latch.IsLatched(av.acc.ID, c.Fingerprint, av.acc.IdentityRevision) {
@@ -362,6 +378,18 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 	// 为什么判据在这里而不是代理侧：`internal/proxy` 的凭据类型分支由 AST 门禁禁止，
 	// 而"哪种凭据面有会话簿语义"是能力事实（`credential.SupportsConversationBook`）。
 	bookable := credCh != credential.ChannelCodex || credential.SupportsConversationBook(curAv.tpl.CredentialType)
+	// 唯一可用规格同直连、单项一样，无需选择。多条可用时不能把临时首项
+	// 当作派发事实；等代理层处理完等待、转换和重钉后再由 FinalizeEgress 填入。
+	client, proxyID := curAv.egress, curAv.acc.ProxyID
+	if pinned != nil {
+		client, proxyID = pinned.client, &pinned.id
+	} else if set := curAv.egressSet; set != nil {
+		if len(set.active) == 1 {
+			proxyID = &set.members[set.active[0]].id
+		} else {
+			client, proxyID = nil, nil
+		}
+	}
 	// 契约与内联租约在同一个私有包装中装配。Handle 指向该包装，
 	// 对外返回 &selected.Selection，公开契约的副本继续共享同一份释放状态。
 	selected := &selection{
@@ -375,13 +403,8 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			CodexResponsesTransport: curAv.tpl.CodexResponsesTransport,
 			CandidateFingerprint:    candidate.Fingerprint,
 			ModelMappingMode:        mappingMode,
-			// 出口 client：快照期已解析好的指针（恒非 nil）——热路径一次字段读，
-			// 没有"代理是否可用"的判断（那是装载/编译期的事实，不是每次选号的活）。
-			Egress: curAv.egress,
-			// 绑定行 id：与 Egress **同一次字段读**（同一来源 acc.ProxyID），只给
-			// 失败面的 err_logs.message 用（`proxy_id=<id>`，spec §5.1）。不进决策：
-			// 可用性位在 Routable，出口在 Egress。nil = 直连（失败日志不写 proxy_id）。
-			ProxyID: curAv.acc.ProxyID,
+			Egress:                  client,
+			ProxyID:                 proxyID, // nil = 直连，失败日志不写 proxy_id。
 			// 会话路径的账号级事实：快照构建期已定型（同 egress），这里只拷字段。
 			CacheDomain:    curAv.cacheDomain,
 			InstallationID: curAv.installationID,
@@ -421,10 +444,13 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 	// 判据是**收窄后的** `selected.Conversation`（不是 plan.execution.Conversation）：
 	// SIWC 请求可能带对话标识，但它的凭据面不能参与会话簿 ⇒ 必须认领槽位（否则
 	// 平台面既没有会话簿也没有持久身份）。codex 面不变（Conversation 原值 ⇒ 不认领）。
+	slot := -1
 	if !selected.Conversation {
 		hash, mode := plan.slotChoice()
-		selected.session, selected.pool = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, hash, mode)
+		selected.session, selected.pool, slot = s.claimCodexSession(v.static.identityPools, curAv.acc.ID, credCh, hash, mode)
 	}
+	plan.reserved, plan.egressSet = selected, curAv.egressSet
+	plan.egressSlot, plan.egressCodex = int16(slot), credCh == credential.ChannelCodex
 	// 财务上下文随选中固定（供给准入门放行时同一次视图读取捕获；§4.2/§4.6）：
 	// 收尾只按本值落账，不再 Load/查 owner。
 	selected.SupplierFinance = admittedFinance

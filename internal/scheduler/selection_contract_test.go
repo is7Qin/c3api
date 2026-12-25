@@ -5,6 +5,7 @@
 package scheduler
 
 import (
+	"strconv"
 	"testing"
 	"unsafe"
 
@@ -57,6 +58,69 @@ func TestSelectAllocationBudget(t *testing.T) {
 	}
 	require.Empty(t, usageModel)
 	require.Empty(t, responseModel)
+}
+
+func TestMultiEgressChoiceAlloc(t *testing.T) {
+	multi := proxySched(t, newFakeEgressPool(), threeEgresses(acc(1, egressTestTpl(), 1)))
+	single := proxySched(t, newFakeEgressPool(), proxyAcc(t, 1, egressTestTpl(), egressTestProxy()))
+	account := multi.View().static.byID[1]
+	set := account.static.Load().egressSet
+	pick := func() {
+		if set.pick(account.runtime, EgressHint{}, nil) == nil || set.pick(account.runtime, EgressHint{Hash: 2, Set: true}, nil).id != 9 {
+			t.Fatal("missing egress")
+		}
+	}
+	require.Zero(t, testing.AllocsPerRun(1000, pick))
+	allocs := func(s *Scheduler) float64 {
+		return testing.AllocsPerRun(1000, func() {
+			sel, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+			if err != nil || sel.Egress == nil || sel.ProxyID == nil {
+				t.Fatal("selection not finalized", err)
+			}
+			sel.Handle.Release()
+		})
+	}
+	one, many := allocs(single), allocs(multi)
+	require.Equal(t, 2.0, one)
+	require.Equal(t, one, many)
+}
+
+func BenchmarkMultiEgress(b *testing.B) {
+	for _, n := range []int{0, 1, 3, 16} {
+		name := strconv.Itoa(n)
+		if n == 0 {
+			name = "direct"
+		}
+		b.Run(name, func(b *testing.B) {
+			a := acc(1, egressTestTpl(), 1)
+			for i := range n {
+				px := egressTestProxy()
+				px.ID += int64(i)
+				px.Port += i
+				if i == 0 {
+					a.Proxy, a.ProxyID = px, &px.ID
+				} else {
+					a.AdditionalProxyIDs = append(a.AdditionalProxyIDs, px.ID)
+					a.AdditionalProxies = append(a.AdditionalProxies, px)
+				}
+			}
+			cfg := testCfg()
+			cfg.Egress = newFakeEgressPool()
+			s := New(cfg, newMemLoader(map[int64][]*domain.Account{10: {a}}), newTestRuleEngine(b), nil, nil, nil, nil)
+			require.NoError(b, s.InvalidateAllSync())
+			wireSources(s, nil, nil)
+			s.compileOnce()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				sel, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+				if err != nil {
+					b.Fatal(err)
+				}
+				sel.Handle.Release()
+			}
+		})
+	}
 }
 
 // TestTypedNilAttemptPlan 是 T1 的计划面：数据面把 typed-nil 的具体计划装进

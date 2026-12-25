@@ -3,10 +3,13 @@ package proxy
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/continuation"
@@ -25,6 +28,14 @@ func (p *Proxy) filesEnabled() bool { return p.cfg.FilesTemplateID > 0 && p.cfg.
 
 func fileOwner(rm *reqMeta) continuation.FileOwner {
 	return continuation.FileOwner{UserID: rm.meta.UserID, GroupID: rm.meta.GroupID, KeyID: rm.meta.KeyID}
+}
+
+func fileOwnerHash(owner continuation.FileOwner) uint64 {
+	var buf [24]byte
+	b := binary.LittleEndian.AppendUint64(buf[:0], uint64(owner.UserID))
+	b = binary.LittleEndian.AppendUint64(b, uint64(owner.GroupID))
+	b = binary.LittleEndian.AppendUint64(b, uint64(owner.KeyID))
+	return xxhash.Sum64(b)
 }
 
 func fileHeaderOverride(h http.Header) bool {
@@ -140,8 +151,7 @@ func (p *Proxy) checkWSFiles(ctx context.Context, media mediaInput) *formatError
 	}
 	b := recs[0].Binding
 	d := dispatchFromContext(ctx)
-	if d == nil || d.base.TemplateID != p.cfg.FilesTemplateID || d.base.AccountID != b.AccountID ||
-		int64(d.base.IdentityRevision) != b.IdentityRevision || pipelineID(string(d.base.Fingerprint)) != b.Fingerprint {
+	if d == nil || d.base.TemplateID != p.cfg.FilesTemplateID || !d.matchesBinding(b) {
 		return errFileStale
 	}
 	_, e = p.fileContinuation(ctx, rm, contProtocolWS, media.previous, string(d.base.RouteClassID), b)

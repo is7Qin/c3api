@@ -23,8 +23,8 @@
 // and a store outage stays fail-closed 503 (an API-key-produced id cannot be
 // told apart, and Codex would silently drop it). BPS never takes part either:
 // when the selected account is BPS no resolution happens; the id is left in the
-// request and the SDK's normalize drops it (c3api does no body work, and a
-// failover to a non-BPS account may therefore see the unresolved id).
+// request for the SDK. An unresolved predecessor excludes static candidates
+// from subsequent reservations, including after a permitted Codex miss.
 // Ordinary requests (no previous_response_id, non-Responses formats) issue
 // zero continuation Redis commands; Redis traffic on the Codex conversation
 // path comes from the SDK conversation book (design §3: zero Redis on a
@@ -73,6 +73,7 @@ const contMaxBuffer = 1 << 20
 // Fail-closed continuation errors. Messages carry no raw ids, keys or
 // upstream detail (anti-pattern 7): the client learns the outcome class only.
 var (
+	errContAmbiguous   = &formatError{status: http.StatusBadRequest, msg: "invalid request body: duplicate previous_response_id key"}
 	errContUnavailable = &formatError{status: http.StatusServiceUnavailable, msg: "continuation state unavailable"}
 	errContNotFound    = &formatError{status: http.StatusGone, msg: "previous response not found"}
 	errContStale       = &formatError{status: http.StatusConflict, msg: "previous response binding is stale"}
@@ -87,25 +88,13 @@ func (p *Proxy) contBind(ctx context.Context, protocolTag, respID string, groupI
 	if p.cont == nil || respID == "" {
 		return nil
 	}
-	d := dispatchFromContext(ctx)
-	if d == nil {
+	req, ok := dispatchBinding(ctx, protocolTag, respID, groupID)
+	if !ok {
 		return errContUnavailable
 	}
-	rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
-	if !ok || rm.meta.UserID <= 0 {
-		return errContUnavailable
-	}
-	fpBytes, err := hex.DecodeString(string(d.base.Fingerprint))
-	if err != nil || len(fpBytes) != len(domain.CandidateFingerprintVal{}) {
-		return errContUnavailable
-	}
-	var fp domain.CandidateFingerprintVal
-	copy(fp[:], fpBytes)
 	opCtx, cancel := context.WithTimeout(ctx, contOpTimeout)
 	defer cancel()
-	st, err := p.cont.CreateOrRefresh(opCtx, rm.meta.UserID, groupID,
-		domain.RouteClassIDVal(pipelineID(string(d.base.RouteClassID))), protocolTag, respID,
-		d.base.AccountID, fp, int64(d.base.IdentityRevision))
+	st, err := p.cont.Bind(opCtx, req)
 	if err != nil {
 		return errContUnavailable
 	}
@@ -135,28 +124,28 @@ func (p *Proxy) contEnqueue(ctx context.Context, protocolTag, respID string, gro
 	if p.cont == nil || p.contBinder == nil {
 		return
 	}
-	if respID == "" {
+	req, ok := dispatchBinding(ctx, protocolTag, respID, groupID)
+	if !ok {
 		p.contBinder.DropUnattributed()
 		return
 	}
+	p.contBinder.Enqueue(req)
+}
+
+// Sync, queued and WS ACKs use the same dispatch, never a later plan or view.
+func dispatchBinding(ctx context.Context, protocolTag, respID string, groupID int64) (continuation.BindRequest, bool) {
 	d := dispatchFromContext(ctx)
-	if d == nil {
-		p.contBinder.DropUnattributed()
-		return
-	}
-	rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
-	if !ok || rm.meta.UserID <= 0 {
-		p.contBinder.DropUnattributed()
-		return
+	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+	if respID == "" || d == nil || rm == nil || rm.meta.UserID <= 0 {
+		return continuation.BindRequest{}, false
 	}
 	fpBytes, err := hex.DecodeString(string(d.base.Fingerprint))
 	if err != nil || len(fpBytes) != len(domain.CandidateFingerprintVal{}) {
-		p.contBinder.DropUnattributed()
-		return
+		return continuation.BindRequest{}, false
 	}
 	var fp domain.CandidateFingerprintVal
 	copy(fp[:], fpBytes)
-	p.contBinder.Enqueue(continuation.BindRequest{
+	return continuation.BindRequest{
 		UserID:           rm.meta.UserID,
 		GroupID:          groupID,
 		RouteClassID:     domain.RouteClassIDVal(pipelineID(string(d.base.RouteClassID))),
@@ -165,7 +154,18 @@ func (p *Proxy) contEnqueue(ctx context.Context, protocolTag, respID string, gro
 		AccountID:        d.base.AccountID,
 		Fingerprint:      fp,
 		IdentityRevision: int64(d.base.IdentityRevision),
-	})
+		Egress:           d.pin,
+	}, true
+}
+
+// REST and WS first frames share this check. A present but empty first value
+// can hide a second ID. Only a hit needs the decoded-key duplicate scan.
+func firstPreviousResponseID(body []byte) (id string, duplicate bool) {
+	prev := gjson.GetBytes(body, "previous_response_id")
+	if prev.Exists() && duplicateTopLevelKey(body, []string{"previous_response_id"}) != "" {
+		return "", true
+	}
+	return prev.String(), false
 }
 
 // contResolve looks up the binding for a previous_response_id. The route class
@@ -203,6 +203,44 @@ func (p *Proxy) contResolveClass(ctx context.Context, userID, groupID int64, pro
 		return nil, errContNotFound
 	}
 	return b, nil
+}
+
+func (d *dispatchObservation) matchesBinding(b continuation.Binding) bool {
+	return d.base.AccountID == b.AccountID && int64(d.base.IdentityRevision) == b.IdentityRevision &&
+		d.pin == b.Egress && pipelineID(string(d.base.Fingerprint)) == b.Fingerprint
+}
+
+// An established socket cannot repin. Files already check their own binding
+// against both this dispatch and the predecessor, so only non-file creates enter.
+func (p *Proxy) checkWSPrevious(ctx context.Context, frame []byte) *formatError {
+	var fields [2][]byte
+	if scanUniqueTopLevelKeys(frame, []string{"type", "previous_response_id"}, fields[:]) != "" {
+		return errInvalidMedia
+	}
+	typ, raw := fields[0], fields[1]
+	if raw == nil || typ != nil && !modelStringEquals(typ, "response.create") {
+		return nil
+	}
+	if raw[0] != '"' {
+		return errInvalidMedia
+	}
+	previous := gjson.ParseBytes(raw).Str
+	if previous == "" {
+		return nil
+	}
+	d := dispatchFromContext(ctx)
+	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+	if d == nil || rm == nil {
+		return errContUnavailable
+	}
+	b, e := p.contResolveClass(ctx, rm.meta.UserID, rm.meta.GroupID, contProtocolWS, previous, string(d.base.RouteClassID))
+	if e != nil {
+		return e
+	}
+	if !d.matchesBinding(*b) {
+		return errContStale
+	}
+	return nil
 }
 
 // contFrameID extracts the response id a frame makes continuable: the

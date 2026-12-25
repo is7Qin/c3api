@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -66,7 +67,10 @@ type egressForwardProxy struct {
 	// requireAuth 非空 ⇒ 只接受该值的 Proxy-Authorization，否则回 407。
 	requireAuth string
 
-	rp *httputil.ReverseProxy
+	rp           *httputil.ReverseProxy
+	tunnelTarget *httptest.Server // CONNECT 只允许转到测试指定的本地 TLS 桩
+	dials        atomic.Int32
+	closed       chan struct{}
 
 	mu   sync.Mutex
 	seen []string
@@ -87,7 +91,17 @@ func newEgressForwardProxy(t *testing.T) *egressForwardProxy {
 		},
 		Transport: http.DefaultTransport,
 	}
-	p.Server = httptest.NewServer(http.HandlerFunc(p.serve))
+	p.closed = make(chan struct{}, 16)
+	p.Server = httptest.NewUnstartedServer(http.HandlerFunc(p.serve))
+	p.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			p.dials.Add(1)
+		case http.StateClosed:
+			p.closed <- struct{}{}
+		}
+	}
+	p.Start()
 	t.Cleanup(p.Server.Close)
 	return p
 }
@@ -102,25 +116,28 @@ func (p *egressForwardProxy) requested() []string {
 }
 
 func (p *egressForwardProxy) serve(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		p.tunnel(w, r)
-		return
-	}
 	if p.requireAuth != "" && r.Header.Get("Proxy-Authorization") != p.requireAuth {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="egress-test"`)
 		w.WriteHeader(http.StatusProxyAuthRequired)
 		return
 	}
 	p.mu.Lock()
-	p.seen = append(p.seen, r.Method+" "+r.URL.String())
+	p.seen = append(p.seen, r.Method+" "+r.RequestURI)
 	p.mu.Unlock()
+	if r.Method == http.MethodConnect && p.tunnelTarget != nil {
+		p.tunnel(w)
+		return
+	}
+	if r.Method == http.MethodConnect || p.tunnelTarget != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
 	p.rp.ServeHTTP(w, r)
 }
 
-// tunnel 转发型代理的 CONNECT 分支（https 目标经此）；本包的逐面用例都打 plain
-// http 上游，这条分支只保证替身完整（CONNECT 细节的断言在 egress_http_test.go）。
-func (p *egressForwardProxy) tunnel(w http.ResponseWriter, r *http.Request) {
-	up, err := net.DialTimeout("tcp", r.Host, 5*time.Second)
+// SDK 的 CONNECT authority 只记录、不解析，隧道实际只拨本机桩。
+func (p *egressForwardProxy) tunnel(w http.ResponseWriter) {
+	up, err := net.DialTimeout("tcp", p.tunnelTarget.Listener.Addr().String(), 5*time.Second)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -142,6 +159,7 @@ func (p *egressForwardProxy) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tunnelCopy(up, clientConn)
+	p.closed <- struct{}{} // Hijack 后不再有 StateClosed
 }
 
 // egressConnectProxy 最小 CONNECT 代理（spec §9.3 的 HTTP 代理门禁）：

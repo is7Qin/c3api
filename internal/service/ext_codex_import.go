@@ -259,7 +259,7 @@ func applyCodexImportConfig(row *codexImportRow, maxConc *int) {
 // validateCodexImportConfig 导入面 body 级配置校验（**整批**语义：非法 → 400
 // 整批拒绝，与模板类型错配同级——配置对全批生效、无行级归属）。边界与
 // validateAccountPatch 一致（倍率 0–100000 bp；缓存域复用 validateCacheDomain；
-// proxy_id < 0 → 400——与 service.go 的 validateAccountPatch 同形，0 = 直连）。
+// 新旧代理键互斥、值域与 validateAccountPatch 一致）。
 func validateCodexImportConfig(cfg domain.CodexImportConfig) error {
 	if cfg.UpstreamCostMultiplierBp != nil && (*cfg.UpstreamCostMultiplierBp < 0 || *cfg.UpstreamCostMultiplierBp > 100000) {
 		return ErrInvalidInput
@@ -269,7 +269,7 @@ func validateCodexImportConfig(cfg domain.CodexImportConfig) error {
 			return ErrInvalidInput
 		}
 	}
-	if cfg.ProxyID != nil && *cfg.ProxyID < 0 {
+	if _, err := domain.RequestedProxyIDs(cfg.ProxyID, cfg.ProxyIDs); err != nil {
 		return ErrInvalidInput
 	}
 	return nil
@@ -302,23 +302,12 @@ func codexImportCacheDomain(cfg domain.CodexImportConfig) *string {
 	return nil
 }
 
-// codexImportProxyID 新建账号的出口代理绑定：nil / 0 = 直连（不落列），>0 = 绑定。
-// 落列判据与 CreateAccount 同形（`> 0` 才写，service/account.go），负值已由
-// validateCodexImportConfig 拒掉。
-func codexImportProxyID(cfg domain.CodexImportConfig) *int64 {
-	if cfg.ProxyID != nil && *cfg.ProxyID > 0 {
-		v := *cfg.ProxyID
-		return &v
-	}
-	return nil
-}
-
 // 整批写入或登录授权前确定归属并校验代理绑定。平台缺省保留 nil，重导时不要求原账号归属为空。
 func (s *Service) prepareCodexImport(ctx context.Context, cfg domain.CodexImportConfig) (domain.CodexImportConfig, error) {
 	if err := validateCodexImportConfig(cfg); err != nil {
 		return cfg, err
 	}
-	owner, err := s.resolveCreationOwner(ctx, cfg.SupplierUserID, cfg.ProxyID)
+	owner, err := s.resolveCreationOwner(ctx, cfg.SupplierUserID, cfg.ProxyID, cfg.ProxyIDs)
 	if err != nil {
 		return cfg, err
 	}
@@ -366,16 +355,20 @@ func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow
 		outcomes = append(outcomes, out)
 		// 已提交的归属变更不依赖组查询成功，也不依赖调用者是否来自供应商面。
 		change.SupplierView = change.SupplierView || out.supplierViewChanged
+		var gs []int64
 		if out.Imported {
 			if groupID != nil {
-				change.Groups = append(change.Groups, *groupID)
+				gs = []int64{*groupID}
 			}
-			continue
+		} else {
+			gs, err = s.store.GetAccountGroups(ctx, out.AccountID)
+			if err != nil {
+				s.log.Warn("codex import: account groups query failed", logx.Int64("account_id", out.AccountID), logx.Error(err))
+			}
 		}
-		gs, gErr := s.store.GetAccountGroups(ctx, out.AccountID)
-		if gErr != nil {
-			s.log.Warn("codex import: account groups query failed", logx.Int64("account_id", out.AccountID), logx.Error(gErr))
-			continue
+		// BPS 探测即使无路由也必须拿到当前身份和主出口，重登只认实际分组。
+		if credType == credential.TypeBPS && len(gs) == 0 {
+			change.Templates = true
 		}
 		change.Groups = append(change.Groups, gs...)
 	}
@@ -422,16 +415,21 @@ func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID 
 	}
 	var created *domain.Account
 	err = s.store.WithTx(ctx, func(tx repository.TxStore) error {
-		acc, err := tx.CreateAccount(ctx, &domain.Account{
+		initial := &domain.Account{
 			Name: row.email, TemplateID: tplID, Enabled: codexImportEnabled(cfg),
 			MaxConcurrency: row.maxConc, // 显式写缺省（25）——不依赖表默认 8
 			// 配置面（body 级）只作用于新建行。
 			UpstreamCostMultiplierBp: codexImportMultiplierBp(cfg),
 			CacheDomain:              codexImportCacheDomain(cfg),
-			// 出口代理（同样仅新建行）：谓词已在批入口校验过（整批 404）。
-			ProxyID:        codexImportProxyID(cfg),
-			SupplierUserID: derefInt64(cfg.SupplierUserID),
-		})
+			SupplierUserID:           derefInt64(cfg.SupplierUserID),
+		}
+		if err := setCreationProxies(initial, cfg.ProxyID, cfg.ProxyIDs); err != nil {
+			return err
+		}
+		acc, err := tx.CreateAccount(ctx, initial)
+		if errors.Is(err, repository.ErrNotFound) {
+			return ErrNotFound // 登录授权期间初始绑定失效；不回显复核详情，不覆盖后续分组错误。
+		}
 		if err != nil {
 			return err
 		}

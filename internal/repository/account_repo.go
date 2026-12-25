@@ -78,8 +78,21 @@ func (r *AccountRepo) FindMissingOwnedAccountID(ctx context.Context, ids []int64
 // 展开（`expandProxies`）；调用方看不见的代理不会出现，故 `ProxyID != nil` 而 `Proxy == nil`
 // 即「绑定缺失/不可见」。上层（handler）只投影这两个字段，不再重判可见性。
 func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*domain.Account, error) {
+	scope := domain.AccountScopeFrom(ctx)
+	if !scope.MatchesOwner(a.SupplierUserID) || (scope.Set && scope.OwnerUID <= 0) || a.SupplierUserID < 0 {
+		return nil, ErrInvalidInput
+	}
+	ids := a.ProxyIDs()
+	if _, err := domain.RequestedProxyIDs(nil, &ids); err != nil {
+		return nil, ErrInvalidInput
+	}
 	var row *ent.Account
 	err := withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
+		if a.SupplierUserID > 0 {
+			if err := validateOwnershipTarget(ctx, driver, a.SupplierUserID); err != nil {
+				return err
+			}
+		}
 		if err := lockTemplateWrites(ctx, driver, []int64{a.TemplateID}); err != nil {
 			return err
 		}
@@ -98,11 +111,12 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 		if err := validateCodexAccountBaseURL(templates[a.TemplateID], a.BaseURL); err != nil {
 			return err
 		}
-		// 归属写入（§2.5）：锁目标 users 行并校验「供应商面可达 + active」。
-		if a.SupplierUserID > 0 {
-			if err := validateOwnershipTarget(ctx, driver, a.SupplierUserID); err != nil {
-				return err
-			}
+		proxies, err := lockBindingProxies(ctx, client, ids)
+		if err != nil {
+			return err
+		}
+		if _, err := resolveProxyWrite(scope, a.SupplierUserID, nil, ids, false, proxies); err != nil {
+			return err
 		}
 		b := client.Account.Create().
 			SetName(a.Name).SetTemplateID(a.TemplateID).
@@ -128,10 +142,8 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 		if a.SupplierUserID > 0 {
 			b = b.SetSupplierUserID(a.SupplierUserID)
 		}
-		// 出口代理绑定（spec-proxy-pool §3.2）：nil = 不写该列（落 NULL = 直连）。
-		// 存在性/未软删由 service 写面校验（GetProxy），仓库只落值——与归属同分工。
-		if a.ProxyID != nil {
-			b = b.SetProxyID(*a.ProxyID)
+		if len(ids) > 0 {
+			b.SetProxyID(ids[0]).SetAdditionalProxyIds(ids[1:])
 		}
 		// 身份纪元（K）按存在性写：缺省（0）= 不写 → 落 DB 默认 1（与
 		// LifecycleRevision 同款语义；§3.2 的创建默认由 service 收口显式给 1）。
@@ -288,10 +300,8 @@ func (r *AccountRepo) accountWithProxy(ctx context.Context, a *domain.Account) (
 	return a, nil
 }
 
-// expandProxies 账号读路径的**批量**出口展开（spec-proxy-pool §3.6）：把这一页
-// distinct 的非 nil ProxyID 一次查出来（页大小有界，参数数不触顶），attach 到
-// Account.Proxy。回显代理名字需要条目，而账号表只有 proxy_id 一列——让 handler
-// 各自再查一次会把列表页变成 N+1，并把可见性判断拆到两个地方。
+// expandProxies 一页的首项与尾项一次查询；不可见、缺失的条目保留 nil 槽，
+// 真实 ID 序列不压缩。handler 只回显已展开的成员。
 //
 // **可见性判定只在这里**（C2/S6）：handler 的投影只问"展开了吗"，不重判 owner。
 //
@@ -308,14 +318,15 @@ func (r *AccountRepo) expandProxies(ctx context.Context, accs []*domain.Account)
 	ids := make([]int64, 0, len(accs))
 	seen := make(map[int64]struct{}, len(accs))
 	for _, a := range accs {
-		if a == nil || a.ProxyID == nil {
+		if a == nil {
 			continue
 		}
-		if _, dup := seen[*a.ProxyID]; dup {
-			continue
+		for _, id := range a.ProxyIDs() {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
 		}
-		seen[*a.ProxyID] = struct{}{}
-		ids = append(ids, *a.ProxyID)
 	}
 	if len(ids) == 0 {
 		return nil
@@ -331,18 +342,16 @@ func (r *AccountRepo) expandProxies(ctx context.Context, accs []*domain.Account)
 	for _, row := range rows {
 		byID[row.ID] = toDomainProxy(row)
 	}
+	// 与只读快照不同，管理面每个账号各持一份，避免同页复用可变对象。
+	lookup := func(id int64) *domain.Proxy {
+		p, ok := byID[id]
+		if !ok {
+			return nil
+		}
+		return &p
+	}
 	for _, a := range accs {
-		if a == nil || a.ProxyID == nil {
-			continue
-		}
-		// 指针各取一份：同一代理可能被一页里的多个账号共用。共享同一个 *domain.Proxy
-		// 是**可变对象别名**问题——下游若有任何一处就地改写这个对象，改的会是另一个
-		// 账号看到的那一份（"一页里两行 = 一个值"的错觉）。下游今天只读
-		// nil/Enabled，所以这不是活跃缺陷，而是把别名留在数据边上迟早要付的账。
-		if p, ok := byID[*a.ProxyID]; ok {
-			attached := p
-			a.Proxy = &attached
-		}
+		expandAccountProxy(a, lookup)
 	}
 	return nil
 }

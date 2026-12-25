@@ -27,6 +27,7 @@ type ctxKeyDispatch struct{}
 type dispatchObservation struct {
 	observer *AttemptObserver
 	base     AttemptOutcome
+	pin      domain.EgressPin // frozen for sync, queued, and every WS round
 	// carriedUsage/carriedTTFT：caller 在「未提交 → 交 pipeline」出口（统一
 	// 出口 helper）写入的已采 usage/TTFT，供 observeDispatchFailure 合并进
 	// handled=false 结束观测（§3.7）。写读均在同一请求 goroutine
@@ -477,7 +478,7 @@ func clockMinute() int64 { return time.Now().UTC().Truncate(time.Minute).Unix() 
 // canonical attempt identity (threaded settle value —): a dispatch
 // without a valid recorded attempt gets no observation and no flow binding —
 // nothing is ever recorded under a fabricated identity.
-func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt api.Attempt, flow *foldOwner) (context.Context, *dispatchObservation) {
+func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt api.Attempt, flow *foldOwner, pin domain.EgressPin) (context.Context, *dispatchObservation) {
 	if sel == nil {
 		return ctx, nil
 	}
@@ -492,7 +493,7 @@ func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt a
 	if flow != nil {
 		flow.arm(attempt)
 	}
-	d := &dispatchObservation{observer: observer, base: pipelineBase(attempt)}
+	d := &dispatchObservation{observer: observer, base: pipelineBase(attempt), pin: pin}
 	return context.WithValue(ctx, ctxKeyDispatch{}, d), d
 }
 

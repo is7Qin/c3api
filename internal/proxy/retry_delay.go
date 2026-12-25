@@ -90,8 +90,14 @@ func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, targe
 	if wake.Sub(now) > 10*time.Second || !wake.Before(deadline) {
 		return false, nil
 	}
+	retained := st.retained + cap(st.first)
+	// Only a materialized body/frame identity owns another string. Header values
+	// are borrowed; check their original source here, not on every admission.
+	if rm.convHeader != "" && readConvHeaders(r.Header) == (convHeaders{}) {
+		retained += len(rm.convHeader)
+	}
 	m := &rm.meta
-	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, st.retained+cap(st.first), target)
+	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, retained, target)
 	if ticket == nil {
 		return false, p.admissionInterrupted(ctx, nil)
 	}

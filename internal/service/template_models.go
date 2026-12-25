@@ -129,16 +129,11 @@ func (s *Service) templateUpstreamModelsRequest(ctx context.Context, id int64) (
 	if err != nil {
 		return domain.UpstreamModelsRequest{}, err
 	}
-	// 出口 fail-closed（与探测同一判据与文案）：绑定存在但行缺失/不可见/禁用 ⇒
-	// 400 且不发任何上游请求，绝不回落直连。
-	req := domain.UpstreamModelsRequest{Endpoint: endpoint, APIKey: acc.UpstreamKey}
-	if acc.ProxyID != nil {
-		if acc.Proxy == nil || !acc.Proxy.Enabled {
-			return domain.UpstreamModelsRequest{}, fmt.Errorf("%w: 账号出口绑定不可用", ErrInvalidInput)
-		}
-		req.Egress = acc.Proxy.EgressSpec()
+	spec, err := probeEgress(acc)
+	if err != nil {
+		return domain.UpstreamModelsRequest{}, err
 	}
-	return req, nil
+	return domain.UpstreamModelsRequest{Endpoint: endpoint, APIKey: acc.UpstreamKey, Egress: spec}, nil
 }
 
 // templateUpstreamModelsAccount 选「该模板下第一个有密钥的启用账号」。

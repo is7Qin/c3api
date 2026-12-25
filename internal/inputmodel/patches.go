@@ -32,10 +32,13 @@ type AccountPatch struct {
 	// 不变；&0 = 清空（回平台自有，落 NULL）；&uid(>0) = 分配给该用户（值域校验：
 	// 目标须为供应商面可达用户，且与禁用路径锁同一 users 行）。
 	SupplierUserID *int64
-	// ProxyID 出口代理（spec-proxy-pool §3.2）：nil = 不变；&0 = 解绑（落 NULL，
-	// 回落直连）；&id(>0) = 绑定该代理（存在性与可用性由 service 校验——仓库层
-	// 只搬值，B 端 0 与"C 端 null"不可区分，故沿用 supplier_user_id 的 &0 先例）。
+	// ProxyID 旧标量：nil = 不变；&0 = 清空可管理集合；&id(>0) = 将可管理集合替换为该项。
+	// 可管理项超过一条时须用 ProxyIDs。保留隐藏绑定；仅实际集合为空才直连。
 	ProxyID *int64
+	// ProxyIDs 与 ProxyID 互斥；nil = 不变，显式空数组 = 清空可管理集合。
+	ProxyIDs *[]int64
+	// ExpectedLifecycleRevision 仅由单账号 PATCH 的 If-Match 注入；行锁内复核，不是可写字段。
+	ExpectedLifecycleRevision *int64 `json:"-"`
 }
 
 type GroupPatch struct {

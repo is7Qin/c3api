@@ -17,3 +17,15 @@ func ResourceKey(c *Client) (k [16]byte) {
 	}
 	return c.Spec.Key()
 }
+
+// ProxyFailure 标记已确认的代理第一跳故障。只按规格键归因，不输出可能含凭据的原错。
+//
+//	var failure *egressapi.ProxyFailure
+//	if errors.As(err, &failure) && failure.Key == key { ... }
+type ProxyFailure struct {
+	Key [16]byte
+	Err error
+}
+
+func (*ProxyFailure) Error() string   { return "proxy first hop failed" }
+func (e *ProxyFailure) Unwrap() error { return e.Err }

@@ -205,9 +205,9 @@ func BenchmarkSupplierSnapshotLoad(b *testing.B) {
 		SELECT 'bench-u-'||g, 'h', 'supplier', 'active', now(), now() FROM generate_series(1,$1) g`, suppliers)
 	benchExec(b, pool, `INSERT INTO templates (name, base_url, supported_formats, models, format_models, model_mapping, created_at, updated_at)
 		VALUES ('bench-tpl','https://u/v1','["openai-chat"]'::jsonb,'[]'::jsonb,'{}'::jsonb,'{}'::jsonb, now(), now())`)
-	benchExec(b, pool, `INSERT INTO accounts (name, template_id, upstream_key, max_concurrency, enabled, supplier_user_id, created_at, updated_at, lifecycle_revision, identity_revision)
+	benchExec(b, pool, `INSERT INTO accounts (name, template_id, upstream_key, max_concurrency, enabled, supplier_user_id, created_at, updated_at, lifecycle_revision, identity_revision, additional_proxy_ids)
 		SELECT 'bench-a-'||g, (SELECT id FROM templates LIMIT 1), 'sk', 8, true,
-		       CASE WHEN g % 2 = 0 THEN ((g % $2) + 1) ELSE NULL END, now(), now(), 1, 1
+		       CASE WHEN g % 2 = 0 THEN ((g % $2) + 1) ELSE NULL END, now(), now(), 1, 1, '[]'::jsonb
 		FROM generate_series(1,$1) g`, accounts, suppliers)
 	benchExec(b, pool, `INSERT INTO supplier_balances (supplier_user_id, available, lifetime_credited, lifetime_paid, share_bp, created_at, updated_at)
 		SELECT id, 0, 0, 0, 1000, now(), now() FROM users WHERE role='supplier'`)

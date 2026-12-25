@@ -77,25 +77,156 @@ func bpsCredential(t *testing.T) domain.AccountCredential {
 	}
 }
 
+func bpsRetain(cred domain.AccountCredential, members ...*egress.Client) domain.AccountResourceDirective {
+	d := domain.AccountResourceDirective{AccountID: cred.AccountID, Action: domain.ResourceRetain,
+		IdentityRevision: cred.IdentityRevision, FailureEpoch: cred.FailureEpoch, BPSAuthEpoch: cred.BPSAuthEpoch,
+		PrimaryOK: len(members) > 0}
+	for _, eg := range members {
+		if key := egressDigest(eg); key != (domain.EgressResourceKey{}) {
+			d.Keep = append(d.Keep, key)
+		}
+	}
+	d.Keep = append(d.Keep, domain.EgressResourceKey{})
+	d.Primary = d.Keep[0]
+	return d
+}
+
+func configuredBPS(t *testing.T, rdb *redis.Client, pool *egress.Pool, failure FailureHandler, ds ...domain.AccountResourceDirective) *BPS {
+	t.Helper()
+	table := NewBPSClientTable(pool)
+	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: ds})
+	a := NewBPSWithTable(rdb, table, failure)
+	t.Cleanup(func() { require.NoError(t, a.Close()) })
+	return a
+}
+
+func directBPS(t *testing.T, cred domain.AccountCredential, rt http.RoundTripper, failure FailureHandler) (*BPS, *egress.Client) {
+	t.Helper()
+	pool := egress.NewPool(&http.Client{Transport: rt})
+	return configuredBPS(t, bpsRedisClient(t), pool, failure, bpsRetain(cred, pool.Direct())), pool.Direct()
+}
+
 func TestBPSPrepareSharesClientAndEvictsFatalGeneration(t *testing.T) {
 	var failures []CredentialFailure
-	adapter := NewBPS(bpsRedisClient(t), func(ev CredentialFailure) { failures = append(failures, ev) })
-	hc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return bpsHTTPResponse(), nil })}
-	eg := egress.NewPool(hc).Direct()
 	cred := bpsCredential(t)
-	p1, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
-	require.NoError(t, err)
-	p2, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
-	require.NoError(t, err)
+	adapter, eg := directBPS(t, cred, http.DefaultTransport, func(ev CredentialFailure) { failures = append(failures, ev) })
+	p1 := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
+	p2 := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
 	require.Same(t, p1.client, p2.client, "same account/K/profile/egress shares TokenAuth singleflight")
 	p1.report(&bpssdk.AuthFatalError{APIError: bpssdk.APIError{Status: http.StatusUnauthorized, Class: bpssdk.ClassAuthFatal}})
 	require.Len(t, failures, 1)
-	p3, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
-	require.NoError(t, err)
+	p3 := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
 	require.NotSame(t, p1.client, p3.client, "fatal evicts poisoned client so recovery at same K can rebuild")
 	p3.report(&bpssdk.AuthFatalError{APIError: bpssdk.APIError{Status: http.StatusUnauthorized, Class: bpssdk.ClassAuthFatal}})
 	require.Len(t, failures, 2, "new cache generation can report a later fatal after recovery")
 	require.NoError(t, adapter.Close())
+}
+
+func prepareBPS(t *testing.T, adapter *BPS, cred domain.AccountCredential, eg *egress.Client, format domain.RequestFormat) *BPSPrepared {
+	t.Helper()
+	p, err := adapter.Prepare(t.Context(), BPSRequestSource{Credential: cred, Format: format, Egress: eg})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, p.Close()) })
+	return p
+}
+
+func TestBPSEgressABA(t *testing.T) {
+	pool, egA, egB := bpsTestPool()
+	cred := bpsCredential(t)
+	peer := cred
+	peer.AccountID++
+	peer.CodexAccountID, peer.OAuthToken = "peer", bpsJWT("peer")
+	shared := &bpsCloseCounter{RoundTripper: egA.HTTP().Transport}
+	egA.HTTP().Transport = shared
+	d := bpsRetain(cred, egA, egB)
+	adapter := configuredBPS(t, bpsRedisClient(t), pool, nil, d, bpsRetain(peer, egA))
+	firstPeer := prepareBPS(t, adapter, peer, egA, domain.FormatOpenAIResponses)
+	a1 := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses)
+	b := prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponses)
+	a2 := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses)
+	require.Same(t, a1.client, a2.client)
+	require.NotSame(t, a1.client, b.client)
+	ws := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponsesWS)
+	require.NotSame(t, a1.client, ws.client)
+	probe, err := adapter.Prepare(t.Context(), BPSRequestSource{Credential: cred, Egress: egA, Probe: true})
+	require.NoError(t, err)
+	for _, p := range []*BPSPrepared{b, ws, probe} {
+		require.Same(t, a1.entry.auth, p.entry.auth)
+	}
+	require.NoError(t, probe.Close())
+	require.NoError(t, ws.Close())
+	require.Same(t, ws.client, prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponsesWS).client)
+
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{d}})
+	_, err = adapter.Prepare(t.Context(), BPSRequestSource{Credential: cred, Egress: egA, Format: domain.FormatOpenAIResponses})
+	require.ErrorIs(t, err, ErrBPSEgressRequired)
+	require.Same(t, b.client, prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponses).client)
+	require.NoError(t, a1.Close())
+	require.NoError(t, a1.Close())
+	payload := []byte(`{"model":"gpt-6-astra","input":"hi"}`)
+	_, err = a2.Responses(t.Context(), payload)
+	require.NoError(t, err, "existing borrow drains even after its egress is removed")
+	require.NoError(t, a2.Close())
+	_, err = a2.client.Responses(t.Context(), payload)
+	require.ErrorIs(t, err, bpssdk.ErrClientClosed)
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{d}})
+	require.NotSame(t, a1.client, prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses).client)
+	require.Same(t, firstPeer.client, prepareBPS(t, adapter, peer, egA, domain.FormatOpenAIResponses).client)
+	require.Zero(t, shared.closed.Load(), "retiring a bucket must not drain a borrowed egress pool")
+	require.Equal(t, 2, pool.Size())
+}
+
+func TestBPSRetiredFatal(t *testing.T) {
+	for _, change := range []string{"K", "E", "rebuild"} {
+		t.Run(change, func(t *testing.T) {
+			var failures []CredentialFailure
+			pool, egA, egB := bpsTestPool()
+			cred := bpsCredential(t)
+			cred.FailureEpoch = 3
+			adapter := configuredBPS(t, bpsRedisClient(t), pool, func(ev CredentialFailure) {
+				failures = append(failures, ev)
+			}, bpsRetain(cred, egA, egB))
+			old := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses)
+			late, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(done)
+				select {
+				case <-late:
+					old.entry.auth.Invalidate()
+					old.entry.auth.Fatal(bpssdk.ErrAuthFatal)
+					old.report(bpssdk.ErrAuthFatal)
+				case <-t.Context().Done():
+				}
+			}()
+			switch change {
+			case "K":
+				cred.IdentityRevision++
+			case "E":
+				cred.FailureEpoch++
+			case "rebuild":
+				prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponsesWS).report(bpssdk.ErrAuthFatal)
+				require.Len(t, failures, 1)
+				failures = nil
+			}
+			adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egA, egB)}})
+			current := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses)
+			other := prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponsesWS)
+			close(late)
+			<-done
+			require.Empty(t, failures, "retired handle reported a fatal")
+			require.NotSame(t, old.client, current.client)
+			require.NotSame(t, old.entry.auth, current.entry.auth)
+			require.True(t, current.entry.auth.Status().Valid)
+			require.Same(t, current.client, prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses).client)
+			current.report(bpssdk.ErrAuthFatal)
+			other.report(bpssdk.ErrAuthFatal)
+			require.Len(t, failures, 1)
+			require.Equal(t, cred.IdentityRevision, failures[0].SourceRevision)
+			require.Equal(t, cred.FailureEpoch, failures[0].SourceFailureEpoch)
+			require.NotSame(t, other.client, prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponsesWS).client)
+		})
+	}
 }
 
 func TestBPSFormatTransportOnlyResponses(t *testing.T) {
@@ -112,13 +243,11 @@ func TestBPSFormatTransportOnlyResponses(t *testing.T) {
 }
 
 func TestBPSPrepareClonesProfileUsesFixedEndpointAndFreezesFacts(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
 	hc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return bpsHTTPResponse(), nil
 	})}
-	pool := egress.NewPool(hc)
-	eg := pool.Direct()
 	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, hc.Transport, nil)
 	prepared, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
 	require.NoError(t, err)
 	require.Equal(t, int64(42), prepared.AccountID())
@@ -133,13 +262,11 @@ func TestBPSPrepareClonesProfileUsesFixedEndpointAndFreezesFacts(t *testing.T) {
 
 func TestBPSPrepareFailsClosedForMissingStoreProfileAndWrongProvider(t *testing.T) {
 	cred := bpsCredential(t)
-	_, err := NewBPS(nil).Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses})
+	_, err := NewBPSWithTable(nil, nil, nil).Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses})
 	require.ErrorIs(t, err, ErrBPSStoreUnavailable)
-
-	adapter := NewBPS(bpsRedisClient(t))
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return bpsHTTPResponse(), nil
-	})}).Direct()
+	}), nil)
 	missing := cred
 	missing.BPSProfile = nil
 	_, err = adapter.Prepare(context.Background(), BPSRequestSource{Credential: missing, Format: domain.FormatOpenAIResponses, Egress: eg})
@@ -163,9 +290,9 @@ func TestBPSHTTPResponsesAndStreamUseFixedEndpoint(t *testing.T) {
 		gotURL = req.URL.String()
 		return bpsHTTPResponse(), nil
 	})}
-	adapter := NewBPS(bpsRedisClient(t))
-	prepared, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: bpsCredential(t), Format: domain.FormatOpenAIResponses, Egress: egress.NewPool(hc).Direct()})
-	require.NoError(t, err)
+	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, hc.Transport, nil)
+	prepared := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
 	result, err := prepared.Responses(context.Background(), []byte(`{"model":"gpt-6-astra","input":"hi"}`))
 	require.NoError(t, err)
 	require.Contains(t, string(result.Raw), "r-1")
@@ -214,11 +341,10 @@ func bpsHTTPResponse() *http.Response {
 // 开关：模板 ws ⇒ 上游走 WebSocket；未配置/显式 http ⇒ HTTP。WS 客户端车道
 // （openai-responses-ws）本来就要求 WS，不受该开关影响。
 func TestBPSPrepareHonoursTemplateTransport(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return bpsHTTPResponse(), nil
-	})}).Direct()
 	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return bpsHTTPResponse(), nil
+	}), nil)
 
 	for _, tc := range []struct {
 		name      string
@@ -234,10 +360,38 @@ func TestBPSPrepareHonoursTemplateTransport(t *testing.T) {
 				Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg, Transport: tc.transport,
 			})
 			require.NoError(t, err)
+			defer prepared.Close()
 			require.Equal(t, tc.want, prepared.Transport())
 		})
 	}
 	require.NoError(t, adapter.Close())
+}
+
+func TestBPSReusePrepared(t *testing.T) {
+	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("preparing a reuse key must not dial")
+		return nil, nil
+	}), nil)
+	key := [32]byte{0: 1, 31: 2}
+	for _, tc := range []struct {
+		format    domain.RequestFormat
+		transport domain.CodexResponsesTransport
+		probe     bool
+		want      [32]byte
+	}{
+		{domain.FormatOpenAIResponses, domain.CodexResponsesTransportWS, true, [32]byte{}},
+		{domain.FormatOpenAIResponsesWS, domain.CodexResponsesTransportWS, false, [32]byte{}},
+		{domain.FormatOpenAIResponses, domain.CodexResponsesTransportHTTP, false, [32]byte{}},
+		{domain.FormatOpenAIResponses, domain.CodexResponsesTransportWS, false, key},
+	} {
+		source := BPSRequestSource{Credential: cred, Format: tc.format, Egress: eg, Transport: tc.transport, Probe: tc.probe, ReuseKey: key}
+		prepared, err := adapter.Prepare(t.Context(), source)
+		require.NoError(t, err)
+		source.ReuseKey[31]++
+		require.Equal(t, tc.want, prepared.reuseKey)
+		require.NoError(t, prepared.Close())
+	}
 }
 
 // TestBPSLocalRejectMessage 本地拒绝必须点名原因，而不是一律 "invalid request
@@ -263,12 +417,12 @@ func TestBPSLocalRejectMessage(t *testing.T) {
 // 声明 web_search（服务端工具，BPS 自己执行）时请求必须照常发出；function 工具
 // 仍进 preamble。此前 catalog 阶段把服务端工具当非法条目，整单 400。
 func TestBPSStreamBodyAcceptsServerSideTools(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return bpsHTTPResponse(), nil
-	})}).Direct()
+	}), nil)
 	prepared, err := adapter.Prepare(context.Background(), BPSRequestSource{
-		Credential: bpsCredential(t), Format: domain.FormatOpenAIResponses, Egress: eg,
+		Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg,
 	})
 	require.NoError(t, err)
 	defer prepared.Close()
@@ -296,17 +450,17 @@ func catalogHTTPResponse() *http.Response {
 // catalog 是 SDK 的 HTTP 端点，ws 只是 responses 车道；三处 `requires HTTP
 // format` 守卫曾让 HTTP 客户端 + ws 上游在适配器层直接失败。
 func TestBPSModelsUnderWSTransport(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return catalogHTTPResponse(), nil
-	})}).Direct()
 	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return catalogHTTPResponse(), nil
+	}), nil)
 
 	prepared, err := adapter.Prepare(context.Background(), BPSRequestSource{
 		Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg,
 		Transport: domain.CodexResponsesTransportWS,
 	})
 	require.NoError(t, err)
+	defer prepared.Close()
 	require.Equal(t, BPSTransportWS, prepared.Transport())
 
 	catalog, err := prepared.Models(context.Background())
@@ -318,7 +472,8 @@ func TestBPSModelsUnderWSTransport(t *testing.T) {
 // 丢弃：fake egress 捕获的上行 body 不含 previous_response_id/background/text。
 func TestBPSDropsUnsupportedParams(t *testing.T) {
 	var got []byte
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(req.URL.Path, "/responses") {
 			body, rerr := io.ReadAll(req.Body)
 			if rerr != nil {
@@ -327,10 +482,9 @@ func TestBPSDropsUnsupportedParams(t *testing.T) {
 			got = body
 		}
 		return bpsHTTPResponse(), nil
-	})}).Direct()
-	adapter := NewBPS(bpsRedisClient(t))
+	}), nil)
 	prepared, err := adapter.Prepare(context.Background(), BPSRequestSource{
-		Credential: bpsCredential(t), Format: domain.FormatOpenAIResponses, Egress: eg,
+		Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg,
 	})
 	require.NoError(t, err)
 	defer prepared.Close()

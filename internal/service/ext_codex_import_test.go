@@ -18,6 +18,124 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
+func TestPGMultiProxyDeviceLogin(t *testing.T) {
+	ctx := t.Context()
+	seed, r := newCodexImportPG(t)
+	tpl, err := r.CreateTemplate(ctx, &domain.Template{Name: "bps-login", CredentialType: credential.TypeBPS,
+		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses}, ModelMapping: domain.ModelMapping{}})
+	require.NoError(t, err)
+	owner := seedSupplierUserSvc(t, r, "device-owner@example.com")
+	a := seedPrivateProxy(t, seed, owner.ID, "device-a")
+	b := seedPrivateProxy(t, seed, owner.ID, "device-b")
+	gone := seedPrivateProxy(t, seed, owner.ID, "device-gone")
+	cfg := &domain.CodexImportConfig{SupplierUserID: &owner.ID, ProxyIDs: &[]int64{a, gone}}
+	// 授权期间尾项被删除。登录事务必须复核并按绑定缺失返回 404，不留孤儿。
+	changing := &ownerChangeLogin{disable: func() { require.NoError(t, r.DeleteProxy(ctx, gone)) }}
+	svc := New(Deps{Store: r, Invalidate: NopInvalidator{}, BPSLogin: changing, EmailCodeStore: testEmailCodes})
+	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "grant", "code", tpl.ID, nil, cfg)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, count, err := r.ListAccounts(ctx, repository.ListQuery{})
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	provider := &fakeBPSLoginProvider{fakeCodexLoginProvider: fakeCodexLoginProvider{
+		status: domain.CodexLoginAuthorized, tokens: &domain.CodexLoginTokens{
+			Email: "device@example.com", AccountID: "account", AccessToken: "at", RefreshToken: "rt",
+		},
+	}}
+	inv, pub := &invRecorder{}, &notifyRecorder{}
+	svc = New(Deps{Store: r, Invalidate: inv, Publisher: pub, BPSLogin: provider, EmailCodeStore: testEmailCodes})
+	cfg.ProxyIDs = &[]int64{b, a}
+	first, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "first", "code", tpl.ID, nil, cfg)
+	require.NoError(t, err)
+	require.True(t, first.Imported)
+	got, err := svc.GetAccount(ctx, first.AccountID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{b, a}, got.ProxyIDs())
+	got, err = svc.PatchAccount(ctx, first.AccountID, repository.AccountPatch{ProxyIDs: &[]int64{a, b}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), got.BPSAuthEpoch)
+	provider.tokens.RefreshToken = "new-rt"
+	second, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "second", "code", tpl.ID, nil, cfg)
+	require.NoError(t, err)
+	require.False(t, second.Imported)
+	got, err = svc.GetAccount(ctx, first.AccountID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a, b}, got.ProxyIDs())
+	require.Equal(t, int64(3), got.IdentityRevision)
+	require.Zero(t, got.BPSAuthEpoch)
+	// No groups on any write: both the local and remote schedulers need current
+	// route/epoch facts for probes, including on credential-only reauthorization.
+	require.Equal(t, 3, inv.countKind("templates"))
+	require.Len(t, pub.changes, 3)
+	for _, ch := range pub.changes {
+		require.True(t, ch.Templates)
+	}
+	_, err = svc.PatchAccount(ctx, first.AccountID, repository.AccountPatch{ProxyIDs: &[]int64{a, b}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 3, inv.countKind("templates"), "idempotent binding")
+	require.Len(t, pub.changes, 3)
+	_, _, gid := seedCodexImportTemplates(t, r)
+	provider.tokens.Email, provider.tokens.AccountID = "other@example.com", "other"
+	grouped, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "grouped", "code", tpl.ID, &gid, cfg)
+	require.NoError(t, err)
+	require.Equal(t, []int64{gid}, inv.last().gids)
+	require.False(t, pub.changes[3].Templates)
+	ids := []int64{grouped.AccountID, first.AccountID}
+	_, err = svc.UpdateAccountsBatch(ctx, ids, repository.AccountPatch{ProxyIDs: &[]int64{b, a}})
+	require.NoError(t, err)
+	require.Equal(t, 4, inv.countKind("templates"), "mixed batch must include the ungrouped row")
+	require.True(t, pub.changes[4].Templates)
+	require.NoError(t, svc.DeleteAccountsBatch(ctx, ids))
+	require.Equal(t, 5, inv.countKind("templates"))
+	require.True(t, pub.changes[5].Templates)
+	provider.tokens.Email, provider.tokens.AccountID = "device@example.com", "account"
+	// Reauthorization ignores a proposed group: an existing account stays ungrouped.
+	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "restore", "code", tpl.ID, &gid, cfg)
+	require.NoError(t, err)
+	got, err = svc.GetAccount(ctx, first.AccountID)
+	require.NoError(t, err)
+	recovered, err := svc.RecoverAccount(ctx, first.AccountID, got.LifecycleRevision)
+	require.NoError(t, err)
+	require.Greater(t, recovered.FailureEpoch, got.FailureEpoch)
+	require.NoError(t, svc.DeleteAccount(ctx, first.AccountID))
+	require.Equal(t, 8, inv.countKind("templates"))
+	require.Len(t, pub.changes, 9)
+	for _, ch := range pub.changes[6:] {
+		require.True(t, ch.Templates)
+	}
+}
+
+func TestPGMultiProxyCodexImport(t *testing.T) {
+	svc, r := newCodexImportPG(t)
+	ctx := t.Context()
+	_, tpl, _ := seedCodexImportTemplates(t, r)
+	owner := seedSupplierUserSvc(t, r, "owner@example.com")
+	a := seedPrivateProxy(t, svc, owner.ID, "a")
+	b := seedPrivateProxy(t, svc, owner.ID, "b")
+	p := seedBindingProxy(t, svc, "platform")
+	rows := []domain.CodexPATImportItem{{CodexEmail: "id@example.com", CodexAccountID: "id", CodexPATKey: "first"}}
+	cfg := domain.CodexImportConfig{SupplierUserID: &owner.ID, ProxyIDs: &[]int64{a, b}}
+	_, err := svc.ImportCodexPATAccounts(supplierScopeCtx(owner.ID), rows, &tpl, nil, domain.CodexImportConfig{ProxyIDs: &[]int64{a, p}})
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = svc.ImportCodexPATAccounts(ctx, rows, &tpl, nil, domain.CodexImportConfig{ProxyID: &p, ProxyIDs: &[]int64{p}})
+	require.ErrorIs(t, err, ErrInvalidInput)
+	res, err := svc.ImportCodexPATAccounts(ctx, rows, &tpl, nil, cfg)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+	rows[0].CodexPATKey = "second"
+	cfg.ProxyIDs = &[]int64{b, a}
+	res, err = svc.ImportCodexPATAccounts(ctx, rows, &tpl, nil, cfg)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Updated)
+	ext, err := r.FindAccountExtByCodexKey(ctx, "id@example.com", "id", credential.TypeCodexPAT)
+	require.NoError(t, err)
+	got, err := r.GetAccount(ctx, ext.AccountID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a, b}, got.ProxyIDs())
+	require.Equal(t, int64(2), got.IdentityRevision)
+}
+
 // —— codex 凭据批量导入 service 层（fakeStore——幂等矩阵/行级失败/事务回滚/
 // 缺省断言/invalidate 批末一次；真实 PG 见 codex_import_pg_test.go） ——
 

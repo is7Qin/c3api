@@ -931,10 +931,15 @@ type reqMeta struct {
 	// 对话标识（设计 §2，spec §5.1）：入口按六个来源取第一个非空并只记录来源——
 	// convHeader 是头值（本身是 string，零复制），convBody 是体/首帧中原始字符串值
 	// 的切片（含引号；引用请求体或 WS 首帧，二者在请求期间存活且不是池化缓冲）。
-	// 不在入口物化；Codex 尝试里经 conversation() 物化后只用于 ConversationKey。
+	// 不在入口物化；首次构造 Codex 对话键时把体值解码到 convHeader 并释放 convBody。
 	hasConv    bool
 	convHeader string
 	convBody   []byte
+	bookKey    sdkbridge.BookKey // 仅本跳复用；换号时缓存域可能改变。
+	// BPS 只认显式会话。头与 convHeader 同源；体另借用同一原体，不能被 prompt_cache_key 遮蔽。
+	bpsSource byte
+	bpsBody   []byte
+	bpsKey    [32]byte // 仅请求作用域；定型出口和准备 SDK 共用，不含账号或缓存域。
 }
 
 // payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
@@ -1374,22 +1379,26 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 // scanUniqueTopLevelKeys 同时按需收集原始值切片（不跨帧持有），避免 WS 校验模型再扫一遍。
 // keys 至多 64 个（uint64 位图）。只定位顶层字段，不代替入口或 SDK 的 JSON 校验。
 func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string {
-	dup, _ := scanTopLevelFields(body, keys, values, nil, false)
+	dup, _ := scanTopLevelFields(body, keys, values, nil, false, nil)
 	return dup
 }
 
 // scanRequestFields 在 json.Valid 后遍历顶层。敏感键按逻辑名称查重（位图上限 64），
 // 六个入口值按裸键首现取原片。即使值已齐也要扫到对象结束，以免漏掉尾部重复。
 // chat 只允许从 true 变 false：遇转义键名、重复身份键或不明确的 messages 即放弃借用。
-func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool) (dup string, messages []byte) {
+// bps 单独收集逻辑名称 conversation_id、session_id，不能改变六个裸键的语义。
+func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool, bps *[2][]byte) (dup string, messages []byte) {
 	if vals != nil {
 		*vals = [6][]byte{}
 	}
-	return scanTopLevelFields(body, sensitive, nil, vals, chat)
+	if bps != nil {
+		*bps = [2][]byte{}
+	}
+	return scanTopLevelFields(body, sensitive, nil, vals, chat, bps)
 }
 
 // Unique keys use decoded names. The six REST fields keep their first literal spelling.
-func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]byte, chat bool) (dup string, messages []byte) {
+func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]byte, chat bool, bps *[2][]byte) (dup string, messages []byte) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return "", nil
@@ -1428,12 +1437,13 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 			if valEnd < 0 {
 				return "", nil
 			}
+			rawName := body[i:next]
 			name := body[i+1 : next-1]
 			escaped := bytes.IndexByte(name, '\\') >= 0
 			for ki, k := range keys {
 				// 普通键按原字节匹配；转义拼写仍按解码后的键比较。
 				if escaped {
-					if !modelStringEquals(body[i:next], k) {
+					if !modelStringEquals(rawName, k) {
 						continue
 					}
 				} else if string(name) != k {
@@ -1464,8 +1474,24 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 				continue
 			}
 			for ki, k := range requestAffinityKeys {
-				if !bytes.Equal(name, k) {
+				if escaped {
+					if bps == nil || ki < 4 || !modelStringEquals(rawName, string(k)) {
+						continue
+					}
+				} else if !bytes.Equal(name, k) {
 					continue
+				}
+				if bps != nil && ki >= 4 { // conversation_id / session_id
+					if bps[ki-4] != nil {
+						// 任一逻辑键重复就放弃整个体来源，不能退回较宽的会话。
+						*bps = [2][]byte{}
+						bps = nil
+					} else {
+						bps[ki-4] = body[j:valEnd]
+					}
+				}
+				if escaped {
+					break // 旧亲和与会话簿仍只看裸键。
 				}
 				if vals[ki] == nil {
 					vals[ki] = body[j:valEnd]

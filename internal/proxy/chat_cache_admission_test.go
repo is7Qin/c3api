@@ -78,7 +78,7 @@ func TestChatCacheAdmissionScope(t *testing.T) {
 		require.Equal(t, `"gpt-4o"`, string(fields[0]))
 		require.Equal(t, `"response.\u0063reate"`, string(fields[1]))
 		var vals [6][]byte
-		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true, nil)
 		require.Empty(t, dup)
 		require.Nil(t, vals[1])
 		require.Nil(t, messages)

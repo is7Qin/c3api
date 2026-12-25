@@ -14,6 +14,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
+	"github.com/is7qin/c3api/internal/service"
 )
 
 // —— codex 凭据批量导入（batch-import-codex-oauth / batch-import-codex-pat；
@@ -25,7 +26,7 @@ import (
 // 200——行级语义，全部失败也 200）。
 func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *http.Request) {
 	var in CodexOAuthImportBody
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -33,7 +34,7 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 		httpface.WriteErr(w, http.StatusBadRequest, "items must contain 1-100 entries")
 		return
 	}
-	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.SupplierUserId)
+	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.ProxyIds, in.SupplierUserId)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -68,7 +69,7 @@ func (h *AdminAPI) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *h
 // 结构校验与响应组装同 oauth 端点）。
 func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *http.Request) {
 	var in CodexPATImportBody
-	if err := httpface.Decode(r, &in); err != nil {
+	if err := decodeAccountProxyBody(r, &in, false); err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -76,7 +77,7 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 		httpface.WriteErr(w, http.StatusBadRequest, "items must contain 1-100 entries")
 		return
 	}
-	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.SupplierUserId)
+	codexCfg, err := codexImportConfigFromBody(r.Context(), in.Enabled, in.CacheDomain, in.UpstreamCostMultiplier, in.ProxyId, in.ProxyIds, in.SupplierUserId)
 	if err != nil {
 		httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -104,14 +105,18 @@ func (h *AdminAPI) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *htt
 	httpface.WriteJSON(w, http.StatusOK, toAPIImportResult(res))
 }
 
-func codexBindingFromBody(ctx context.Context, proxyID *int64, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
+func codexBindingFromBody(ctx context.Context, proxyID *int64, proxyIDs AccountProxyIDsInput, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
 	owner, err := creationSupplierUserID(ctx, supplier)
-	return domain.CodexImportConfig{ProxyID: proxyID, SupplierUserID: owner}, err
+	if err != nil {
+		return domain.CodexImportConfig{}, err
+	}
+	ids, err := requiredScalar(proxyIDs, "proxy_ids")
+	return domain.CodexImportConfig{ProxyID: proxyID, ProxyIDs: ids, SupplierUserID: owner}, err
 }
 
 // body 级配置先于逐行补全（PAT whoami）校验，归属与普通创建同一投影。
-func codexImportConfigFromBody(ctx context.Context, enabled *bool, cacheDomain *string, mult *float64, proxyID *int64, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
-	cfg, err := codexBindingFromBody(ctx, proxyID, supplier)
+func codexImportConfigFromBody(ctx context.Context, enabled *bool, cacheDomain *string, mult *float64, proxyID *int64, proxyIDs AccountProxyIDsInput, supplier nullable.Nullable[int64]) (domain.CodexImportConfig, error) {
+	cfg, err := codexBindingFromBody(ctx, proxyID, proxyIDs, supplier)
 	if err != nil {
 		return cfg, err
 	}
@@ -122,6 +127,9 @@ func codexImportConfigFromBody(ctx context.Context, enabled *bool, cacheDomain *
 			return cfg, fmt.Errorf("upstream_cost_multiplier: %w", err)
 		}
 		cfg.UpstreamCostMultiplierBp = &bp
+	}
+	if _, err := domain.RequestedProxyIDs(cfg.ProxyID, cfg.ProxyIDs); err != nil {
+		return cfg, service.ErrInvalidInput
 	}
 	return cfg, nil
 }

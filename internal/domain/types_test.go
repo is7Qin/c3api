@@ -91,12 +91,12 @@ func TestAccountDomainContractFieldSet(t *testing.T) {
 	// 账号实体 = 持久/API 契约面；运行时调度态一律由 scheduler 内存视图承载，
 	// 不进本结构。
 	//
-	// 出口代理两字段是 spec proxy-pool §3.4 显式引入的契约面，均非调度运行态：
-	// ProxyID 是持久列（account.proxy_id）、Proxy 是装载展开（回显/排障）。
+	// 出口绑定首尾 ID 与 BPSAuthEpoch 是持久值，Proxy 和 AdditionalProxies 是装载展开。
 	// 可用性位（能否被派发）**不在这里**：它是快照事实
 	// （scheduler 的 `snapshotStatic.routable`，C2/S7 搬过去）——没有计数器、
 	// 没有窗口、没有锁态，也没有"读路径不计算所以含义依赖来历"的字段。
 	require.Equal(t, []string{
+		"AdditionalProxies", "AdditionalProxyIDs", "BPSAuthEpoch",
 		"BaseURL", "CacheDomain", "CreatedAt", "DeletedAt", "Enabled", "Ext",
 		"FailedAt", "FailureEpoch", "FailureSource", "GroupIDs", "ID", "IdentityRevision", "LastError",
 		"LastUsedAt", "LifecycleRevision", "MaxConcurrency", "Name",
