@@ -187,6 +187,46 @@ func TestRiskRenewalAcrossExpiry(t *testing.T) {
 	}
 }
 
+func TestRiskRenewalFlushOrder(t *testing.T) {
+	for _, order := range []string{"renewal-first", "expiry-first"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, clock := t.Context(), base
+			a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 1)
+			a.Observe(event("overlap"))
+			a.tick(ctx)
+			expiry := base.Add(time.Hour)
+			started := expiry.Add(-300 * time.Millisecond)
+			clock = expiry.Add(-200 * time.Millisecond)
+			a.Observe(event("overlap"))
+			clock = expiry
+			ev := event("overlap")
+			ev.Model = "at-expiry"
+			b.Observe(ev)
+			first, second := a, b
+			if order == "expiry-first" {
+				first, second = b, a
+			}
+			clock = expiry.Add(50 * time.Millisecond)
+			first.tick(ctx)
+			clock = expiry.Add(100 * time.Millisecond)
+			second.tick(ctx)
+			first.tick(ctx)
+			rows := search(t, b, domain.RiskFilter{}).Rows
+			require.Len(t, rows, 1)
+			require.Equal(t, 3, rows[0].Count)
+			require.Equal(t, base, rows[0].FirstAt)
+			require.Equal(t, expiry, rows[0].LastAt)
+			require.Equal(t, expiry.Add(time.Hour), rows[0].ExpiresAt)
+			require.Equal(t, "at-expiry", rows[0].Model)
+			require.True(t, a.Match(1, "overlap", started, clock))
+			require.True(t, b.Match(1, "overlap", started, clock))
+			a.Observe(event("overlap"))
+			a.tick(ctx)
+			require.Equal(t, 4, search(t, b, domain.RiskFilter{}).Rows[0].Count)
+		})
+	}
+}
+
 func TestRiskReleaseClockConflict(t *testing.T) {
 	ctx, clock := t.Context(), base
 	a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 1)

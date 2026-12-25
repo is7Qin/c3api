@@ -118,16 +118,18 @@ for i=5,#ARGV,4 do
   if count > 0 then
     if score == 0 and active >= cap then full=full+count
     else
-      if score == 0 then
-        active=active+1
-        local expired = redis.call('HGET',meta,'expired:'..id)
-        if expired then
-          local f,n,untilAt = string.match(expired,'^(%d+):(%d+):(%d+)$')
-          if first < tonumber(untilAt) then
-            first=math.min(first,tonumber(f)); count=count+tonumber(n)
-          end
+      -- A peer may have already started a new row at or after expiry.
+      -- Only a trigger bridging the old interval consumes its count.
+      local expired = redis.call('HGET',meta,'expired:'..id)
+      if expired then
+        local f,n,untilAt = string.match(expired,'^(%d+):(%d+):(%d+)$')
+        if first < tonumber(untilAt) then
+          first=math.min(first,tonumber(f)); count=count+tonumber(n)
           redis.call('HDEL',meta,'expired:'..id)
         end
+      end
+      if score == 0 then
+        active=active+1
       else
         local old = redis.call('HGET',details,id)
         local f,l,n,data = string.match(old,'^(%d+):(%d+):(%d+):(.*)$')
