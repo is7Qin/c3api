@@ -15,7 +15,7 @@ import { DateRangePicker } from '@/components/date-range-picker'
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup, DropdownMenuLabel, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, LatencyMetricsLine, PayerOrgBadge, RequestIdCell, isStreamBroken, fmtDuration } from '@/components/log-display'
+import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, CopyLogValue, LatencyMetricsLine, PayerOrgBadge, RequestIdCell, isStreamBroken, fmtDuration } from '@/components/log-display'
 import { AttemptChainDialog, attemptChainTarget } from '@/components/attempt-chain-dialog'
 import type { AttemptChainTarget } from '@/components/attempt-chain-dialog'
 import { LogPagination } from '@/components/log-pagination'
@@ -724,7 +724,7 @@ export default function Logs() {
                   )}
                   {/* 客户端 IP（CF-Connecting-IP 优先；无则 RemoteAddr）；IPv6 超长 truncate */}
                   <TableCell className="max-w-36">
-                    <span className="block truncate font-mono text-xs text-muted-foreground" title={l.ClientIP}>{l.ClientIP ?? '—'}</span>
+                    <CopyLogValue value={l.ClientIP} className="font-mono" />
                   </TableCell>
                 </TableRow>
                 )
@@ -780,11 +780,7 @@ export default function Logs() {
                   {/* 错误信息：max-w truncate + title 悬停全文（与用户列同做法；域内已截断 500 字符） */}
                   {isColVisible('errorMessage') && (
                     <TableCell className="max-w-72">
-                      {l.ErrorMessage ? (
-                        <span className="block truncate text-xs text-muted-foreground" title={l.ErrorMessage}>{l.ErrorMessage}</span>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">—</span>
-                      )}
+                      <CopyLogValue value={l.ErrorMessage} />
                     </TableCell>
                   )}
                   {/* 耗时：错误面无 TTFT，仅总耗时（健康色点 + 着色数字） */}
@@ -808,7 +804,7 @@ export default function Logs() {
                   )}
                   {/* 客户端 IP（CF-Connecting-IP 优先；无则 RemoteAddr）；IPv6 超长 truncate */}
                   <TableCell className="max-w-36">
-                    <span className="block truncate font-mono text-xs text-muted-foreground" title={l.ClientIP}>{l.ClientIP ?? '—'}</span>
+                    <CopyLogValue value={l.ClientIP} className="font-mono" />
                   </TableCell>
                 </TableRow>
                 ))}

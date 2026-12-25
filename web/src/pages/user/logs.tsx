@@ -11,7 +11,7 @@ import { Card } from '@/components/ui/card'
 import { DateRangePicker } from '@/components/date-range-picker'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, LatencyMetricsLine, PayerOrgBadge, isStreamBroken, fmtDuration } from '@/components/log-display'
+import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, CopyLogValue, LatencyMetricsLine, PayerOrgBadge, isStreamBroken, fmtDuration } from '@/components/log-display'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { LogPagination } from '@/components/log-pagination'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -457,7 +457,7 @@ export default function UserLogs() {
                   </TableCell>
                   {/* 客户端 IP（CF-Connecting-IP 优先；无则 RemoteAddr）；IPv6 超长 truncate */}
                   <TableCell className="max-w-36">
-                    <span className="block truncate font-mono text-xs text-muted-foreground" title={l.ClientIP}>{l.ClientIP ?? '—'}</span>
+                    <CopyLogValue value={l.ClientIP} className="font-mono" />
                   </TableCell>
                 </TableRow>
                 )
@@ -482,11 +482,7 @@ export default function UserLogs() {
                   <TableCell><CommitStateBadge state={l.commit_state} /></TableCell>
                   {/* 错误信息：max-w truncate + title 悬停全文（域内已截断 500 字符） */}
                   <TableCell className="max-w-72">
-                    {l.ErrorMessage ? (
-                      <span className="block truncate text-xs text-muted-foreground" title={l.ErrorMessage}>{l.ErrorMessage}</span>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    )}
+                    <CopyLogValue value={l.ErrorMessage} />
                   </TableCell>
                   {/* 延迟：错误面无 TTFT，仅总耗时（管理端同款：健康色点 + fmtDuration ≥1000ms 用 s） */}
                   <TableCell className="text-right tabular-nums">
@@ -505,7 +501,7 @@ export default function UserLogs() {
                   </TableCell>
                   {/* 客户端 IP（CF-Connecting-IP 优先；无则 RemoteAddr）；IPv6 超长 truncate */}
                   <TableCell className="max-w-36">
-                    <span className="block truncate font-mono text-xs text-muted-foreground" title={l.ClientIP}>{l.ClientIP ?? '—'}</span>
+                    <CopyLogValue value={l.ClientIP} className="font-mono" />
                   </TableCell>
                 </TableRow>
                 ))}

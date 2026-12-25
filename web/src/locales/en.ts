@@ -1718,7 +1718,8 @@ export default {
   },
   "keybox": {
     "copy": "Copy",
-    "copied": "Copied"
+    "copied": "Copied",
+    "copyFailed": "Copy failed"
   },
   "dateRange": {
     "label": "Time range",

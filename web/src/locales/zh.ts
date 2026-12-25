@@ -1718,7 +1718,8 @@ export default {
   },
   "keybox": {
     "copy": "复制",
-    "copied": "已复制"
+    "copied": "已复制",
+    "copyFailed": "复制失败"
   },
   "dateRange": {
     "label": "时间范围",
