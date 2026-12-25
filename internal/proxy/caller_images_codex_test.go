@@ -388,6 +388,24 @@ func TestImagesCodexStreamEnvelope4xx(t *testing.T) {
 	require.NoError(t, p.rec.Close(context.Background()))
 }
 
+func TestStreamRejectImageAfterKeepalive(t *testing.T) {
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	p, store := newImageStreamTestProxy(t, nil)
+	r, w := streamImageReq(t, t.Context())
+	gen := fakeStreamGen([]domain.ImageStreamEvent{{Type: domain.ImageStreamEventKeepalive}}, sdkbridge.NewEnvelopeError(403, `{"error":{"message":"not allowed"}}`, nil), nil)
+	code, body, handled, err := fx.attach(p).streamImageGeneration(t.Context(), w, r, "req", 10, time.Now(), streamImageSel(), "gpt-image-2", streamImageCred(), streamImageParams(), gen)
+	require.True(t, handled)
+	require.Zero(t, code)
+	require.Nil(t, body)
+	require.NoError(t, err)
+	require.Contains(t, w.Body.String(), ": keepalive\n")
+	require.Contains(t, w.Body.String(), "event: error")
+	row := inbandErrRow(t, drainLogs(t, p, store))
+	require.Equal(t, 403, row.StatusCode)
+	require.Empty(t, fx.rejects(t))
+}
+
 // TestImagesCodexFatalFailAndNoRetry fatal（AT 401 判死——token_invalidated）：
 // 统一回调单次上报（账号失效标记——快照 StatusDisabled）+ 不重试同账号（上游
 // 只收一次）+ 客户端 5xx（failover 耗尽 502——账号已摘除不再被选）。
@@ -663,7 +681,10 @@ func TestImagesCodexParamsLocal400(t *testing.T) {
 		`{"model":"gpt-image-2"}`))
 	req.Header.Set("Authorization", "Bearer ck-1")
 	rec := httptest.NewRecorder()
-	p.HandleImagesGenerations(rec, req)
+	resetUpstreamRejectGate()
+	fx := newRejectWarnFixture(t)
+	fx.attach(p).HandleImagesGenerations(rec, req)
+	require.Empty(t, fx.rejects(t))
 
 	require.Equal(t, 400, rec.Code, "缺 prompt → 400（body=%s）", rec.Body.String())
 	require.Contains(t, rec.Body.String(), "prompt required")

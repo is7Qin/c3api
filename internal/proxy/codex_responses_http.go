@@ -536,9 +536,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
+		readErr := err
 		if transport == domain.CodexResponsesTransportWS {
-			err = sdkbridge.MarkWSReadError(resp.Body, err)
-			err = convertedCodexWSError(ctx, err)
+			// 转换信封只供既有处置；观测需要本次读体的直接标记和原始字段。
+			readErr = sdkbridge.MarkWSReadError(resp.Body, err)
+			err = convertedCodexWSError(ctx, readErr)
 		}
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
 		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
@@ -613,7 +615,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
 		l.ErrorMessage = f.message()
 		p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
-		return 0, nil, true, nil
+		return f.handled(readErr)
 	}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 	o.Result = ResultSuccess

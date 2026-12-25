@@ -24,10 +24,8 @@ package proxy
 // 执行，且**只删不增** ⇒ 被平台删掉的类型仍然出现在指纹里，这正是观测意图
 // （「哪种请求形状被拒」而不是「平台最后放行了什么」）。
 //
-// 落点唯一（`pipeline.go` 的 `failoverLoopWithPlan`，`latency` 采样之后、
-// `classifyFailoverAttempt` 之前）：4 个调用点（chat/responses/messages/images/
-// gemini 原生、gemini `:countTokens`、search、responses-ws）共用本骨架，覆盖
-// 6 个客户端格式与全部协议转换。
+// 唯一落点 `failoverLoopWithPlan`：未收尾在耗时采样之后、分类之前观测，
+// 已收尾的流内拒绝只用本次读错观测，不进入分类。
 
 import (
 	"sort"
@@ -41,7 +39,9 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // 观测字段/键的上限。这些上限是**日志面契约**（测试逐字断言）：
@@ -149,13 +149,8 @@ func upstreamRejectNameExcluded(name string) bool {
 // `up_code` 原值**：脱敏是日志面动作，不改变键的基数与语义（同一上游码不得因为
 // 轮换 key 而被当成新键多刷一行）。
 //
-// 顺序是**固定**的（spec §3.2.2「实现口径」）：`gjson` 的 `[]byte` 入口会把整个
-// 文档复制一次（`max_body_size` 默认 64 MiB），因此
-//
-//	①触发判据（零分配早退） ②取 `up_code`（零复制单键扫描）
-//	③查限频门 ④门放行后才建指纹与 `logx.*` 字段 ⑤Warn
-//
-// 触发：`code >= 400 && code < 500 && len(respBody) > 0 && len(body) > 0`。
+// 顺序固定：①触发判据 ②取原码 ③查限频门 ④门放行后才取诊断字段和请求指纹 ⑤Warn。
+// 仅观测上游 4xx；必须有请求体和直接载荷、SDK 读体标记或原 HTTP 拒绝体。
 // `len(body) > 0` 是 **WS 车道的结构性判据**——WS 传 `body == nil`
 // （`caller_responses_ws.go`），而它的 4xx `respBody` 是纯文本上游 message，
 // 没有该判据就会产出「指纹全空」的假观测行。**不按 format/凭据类型分支**。
@@ -163,28 +158,52 @@ func upstreamRejectNameExcluded(name string) bool {
 // format/routeFormat：`format` 取骨架形参（客户端格式）；`routeFormat` 为空时
 // 回落到 `format`（`routeFormat` 只在转换路由有真值，其余三条车道恒空且没有
 // 协议转换能力 ⇒ 归一后「`route_format != format` ⟺ 协议转换」成立）。
-func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.RequestFormat, accountID, templateID int64, upstreamKey string, lane api.AttemptLane, code int, body, respBody []byte) {
-	// ① 触发判据：每次 attempt 都执行，必须零分配早退。
+func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.RequestFormat, accountID, templateID int64, upstreamKey string, lane api.AttemptLane, code int, body, respBody []byte, cause error) {
 	if p == nil || p.log == nil {
 		return
 	}
-	if code < 400 || code >= 500 || len(respBody) == 0 || len(body) == 0 {
+	if code < 400 || code >= 500 || len(body) == 0 {
 		return
 	}
-	// ② up_code：`error.code` → `detail.code`（首个非空）。零复制单键扫描
-	// （`gjson.GetBytes` 会整文档复制一次，见文件头）。`rawCode` 是**未截断、未脱敏**的
-	// 原值：限频门键与日志字段各取所需（门键 = 截断后的原值；日志 = 先脱敏后截断）。
-	rawCode := upstreamRejectCode(respBody)
+	// 只认直接来源，不从错误链取历史事件。PayloadError.RawJSON 已丢失 code。
+	pe, _ := cause.(*sserelay.PayloadError)
+	raw, fallback := sdkbridge.ResponsesReadPayload(cause)
+	var source responseErrorSource
+	var rawCode string
+	switch {
+	case pe != nil:
+		rawCode = pe.Code
+	case raw != nil:
+		source = selectResponseError(raw, "", !fallback)
+		rawCode = source.code
+	case len(respBody) > 0:
+		rawCode = upstreamRejectCode(respBody)
+	default:
+		return
+	}
+	// 门键只持有独立短串；普通 HTTP 的未截短码已由 upstreamRejectCode 复制。
 	upCode := truncateRunes(rawCode, upstreamRejectCodeMaxLen)
-	// ③ 限频门：`upCode` 已是独立副本，键不持有 `respBody` 子串；键用**未脱敏**原值。
+	if pe != nil || raw != nil || len(upCode) != len(rawCode) {
+		upCode = strings.Clone(upCode)
+	}
 	if !upstreamRejectGateAllow(templateID, format, upCode) {
 		return
 	}
-	// ④ 门放行后才解析上游体/请求体（每 (template,format,up_code) 一分钟一次）。
+	// 门后才读其余字段。只有普通 HTTP 拒绝体沿用五源兜底；事件不能回落整帧。
+	var typ, param, message string
+	switch {
+	case pe != nil:
+		typ, message = pe.Type, sanitizeLogText(pe.Message)
+	case raw != nil:
+		typ, param, message = source.field("type"), source.field("param"), sanitizeLogText(source.field("message"))
+	default:
+		resp := gjson.ParseBytes(respBody)
+		typ, param = resp.Get("error.type").String(), resp.Get("error.param").String()
+		message = upstreamRejectMessage(resp, respBody)
+	}
 	if routeFormat == "" {
 		routeFormat = format
 	}
-	resp := gjson.ParseBytes(respBody)
 	topKeys, typeHist, keyHist, truncated := upstreamRejectFingerprint(body)
 	// ⑤ 固定文案 + 逐字段上限（不写「整行截断」——那是 err_logs 的字段口径）。
 	//
@@ -199,8 +218,8 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	// 后截断**。上限是字段契约、脱敏是内容变换，但顺序反过来时跨上限的 key 只剩前缀，
 	// 精确子串替换命中不了 ⇒ 前缀泄漏（见文件头）。`up_type`/`up_param` 与 `up_code`
 	// 同属短标量，共用 64 rune 上限。
-	upType := truncateRunes(redactPatchKey(resp.Get("error.type").String(), upstreamKey), upstreamRejectCodeMaxLen)
-	upParam := truncateRunes(redactPatchKey(resp.Get("error.param").String(), upstreamKey), upstreamRejectCodeMaxLen)
+	upType := truncateRunes(redactPatchKey(typ, upstreamKey), upstreamRejectCodeMaxLen)
+	upParam := truncateRunes(redactPatchKey(param, upstreamKey), upstreamRejectCodeMaxLen)
 	p.log.Warn(upstreamRejectWarnMessage,
 		logx.String("request_id", reqID),
 		logx.String("format", string(format)),
@@ -212,7 +231,7 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 		logx.String("up_code", truncateRunes(redactPatchKey(rawCode, upstreamKey), upstreamRejectCodeMaxLen)),
 		logx.String("up_type", upType),
 		logx.String("up_param", upParam),
-		logx.String("up_message", truncateRunes(redactPatchKey(upstreamRejectMessage(resp, respBody), upstreamKey), upstreamRejectMessageMaxLen)),
+		logx.String("up_message", truncateRunes(redactPatchKey(message, upstreamKey), upstreamRejectMessageMaxLen)),
 		logx.String("req_top_keys", topKeys),
 		logx.String("req_type_hist", typeHist),
 		logx.String("req_key_hist", keyHist),

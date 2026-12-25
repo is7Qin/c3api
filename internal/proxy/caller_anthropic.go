@@ -140,7 +140,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
 			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
-			return 0, nil, true, nil
+			return f.handled(err)
 		}
 		base.Usage.OutputTokens = ot
 		base.Usage.InputTokens = it

@@ -546,15 +546,14 @@
 - **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
 - **通用上游拒绝观测**（spec `siwc-platform-input-normalization` §3.2.2 / V7，`upstream_reject_observe.go`）：
-  任一协议、任一转换方向的 **4xx 上游拒绝**在**唯一落点**产出一条限频 WARN——落点在
-  `pipeline.go` 的 `failoverLoopWithPlan`，**`latency := time.Since(callStart)` 之后、
-  `classifyFailoverAttempt` 之前**。三条硬约束不可挪：① 在 `if handled { return }` 之后
-  （终态不观测）；② 在 `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本
-  污染）；③ 在分类之前（该分类里**本地伪造**的 4xx 体不得被记成上游拒绝）。
-  - **触发判据**：`code >= 400 && code < 500 && len(respBody) > 0 && len(body) > 0`。
-    `len(body) > 0` 是 **WS 车道的结构性判据**（WS 传 `body == nil`，其 4xx `respBody`
-    是纯文本上游 message）——不设它就会产出「指纹全空」的假观测行。**不按 format /
-    凭据类型分支**。
+  `pipeline.go` 的 `failoverLoopWithPlan` 是唯一落点。只观测 **4xx 上游拒绝**（含 429），
+  必须有请求体（原生入站 WS 传 `body == nil`，不采样），不按 format / 凭据类型分支。
+  - **`handled=false`**：仍须有非空 `respBody`。在上游耗时采样之后、`classifyFailoverAttempt`
+    之前观测，既不污染 `attempt_logs.latency_ms`，也不采本地分类生成的响应体。
+  - **`handled=true`**：仅 `streamFailure.handled` 在收尾后用 `code + callErr` 回传直接的
+    `*sserelay.PayloadError` 或 `sdkbridge.ResponsesReadPayload` 证明的当次 WS 读错（含惰性
+    HTTP 回退），`respBody=nil`。不从历史错误链、通用信封、判死或图片生成错误推断。
+    只读本跳标量和值，观测后立即返回；不再分类、派发、写出、记账或释放。其它终态直接返回。
   - **`format` 取骨架形参**，`route_format` 归一（`st.routeFormat` 为空回落 `format`）：
     `routeFormat` 只在转换路由有真值，其余三条车道恒空且没有协议转换能力 ⇒ 归一后
     「`route_format != format` ⟺ 协议转换」成立。指纹取自落点的 `body`，即**协议转换后、
@@ -562,8 +561,9 @@
     观测点之后执行；其中**删除类**只会让被删类型留在指纹里（包装/映射类会新增结构，
     不改变该结论），这正是观测意图（要答「哪种请求形状被拒」，
     不是「平台最后放行了什么」）。
-  - **实现顺序固定**：①触发判据 ②取 `up_code`（零复制单键扫描 `strip_scan.go` 原语）
-    ③查限频门 ④门放行后才建直方图与 `logx.*` 字段 ⑤`Warn`。仅在 `upstreamRejectFingerprint`
+  - **实现顺序固定**：①触发判据 ②取 `up_code`（普通 HTTP 走 `strip_scan.go` 原语，
+    `PayloadError` 直接取 `Code`，WS 按 `selectResponseError` 选定同层对象，转换前保留读错）
+    ③查限频门 ④门放行后才取其余诊断、建直方图与 `logx.*` 字段 ⑤`Warn`。仅在 `upstreamRejectFingerprint`
     内同步只读借用请求体，避免 `gjson.ParseBytes` 整体复制。三个返回字段均持有独立字节：
     单个合法顶层键须 `strings.Clone`（`Join` 会返回原串），多键和直方图已在拼接时复制。
   - **限频键 `(template_id, format, up_code)` 1/min，包级 `sync.Map`**（照
@@ -594,8 +594,10 @@
     （`up_message`/`up_code`/`up_type`/`up_param`）：四者都是上游可控文本，进
     `logx` 前一律过 `redactPatchKey(…, upstreamKey)`（上游回显的账号 key 不得进进程
     日志，见 `AGENTS.md` 反模式 #12；空 key 零分配快路径，脱敏只在限频门放行后
-    执行）。`up_message` 五源兜底到 `respBody` 原文，去控制字符后 **rune 安全截断
-    200**；`up_code`/`up_type`/`up_param` 三个短标量各 **≤64 rune**。四个字段一律
+    执行）。只有普通 HTTP 的 `up_message` 五源兜底到 `respBody`；流内来源不回落整帧，
+    `PayloadError` 沿用 relay 逐字段回退且无 param，WS 只取同层字符串，惰性 HTTP 回退仅认
+    `error.*`。文案去控制字符后 **rune 安全截断 200**；`up_code`/`up_type`/`up_param`
+    三个短标量各 **≤64 rune**。四个字段一律
     **先脱敏、后截断**（`truncateRunes(redactPatchKey(<未截断原值>), <上限>)`）：顺序
     反过来时，key 恰好跨字段上限的文本截断后只剩 key 的**前缀**，`redactPatchKey` 的
     精确子串替换命中不了 ⇒ key 前缀原样落盘（三条回归用例：164 rune 的 key 整值当
@@ -604,11 +606,11 @@
     **`up_code` 的限频门键用「截断后、未脱敏」的原值**：脱敏是日志面动作，不改变键的
     基数/语义（把脱敏值入键会让「不同账号 key 被回显成不同 code」塌成同一个键而少报）；
     键本身必须 ≤64 rune 且不持有 `respBody` 子串。
-  - **helper 只接标量**（`reqID/format/routeFormat/accountID/templateID/upstreamKey/
-    lane/code/body/respBody`），**不得**出现 `*api.Selection` 形参（`upstreamKey`
+  - **helper 只接标量和只读入参**（`reqID/format/routeFormat/accountID/templateID/upstreamKey/
+    lane/code/body/respBody/cause`），**不得**出现 `*api.Selection` 形参（`upstreamKey`
     由调用点用 `upstreamKeyOf(sel)` 读好再传，供四个自由文本字段脱敏）；新增该文件必须同提交把
     `datapath_contract_gate_test.go` 的 `datapathScanFiles` **62 → 63**（其余三个锚点
-    不变）。WS 车道因此在本片**零观测输出**（spec R6 已声明），靠 HTTP 车道与
+    不变）。原生 WS 入站车道**零观测输出**（不包括 HTTP→WS），靠 HTTP 车道与
     `err_logs` 覆盖；该判据由 `...Lanes` 的 WS 子用例**真派发**后钉住（拨号 → 写一帧
     合法 `response.create` → 读到上游 4xx 错误帧 → 断言零观测行）——只拨号不写首帧
     时一次 attempt 都没发生，用例会恒绿。

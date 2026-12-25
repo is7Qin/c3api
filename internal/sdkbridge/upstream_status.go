@@ -129,6 +129,18 @@ func MarkWSReadError(body io.ReadCloser, err error) error {
 	return wsFrameError{wsReadError{he}}
 }
 
+// ResponsesReadPayload 只借用本次读体直接标记的 SDK 原文；nil 表示无证据。
+// 不沿错误链回溯：普通读错可能包装另一次交换的拒绝。
+func ResponsesReadPayload(err error) (raw []byte, fallback bool) {
+	switch e := err.(type) {
+	case wsFrameError:
+		return e.Raw, false
+	case wsFallbackError:
+		return e.Raw, true
+	}
+	return nil, false
+}
+
 // ResponsesErrorSource 区分事件（WS 错误帧或 HTTP 首帧守卫）与惰性 HTTP 回退。
 // 其他读错（含判死）不能凭 RawJSON 推断来源。
 func ResponsesErrorSource(err error) (event, fallback bool) {

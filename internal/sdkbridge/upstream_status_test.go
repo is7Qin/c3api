@@ -81,6 +81,20 @@ func TestResponsesWSReadMarker(t *testing.T) {
 	require.False(t, fallback)
 	require.Equal(t, 400, marked.(interface{ StatusCode() int }).StatusCode())
 	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
+	for _, tc := range []struct {
+		err      error
+		fallback bool
+	}{{marked, false}, {wsFallbackError{wsReadError{he}}, true}} {
+		got, fallback := ResponsesReadPayload(tc.err)
+		require.Equal(t, tc.fallback, fallback)
+		require.Equal(t, raw, string(got))
+		require.Same(t, &he.Raw[0], &got[0], "borrow the already owned SDK bytes")
+		for _, other := range []error{nil, he, NewEnvelopeError(400, raw, tc.err), &codexsdk.HTTPError{StatusCode: 400, Code: "invalid_prompt", Raw: he.Raw}} {
+			got, fallback := ResponsesReadPayload(other)
+			require.Nil(t, got, "only the current read marker proves provenance")
+			require.False(t, fallback)
+		}
+	}
 }
 
 // TestUpstreamStatusFromCodeOnly 独立断言输入族 400、配额族 429 与未命中 (0,false)。

@@ -92,7 +92,12 @@ func TestResponsesInputErrorWS(t *testing.T) {
 				store := &captureLogStore{}
 				p, _ := newTestCodexRespProxy(t, typ, map[int64]*domain.AccountExt{10: ext}, up.URL, nil, nil, store,
 					withCodexResponsesTransport(domain.CodexResponsesTransportWS))
-				resp, body := postPreDelivery(t, p, siwcGuardPayload)
+				resetUpstreamRejectGate()
+				fx := newRejectWarnFixture(t)
+				resp, body := postPreDelivery(t, fx.attach(p), siwcGuardPayload)
+				if tc.last == inputFailed || tc.last == "" {
+					require.Empty(t, fx.rejects(t), "正常交付的失败终态与纯断流不采样")
+				}
 				creates := mock.framesSnapshot()
 				require.Len(t, creates, 1, "只算真实 create，不含预热")
 				require.Equal(t, "response.create", gjson.Get(creates[0], "type").Str)
@@ -187,6 +192,9 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 			up := httptest.NewServer(mux)
 			defer up.Close()
 			p, failures := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, &captureLogStore{})
+			resetUpstreamRejectGate()
+			fx := newRejectWarnFixture(t)
+			fx.attach(p)
 			if tc.heartbeat {
 				p.cfg.StreamKeepaliveInterval = 10 * time.Millisecond
 			}
@@ -214,6 +222,21 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 			}
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+			rejects := fx.rejects(t)
+			if tc.body == fatal {
+				require.Empty(t, rejects)
+			} else {
+				require.Len(t, rejects, 1)
+				require.EqualValues(t, tc.status, rejects[0]["up_status"])
+				if tc.body == raw {
+					require.Equal(t, "Invalid_Prompt", rejects[0]["up_code"])
+					require.Equal(t, "input", rejects[0]["up_param"])
+					require.Equal(t, "bad", rejects[0]["up_message"])
+				} else if tc.body == inputFailed || tc.name == "flat only" {
+					require.Empty(t, rejects[0]["up_code"])
+					require.Empty(t, rejects[0]["up_message"], "HTTP 回退不读事件字段，也不回落整帧")
+				}
+			}
 			if tc.body == raw && tc.status == 400 {
 				requireInputErrorFrames(t, string(data), "invalid_prompt", "bad")
 				return
@@ -296,6 +319,8 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		want      clientStreamError
 	}{
 		{"nested", `{"type":"error","code":"invalid_prompt","message":"outer","error":{"code":"Bio_Policy","message":"inner"}}`, 400, clientStreamError{code: "bio_policy", message: "inner"}},
+		{"failed", inputFailed, 400, clientStreamError{code: "context_length_exceeded", message: "input too long"}},
+		{"object message", `{"type":"error","error":{"code":"invalid_prompt","message":{"private":true}}}`, 400, clientStreamError{code: "invalid_prompt"}},
 		{"flat", `{"type":"error","code":"invalid_prompt","message":"outer","error":{"message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},
 		{"null nested", `{"type":"error","status":400,"code":"invalid_prompt","message":"outer","error":{"code":null,"message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},
 		{"empty nested", `{"type":"error","status":400,"code":"invalid_prompt","message":"outer","error":{"code":"","message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},

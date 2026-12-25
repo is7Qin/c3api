@@ -101,8 +101,51 @@ func (e clientStreamError) inputEnvelope() map[string]any {
 	}}
 }
 
+// responseErrorSource 先选定码和所属对象，其他字段按需在同层读取，不复制整帧。
+type responseErrorSource struct {
+	raw          []byte
+	prefix, code string
+}
+
+func (s responseErrorSource) field(name string) string {
+	return gjson.GetBytes(s.raw, s.prefix+name).Str
+}
+
+func selectResponseError(raw []byte, guardCode string, event bool) responseErrorSource {
+	if !gjson.ValidBytes(raw) {
+		return responseErrorSource{code: guardCode}
+	}
+	s := responseErrorSource{raw: raw, prefix: "error.", code: guardCode}
+	if guardCode != "" {
+		// 守卫已选定码，即使是 response.failed 也不能改选另一层的码。
+		for _, prefix := range [...]string{"error.", "detail.", "response.error."} {
+			s.prefix = prefix
+			if s.field("code") == guardCode || (prefix != "detail." && s.field("type") == guardCode) {
+				return s
+			}
+		}
+		return responseErrorSource{code: guardCode}
+	}
+	if event {
+		switch gjson.GetBytes(raw, "type").Str {
+		case "response.failed":
+			s.prefix = "response.error."
+		case "error":
+			// 只有缺失、null、空串才回退顶层；未知码或非字符串不可被覆盖。
+			inner := gjson.GetBytes(raw, "error.code")
+			if inner.Type != gjson.Null && (inner.Type != gjson.String || inner.Str != "") {
+				s.code = inner.Str
+				return s
+			}
+			s.prefix = ""
+		}
+	}
+	s.code = s.field("code")
+	return s
+}
+
 // responsesInputError 只投影已归因的直连 Responses 输入拒绝，不改规则/日志所用的 body。
-// PayloadError.RawJSON 没有码；SDK 折算的 WS 错误或首帧守卫则保留事件 JSON。
+// 客户端保留原有的包装链语义，观测则只接受直接读错。
 func responsesInputError(cause error, body []byte, status int, committed bool) clientStreamError {
 	if status != http.StatusBadRequest {
 		return clientStreamError{}
@@ -110,48 +153,23 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 	var code, message string
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		code, message = pe.Code, pe.Message
-	} else if code = sdkbridge.HTTPErrorCode(cause); code != "" {
-		// 首帧守卫已选定码；只在同层取文案，不能因 response.failed 改选另一个码。
-		if len(body) == 0 {
-			body = upstreamBody(cause)
-		}
-		if gjson.ValidBytes(body) {
-			raw := gjson.ParseBytes(body)
-			for _, path := range [...]string{"error", "detail", "response.error"} {
-				source := raw.Get(path)
-				if source.Get("code").Str == code || (path != "detail" && source.Get("type").Str == code) {
-					message = source.Get("message").Str
-					break
-				}
-			}
-		}
 	} else {
-		// 普通 HTTP 400 未提交时原样透传。已提交只取标准 error.code：前跳
-		// 提交时 body 来自 sink，当跳心跳提交时须有 SDK 的惰性回退标记。
-		event, fallback := sdkbridge.ResponsesErrorSource(cause)
+		guardCode := sdkbridge.HTTPErrorCode(cause)
+		event, fallback := guardCode != "", false
+		if !event {
+			event, fallback = sdkbridge.ResponsesErrorSource(cause)
+		}
 		if !event && !committed {
-			return clientStreamError{}
+			return clientStreamError{} // 普通 HTTP 400 未提交时原样透传。
 		}
 		if len(body) == 0 && (event || fallback) {
-			body = upstreamBody(cause)
-		}
-		if !gjson.ValidBytes(body) {
-			return clientStreamError{}
-		}
-		raw := gjson.ParseBytes(body)
-		source := raw.Get("error")
-		if event {
-			switch raw.Get("type").Str {
-			case "response.failed":
-				source = raw.Get("response.error")
-			case "error":
-				// 缺失和 null 都是 gjson.Null；非字符串或未知的内层码不得被覆盖。
-				if inner := source.Get("code"); inner.Type == gjson.Null || (inner.Type == gjson.String && inner.Str == "") {
-					source = raw
-				}
+			body, _ = sdkbridge.ResponsesReadPayload(cause)
+			if body == nil {
+				body = upstreamBody(cause)
 			}
 		}
-		code, message = source.Get("code").Str, source.Get("message").Str
+		source := selectResponseError(body, guardCode, event)
+		code, message = source.code, source.field("message")
 	}
 	if mapped, ok := sdkbridge.UpstreamStatusFrom(code, ""); !ok || mapped != http.StatusBadRequest {
 		return clientStreamError{}

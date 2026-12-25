@@ -239,8 +239,8 @@ type attemptState struct {
 // 致）：
 //   - code：0=连接级/凭据错、4xx、429、5xx（WS 拨号 5xx 归原样——修复性声明）
 //   - handled=true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
-//     已写出无记录）——骨架直接返回（不可转移）；false → respBody/callErr 供
-//     骨架分类
+//     已写出无记录），仅流内 4xx 可用 code + callErr 回传观测证据，不再分类、写出
+//     或释放；false → respBody/callErr 供骨架分类
 //   - respBody：4xx 透传原文（chat/search 原始 body；WS 归一错误文本——上游
 //     body message，无则空——分通道）；code==0 时亦携带错误文本（WS 纯文本
 //     经骨架"直取原文"回退落盘，防 gjson 提取吃空）
@@ -437,39 +437,40 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 这行都不执行），零分配零写入（配对基准见 attempt_log_test.go）。
 		callStart := time.Now()
 		code, respBody, hdr, handled, callErr := upstream.call(callCtx, w, r, reqID, groupID, start, sel, reqModel, body, st)
-		// 前置交接解包（spec sse-predelivery-failover §5.2 分支 3）：车道用
-		// preDeliveryFailure 回传「零业务帧 + wire 已提交」的失败事实。**唯一**
-		// 解包点：committed 记进 per-request 交付态，其后分类/落库/日志只看原错误
-		// （包装器不得进入 classifyFailoverAttempt / attempt_logs / 规则引擎）。
-		callErr = unwrapPreDelivery(callErr, st)
+		var latency time.Duration
+		var evidence *codex403Failure
 		if handled {
-			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
+			if callErr == nil {
+				return // 普通终态：成功、断开、本地拒绝或无直接证据的读错。
+			}
+			respBody = nil // 已收尾只认本跳原始读错，不从响应体推断来源。
+		} else {
+			// 前置交接唯一解包点：零业务帧 + wire 已提交，后续只看原错误。
+			callErr = unwrapPreDelivery(callErr, st)
+			latency = time.Since(callStart)
+			// 每跳独立，只剥 SDK 调用失败交接的最外一层，原错误交给全部既有处置。
+			advice = sdkbridge.RetryAdvice{}
+			if failure, ok := callErr.(*codexRetryFailure); ok {
+				callErr, advice = failure.error, failure.advice
+			}
+			evidence, _ = callErr.(*codex403Failure)
+			if evidence != nil {
+				callErr = evidence.err
+			}
+			// The loop owns the shared HTTP budget across providers, including
+			// preparation and stream opens that return only the transport error.
+			if cancelRetry != nil && code == 0 && !errors.Is(callErr, errGatewayUpstreamTimeout) {
+				callErr = markGatewayBudget(dispatchCtx, callErr)
+			}
 		}
-		latency := time.Since(callStart)
-		// 每跳独立，只剥 SDK 调用失败交接的最外一层，原错误交给全部既有处置。
-		advice = sdkbridge.RetryAdvice{}
-		if failure, ok := callErr.(*codexRetryFailure); ok {
-			callErr, advice = failure.error, failure.advice
-		}
-		evidence, _ := callErr.(*codex403Failure)
-		if evidence != nil {
-			callErr = evidence.err
-		}
-		// The loop owns the shared HTTP budget across providers, including
-		// preparation and stream opens that return only the transport error.
-		if cancelRetry != nil && code == 0 && !errors.Is(callErr, errGatewayUpstreamTimeout) {
-			callErr = markGatewayBudget(dispatchCtx, callErr)
-		}
-		// 通用上游拒绝观测（spec siwc-platform-input-normalization §3.2.2 / V7）：
-		// 落点唯一，三条硬约束——在 `if handled { return }` 之后（终态不观测）、在
-		// `latency` 采样之后（`attempt_logs.latency_ms` 口径不被观测成本污染）、在
-		// `classifyFailoverAttempt` 之前（该分类里**本地伪造**的 4xx 体不得被记成
-		// 上游拒绝）。判据/指纹/限频全在 observeUpstreamReject，本行只读标量
-		// （`upstreamKeyOf(sel)` 是 Selection 上的只读值拷贝，供 `up_message`/
-		// `up_code`/`up_type`/`up_param` 四个上游自由文本字段脱敏）。
-		if sel != nil {
+		// 唯一观测点：未收尾仍须有上游体，且在耗时采样之后、本地分类之前。
+		// 已收尾只读当跳快照标量，不能再分类、投递 attempt 或释放租约。
+		if sel != nil && (handled || len(respBody) > 0) {
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
-				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)
+				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody, callErr)
+		}
+		if handled {
+			return
 		}
 		// 只走一次 SDK 判据；观测用副本投影终态，不反向影响重试和分类。
 		// A shared upstream deadline is not a client disconnect. Keep the ingress

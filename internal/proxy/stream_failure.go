@@ -490,6 +490,17 @@ func streamFailureOf(ctx context.Context, kind streamExitKind, cause error) stre
 	return streamFailure{ET: domain.ErrAbort, Message: msgClientAbortedBeforeDone}
 }
 
+// handled 在收尾完成后只回传可观测的本跳 4xx，不合成 body，不重开分类。
+func (f streamFailure) handled(err error) (int, []byte, bool, error) {
+	if f.Status >= 400 && f.Status < 500 {
+		pe, _ := err.(*sserelay.PayloadError)
+		if raw, _ := sdkbridge.ResponsesReadPayload(err); pe != nil || raw != nil {
+			return f.Status, nil, true, err
+		}
+	}
+	return 0, nil, true, nil
+}
+
 // userFacingFailureMessage 落库 error_message 的统一出口：abort / timeout 落
 // 可读文案（§3.2 禁止库内部文本），其余类别沿用 causeMessage（上游信封原文优先）。
 // 空 = 无原因（落库保持 NULL 语义）。
