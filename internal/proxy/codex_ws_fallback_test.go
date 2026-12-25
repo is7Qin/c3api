@@ -39,8 +39,12 @@ func fallbackLog(t *testing.T, p *Proxy, templateID int64, reason sdkbridge.WSFa
 
 const fallbackChatBody = `{"model":"gpt-4o","messages":[{"role":"user","content":"private-chat-marker"}],"stream":%t}`
 
-// All wire cases fall back on account 10's first dispatch, even when account 20 ultimately succeeds.
 func requireFallbackSample(t *testing.T, sample map[string]any, reqID, format, reason, cred string, templateID int64) {
+	t.Helper()
+	requireFallbackSampleAt(t, sample, reqID, format, reason, cred, 1, 10, templateID)
+}
+
+func requireFallbackSampleAt(t *testing.T, sample map[string]any, reqID, format, reason, cred string, ordinal, accountID, templateID int64) {
 	t.Helper()
 	keys := []string{"level", "msg", "caller", "ts", "request_id", "attempt_ordinal", "account_id", "template_id",
 		"format", "route_format", "credential_type", "reason", "phase"}
@@ -55,8 +59,8 @@ func requireFallbackSample(t *testing.T, sample map[string]any, reqID, format, r
 	require.Equal(t, "codex websocket fallback to http", sample["msg"])
 	require.NotEmpty(t, reqID)
 	require.Equal(t, reqID, sample["request_id"])
-	require.Equal(t, float64(1), sample["attempt_ordinal"])
-	require.Equal(t, float64(10), sample["account_id"])
+	require.Equal(t, float64(ordinal), sample["attempt_ordinal"])
+	require.Equal(t, float64(accountID), sample["account_id"])
 	require.Equal(t, float64(templateID), sample["template_id"])
 	require.Equal(t, format, sample["format"])
 	require.Equal(t, "openai-responses", sample["route_format"])
@@ -64,7 +68,10 @@ func requireFallbackSample(t *testing.T, sample map[string]any, reqID, format, r
 	require.Equal(t, reason, sample["reason"])
 	require.Equal(t, phase, sample["phase"])
 	text := fmt.Sprint(sample)
-	for _, marker := range []string{"private-", "gpt-4o", "ck-1", "pat-10", "conv-fallback", convInstallation(10), "upstream rejected", "127.0.0.1"} {
+	for _, marker := range []string{
+		"private-", "gpt-4o", "ck-1", "pat-10", "pat-20", "conv-fallback",
+		convInstallation(10), convInstallation(20), "upstream rejected", "127.0.0.1",
+	} {
 		require.NotContains(t, text, marker)
 	}
 }
@@ -237,15 +244,28 @@ func TestCodexWSFallbackObservation(t *testing.T) {
 }
 
 func TestCodexWSFallbackRetry(t *testing.T) {
+	t.Run("direct HTTP", func(t *testing.T) {
+		testCodexWSFallbackRetry(t, domain.CodexResponsesTransportHTTP, []int{426, 503, 200}, 1)
+	})
+	t.Run("two WS fallbacks", func(t *testing.T) {
+		t.Cleanup(func() {
+			wsFallbackGate.Delete(wsFallbackKey{20, domain.FormatOpenAIChat, sdkbridge.WSFallbackUpgrade426})
+		})
+		testCodexWSFallbackRetry(t, domain.CodexResponsesTransportWS, []int{426, 503, 426, 200}, 2)
+	})
+}
+
+func testCodexWSFallbackRetry(t *testing.T, retry domain.CodexResponsesTransport, statuses []int, wantSamples int) {
 	testHealthSink.reset()
-	u := &convUpstream{statuses: []int{426, 503, 200}}
+	u := &convUpstream{statuses: statuses}
 	url, reached, resume := u.holdPOST(t, 2)
 	logs := &captureLogStore{}
 	p := newConvTestProxy(t, url, convTestOpts{
-		accs:  []convTestAcc{{id: 10, transport: domain.CodexResponsesTransportWS}, {id: 20, transport: domain.CodexResponsesTransportHTTP}},
+		accs:  []convTestAcc{{id: 10, transport: domain.CodexResponsesTransportWS}, {id: 20, transport: retry}},
 		order: []int64{10, 20}, pcs: []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, logs: logs,
 	})
 	fx := fallbackLog(t, p, 10, sdkbridge.WSFallbackUpgrade426)
+	before := sdkbridge.WSFallbackStatsSnapshot()
 	attempts := &captureAttemptSink{}
 	p.SetAttemptLogs(attempts)
 	done := make(chan *httptest.ResponseRecorder, 1)
@@ -263,16 +283,29 @@ func TestCodexWSFallbackRetry(t *testing.T) {
 	require.Len(t, attempts.snapshot(), 1)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Header().Get(headerUpstreamTransport))
-	require.Equal(t, 3, u.n())
-	require.True(t, u.wire(t, 0).ws)
-	require.False(t, u.wire(t, 1).ws || u.wire(t, 2).ws)
-	require.Equal(t, "Bearer "+convPAT(10), u.wire(t, 1).header.Get("Authorization"))
-	require.Equal(t, "Bearer "+convPAT(20), u.wire(t, 2).header.Get("Authorization"))
+	require.Equal(t, len(statuses), u.n())
+	for i, status := range statuses {
+		wire := u.wire(t, i)
+		require.Equal(t, status == 426, wire.ws)
+		if !wire.ws {
+			require.Equal(t, http.MethodPost, wire.method)
+		}
+		accountID := int64(10)
+		if i >= 2 {
+			accountID = 20
+		}
+		require.Equal(t, "Bearer "+convPAT(accountID), wire.header.Get("Authorization"))
+	}
+	before.Upgrade426 += int64(wantSamples)
+	require.Equal(t, before, sdkbridge.WSFallbackStatsSnapshot())
 	requireConvertedChatUsage(t, p, logs, 1, 20)
 	require.Equal(t, failed[0].RequestID, storeRows(logs)[0].RequestID)
 	samples := fx.records(t)
-	require.Len(t, samples, 1)
+	require.Len(t, samples, wantSamples)
 	requireFallbackSample(t, samples[0], failed[0].RequestID, "openai-chat", "upgrade_426", "codex-pat", 10)
+	if wantSamples == 2 {
+		requireFallbackSampleAt(t, samples[1], failed[0].RequestID, "openai-chat", "upgrade_426", "codex-pat", 2, 20, 20)
+	}
 }
 
 func TestCodexWSFallbackGate(t *testing.T) {
