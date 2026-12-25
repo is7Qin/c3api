@@ -294,7 +294,7 @@ export default {
     "stats": "统计",
     "rules": "规则",
     "probeRules": "探测规则",
-    "riskControl": "风险控制",
+    "riskControl": "风控中心",
     "redemptions": "兑换码",
     "subscriptionPlans": "订阅套餐",
     "subscriptions": "订阅管理",

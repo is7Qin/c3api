@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MutationObserver, QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import type { components } from './api/schema.d.ts'
+import en from '../locales/en.ts'
+import zh from '../locales/zh.ts'
 import { buildRiskFilter, buildRiskPolicy, confirmEnforce, loadRiskPage, remainingSeconds } from './risk-control.ts'
 
 test('combined search preserves the explicit ID and sends every selected bound as an inclusive server filter', () => {
@@ -134,6 +136,8 @@ test('Risk Control is in the existing admin branch and follows Probe rules only 
   assert.ok(shell.slice(shell.indexOf('const adminNav:'), shell.indexOf('const supplierNav:'))
     .match(/to: '\/app\/probe-rules'.*\n\s*\{ to: '\/app\/risk-control', key: 'nav.riskControl'/))
   assert.equal(shell.match(/to: '.*risk-control'/g)?.length, 1)
+  assert.equal(en.nav.riskControl, 'Risk Control')
+  assert.equal(zh.nav.riskControl, '风控中心')
 })
 
 test('search data stays out of URLs, query keys and errors; both mutations refresh, including a release conflict', () => {
@@ -142,11 +146,11 @@ test('search data stays out of URLs, query keys and errors; both mutations refre
   assert.doesNotMatch(src, /queryKey:.*(?:filter|draft|session_id|row\.)/i)
   assert.match(src, /useDebounced\(filters, 300\)/)
   assert.match(src, /confirmEnforce\([^)]+\).*setConfirm/)
-  assert.match(src, /mutationFn: api\.updateRiskPolicy,[\s\S]{0,260}onSuccess:[\s\S]{0,260}refresh\(/)
-  assert.match(src, /cancelQueries\(\{ queryKey: \['risk-policy'\][\s\S]{0,100}setQueryData\(\['risk-policy'\], saved\)/)
   assert.match(src, /release\.mutate\(\w+\.id\)/)
-  assert.match(src, /mutationFn: api\.releaseRiskSession,[\s\S]{0,260}onSuccess:[\s\S]{0,240}refresh\(/)
-  assert.match(src, /\.status === 409[\s\S]{0,240}refresh\(/)
+  assert.match(src, /\.status === 409[\s\S]{0,120}risk\.conflict/)
+  assert.doesNotMatch(src, /setQueryData\(\['risk-policy'/)
+  assert.match(src, /if \(page\.epoch !== epoch\) go\(\)/)
+  assert.match(src, /const go = \(cursors: string\[\] = \[\]\) => \{\s*setDialog\(null\)/)
 })
 
 async function testServer(t: import('node:test').TestContext) {
@@ -167,7 +171,7 @@ test('SSR shows global capacity warning and escaped ID, and distinguishes no mat
   const client = new QueryClient({ defaultOptions: { queries: { refetchOnMount: false } } })
   t.after(() => client.clear())
   const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(RiskControl)))
-  client.setQueryData(['risk-policy'], { mode: 'observe', ttl_hours: 24, capacity: 100 })
+  client.setQueryData(['risk-policy', 0], { mode: 'observe', ttl_hours: 24, capacity: 100 })
   render()
   const search = client.getQueryCache().find({ queryKey: ['risk-sessions'], exact: false })
   assert.ok(search)
@@ -185,6 +189,92 @@ test('SSR shows global capacity warning and escaped ID, and distinguishes no mat
   const failure = render()
   assert.ok(failure.includes(i18n.t('common.retry')) && !failure.includes(i18n.t('risk.empty')))
   assert.ok(!failure.includes('not-for-display'))
+  assert.match(html, /<h1[^>]*>Risk Control<\/h1>/)
+  await i18n.changeLanguage('zh-CN')
+  assert.match(render().match(/<h1[^>]*>.*?<\/h1>/)?.[0] ?? '', /<h1[^>]*>风控中心<\/h1>/)
+})
+
+test('a delayed save or release after remount refreshes both reads; a late PUT result never supersedes a newer save', async t => {
+  const vite = await testServer(t)
+  Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'en' }, configurable: true })
+  await vite.ssrLoadModule('/src/lib/i18n.ts')
+  const { default: RiskControl } = await vite.ssrLoadModule('/src/pages/risk-control.tsx')
+  const { adminApi: api, ApiError } = await vite.ssrLoadModule('/src/lib/api/client.ts')
+  const { toast } = await vite.ssrLoadModule('/src/components/ui/toast.tsx')
+  t.mock.method(toast, 'add', () => {})
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchOnMount: false } } })
+  t.after(() => client.clear())
+  const policy = { mode: 'enforce', ttl_hours: 24, capacity: 100 }
+  let current = policy
+  let released = false
+  let oldSave = Promise.withResolvers<typeof policy>()
+  const oldRelease = Promise.withResolvers<void>()
+  t.mock.method(api, 'getRiskPolicy', async () => current)
+  t.mock.method(api, 'searchRiskSessions', async () => ({ ...page, rows: released ? [] : [{ ...row, mode: current.mode }] }))
+  t.mock.method(api, 'updateRiskPolicy', async (value: typeof policy) => value.mode === 'off' ? oldSave.promise : (current = value))
+  t.mock.method(api, 'releaseRiskSession', async () => oldRelease.promise)
+
+  // SSR gives each render a fresh component instance. Drive the page's actual query and
+  // mutation options with real observers; detach the first editor while its writes wait.
+  const options = t.mock.method(client, 'defaultMutationOptions')
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(RiskControl)))
+  const latest = (key: string) => client.getQueryCache().findAll({ queryKey: [key] }).at(-1)!
+  const renderLoaded = async () => {
+    render()
+    for (const name of ['risk-policy', 'risk-sessions']) {
+      const query = latest(name)
+      if (query.state.data === undefined) await client.fetchQuery({ ...query.options, queryKey: query.queryKey })
+    }
+    return render()
+  }
+  const open = async () => {
+    await renderLoaded()
+    const read = (name: string) => {
+      const query = latest(name)
+      const observer = new QueryObserver(client, { ...query.options, queryKey: query.queryKey })
+      return observer.subscribe(() => {})
+    }
+    const stopEpoch = read('risk-epoch'), stopPolicy = read('risk-policy'), stopSessions = read('risk-sessions')
+    const mutation = (fn: unknown) => new MutationObserver(client,
+      options.mock.calls.map(c => c.result).findLast(o => o?.mutationFn === fn)!)
+    return { save: mutation(api.updateRiskPolicy), release: mutation(api.releaseRiskSession), close: () => { stopEpoch(); stopPolicy(); stopSessions() } }
+  }
+  const check = async (mode: string, count: number) => {
+    await renderLoaded()
+    assert.equal(latest('risk-policy').state.data.mode, mode)
+    assert.deepEqual(latest('risk-sessions').state.data.rows.map((r: typeof row) => r.mode), Array(count).fill(mode))
+  }
+  const first = await open()
+  const off = { ...policy, mode: 'off' }
+  const saving = first.save.mutate(off)
+  const releasing = first.release.mutate(row.id)
+  first.save.reset(); first.release.reset(); first.close()
+  const second = await open()
+  current = off
+  oldSave.resolve(off)
+  await saving
+  await check('off', 1)
+
+  oldSave = Promise.withResolvers<typeof policy>()
+  const pending = second.save.mutate({ ...off, ttl_hours: 48 })
+  second.save.reset(); second.close()
+  const newer = await open()
+  await newer.save.mutate({ ...policy, mode: 'observe' })
+  await check('observe', 1)
+  oldSave.resolve({ ...off, ttl_hours: 48 })
+  await pending
+  await check('observe', 1)
+  released = true
+  oldRelease.resolve()
+  await releasing
+  await check('observe', 0)
+  released = false
+  current = policy
+  t.mock.method(api, 'releaseRiskSession', async () => { throw new ApiError(409, 'conflict') })
+  const third = await open()
+  await assert.rejects(third.release.mutate(row.id), { status: 409 })
+  await check('enforce', 1)
+  third.close(); newer.close()
 })
 
 test('admin client keeps the exact ID in no-store POST JSON; DELETE addresses only the opaque mark', async t => {

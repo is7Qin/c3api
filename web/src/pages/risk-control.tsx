@@ -70,7 +70,7 @@ function useCandidates(field: Entity) {
 }
 
 function PolicyEditor({ policy, busy, refresh, modes }: {
-  policy: Policy; busy: boolean; refresh: (saved: Policy) => void; modes: Record<Policy['mode'], string>
+  policy: Policy; busy: boolean; refresh: () => void; modes: Record<Policy['mode'], string>
 }) {
   const { t } = useTranslation()
   const [draft, setDraft] = useState<Partial<Record<keyof Policy, string>>>({})
@@ -81,10 +81,11 @@ function PolicyEditor({ policy, busy, refresh, modes }: {
   const next = buildRiskPolicy(mode, hours, capacity)
   const save = useMutation({
     mutationFn: api.updateRiskPolicy,
-    onSuccess: saved => {
+    gcTime: 0,
+    onSettled: refresh,
+    onSuccess: () => {
       setConfirm(false)
       setDraft({})
-      refresh(saved)
       toast.add({ title: t('risk.saved'), type: 'success' })
     },
     onError: () => toast.add({ title: t('risk.saveFailed'), type: 'error' }),
@@ -135,49 +136,41 @@ function PolicyEditor({ policy, busy, refresh, modes }: {
 export default function RiskControl() {
   const { t } = useTranslation()
   const qc = useQueryClient()
-  const policy = useQuery({ queryKey: ['risk-policy'], queryFn: ({ signal }) => api.getRiskPolicy(signal), gcTime: 0 })
+  // A mutation can outlive its editor. Publish only a reset signal to the current
+  // mount, never the possibly stale PUT response or the previous search terms.
+  const { data: epoch } = useQuery({ queryKey: ['risk-epoch'], initialData: 0, enabled: false, queryFn: () => 0, gcTime: 0 })
+  const refresh = () => { qc.setQueryData<number>(['risk-epoch'], n => (n ?? 0) + 1) }
+  const policy = useQuery({ queryKey: ['risk-policy', epoch], queryFn: ({ signal }) => api.getRiskPolicy(signal), gcTime: 0 })
   const modes = { off: t('risk.off'), observe: t('risk.observe'), enforce: t('risk.enforce') }
   const [filters, setFilters] = useState<RiskDraft>({})
   const settled = useDebounced(filters, 300)
   const [limit, setLimit] = useState(20)
-  const [page, setPage] = useState({ revision: 0, cursors: [] as string[] })
+  const [page, setPage] = useState({ epoch, revision: 0, cursors: [] as string[] })
   const [dialog, setDialog] = useState<{ row: Session; confirm: boolean } | null>(null)
   const scope = useId()
   const filter = buildRiskFilter(filters, limit)
   // Changing the revision immediately cancels the old scan, even during debounce.
   // Query keys never contain filters. Only opaque page boundaries survive navigation.
   const sessions = useQuery({
-    queryKey: ['risk-sessions', scope, page.revision],
-    enabled: !!filter && settled === filters,
+    queryKey: ['risk-sessions', scope, epoch, page.revision],
+    enabled: page.epoch === epoch && !!filter && settled === filters,
     queryFn: ({ signal }) => loadRiskPage(filter!, page.cursors, signal, api.searchRiskSessions),
     gcTime: 0,
   })
   const go = (cursors: string[] = []) => {
     setDialog(null)
-    setPage(prev => ({ revision: prev.revision + 1, cursors }))
+    setPage(prev => ({ epoch, revision: prev.revision + 1, cursors }))
   }
-  const refresh = (saved?: Policy) => {
-    if (saved) {
-      // A manual refresh started before PUT completed must not roll back the saved policy.
-      void qc.cancelQueries({ queryKey: ['risk-policy'] })
-      qc.setQueryData(['risk-policy'], saved)
-    } else void policy.refetch()
-    go()
-  }
+  if (page.epoch !== epoch) go()
   const change = (patch: RiskDraft) => { setFilters(prev => ({ ...prev, ...patch })); go() }
   const release = useMutation({
     mutationFn: api.releaseRiskSession,
     gcTime: 0,
-    onSuccess: () => {
-      refresh()
-      toast.add({ title: t('risk.released'), type: 'success' })
-    },
-    onError: error => {
-      if (error instanceof ApiError && error.status === 409) {
-        refresh()
-        toast.add({ title: t('risk.conflict'), type: 'error' })
-      } else toast.add({ title: t('risk.releaseFailed'), type: 'error' })
-    },
+    onSettled: refresh,
+    onSuccess: () => toast.add({ title: t('risk.released'), type: 'success' }),
+    onError: error => toast.add({
+      title: error instanceof ApiError && error.status === 409 ? t('risk.conflict') : t('risk.releaseFailed'), type: 'error',
+    }),
   })
 
   const entities = [
