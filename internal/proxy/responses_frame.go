@@ -144,6 +144,11 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 		// （fail-safe 方向：宁可少一次冷却，不可错罚健康账号；见 I7）。
 		Content: kind == respFrameOther || kind == respFrameItemDone,
 	}
+	// A missing literal type may be escaped or a bare error envelope. An
+	// escaped "error" value must start with 'e' or '\'; never rescan response.*.
+	if !info.ErrorEvent && (typ == nil || len(typ) > len("error") && (typ[0] == 'e' || typ[0] == '\\')) {
+		info.ErrorEvent = responsesErrorFallback(ev, typ)
+	}
 	// 空行门（R7.3/Q9）：relay 把 EOF 处的半截末行也当帧派发（relay.go:454-475），
 	// 截断帧即便 type 已完整也不得计 calls/算终态。Completed 在门之前算好——
 	// token 路径不加门（#35：截断 completed 帧 token 照计）。
@@ -158,6 +163,18 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 		}
 	}
 	return info
+}
+
+// Only the veto observes decoded declarations. Keep the raw kind for delivery,
+// terminal and usage. Each escaped ASCII character occupies at most six bytes.
+func responsesErrorFallback(ev sserelay.Event, typ []byte) bool {
+	if !endsWithBlankLine(ev.Raw) || len(typ) > 6*len("error") || typ != nil && bytes.IndexByte(typ, '\\') < 0 {
+		return false
+	}
+	var fields [2][]byte
+	scanUniqueTopLevelKeys(ev.Data, []string{"type", "error"}, fields[:])
+	return modelStringEquals(fields[0], "error") ||
+		len(ev.Event) == 0 && fields[0] == nil && len(fields[1]) > 0 && fields[1][0] == '{'
 }
 
 // eventNameFacts `event:` 行 ⇒ (Completed, Incomplete, Terminal) 三个事实。单次

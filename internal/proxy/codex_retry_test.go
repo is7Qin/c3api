@@ -156,6 +156,38 @@ func TestCodexRetrySSEPayloadVeto(t *testing.T) {
 		{domain.ProtocolConvertMessToResp, "/v1/messages", `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`},
 		{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:streamGenerateContent?alt=sse", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`},
 	} {
+		check := func(name, frames string, wantPosts, wantStatus int) {
+			t.Run(lane.path+"/"+name, func(t *testing.T) {
+				posts := 0
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					_ = r.Body.Close()
+					require.Equal(t, http.MethodPost, r.Method)
+					posts++
+					reader := io.MultiReader(strings.NewReader(frames), iotest.ErrReader(io.ErrUnexpectedEOF))
+					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader), ContentLength: -1}, nil
+				}), domain.CodexResponsesTransportHTTP, 2, true)
+				if lane.dir != "" {
+					f.key("ck-1", 1, lane.dir)
+				}
+				r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
+				r.Header.Set("Authorization", "Bearer ck-1")
+				w := f.serve(r)
+				require.Equal(t, wantPosts, posts)
+				require.Equal(t, wantStatus, w.Code)
+				require.Empty(t, w.Header().Get("Retry-After"))
+				if wantStatus == 200 {
+					require.Contains(t, w.Body.String(), frames)
+					require.Empty(t, f.attempts.snapshot())
+					_, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					require.Len(t, errs, 1)
+					return
+				}
+				require.NotContains(t, w.Body.String(), "private-")
+				row := f.drain(t, wantPosts, 0)
+				require.Equal(t, domain.ErrNetwork, row.ErrorType)
+				require.NotContains(t, *row.ErrorMessage, "private-")
+			})
+		}
 		for _, tc := range []struct {
 			name, event, payload string
 			posts                int
@@ -170,30 +202,45 @@ func TestCodexRetrySSEPayloadVeto(t *testing.T) {
 			if lane.dir == "" && tc.event == "" && len(tc.payload) > 4096 {
 				continue // generic relay forwards large data-only frames, already committed
 			}
-			t.Run(lane.path+"/"+tc.name, func(t *testing.T) {
-				posts := 0
-				// A later unrelated error cannot undo the earlier veto.
-				frames := sseData(tc.event, tc.payload) + sseData("error", `{"type":"error","error":{"code":"other"}}`)
-				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
-					posts++
-					_ = r.Body.Close()
-					reader := io.MultiReader(strings.NewReader(frames), iotest.ErrReader(io.ErrUnexpectedEOF))
-					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader), ContentLength: -1}, nil
-				}), domain.CodexResponsesTransportHTTP, 2, true)
-				if lane.dir != "" {
-					f.key("ck-1", 1, lane.dir)
-				}
-				r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
-				r.Header.Set("Authorization", "Bearer ck-1")
-				w := f.serve(r)
-				require.Equal(t, tc.posts, posts)
-				require.Equal(t, 502, w.Code)
-				require.Empty(t, w.Header().Get("Retry-After"))
-				require.NotContains(t, w.Body.String(), "private-")
-				row := f.drain(t, tc.posts, 0)
-				require.Equal(t, domain.ErrNetwork, row.ErrorType)
-				require.NotContains(t, *row.ErrorMessage, "private-")
-			})
+			// A later unrelated error cannot undo the earlier veto.
+			frames := sseData(tc.event, tc.payload) + sseData("error", `{"type":"error","error":{"code":"other"}}`)
+			check(tc.name, frames, tc.posts, 502)
+		}
+		if lane.dir == "" {
+			continue
+		}
+		fields := strings.TrimSuffix(strings.TrimPrefix(retryTurn, `{"type":"error",`), `}`)
+		fields = strings.Replace(fields, "busy", "private-", 1)
+		bare := `{` + fields + `}`
+		for _, size := range []int{500, 4800} {
+			// A single complete frame followed by unexpected EOF, on both sides of 4 KiB.
+			frame := func(name, event, data string, posts, status int) {
+				data = strings.Replace(data, "private-", "private-"+strings.Repeat("x", size-len(data)), 1)
+				check(fmt.Sprintf("%d/%s", size, name), sseData(event, data), posts, status)
+			}
+			for _, tc := range []struct{ name, data string }{
+				{"key", `{` + fields + `,"ty\u0070e":"error"}`},
+				{"value", `{` + fields + `,"type":"er\u0072or"}`},
+				{"both", `{` + fields + `,"ty\u0070e":"er\u0072or"}`},
+				{"first", `{"type":"\u0065rror",` + fields + `}`},
+			} {
+				other := strings.Replace(tc.data, "turn_rate_limit_exceeded", "turn_rate_limit_exceeded_extra", 1)
+				frame(tc.name, "", tc.data, 1, 502)
+				frame(tc.name+" unrelated", "", other, 2, 502)
+			}
+			frame("nested", "", `{"type":"response.in_progress","item":`+bare+`}`, 2, 502)
+			frame("lookalike", "", `{"ty\u0070e":"error_extra",`+fields+`}`, 2, 502)
+			frame("progress", "response.in_progress", bare, 2, 502)
+			other := strings.Replace(bare, "rate_limit_error", "rate_limit_error_extra", 1)
+			if lane.dir == domain.ProtocolConvertGeminiToResp {
+				frame("bare", "", bare, 1, 502)
+				frame("bare unrelated", "", other, 2, 502)
+				frame("bare nested", "", `{"item":`+bare+`}`, 2, 502)
+			} else {
+				// With no event name these two mappers already delivered the raw frame.
+				frame("bare", "", bare, 1, 200)
+				frame("bare unrelated", "", other, 1, 200)
+			}
 		}
 	}
 }
