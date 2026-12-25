@@ -124,8 +124,7 @@ func TestContBindWorkerSatisfiesStatsProvider(t *testing.T) {
 
 // TestConversationWorkerSatisfiesStatsProvider codex-conversation worker 必须实现
 // handler.StatsProvider 并被 statsProviders 纳入 /api/admin/ops/workers；stats 为
-// 扁平键（conv_* 会话簿计数 + conv_local_rejects，shape_* 整形计数——清单见
-// openapi.yaml WorkerStatus.stats）。
+// 扁平数值（清单见 openapi.yaml WorkerStatus.stats）。
 func TestConversationWorkerSatisfiesStatsProvider(t *testing.T) {
 	// 真会话簿（miniredis）——装配断言不需要存储调用，但构造路径必须与生产同一个
 	// （sdkbridge.NewBook），否则这个用例无法证明 main 那条线装得上。
@@ -143,16 +142,19 @@ func TestConversationWorkerSatisfiesStatsProvider(t *testing.T) {
 	require.NoError(t, err)
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(raw, &m))
-	for _, k := range []string{"conv_opens", "conv_conversation_cache_hits", "conv_queue_drops", "conv_save_turns_failures", "conv_local_rejects", "cap_count_tokens_unsupported", "shape_anonymous", "shape_unknown_models", "shape_incremental_reinjects", "shape_prewarms", "shape_prewarm_rejections"} {
+	for _, k := range []string{
+		"conv_opens", "conv_conversation_cache_hits", "conv_queue_drops", "conv_save_turns_failures",
+		"conv_local_rejects", "cap_count_tokens_unsupported", "shape_anonymous", "shape_unknown_models",
+		"shape_incremental_reinjects", "shape_prewarms", "shape_prewarm_rejections",
+		"ws_fallback_local_oversize", "ws_fallback_peer_1009", "ws_fallback_upgrade_426", "ws_fallback_cooldown_bypass",
+	} {
 		_, present := m[k]
 		require.True(t, present, "codex-conversation stats must expose %q", k)
 	}
 	for k, v := range m {
-		// 三个语义前缀（backlog-cleanup-2 §4 S2 新增 `cap_`）：conv_ = 会话簿/转换面
-		// 本地拒绝，shape_ = 进程级整形，cap_ = 端点能力边界拒绝。新键必须落进这三族
-		// 之一（否则前端 locale 表与 openapi 注释没有归属可写）。
-		require.True(t, strings.HasPrefix(k, "conv_") || strings.HasPrefix(k, "shape_") || strings.HasPrefix(k, "cap_"),
-			"unexpected key %q（前缀门：conv_ | shape_ | cap_）", k)
+		require.True(t, strings.HasPrefix(k, "conv_") || strings.HasPrefix(k, "shape_") ||
+			strings.HasPrefix(k, "cap_") || strings.HasPrefix(k, "ws_fallback_"),
+			"unexpected key %q（前缀门：conv_ | shape_ | cap_ | ws_fallback_）", k)
 		_, isNum := v.(float64)
 		require.True(t, isNum, "stats must be flat numbers, %q = %v", k, v)
 	}

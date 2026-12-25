@@ -301,11 +301,16 @@
 - `ConversationWorker.Stats()` 是 `handler.StatsProvider` 形态的**扁平数值快照**，
   json 键即前端 `ops.stats.<键>` 的 i18n key（缺 key 兜底显示原始字段名），也写在
   `openapi/openapi.yaml` 的 `WorkerStatus.stats` 注释里——三处必须同时更新。
-- **三个语义前缀**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住，新键必须
+- **四个语义前缀**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住，新键必须
   落进其中之一）：
   - `conv_*` = SDK 会话簿计数（`BookStats`）+ `conv_local_rejects`（转换面本地拒绝，
     计数所有权在 proxy 的转发面，经 `ConversationWorkerConfig.LocalRejects` 注入）；
   - `shape_*` = 进程级整形计数（`ShapeStats`）；
+  - `ws_fallback_*` = SDK 进程级 WS → HTTP 决策（`WSFallbackStatsSnapshot`，零值也返回）。
+    每次选用 WS 的 `StreamBody` / `Responses` 调用至多计一次：`local_oversize` 写前
+    本地判定超限，`peer_1009` 本条消息首个文本帧前对端以 1009 关闭，`upgrade_426`
+    本次握手返回 426，`cooldown_bypass` 命中 426 冷却而跳过握手。不是 HTTP 实发或
+    成功次数；网关只读快照，不按回调或 HTTP 重发另计；
   - `cap_*` = **端点能力边界拒绝**（spec `backlog-cleanup-2` §4 S2）：
     `cap_count_tokens_unsupported` 来自 `ConversationWorkerConfig.
     CountTokensUnsupported`（读口 `proxy.GeminiCountTokensUnsupported`），表示
