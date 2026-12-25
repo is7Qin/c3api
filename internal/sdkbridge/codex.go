@@ -114,12 +114,8 @@ const codexWSConnCacheCapacity = 256
 // 必须是 atomic.Pointer（或条目锁保护的字段），**不能**是裸字段：SDK 回调（Auth
 // 单飞内）与请求路径上的 rotateWriteback 并发读它。
 //
-// client 桶**挂在条目上**（键 = 出口 × responses 传输），表只映射 accountID → 当前
-// 条目：桶的可见性与条目同生命周期，于是"条目被替换/删除"= "它的桶再也无人可达"。
-// 这是「旧凭据的请求被新条目复用」与「账号移除后旧句柄重建可复用桶」两条边界的结构性
-// 答案（§3.2 凭据替换 / 账号移除）。回收点：条目重建/移除（整条目摘除）与配置批次
-// 的资源指令（`ClientTable.ApplyBatch` 按出口**资源键**保留/回收）——代理地址/密码
-// 轮换每次都产生新键，不回收即无界；TTL 只管连接不管这张表。
+// client 桶（出口 × responses 传输）属于条目，条目重建或移除时一起摘除。
+// 账号的线路保留集独立于 Auth；ClientTable.ApplyBatch 按连续区间回收中断的桶。
 //
 // turn-state 不在条目上：存储属会话（scheduler.codexSession），经 Identity.Sink
 // 写入、经 Identity.TurnState 读出。
@@ -169,11 +165,8 @@ type codexEntry struct {
 	// 重新散列——否则条目还没重建时，散列给出的是"更新的 owner + 旧的 auth"，owner
 	// 与实际出网凭据分叉。owner/Identity/client-auth 因此在同一版本上。
 	owner [16]byte
-	// clients 本条目私有的 HTTPClient 桶（出口 × responses 传输）。**只由 ClientTable
-	// 在表锁内访问**——条目一旦离开表就不可达，迟到写入自然落空。
+	// clients 本条目私有的 HTTPClient 桶，只由 ClientTable 在表锁内访问。
 	clients map[clientKey]clientBucket
-	// 仍连续保留的出口及其起始批次（只在 ClientTable 锁内访问）。
-	routeSince map[domain.EgressResourceKey]uint64
 	// firstFrameGuard 该条目的 HTTPClient 是否打开 **首帧守卫**（SDK 侧 opt-in）。
 	//
 	// 只有 siwc 打开，且**唯一置位点**在 `buildSIWCAuth`（凭据类型在那里已经定了）：
@@ -523,13 +516,13 @@ func (a *Codex) entryFor(cred *domain.AccountCredential) (*codexEntry, error) {
 // 条目私有的 client 桶）。owner 从该条目的**稳定字段**读（`Owner`），不再对请求里的
 // 凭据快照重新散列——那是"更新的 owner + 还没换的 auth"的分叉来源。
 //
-// 值类型、栈上传递：不额外分配，也不引入第二次查表。生命周期：由 `Prepare` 在请求
+// 值类型、栈上传递：不额外分配，不重新取得 Auth。生命周期：由 `Prepare` 在请求
 // 准备阶段取得；owner 对齐、Identity 构造与 client/auth 取用都从**同一个句柄**读。
 // 条目之后被替换/删除时它仍是合法指针（在飞请求照常完成），owner/auth 恒为它自己
 // 那一版。
 type Prepared struct {
 	entry       *codexEntry
-	resourceGen uint64 // 准备时的配置批次；仅约束传输缓存，不参与凭据或会话身份。
+	resourceGen uint64 // 预留时的资源批次；仅约束传输缓存，不参与凭据或会话身份。
 	// srcRev 这条请求**准备时冻结**的来源身份代际 K（`AccountCredential.IdentityRevision`）。
 	// 它是本句柄产生的**请求级证据**（errors.As 补报、构造失败）的唯一来源版本：条目按
 	// 签名复用、条目上的 `srcRev` 会被后来的同签名 Prepare 单调抬升，所以"此刻条目上
@@ -554,7 +547,10 @@ var errUnprepared = errors.New("sdkbridge: codex request prepared without entry"
 // K 取自**请求自己的凭据快照**（不是条目上的当前值）：条目可以被同签名的后到请求
 // 抬升，而这条请求的事件永远属于它准备时的那一代身份。
 func (a *Codex) Prepare(cred *domain.AccountCredential) (Prepared, error) {
-	gen := a.clients.appliedGen.Load()
+	gen := cred.ResourceGeneration
+	if gen == 0 { // 没有租约批次的调用面只认进入 Prepare 时已应用的配置。
+		gen = a.clients.appliedGen.Load()
+	}
 	e, err := a.entryFor(cred)
 	if err != nil {
 		return Prepared{}, err
@@ -616,8 +612,7 @@ func egressDigest(eg *egress.Client) domain.EgressResourceKey {
 // 这也是 S1（连接身份去 ts）在网关侧成立的前提：client 跨轮存活，连接才可能跨轮
 // 存活。
 //
-// NewHTTPClient 为纯构造（无 I/O 无 error）；取表/构造全程在 ClientTable 的锁内。
-// 返回选中的客户端供调用面直用。
+// NewHTTPClient 为纯构造（无 I/O 无 error）；可缓存的 client 在表锁内构造，一次性的在锁外。
 //
 // transport 为 responses 出站传输（spec §5）：SDK 侧同样是**构造期**参数，不入
 // 键就会"Selection 说 ws、请求仍走 HTTP POST"。
@@ -649,9 +644,8 @@ func (a *Codex) clientForEgress(cred *domain.AccountCredential, eg *egress.Clien
 	return p.entry, a.clientOnEgress(p, eg, transport), nil
 }
 
-// clientForEntry 已取得条目句柄后的取 client 面（Prepared 路径用它，**不再查条目**
-// ——请求准备与取 client 必须是同一个句柄，否则替换窗口里 owner 与实际 auth 又会
-// 分叉）。eg 由 resolveEgress 归一（nil → 池直连；池未装配 ⇒ 错误）。
+// clientForEntry 只用 Prepared 的 Auth；表内当前条目仅用于核对缓存归属，不能换掉句柄。
+// eg 由 resolveEgress 归一（nil → 池直连；池未装配 ⇒ 错误）。
 func (a *Codex) clientForEntry(p Prepared, eg *egress.Client, transport domain.CodexResponsesTransport) (*codexsdk.HTTPClient, error) {
 	eg, err := a.resolveEgress(eg)
 	if err != nil {

@@ -25,12 +25,8 @@ package sdkbridge
 // 锁纪律：摘表在锁内、terminate/Close 在锁外。SDK 的 clear() 会逐条 terminate，
 // 可能在 socket 写闸上等待；锁内做会把整张表卡住。
 //
-// **桶的归属**：client 桶挂在 codexEntry 上，不在账号上；表只映射 accountID → 当前
-// 条目。于是"条目被替换/删除"与"它的桶不可达"是同一件事：
-//   - 请求 A 拿着旧条目句柄迟到的写入只落在**死条目自己的 map** 里，对任何后续请求都
-//     不可见——不会出现「新凭据的请求被旧 auth 的 client 送出去」（PAT/账号 ID 轮换 =
-//     旧 token 继续承载流量 / 跨上游账号串台）；
-//   - 账号被移除后迟到的写入不可能重建出账号级可复用桶；账号重新加回时是全新条目。
+// **归属分两层**：线路保留集属于账号，先于 Auth 存在，也不随凭据更换而丢失。
+// client 桶仍属于构造它的 Auth；失去任一层资格的请求只能沿冻结的 Auth 和出口排空。
 
 import (
 	"sync"
@@ -42,15 +38,11 @@ import (
 	"github.com/is7qin/c3api/pkg/egress"
 )
 
-// ClientTable 是账号级 codex 传输资源表：
-//
-//	accountID → codexEntry（Auth / 凭据签名 / usage 快照 / 该条目的 client 桶）
-//
-// 条目与桶**同生同灭**：条目重建（凭据替换）、账号移除、配置面回收都整条目摘除，
-// 所以不存在「旧 auth 的 client 被新条目复用」这种半状态。
+// ClientTable 是账号级 codex 传输资源表。两张表在同一把锁下维护。
 type ClientTable struct {
 	mu      sync.Mutex
-	entries map[int64]*codexEntry
+	entries map[int64]*codexEntry             // 实际持有的 Auth，只有这部分计入 Accounts。
+	keep    map[int64][]domain.RetainedEgress // 只引用权威签发的本账号不可变 Keep，不持有整批。
 	// appliedGen 已应用的配置批次代号（ApplyBatch 的单调守卫）。批次编号由调度器
 	// 在 publisher.mu 内取号、应用在锁外——两次重叠 reload 可能后取号者先跑到
 	// 这里，所以只接受**更新**的号：旧批次不得把资源可见性回退到旧配置。
@@ -205,19 +197,11 @@ func (e *codexEntry) reuseCredential(c *domain.AccountCredential, gen uint64) bo
 type clientBucket struct {
 	client *codexsdk.HTTPClient
 	egress *egress.Client
+	since  uint64 // 连续保留区间起点；0 = 未受管时创建且尚未接管。
 }
 
-// Client 取 (条目 × 出口 × responses 传输) 的 HTTPClient，缺失则用 build 懒构造。
-//
-// e 是调用方当前持有的条目句柄。桶挂在条目上，所以：
-//   - 条目已被替换/移除时，本次写入只落在**死条目自己的 map**（对其他人不可见）：
-//     迟到的旧 auth 不会被任何后续请求命中；
-//   - 账号移除后不存在"账号级"可复用桶，重新加回时是全新条目。
-//
-// 请求路径**只取/建，不回收**：历史出口摘要由配置批次（ApplyBatch）摘（键空间随
-// 规格版本增长，TTL 只管连接不管这张表），单个请求无权按一次调用推断全局活跃集。
-// 摘表在锁内、Close 在锁外；并发持有旧 client 指针的在飞请求不受影响（它们只失去
-// 共享的空闲连接池，下一条连接自己重拨）。
+// Client 取 (条目 × 出口 × responses 传输) 的 HTTPClient。命中与新建同门：
+// 只允许当前 Auth 在连续保留的线路上复用；失格时用原句柄一次性构造，不剪枝、不换 Auth。
 func (t *ClientTable) Client(p Prepared, key clientKey, eg *egress.Client, build func(bool) *codexsdk.HTTPClient) *codexsdk.HTTPClient {
 	e := p.entry
 	if t == nil || e == nil {
@@ -225,28 +209,25 @@ func (t *ClientTable) Client(p Prepared, key clientKey, eg *egress.Client, build
 	}
 	t.mu.Lock()
 	bucket := e.clients[key]
-	// 旧请求可按冻结的线路和 Auth 完成本轮，但不能命中或回灌重新启用的同规格桶。
-	if eg.Detached() || bucket.egress.Detached() {
+	reusable := p.resourceGen == 0 // 首批应用前，只有不带资源批次的独立调用可复用。
+	if applied := t.appliedGen.Load(); applied != 0 {
+		// ApplyBatch 在同一把锁下摘掉失效桶，命中时无需再扫 Keep。
+		if bucket.client == nil {
+			d := domain.AccountResourceDirective{Keep: t.keep[e.accountID]}
+			bucket.since, _ = d.RetainedSince(key.proxy)
+		}
+		reusable = bucket.since != 0 && bucket.since <= p.resourceGen && p.resourceGen <= applied
+	}
+	if !reusable || t.entries[e.accountID] != e || eg.Detached() || bucket.egress.Detached() {
 		t.mu.Unlock()
 		return build(false)
 	}
-	if e.routeSince != nil && (bucket.client == nil || p.resourceGen < t.appliedGen.Load()) {
-		if since, kept := e.routeSince[key.proxy]; !kept || p.resourceGen < since {
-			t.mu.Unlock()
-			return build(false)
-		}
+	if bucket.client == nil {
+		bucket.client, bucket.egress = build(true), eg
+		e.clients[key] = bucket
 	}
-	if bucket.client != nil {
-		t.mu.Unlock()
-		return bucket.client
-	}
-	if e.clients == nil {
-		e.clients = make(map[clientKey]clientBucket)
-	}
-	c := build(true)
-	e.clients[key] = clientBucket{client: c, egress: eg}
 	t.mu.Unlock()
-	return c
+	return bucket.client
 }
 
 // Accounts 表当前持有的账号 id 快照（配置权威算"该删谁"用；控制面读，请求路径
@@ -305,30 +286,16 @@ func (t *ClientTable) ApplyBatch(batch domain.ResourceBatch) {
 	for _, d := range batch.Directives {
 		switch d.Action {
 		case domain.ResourceDelete:
+			delete(t.keep, d.AccountID)
 			e := t.entries[d.AccountID]
-			if e == nil {
-				continue
-			}
 			delete(t.entries, d.AccountID)
 			dropped = append(dropped, takeBucketsLocked(e)...)
 		case domain.ResourceRetain:
+			if t.keep == nil {
+				t.keep = make(map[int64][]domain.RetainedEgress, len(batch.Directives))
+			}
+			t.keep[d.AccountID] = d.Keep
 			if e := t.entries[d.AccountID]; e != nil {
-				// 只记当前保留集。连续存在的线路沿用起点；摘除再启用才换代。
-				since := batch.Gen
-				if e.routeSince == nil {
-					e.routeSince = make(map[domain.EgressResourceKey]uint64, len(d.Keep))
-					since = 0 // 首次对该条目应用配置，仍在集合中的线路未被摘除。
-				}
-				for key := range e.routeSince {
-					if _, kept := d.RetainedSince(key); !kept {
-						delete(e.routeSince, key)
-					}
-				}
-				for _, member := range d.Keep {
-					if _, ok := e.routeSince[member.Key]; !ok {
-						e.routeSince[member.Key] = since
-					}
-				}
 				dropped = append(dropped, pruneBucketsLocked(e.clients, d)...)
 			}
 		}
@@ -395,17 +362,22 @@ func (t *ClientTable) invalidateOlder(accountID int64, sourceRevision int64) boo
 	return true
 }
 
-// pruneBucketsLocked 摘除不在保留集里的桶并返回它们（调用方持锁、锁外关闭）。
-// 保留集由配置权威给出（含它认可的直连键）；**只看 proxy 维**：同出口换传输是
-// 合法变体，旧桶不得因此误删。
+// pruneBucketsLocked 同一出口的各传输只看连续区间。恢复批可超越撤销批，
+// 即使规格和底座都没变，起点不同也必须摘掉旧桶。
 func pruneBucketsLocked(m map[clientKey]clientBucket, d domain.AccountResourceDirective) []*codexsdk.HTTPClient {
 	if len(m) == 0 {
 		return nil
 	}
 	var dropped []*codexsdk.HTTPClient
 	for k, c := range m {
-		if _, kept := d.RetainedSince(k.proxy); kept && !c.egress.Detached() {
-			continue
+		if since, kept := d.RetainedSince(k.proxy); kept && !c.egress.Detached() {
+			if c.since == 0 && since == 1 { // 未受管桶只能由从首批就连续保留的线路接管。
+				c.since = since
+				m[k] = c
+			}
+			if c.since == since {
+				continue
+			}
 		}
 		dropped = append(dropped, c.client)
 		delete(m, k)
@@ -413,17 +385,16 @@ func pruneBucketsLocked(m map[clientKey]clientBucket, d domain.AccountResourceDi
 	return dropped
 }
 
-// takeBucketsLocked 摘空一个条目的桶并返回（调用方持锁、锁外关闭）。map 本身保留
-// （不置 nil）：死条目的迟到写入仍然安全地落在这张已经无人可达的表里。
+// takeBucketsLocked 摘空已失效条目的桶（调用方持锁、锁外关闭）。旧句柄不再写入。
 func takeBucketsLocked(e *codexEntry) []*codexsdk.HTTPClient {
 	if e == nil || len(e.clients) == 0 {
 		return nil
 	}
 	out := make([]*codexsdk.HTTPClient, 0, len(e.clients))
-	for k, c := range e.clients {
+	for _, c := range e.clients {
 		out = append(out, c.client)
-		delete(e.clients, k)
 	}
+	e.clients = nil
 	return out
 }
 
@@ -434,9 +405,7 @@ func takeBucketsLocked(e *codexEntry) []*codexsdk.HTTPClient {
 // 前置条件由会话池保证：调用时该 threadKey 不可能有在飞 exchange（会话被租借独占，
 // 退休发生在该请求 Close 归还之后），所以只需摘 idle。
 //
-// **边界**：只看**当前条目**的桶。条目被替换/移除时若有在飞请求仍持有死句柄，它随后
-// 新开的连接不在任何 retire/close 的触达面里——只由 SDK 的 idle TTL 时间有界回收。
-// 规模有界（≤ 死句柄数 × 1 桶），且死句柄的连接不会被任何后续请求复用（桶不可达）。
+// 只看当前条目：旧桶摘除时已安排关闭，旧句柄此后新开的连接不进空闲缓存。
 func (t *ClientTable) RetireThread(accountID int64, threadKey string) {
 	if t == nil || threadKey == "" {
 		return

@@ -398,6 +398,85 @@ func TestCodexWSReuseAcrossTurns(t *testing.T) {
 	require.Equal(t, 1, up.upgradeCount(), "两轮 ts 不同仍复用同一条连接（upgrades == 1）")
 }
 
+func wsRouteTurn(t *testing.T, a *Codex, p Prepared, eg *egress.Client, id codexsdk.Identity) {
+	t.Helper()
+	resp, err := a.StreamBodyPrepared(t.Context(), p, eg, []byte(`{"model":"gpt-5.6","input":[]}`), id, domain.CodexResponsesTransportWS)
+	require.NoError(t, err)
+	require.Contains(t, readAndCloseBody(t, resp.Body), "response.completed")
+}
+
+// Y 一直持有并使用 A。只撤 X 的 A 时，既不能靠底座退役，也不能靠 X 已有 Auth。
+func TestCodexColdSharedWithdrawal(t *testing.T) {
+	for _, mode := range []string{"cold", "warm", "skipped"} {
+		t.Run(mode, func(t *testing.T) {
+			upA := newWSReuseUpstream(t, "", wsReuseStep{id: "a"})
+			upB := newWSReuseUpstream(t, "", wsReuseStep{id: "b"})
+			pool := testEgressPool(wsReuseTransport(t, upA))
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			defer applyUniverse(t, a.clients, 4, nil)
+			line := func(up *wsReuseUpstream) *egress.Client {
+				eg := pool.For(egress.New("http", "127.0.0.1", up.srv.Listener.Addr().(*net.TCPAddr).Port, "", ""))
+				eg.NoCompression().Transport = wsReuseTransport(t, up)
+				return eg
+			}
+			egA, egB := line(upA), line(upB)
+			keyA := clientKey{proxy: egressDigest(egA), transport: domain.CodexResponsesTransportWS.Key()}
+			x := domain.AccountCredential{AccountID: 1, PATKey: "pat-x", ResourceGeneration: 1}
+			y := domain.AccountCredential{AccountID: 2, PATKey: "pat-y", ResourceGeneration: 1}
+			xID, yID := newWSReuseSess("x").identity(), newWSReuseSess("y").identity()
+			apply := func(gen uint64, dx domain.AccountResourceDirective) {
+				a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{dx, retainFrom(y, 1, 1, egA)}})
+			}
+			apply(1, retainFrom(x, 1, 1, egA, egB))
+			py := mustPrepare(t, a, &y)
+			wsRouteTurn(t, a, py, egA, yID)
+			var old Prepared
+			if mode != "cold" {
+				old = mustPrepare(t, a, &x)
+				wsRouteTurn(t, a, old, egA, xID)
+				wsRouteTurn(t, a, old, egB, xID)
+				require.Equal(t, 2, upA.openCount())
+			}
+
+			if mode == "skipped" {
+				apply(3, retainFrom(x, 3, 1, egA, egB)) // 恢复批先到，A 指针不变但区间中断。
+			}
+			apply(2, retainFrom(x, 1, 1, egB))
+			require.False(t, egA.Detached())
+			if mode == "cold" {
+				require.Equal(t, []int64{2}, a.clients.Accounts())
+				old = mustPrepare(t, a, &x)
+			} else {
+				require.True(t, testCachedClient(a, old.entry, keyA) == nil, "X.A survived withdrawal")
+				upA.waitClosed(t, 1, "withdrawn X.A idle")
+			}
+			wsRouteTurn(t, a, old, egA, xID)
+			require.True(t, testCachedClient(a, old.entry, keyA) == nil, "late X.A repopulated the bucket")
+			upA.waitClosed(t, 1, "late X.A must drain")
+			require.Equal(t, 1, upA.openCount())
+			before := upA.upgradeCount()
+			wsRouteTurn(t, a, py, egA, yID)
+			require.Equal(t, before, upA.upgradeCount(), "Y.A must reuse its socket")
+
+			if mode == "skipped" {
+				x.ResourceGeneration = 3
+				current := mustPrepare(t, a, &x)
+				wsRouteTurn(t, a, current, egA, xID)
+				wsRouteTurn(t, a, old, egA, xID)
+				require.Equal(t, before+2, upA.upgradeCount(), "old X must not borrow restored A")
+				upA.waitClosed(t, 1, "old X alongside restored A")
+				wsRouteTurn(t, a, current, egA, xID)
+				require.Equal(t, before+2, upA.upgradeCount(), "restored A must stay warm")
+			}
+			for range 2 {
+				wsRouteTurn(t, a, old, egB, xID)
+			}
+			require.Equal(t, 1, upB.upgradeCount(), "X.B has been continuous since batch 1")
+			require.Zero(t, upA.postCount()+upB.postCount(), "a fallback is not WS reuse")
+		})
+	}
+}
+
 func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 	for _, mode := range []string{"disabled", "reenabled", "shared", "out-of-order"} {
 		t.Run(mode, func(t *testing.T) {
@@ -419,17 +498,11 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 			defer applyUniverse(t, a.clients, 4, nil)
 			const ws = domain.CodexResponsesTransportWS
 			id := newWSReuseSess("inst").identity()
-			call := func(p Prepared, eg *egress.Client) {
-				t.Helper()
-				resp, err := a.StreamBodyPrepared(t.Context(), p, eg, []byte(`{"model":"gpt-5.6","input":[]}`), id, ws)
-				require.NoError(t, err)
-				require.Contains(t, readAndCloseBody(t, resp.Body), "response.completed")
-			}
 			_, sibling, err := a.clientFor(cred, egB, ws)
 			require.NoError(t, err)
 			delayed := mustPrepare(t, a, cred)
 			if mode == "out-of-order" {
-				call(delayed, egA) // A's idle socket predates both batches.
+				wsRouteTurn(t, a, delayed, egA, id) // A's idle socket predates both batches.
 			}
 			if mode != "shared" {
 				egress.CloseClients(pool.Detach(map[[16]byte]struct{}{egB.Spec.Key(): {}}))
@@ -439,7 +512,7 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 			}
 			key := clientKey{proxy: egressDigest(egA), transport: ws.Key()}
 			if mode == "disabled" {
-				call(delayed, egA)
+				wsRouteTurn(t, a, delayed, egA, id)
 				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "retired A was cached")
 			}
 			nextA := pool.For(egA.Spec)
@@ -453,15 +526,15 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 				apply(2, withdrawn)
 				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "detached pool survived an overtaken withdrawal")
 			} else if mode != "disabled" {
-				call(delayed, egA)
+				wsRouteTurn(t, a, delayed, egA, id)
 				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "old work re-seeded A after re-enable")
 			}
 			old.waitClosed(t, 1, "late work must not park an idle socket")
 			current := mustPrepare(t, a, cred)
 			require.Same(t, delayed.entry, current.entry, "no credential change")
 			require.Same(t, sibling, testCachedClient(a, current.entry, clientKey{proxy: egressDigest(egB), transport: ws.Key()}))
-			call(current, nextA)
-			call(mustPrepare(t, a, cred), nextA)
+			wsRouteTurn(t, a, current, nextA, id)
+			wsRouteTurn(t, a, mustPrepare(t, a, cred), nextA, id)
 			require.NotNil(t, testCachedClient(a, current.entry, key))
 			if mode == "shared" {
 				require.Equal(t, 2, old.upgradeCount())

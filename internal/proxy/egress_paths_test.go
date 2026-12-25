@@ -583,20 +583,50 @@ func (f *egressConnections) dials() []int {
 }
 
 func TestMultiEgressCodexDelayedPrepare(t *testing.T) {
+	testCodexDelayedPrepare(t, false)
+}
+
+func TestMultiEgressCodexSharedDelayedPrepare(t *testing.T) {
+	testCodexDelayedPrepare(t, true)
+}
+
+func testCodexDelayedPrepare(t *testing.T, shared bool) {
+	t.Helper()
 	f := newEgressConnections(t, credential.TypeCodexPAT, nil, 1, 2, nil)
+	x := f.accounts[0]
+	if shared {
+		// Y 只在另一组，始终启用相同规格的别名；停用 X 的 A 不会摘掉物理池。
+		alias := *x.Proxy
+		alias.ID = 17
+		y := *x
+		y.ID, y.Ext = 2, codexPATExt(2, "pat-y")
+		y.Proxy, y.ProxyID = &alias, &alias.ID
+		y.AdditionalProxies, y.AdditionalProxyIDs = nil, nil
+		accs := f.sched.Loader().(noopLoader).accs
+		accs[11] = []*domain.Account{&y}
+		t.Cleanup(func() { delete(accs, 11) })
+		f.reload(t)
+	}
 	const body = `{"model":"gpt-4o","input":"hi"}`
 	sel, err := f.sched.Select(10, domain.FormatOpenAIResponses, "gpt-4o")
 	require.NoError(t, err)
 	defer sel.Handle.Release()
-	require.Equal(t, &f.accounts[0].Proxy.ID, sel.ProxyID)
-	// A is withdrawn and re-created between final reservation and credential preparation.
+	require.Equal(t, &x.Proxy.ID, sel.ProxyID)
+	// A is withdrawn and restored at the same K between reservation and first Prepare.
 	for _, enabled := range []bool{false, true} {
-		changed := *f.accounts[0].Proxy
+		changed := *x.Proxy
 		changed.Enabled = enabled
-		f.accounts[0].Proxy = &changed
+		x.Proxy = &changed
 		f.reload(t)
+		if shared {
+			require.False(t, sel.Egress.Detached())
+		} else {
+			require.True(t, sel.Egress.Detached())
+		}
 	}
 	cred := sel.Handle.Credential()
+	require.Equal(t, x.IdentityRevision, cred.IdentityRevision)
+	require.NotZero(t, cred.ResourceGeneration)
 	prep, call, err := f.codexRequestPrep(t.Context(), sel, &cred, []byte(body))
 	require.NoError(t, err)
 	_, err = f.codex.ResponsesCall(t.Context(), prep, sel.Egress, call, sel.CodexResponsesTransport)
@@ -606,8 +636,8 @@ func TestMultiEgressCodexDelayedPrepare(t *testing.T) {
 	for range 2 {
 		code, _ := postConv(t, f.Proxy, "ck-1", body, nil)
 		require.Equal(t, http.StatusOK, code)
+		require.Equal(t, []int{2, 0}, f.dials()) // old A + one fresh A for two valid turns
 	}
-	require.Equal(t, []int{2, 0}, f.dials(), "current A must redial once and then reuse, not inherit the detached socket")
 }
 
 func TestMultiEgressConnections(t *testing.T) {

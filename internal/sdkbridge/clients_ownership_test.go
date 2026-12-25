@@ -78,6 +78,176 @@ func TestBPSEgressOnlyBatchAuthorizesResources(t *testing.T) {
 	require.Empty(t, adapter.table.Accounts())
 }
 
+// 每次必须返回 build(false) 的一次性 client，既不能填空桶，也不能借、换或剪掉现有桶。
+func requireCodexDrain(t *testing.T, a *Codex, p Prepared, eg *egress.Client) {
+	t.Helper()
+	key := clientKey{proxy: egressDigest(eg), transport: domain.CodexResponsesTransportWS.Key()}
+	before := testCachedClient(a, p.entry, key)
+	for range 2 {
+		var once *codexsdk.HTTPClient
+		got := a.clients.Client(p, key, eg, func(reusable bool) *codexsdk.HTTPClient {
+			c := codexsdk.NewHTTPClient(p.entry.auth)
+			if !reusable {
+				once = c
+			}
+			return c
+		})
+		require.True(t, got != nil && got == once, "expected build(false), not cache hit or fill")
+		require.True(t, testCachedClient(a, p.entry, key) == before, "a one-shot request changed the bucket")
+	}
+}
+
+func TestCodexCacheAuthority(t *testing.T) {
+	const ws = domain.CodexResponsesTransportWS
+	pool := testEgressPool(nil)
+	egA := pool.For(egress.New("http", "127.0.0.1", 8000, "", ""))
+	egB := pool.For(egress.New("http", "127.0.0.1", 8001, "", ""))
+	x := domain.AccountCredential{AccountID: 1, IdentityRevision: 1, PATKey: "pat-x", ResourceGeneration: 1}
+	both := retainFrom(x, 1, 1, egA, egB)
+	remove := domain.AccountResourceDirective{AccountID: x.AccountID, Action: domain.ResourceDelete}
+	apply := func(a *Codex, gen uint64, ds ...domain.AccountResourceDirective) {
+		a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: ds})
+	}
+	t.Run("before first batch", func(t *testing.T) {
+		a := NewCodex(nil, pool, nil, RotationDeps{})
+		apply(a, 0, both)
+		lease := mustPrepare(t, a, &x)
+		requireCodexDrain(t, a, lease, egA)
+		independent := x
+		independent.ResourceGeneration = 0
+		p := mustPrepare(t, a, &independent)
+		initial := a.clientOnEgress(p, egA, ws)
+		require.Same(t, initial, a.clientOnEgress(p, egA, ws))
+		requireCodexDrain(t, a, lease, egA)
+		apply(a, 1, both)
+		requireCodexDrain(t, a, p, egA) // 已受管，但此句柄是在第 1 批之前准备的。
+		require.Same(t, initial, a.clientOnEgress(lease, egA, ws))
+	})
+	t.Run("continuous and future", func(t *testing.T) {
+		a := NewCodex(nil, pool, nil, RotationDeps{})
+		apply(a, 1, both)
+		require.Nil(t, a.clients.Get(1))
+		require.Empty(t, a.clients.Accounts(), "cold config must not construct Auth")
+		old := mustPrepare(t, a, &x)
+		first := a.clientOnEgress(old, egA, ws)
+		next := x
+		next.ResourceGeneration = 3
+		future := mustPrepare(t, a, &next)
+		requireCodexDrain(t, a, future, egA)
+		requireCodexDrain(t, a, future, egB)
+		apply(a, 2, both)
+		apply(a, 3) // 空批也占号，没点名的账号沿用保留集。
+		apply(a, 2, remove)
+		apply(a, 3, remove)
+		apply(a, 0, remove)
+		require.Same(t, first, a.clientOnEgress(future, egA, ws))
+		second := a.clientOnEgress(old, egB, ws)
+		require.Same(t, second, a.clientOnEgress(future, egB, ws))
+		require.Same(t, first, a.clientOnEgress(old, egA, ws))
+		y := domain.AccountCredential{AccountID: 2, PATKey: "pat-y"}
+		requireCodexDrain(t, a, mustPrepare(t, a, &y), egA)
+	})
+	for _, mode := range []string{"evict", "replace", "construction failure"} {
+		t.Run(mode, func(t *testing.T) {
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			apply(a, 1, both)
+			old := mustPrepare(t, a, &x)
+			apply(a, 2, retainFrom(x, 1, 1, egB))
+			next := x
+			next.ResourceGeneration = 2
+			switch mode {
+			case "evict":
+				require.True(t, a.clients.evictIfCurrent(old.entry))
+			case "replace":
+				next.PATKey = "pat-new"
+			case "construction failure":
+				next.IdentityRevision++
+				bad := next
+				bad.PATKey = ""
+				_, err := a.Prepare(&bad)
+				require.Error(t, err)
+				require.Empty(t, a.clients.Accounts())
+			}
+			p := mustPrepare(t, a, &next)
+			require.NotSame(t, old.entry, p.entry)
+			requireCodexDrain(t, a, p, egA)
+			requireCodexDrain(t, a, old, egB)
+			require.Same(t, a.clientOnEgress(p, egB, ws), a.clientOnEgress(p, egB, ws))
+		})
+	}
+	t.Run("cold delete, late Prepare, re-add", func(t *testing.T) {
+		a := NewCodex(nil, pool, nil, RotationDeps{})
+		apply(a, 1, both)
+		apply(a, 2, remove)
+		require.Empty(t, a.clients.Accounts())
+		late := mustPrepare(t, a, &x)
+		require.Equal(t, []int64{1}, a.clients.Accounts(), "late Auth is visible for reconciliation")
+		requireCodexDrain(t, a, late, egA)
+		apply(a, 3, retainFrom(x, 3, 3, egA))
+		requireCodexDrain(t, a, late, egA)
+		next := x
+		next.ResourceGeneration = 3
+		p := mustPrepare(t, a, &next)
+		require.Same(t, late.entry, p.entry)
+		fresh := a.clientOnEgress(p, egA, ws)
+		requireCodexDrain(t, a, late, egA)
+		requireCodexDrain(t, a, mustPrepare(t, a, &x), egA) // 首次 Prepare 迟至新桶已经预热。
+		require.Same(t, fresh, a.clientOnEgress(p, egA, ws))
+	})
+	t.Run("detached bucket and detached input", func(t *testing.T) {
+		pool := testEgressPool(nil)
+		a := NewCodex(nil, pool, nil, RotationDeps{})
+		independent := x
+		independent.ResourceGeneration = 0
+		p := mustPrepare(t, a, &independent)
+		old := pool.For(egA.Spec)
+		a.clientOnEgress(p, old, ws)
+		egress.CloseClients(pool.Detach(nil))
+		current := pool.For(egA.Spec)
+		requireCodexDrain(t, a, p, current) // 新底座不能借旧桶；请求也无权剪枝。
+		apply(a, 1, both)
+		require.Empty(t, testEntryBuckets(a, p.entry))
+		p = mustPrepare(t, a, &x)
+		fresh := a.clientOnEgress(p, current, ws)
+		requireCodexDrain(t, a, p, old) // 同区间也不能让已摘除的底座借新桶。
+		require.Same(t, fresh, a.clientOnEgress(p, current, ws))
+	})
+	for _, since := range []uint64{1, 3} {
+		t.Run(fmt.Sprintf("unmanaged idle since=%d", since), func(t *testing.T) {
+			up := newWSReuseUpstream(t, "", wsReuseStep{id: "a"})
+			a, _ := wsReuseCodex(t, up)
+			defer applyUniverse(t, a.clients, 4, nil)
+			line := *a.DirectEgress()
+			line.Spec = egA.Spec
+			key := clientKey{proxy: egressDigest(&line), transport: ws.Key()}
+			cred, id := wsReuseCred(), newWSReuseSess("x").identity()
+			p := mustPrepare(t, a, cred)
+			wsRouteTurn(t, a, p, &line, id)
+			idle := testCachedClient(a, p.entry, key)
+			require.NotNil(t, idle)
+			if since == 1 {
+				apply(a, 2, both) // 只点名另一个账号：旧桶挂载但不准借。
+				wsRouteTurn(t, a, mustPrepare(t, a, cred), &line, id)
+				require.Equal(t, 2, up.upgradeCount())
+				up.waitClosed(t, 1, "omitted account")
+				require.Same(t, idle, testCachedClient(a, p.entry, key))
+			}
+			apply(a, 3, retainFrom(*cred, since, 1, &line))
+			if since == 1 {
+				require.Same(t, idle, testCachedClient(a, p.entry, key))
+			} else {
+				require.Empty(t, testEntryBuckets(a, p.entry))
+				up.waitClosed(t, 1, "skipped withdrawal before first Apply")
+			}
+			for range 2 {
+				wsRouteTurn(t, a, mustPrepare(t, a, cred), &line, id)
+			}
+			require.Equal(t, 2, up.upgradeCount(), "only a continuous interval may adopt the original socket")
+			require.Equal(t, 1, up.openCount())
+		})
+	}
+}
+
 // TestClientTableStaleEntryCannotSeedLiveBucket 凭据替换窗口内的旧条目句柄不得把 client
 // 写进**活桶**（永久用例）。
 //
@@ -90,7 +260,7 @@ func TestBPSEgressOnlyBatchAuthorizesResources(t *testing.T) {
 //
 // 桶若挂在**账号**上，A 的迟到写入会落进活桶并被 C 命中——新凭据的请求持续用旧 auth
 // 出网（PAT 轮换 = 旧 token 继续承载流量；CodexAccountID 改绑 = 跨上游账号串台）。
-// 桶挂在**条目**上时，A 的写入只能落进死条目自己的表，对 C 不可见。
+// 旧条目不再有借桶资格；A 只能一次性排空。
 func TestClientTableStaleEntryCannotSeedLiveBucket(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(nil), nil, RotationDeps{})
 	oldCred := &domain.AccountCredential{AccountID: 9, PATKey: "pat-old"}
@@ -103,11 +273,12 @@ func TestClientTableStaleEntryCannotSeedLiveBucket(t *testing.T) {
 	require.NotSame(t, eOld, eNew, "凭据替换 ⇒ 条目重建")
 	require.Same(t, eNew, a.clients.Get(9), "当前条目已是新条目")
 
-	// 请求 A 恢复执行：迟到写入只落在死条目自己的桶里。
+	// 请求 A 恢复执行：保留旧 Auth，不回灌任何桶。
 	stale := a.clients.Client(Prepared{entry: eOld}, clientKey{}, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
 		return codexsdk.NewHTTPClient(eOld.auth)
 	})
 	require.NotNil(t, stale, "在飞句柄仍可完成本次工作（不把在飞请求打断）")
+	require.Empty(t, testEntryBuckets(a, eOld))
 	require.Nil(t, testCachedClient(a, eNew, clientKey{}),
 		"死句柄的写入不得进活桶（否则新凭据的请求会被旧 auth 的 client 送出去）")
 
@@ -144,17 +315,12 @@ func TestClientTableRemovedAccountCannotRecreateBucket(t *testing.T) {
 		"移除后不得留下当前条目（桶随条目 ⇒ 不存在账号级可复用桶）")
 
 	// 账号被重新加回：全新条目 + 全新桶。
-	revived, err := a.entryFor(cred)
-	require.NoError(t, err)
-	require.NotSame(t, e, revived, "重新加回 = 新条目")
-	require.Empty(t, testEntryBuckets(a, revived), "旧句柄预留的桶不得出现在新条目里")
-
-	built := false
-	fresh := a.clients.Client(Prepared{entry: revived}, keyWS, a.DirectEgress(), func(bool) *codexsdk.HTTPClient {
-		built = true
-		return codexsdk.NewHTTPClient(revived.auth)
-	})
-	require.True(t, built, "重新加回后的首个取用必须重建（不得命中旧桶）")
+	applyUniverse(t, a.clients, 2, map[int64]*egress.Client{cred.AccountID: nil})
+	revived := mustPrepare(t, a, cred)
+	require.NotSame(t, e, revived.entry, "重新加回 = 新条目")
+	require.Empty(t, testEntryBuckets(a, revived.entry), "旧句柄预留的桶不得出现在新条目里")
+	fresh := a.clientOnEgress(revived, a.DirectEgress(), domain.CodexResponsesTransportWS)
+	require.Same(t, fresh, testCachedClient(a, revived.entry, keyWS))
 	require.NotSame(t, stale, fresh)
 }
 
