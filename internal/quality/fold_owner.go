@@ -183,9 +183,7 @@ func (o *FlowOwner) FoldChain(bucket int64, n int, next func(i int) (
 	}
 }
 
-// addFact lands one delta and tallies its class. Deltas are events: a
-// consumer-seam row with ChainCount N folds N events, keeping
-// accepted+dropped+residual == offered exact.
+// addFact lands delta events and tallies their class.
 func (o *FlowOwner) addFact(f attemptFact, delta int64) bool {
 	if !o.cells.add(f, delta) {
 		return false

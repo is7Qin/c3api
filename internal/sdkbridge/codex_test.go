@@ -1418,12 +1418,12 @@ func TestCodexDialPATSuccess(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, srv.URL)), nil, RotationDeps{})
 	cred := &domain.AccountCredential{AccountID: 9, PATKey: "pat-1"}
 	p := mustPrepare(t, a, cred)
-	c, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{}, codexsdk.WithPingInterval(0))
+	c, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{})
 	require.NoError(t, err)
+	defer c.CloseNow()
 	require.NoError(t, c.Send(context.Background(), []byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
 	f, err := c.Recv(context.Background())
 	require.NoError(t, err)
-	// 回声 payload 为 JSON 转义字符串（内嵌原帧 + SDK 注入的 client_metadata）
 	var echo struct {
 		Type    string `json:"type"`
 		Payload string `json:"payload"`
@@ -1435,7 +1435,6 @@ func TestCodexDialPATSuccess(t *testing.T) {
 		gjson.Get(echo.Payload, "input").Raw, "字符串 input 规范成一条 user 消息")
 	require.Contains(t, echo.Payload, `"store":false`, "SDK 无条件强制 store:false")
 	require.False(t, gjson.Get(echo.Payload, "client_metadata").Exists(), "零值身份 = 匿名：不写 client_metadata")
-	c.CloseNow()
 	require.Equal(t, 1, up.upgradesN())
 	require.Equal(t, "Bearer pat-1", up.header(0).Get("Authorization"))
 }
@@ -1466,12 +1465,12 @@ func TestCodexDialOAuthRotationSuccess(t *testing.T) {
 	a := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, srv.URL)), nil, RotationDeps{})
 	cred := dialCred(7)
 	p := mustPrepare(t, a, cred)
-	c, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{}, codexsdk.WithPingInterval(0))
+	c, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{})
 	require.NoError(t, err)
+	defer c.CloseNow()
 	require.NoError(t, c.Send(context.Background(), []byte(`{"type":"response.create","model":"gpt-4o"}`)))
 	_, err = c.Recv(context.Background())
 	require.NoError(t, err)
-	c.CloseNow()
 	require.Equal(t, 2, up.upgradesN(), "401 非判死 → SDK 单飞 refresh 后自动重连一次")
 	require.Equal(t, "Bearer at-old", up.header(0).Get("Authorization"))
 	require.Equal(t, "Bearer at-new", up.header(1).Get("Authorization"), "轮转后新 at 生效")
@@ -1566,14 +1565,16 @@ func TestCodexDialAuthCacheReuse(t *testing.T) {
 	rm := newCodexMockRefresh(t, codexUpstreamStep{status: 200, body: `{"access_token":"at-new","refresh_token":"rt-new"}`})
 	a := NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, srv.URL)), nil, RotationDeps{})
 	cred := dialCred(7)
-	p := mustPrepare(t, a, cred)
-	c1, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{}, codexsdk.WithPingInterval(0))
+	p1 := mustPrepare(t, a, cred)
+	firstAuth := p1.entry.auth
+	c1, err := a.DialPrepared(context.Background(), p1, a.DirectEgress(), codexsdk.Identity{})
 	require.NoError(t, err)
 	c1.CloseNow()
-	c2, err := a.DialPrepared(context.Background(), p, a.DirectEgress(), codexsdk.Identity{}, codexsdk.WithPingInterval(0))
+	p2 := mustPrepare(t, a, cred)
+	c2, err := a.DialPrepared(context.Background(), p2, a.DirectEgress(), codexsdk.Identity{})
 	require.NoError(t, err)
 	c2.CloseNow()
-	require.Same(t, a.clients.Get(7).auth, a.clients.Get(7).auth, "条目同账号复用")
+	require.Same(t, firstAuth, p2.entry.auth, "同账号相同凭据再次准备应复用 Auth")
 	require.Equal(t, 2, up.upgradesN())
 	require.Equal(t, 0, rm.callsN(), "at 缓存保持 → 第二次 Dial 零 refresh")
 	require.Equal(t, "Bearer at-old", up.header(1).Get("Authorization"), "同一 Auth 的 at 缓存跨 Dial 生效")

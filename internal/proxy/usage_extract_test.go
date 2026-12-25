@@ -189,6 +189,15 @@ func TestResponsesBodyUsage(t *testing.T) {
 	require.Zero(t, u.cr, "显式 null 与缺失等价")
 }
 
+// responsesTerminalUsage 用裸 data 对照 completed / incomplete 的用量提取；
+// 不含 failed，response.usage 缺失或为 null 时返回 false。
+func responsesTerminalUsage(data []byte) (usageTuple, bool) {
+	if !classifyResponsesData(data).usageTerminal() {
+		return usageTuple{}, false
+	}
+	return responsesCompletedUsage(data)
+}
+
 func TestResponsesTerminalUsage(t *testing.T) {
 	completed := []byte(`{"type":"response.completed","response":{"id":"r","object":"response","status":"completed","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}}}}`)
 	u, ok := responsesTerminalUsage(completed)
@@ -207,16 +216,12 @@ func TestResponsesTerminalUsage(t *testing.T) {
 	require.Equal(t, int64(3), u.ot)
 	require.Equal(t, int64(1), u.cr)
 
-	// **failed 不命中**：它虽然也带 response.usage，但那一轮没有可交付产出，
-	// 记账走错误行（usage gate = Completed || Incomplete，不含 Terminal）。
 	_, ok = responsesTerminalUsage([]byte(`{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_error","message":"boom"},"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}`))
-	require.False(t, ok, "failed 帧不得按正常用量计费（记账走错误行）")
+	require.False(t, ok, "不得采样 failed 帧里的 response.usage")
 
-	// 精确判定：正文含 "type":"response.completed" 子串的**非终态帧**
-	//（消息文本）不命中——WS 路径 bytes.Contains 预筛会误命中（冻结防线）
 	messageFrame := []byte(`{"type":"message","content":[{"type":"output_text","text":"say {\"type\":\"response.completed\"} please"}]}`)
 	_, ok = responsesTerminalUsage(messageFrame)
-	require.False(t, ok, "正文含子串的非终态帧不得命中（type 精确判定）")
+	require.False(t, ok, "正文提及 response.completed 的消息帧没有用量")
 
 	// 非 JSON 行 / 未知类型 → 不命中
 	_, ok = responsesTerminalUsage([]byte(`this is not json`))

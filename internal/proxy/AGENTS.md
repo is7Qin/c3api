@@ -422,8 +422,8 @@
   （会话簿为 nil 时回到槽位，避免匿名身份）；控制面再按凭据面收窄成
   `Selection.Conversation`（`∧ credential.SupportsConversationBook`，只有 codex 后端面能
   参与会话簿）。数据面只读 `sel.Conversation` 这一位：会话路径每次尝试按当次 `sel` 重新
-  `book.Prepare`（跨缓存域故障转移时对话键随之改变）；槽位路径用
-  `sel.IdentityFor(!AnalyzeConversationInput(payload).FollowUp())`，不带也不捕获 turn-state。
+  `book.Prepare`（跨缓存域故障转移时对话键随之改变）；槽位路径传入
+  `sel.HandleOrDetached().Thread()`，由 sdkbridge 的 `ThreadHandle.identity` 按 `Frame` 组装身份。
   **siwc 恒为槽位路径**（平台面 + 会话簿会被 SDK 拒绝），门禁
   `TestSIWCSelectedNeverBooks` / `TestSIWCWSSelectedNeverBooks`（选中 ⇒ `Book == nil` +
   平台面照常拿到首帧）。
@@ -652,11 +652,12 @@
   - 提取函数与帧入口必须 `AllocsPerRun==0`（`TestOutputCountsZeroAllocs` /
     `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
     `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
-  - **一帧只分类一次**：`responses_frame.go` 的 `responsesDataType` 共用 wire 前缀快路和
-    `scanKeyValue` 回退。HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）
-    经 `classifyResponsesFrame` 取 `info`，复用 `info.usageTerminal()` 与 `respStreamCounts.onFrame`。
-    原生 WS 的 `classifyResponsesWSData` 复用同次定位的 type，`.delta` 不查生命周期表，另识别转义选择器、控制和
-    拒绝等事件，不套 SSE 空行门。**禁止**再写 `isResponses*` 逐谓词调用（旧谓词只留作等价性 oracle）。
+  - **一帧只分类一次**：HTTP 与原生 WS 共用 `responses_frame.go` 的 wire 前缀快路，回退路径不同。
+    HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）经 `classifyResponsesFrame`
+    取 `info`，快路未命中时由 `scanResponsesFrameType` 单遍定位裸 type 与错误声明。
+    原生 WS 的 `classifyResponsesWSData` 经 `responsesDataType` 取裸 type（快路或 `scanKeyValue`），
+    按需识别转义键和值、控制和拒绝等事件，不套 SSE 空行门；`.delta` 不查生命周期表。
+    **禁止**按消费者重复扫描 type；旧谓词定义在 `responses_frame_test.go`，仅用于测试对照。
     空行门作用于计数与终态，**不**作用于 usage 的 `Completed`/`Incomplete`（截断末帧
     token 照计，#35；`response.incomplete` 的 usage 是那一轮唯一用量，漏取等于计 0——
     spec gemini-to-resp §6.3）。
@@ -665,18 +666,17 @@
     供客户端收尾与「已到终态」判定；`usageTerminal()` = **completed | incomplete**，
     **不含 failed**。`response.failed` 即使带 `response.usage` 也不采信；WS 失败轮是否另有
     usage 行只取决于真实交付，不是失败帧里的 token。**`Terminal` 永远不能当用量门**。
-    HTTP 三车道用 `responsesFrameInfo.usageTerminal()`；`ws_rounds.go` 的 `observeWS`
-    用 `kind.usageTerminal()` → `round.observeWSTerminal`，复用 `wsLifecycle.scan` 原位填入的
+    HTTP 三车道将 `info.Kind` 交给 `respStreamCounts.onFrame`，仅在 `info.usageTerminal()` 命中时
+    用 `responsesCompletedUsage` 取值。`ws_rounds.go` 的 `round.observeWS` 用 `kind.usageTerminal()`
+    → `round.observeWSTerminal`，复用 `wsLifecycle.scan` 原位填入的
     usage / output 视图，不再分类。新增消费点必须同批复核计费口径。
     **重复终态三面口径有意不同，别统一**：WS 轮只在**首个**终态结算，第二次终态
     落 `RoundInvalidDuplicate` → 不重复结算、投递**一条** Warn、之后静默（`round.go`
     `observeWSTerminal`）；REST 原生透传**后到覆盖**（每帧命中就覆写 `it/ot/cr/cc`，
     最后一次赢，无守卫）；codex HTTP **取首个**（`usageTaken` 置位后不再读）。
     三条车道的账目点不同（轮终态 / 字节流 / 会话），统一任一口径都会造出第二份判据。
-    `usage_extract.go` 的裸字节入口 `responsesTerminalUsage(data)` 只供测试对照；已有 `info` /
-    `kind` 的站点**禁止**调它（同一帧会被分类两次）。
-    `sniffResponsesCompletedUsage` 这个名字已删除（无别名）：它的入口有
-    `completedTypeBytes` 硬门，incomplete 帧恒返 false。
+    裸 data 分类与用量对照函数分别定义在 `responses_frame_test.go` 和 `usage_extract_test.go`，
+    生产复用已有的 `info` 或 `kind`。
     **边界：两套词汇、两个用途，都不许改成对方**——`responses_frame.go` 是**逐帧字节
     分类器**（零分配热路径，吃 data 字节 + event 名，服务计数/长度桶/`Content`/终态）；
     `protoconv.RespSourceTerminal` 是**源事件语义投影**（服务转换，吃 SSE event 名 + 源
@@ -685,12 +685,12 @@
     `resp_source_terminal_parity_test.go` 的真值表钉住——防词汇再次漂移（incomplete
     漏了一整个切片就是漂移的代价）。
     **边界：畸形帧（`event:` 名 ≠ `data.type`）两侧本就不同值，不作一致性断言**
-    （B 裁 B-Minor-3）：分类器**合取两个来源**（`Completed/Incomplete/Terminal` =
-    `data.type` 或 event 名，任一命中即真）——它服务计数/用量门，宁可多认一次终态；
+    （B 裁 B-Minor-3）：分类器在空行门前对 `Completed/Incomplete/Terminal` **分别取并集**
+    （`data.type` 或 event 名，任一命中即真）；
     `RespSourceTerminal` **只看事件名**（SSE 语义的源事件投影，一帧一个终态）。
     于是 `event: response.incomplete` + `data: {"type":"response.completed"}` 在
     分类器里 `Completed` 与 `Incomplete` **同真**（`Kind` = completed），在投影里
-    只有一个答案。这不是漂移，是「合取的事实 vs 源事件语义」两个用途的固有差异；
+    只有一个答案；
     parity 用例因此**只喂规范帧**（event 名 == data.type）。要新增终态值仍必须两处
     同批改——**别为了让畸形帧同值而改任一侧**。
     每帧 id 去重只用栈上数组（`[16][]byte`），**禁止跨帧保留帧字节**。
@@ -754,8 +754,8 @@
     kind**：客户端可见状态 5xx/502 → 429，事件 kind 5xx → 429 ⇒ 命中 `seed-429`
     （throttle retry_after + use_reset）而非 `seed-5xx`（open **10m**）。
     **冷却下限（配额族内的耗尽族专属）**：`sink` 的 retry_after 档位在无 `ResetAt` 时
-    用 **30s 兜底**，而**耗尽族**（4 码，`sdkbridge.QuotaExhaustionCodes()`——与码表同一个
-    枚举）另带**相对下限 10m**：`stream_failure.go` 的 `quotaCooldownFloor` 给出
+    用 **30s 兜底**，而**耗尽族**（`sdkbridge.IsQuotaExhaustion`）另带**相对下限 10m**：
+    `stream_failure.go` 的 `quotaCooldownFloor` 给出
     `max(30s, floor)`，经 `AttemptHealthEvent.CooldownFloor` / `rule.Event.CooldownFloor`
     进 `MarkResultWithCooldownFloor`（六参 `MarkResult` 只是 floor=0 的薄包装：BASE 既有
     **26 处**调用点里 **24 处零改动**，只有两个耗尽出口——`pipeline.go` 的未提交 429 与
@@ -771,10 +771,9 @@
     的 `DurationMs` 由规则必填、不受下限影响／冷却只延长不缩短 ⇒ 该下限是"至少 10m"。
     三条硬约束：
     ① **码表只有一份**，在 SDK 的 `codexsdk.UpstreamStatusForCode`；网关唯一入口是
-    `sdkbridge.UpstreamStatusFrom`（`UpstreamCodeStatus` 是它的 `typ` 空载旧名——本包
-    **不** import SDK，`boundary_gate_test.go` 的门，**也禁止**在 proxy 复制码集/写第二套
-    switch）。**「哪些码算耗尽」同样只有一份**：`sdkbridge.QuotaExhaustionCodes()` /
-    `IsQuotaExhaustion` 转发 SDK 枚举，本包不得自建码集。
+    `sdkbridge.UpstreamStatusFrom`（仅查码时传空 `typ`）。本包**不** import SDK
+    （`internal/sdkbridge/boundary_gate_test.go` 守门），**也禁止**复制码集或写第二套 switch。
+    `sdkbridge.QuotaExhaustionCodes()` 只供测试遍历耗尽族。
     ② `sserelay.PayloadError` 带 `Code`（内层 `error.code` 优先，缺失回退顶层
     `code`）与 `Type`（`error.type`）；归类入口是 `sdkbridge.UpstreamStatusFrom(code, typ)`
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是

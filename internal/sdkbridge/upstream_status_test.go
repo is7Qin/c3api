@@ -83,35 +83,30 @@ func TestResponsesWSReadMarker(t *testing.T) {
 	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
 }
 
-// TestUpstreamCodeStatus 唯一转发入口的取值面：输入内容族 12 码 ⇒ 400；配额/限流族
-// 8 码 ⇒ 429；过载族、不在表的拼写与未知码 ⇒ ok=false（调用方必须退回 BASE 口径）。
-func TestUpstreamCodeStatus(t *testing.T) {
+// TestUpstreamStatusFromCodeOnly 独立断言输入族 400、配额族 429 与未命中 (0,false)。
+func TestUpstreamStatusFromCodeOnly(t *testing.T) {
 	t.Run("输入内容族 12 码 ⇒ 400", func(t *testing.T) {
 		for _, code := range upstreamInputCodes {
-			status, ok := UpstreamCodeStatus(code)
+			status, ok := UpstreamStatusFrom(code, "")
 			require.True(t, ok, "码 %q 必须命中码表", code)
 			require.Equal(t, http.StatusBadRequest, status, "码 %q ⇒ 400", code)
 		}
 	})
 
 	t.Run("配额/限流族 8 码 ⇒ 429", func(t *testing.T) {
-		// 429 而不是 5xx：配额是账号级、可恢复的事实，且 429 与 5xx 在**换号**上等价
-		// （failover 都继续），差别在客户端可见状态与宿主的冷却档位：429 ⇒ `seed-429`
-		// （码表只吃 `error.code`，产生不了 `ResetAt` ⇒ 兜底 30s），5xx ⇒ `seed-5xx`
-		// （10m）。
 		for _, code := range upstreamQuotaCodes {
-			status, ok := UpstreamCodeStatus(code)
+			status, ok := UpstreamStatusFrom(code, "")
 			require.True(t, ok, "码 %q 必须命中码表", code)
 			require.Equal(t, http.StatusTooManyRequests, status, "码 %q ⇒ 429", code)
 		}
 	})
 
 	t.Run("大小写不敏感", func(t *testing.T) {
-		status, ok := UpstreamCodeStatus("Context_Length_Exceeded")
+		status, ok := UpstreamStatusFrom("Context_Length_Exceeded", "")
 		require.True(t, ok, "SDK 侧小写归一")
 		require.Equal(t, http.StatusBadRequest, status)
 
-		status, ok = UpstreamCodeStatus("Rate_Limit_Exceeded")
+		status, ok = UpstreamStatusFrom("Rate_Limit_Exceeded", "")
 		require.True(t, ok, "SDK 侧小写归一（配额族同一条规则）")
 		require.Equal(t, http.StatusTooManyRequests, status)
 	})
@@ -128,7 +123,7 @@ func TestUpstreamCodeStatus(t *testing.T) {
 			// 删了它，下一个人就会以为码表认驼峰写法。
 			"RateLimitExceeded",
 		} {
-			status, ok := UpstreamCodeStatus(code)
+			status, ok := UpstreamStatusFrom(code, "")
 			require.False(t, ok, "码 %q 不得进表（过载/计划未含/非码表拼写）", code)
 			require.Zero(t, status, "未命中时不得返回任意状态：%q", code)
 		}
@@ -136,7 +131,7 @@ func TestUpstreamCodeStatus(t *testing.T) {
 
 	t.Run("空码/未知码 ⇒ (0,false)", func(t *testing.T) {
 		for _, code := range []string{"", "no_such_code", "request_too_large"} {
-			status, ok := UpstreamCodeStatus(code)
+			status, ok := UpstreamStatusFrom(code, "")
 			require.False(t, ok, "码 %q 不在表内", code)
 			require.Zero(t, status)
 		}
@@ -162,27 +157,18 @@ func TestQuotaCodes(t *testing.T) {
 	require.Equal(t, want, QuotaCodes(), "QuotaCodes 必须返回副本")
 }
 
-// TestUpstreamCodeStatusDelegatesToSDK 钉住「唯一转发、零码集副本」：本包返回的
-// (状态, 命中) 必须与 SDK 的 `UpstreamStatusForCode` **逐码相同**。
-//
-// 若网关侧将来复制一份码集（或按用途裁剪转发），这条对照会红——码表的唯一来源是
-// SDK，网关只消费结论（与 fatal.go 的判据归属同一条尺子）。
-//
-// 本用例**不表达族归属**：样本里既有命中码也有未命中码，只比对两侧的 (状态, 命中)。
-// `insufficient_quota` 已从负样本变成命中样本（配额族 ⇒ 429），它留在这里是为了让
-// 「转发恒等」与「某码属哪一族」保持分离——族归属由上面的逐族断言与
-// `internal/domain` 的双向门禁各自钉住。
-func TestUpstreamCodeStatusDelegatesToSDK(t *testing.T) {
-	codes := append([]string{}, upstreamInputCodes...)
-	// 过载/未知/空码是"未命中"样本；配额族与输入族是"命中"样本——两侧都必须给出
-	// **相同**结论（样本混装是刻意的：本用例只钉转发恒等，不表达族归属）。
-	codes = append(codes,
-		"usage_limit_reached", "insufficient_quota", "server_is_overloaded",
-		"model_not_found", "no_such_code", "", "Context_Length_Exceeded",
-	)
+// TestUpstreamStatusFromDelegatesToSDK 只比对 code 通道与 SDK 的 (状态, 命中)。
+func TestUpstreamStatusFromDelegatesToSDK(t *testing.T) {
+	codes := []string{
+		"server_is_overloaded", "overloaded", "usage_not_included", "model_not_found",
+		"access_program_not_enabled", "RateLimitExceeded", "", "no_such_code", "request_too_large", "error",
+		"Context_Length_Exceeded", "Rate_Limit_Exceeded", "Usage_Limit_Reached",
+	}
+	codes = append(codes, upstreamInputCodes...)
+	codes = append(codes, upstreamQuotaCodes...)
 	for _, code := range codes {
 		wantStatus, wantOK := codexsdk.UpstreamStatusForCode(code)
-		gotStatus, gotOK := UpstreamCodeStatus(code)
+		gotStatus, gotOK := UpstreamStatusFrom(code, "")
 		require.Equal(t, wantOK, gotOK, "码 %q 的命中与否必须与 SDK 一致", code)
 		require.Equal(t, wantStatus, gotStatus, "码 %q 的状态必须与 SDK 一致", code)
 	}
@@ -229,21 +215,10 @@ func TestQuotaExhaustionCodes(t *testing.T) {
 	})
 }
 
-// TestUpstreamStatusFrom 归因入口的两条通道（宿主唯一入口，两个消费点共用）：
-//   - `code` 走 SDK 的两张码表（与 `UpstreamCodeStatus` 逐字等价——它是同一张表的
-//     另一层皮，不构成第二个判据）；
-//   - `typ` **只**走耗尽族（`error.type` 承载耗尽码的已固化形状）；普通限流码落在
-//     `typ` 上不命中，维持 BASE 的 5xx 口径。
+// TestUpstreamStatusFrom 先查 code，未命中时只允许 typ 承载耗尽码。
 func TestUpstreamStatusFrom(t *testing.T) {
-	t.Run("code 通道与单一码表逐码等价", func(t *testing.T) {
-		codes := append(append([]string{}, upstreamInputCodes...), upstreamQuotaCodes...)
-		codes = append(codes, "usage_not_included", "server_is_overloaded", "no_such_code", "")
-		for _, code := range codes {
-			wantStatus, wantOK := UpstreamCodeStatus(code)
-			gotStatus, gotOK := UpstreamStatusFrom(code, "")
-			require.Equal(t, wantOK, gotOK, "码 %q 的命中和 UpstreamCodeStatus 一致", code)
-			require.Equal(t, wantStatus, gotStatus, "码 %q 的状态和 UpstreamCodeStatus 一致", code)
-		}
+	t.Run("未知 code 回退到耗尽族 typ", func(t *testing.T) {
+		require.Equal(t, http.StatusTooManyRequests, mustStatusFrom(t, "no_such_code", "usage_limit_reached"))
 	})
 
 	t.Run("typ 通道只认耗尽族", func(t *testing.T) {

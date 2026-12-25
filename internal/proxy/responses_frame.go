@@ -16,18 +16,18 @@ import (
 // output_item.done / completed / failed / incomplete / 其它）。旧实现里每帧被
 // 反复从 JSON 里扫描同一个 type 键：Responses HTTP 2 次、Codex 直连 3 次 + 每帧
 // 一次 usage 嗅探、WS up-loop 3 次。这里把它收成**唯一一次分类**，四个车道
-// （caller_responses / codex_responses_http / caller_converted / ws_relay）
-// 都只调本文件；禁止在各车道复制 type 判据。
+// （caller_responses / codex_responses_http / caller_converted / ws_rounds）
+// 共用本文件；禁止在各车道复制 type 判据。
 //
-// 判据分层（全部零分配、可内联）：
-//  1. wire 快路：OpenAI 族约定 type 恒首键，data 以 `{"type":"` 开头 ⇒ 直接比
-//     字面量（不解析）；快路无法判定时回退；
-//  2. 回退：HTTP 单遍定位裸 type 和解码后的错误声明；WS 沿用 scanKeyValue；
-//  3. 空行门：截断末帧（ev.Raw 无结尾空行）不计 calls、不算终态（R7.3/Q9）——
-//     但 **usage 的 Completed 不设门**：token 照计（#35：截断 completed 帧 token
-//     计入、calls 不计），故 Completed 在门之前计算。
-//  4. 事件名：计数口径以 data.type 为准（R7.1）；Completed/Terminal 兼顾 event 名
-//     （保留 BASE「event 名优先」语义——`event:` 行是规范 wire 的权威来源）。
+// 判据分层：
+//  1. wire 快路：data 以 `{"type":"` 开头时直接定位 type，前缀未命中时回退；
+//  2. 回退：HTTP classifyResponsesFrame 经 scanResponsesFrameType 单遍定位裸 type
+//     和错误声明；WS classifyResponsesWSData 经 responsesDataType 取裸 type
+//     （scanKeyValue 回退），按需处理转义键和值；
+//  3. HTTP 空行门：截断末帧（ev.Raw 无结尾空行）不计 calls、不算终态（R7.3/Q9）——
+//     但 Completed / Incomplete 在门前计算，token 照计（#35）。
+//  4. HTTP 事件名：计数以 data.type 为准（R7.1）；Completed/Incomplete/Terminal
+//     各标志在空行门前独立取 data.type 与 event 名的并集。
 type respFrameKind uint8
 
 const (
@@ -79,11 +79,8 @@ func (k respFrameKind) terminal() bool {
 // usageTerminal usage 口径的终态：completed **或** incomplete，**不含 failed**
 // （spec backlog-behavior-fixes S2）。
 //
-// 为什么不是 terminal() 的三个都算：`response.failed` 的帧体（respEnvelope）也带
-// `response.usage`，但那一轮没有可交付产出、不该按正常用量计费——失败轮记账走
-// 错误行（err_logs / RoundAborted），不是 usage_logs。为什么必须加 incomplete：
-// 它带的 usage 是那一轮**唯一**的用量（`max_output_tokens` 截断是合法的一轮），
-// 漏认就等于计 0（spec gemini-to-resp §6.3）。
+// `response.failed` 即使带 `response.usage` 也不采样；`response.incomplete` 的
+// usage 可能是该轮唯一的用量（如 `max_output_tokens` 截断）。
 func (k respFrameKind) usageTerminal() bool {
 	return k == respFrameCompleted || k == respFrameIncomplete
 }
@@ -116,7 +113,7 @@ type responsesFrameInfo struct {
 // 且都算在空行门之前 ⇒ 本谓词就是「这一帧该不该按正常用量记账」的唯一答案。
 // 已有 info 的站点一律用它，**不要**再各自写一遍 `Completed || Incomplete`
 // （同一事实写两处就会再次漂移——incomplete 就是这样漏掉的），也不要为了拿它
-// 重新分类一次裸字节（`responsesTerminalUsage` 只服务只有字节的站点）。
+// 重新分类一次裸字节。
 func (i responsesFrameInfo) usageTerminal() bool { return i.Completed || i.Incomplete }
 
 // respTypeWirePrefix 是 Responses 流帧 type 恒为首键时的 wire 前缀
@@ -126,9 +123,6 @@ const respTypeWirePrefix = `{"type":"`
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
-	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
-	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
-	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
 	eventCompleted, eventIncomplete, eventTerminal := eventNameFacts(ev.Event)
 	eventError := len(ev.Event) == len("error") && bytes.EqualFold(ev.Event, []byte("error"))
 	var raw []byte
@@ -229,8 +223,8 @@ func scanResponsesFrameType(ev sserelay.Event) ([]byte, bool) {
 
 // eventNameFacts `event:` 行 ⇒ (Completed, Incomplete, Terminal) 三个事实。单次
 // 长度分支：长度不命中即三个事实都假（主流 delta 事件名 26 字节，一次 switch
-// 落 default）。语义与 BASE 的 `event == completed` + isResponsesTerminalType(event)
-// 一致；Incomplete 只多认出 `response.incomplete`（终态 + 用量门）。
+// 落 default）。Completed 与三终态判据沿用 BASE 语义；Incomplete 单独标识
+// `response.incomplete`（终态 + 用量门）。
 func eventNameFacts(event []byte) (completed, incomplete, terminal bool) {
 	switch len(event) {
 	case len(completedTypeBytes): // 18 = "response.completed"
@@ -247,15 +241,6 @@ func eventNameFacts(event []byte) (completed, incomplete, terminal bool) {
 		}
 	}
 	return false, false, false
-}
-
-// classifyResponsesData 裸 data 版（无 event 名、无 Raw 空行语义）。零分配。
-//
-// 无有效 type 返回 respFrameUnparsed，而不是 respFrameOther：两者在
-// 计数/终诊口径上等价（都不计 calls、不算终态），但 Content 判据必须区分——「未知
-// 的字符串 type」算内容，「压根没解析出 type」不算（spec ws-close-truth §3 D1）。
-func classifyResponsesData(data []byte) respFrameKind {
-	return respFrameKindOf(responsesDataType(data))
 }
 
 // HTTP 与 WS 共用 wire 快路。保留开引号，转义值可直接用原区间比较；
@@ -346,8 +331,7 @@ func classifyResponsesWSData(data []byte) respFrameKind {
 	return kind
 }
 
-// respFrameKindOf type 值 → 类别。按长度分桶再逐字面比较：普通 delta 帧的 type
-// 长度不命中任何分支，只付一次 switch（热路径主体）。
+// respFrameKindOf 按 type 长度分桶再逐字面比较。
 //
 // **长度桶陷阱**：`len(某个 []byte var)` 不是常量 ⇒ 两个 case 长度相同时后者是
 // **静默死分支**（首匹配者胜，编译不报错）。所以 response.queued(15) 必须并入

@@ -11,10 +11,9 @@ package proxy
 //   - `responses_frame.go` 的 `respFrameKind.terminal()` / `usageTerminal()` 与
 //     `responsesFrameInfo.Terminal` / `usageTerminal()`：四个车道的计数、轮状态机
 //     与 usage 门；
-//   - `ws_relay.go` 的两个 oracle（`isResponsesTerminal` / `isResponsesTerminalType`）。
+//   - `responses_frame_test.go` 的两个对照谓词（`isResponsesTerminal` / `isResponsesTerminalType`）。
 //
-// 三者**有意不共享代码**（protoconv 与 proxy 不同包；oracle 必须自带字面量才能
-// 证伪生产常量），所以用本用例逐项对照。任何一处新增/改名而其余没跟上 ⇒ 这里红。
+// 期望值由本用例的字面量真值表独立给出，逐项对照三个读者。
 
 import (
 	"testing"
@@ -58,7 +57,7 @@ func TestRespSourceTerminalCrossPackageParity(t *testing.T) {
 				status == protoconv.RespSourceIncomplete,
 				"protoconv 的 usage 口径（completed|incomplete，不含 failed）")
 
-			// ② proxy 分类器：data-only 帧（WS 裸帧 / 无 event 行的 HTTP 帧）
+			// ② 裸 data 对照：只检查 type 映射和两种终态谓词
 			data := []byte(`{"type":"` + tc.name + `"}`)
 			kind := classifyResponsesData(data)
 			require.Equal(t, tc.terminal, kind.terminal(), "classifyResponsesData(%q).terminal()", tc.name)
@@ -75,7 +74,7 @@ func TestRespSourceTerminalCrossPackageParity(t *testing.T) {
 			require.Equal(t, tc.terminal, info.Terminal, "classifyResponsesFrame(%q).Terminal", tc.name)
 			require.Equal(t, tc.billed, info.usageTerminal(), "classifyResponsesFrame(%q).usageTerminal()", tc.name)
 
-			// ④ ws_relay 的两个 oracle（独立字面量）
+			// ④ 测试侧逐谓词对照（不调用帧分类器）
 			require.Equal(t, tc.terminal, isResponsesTerminalType([]byte(tc.name)),
 				"isResponsesTerminalType(%q)", tc.name)
 			require.Equal(t, tc.terminal, isResponsesTerminal(ev), "isResponsesTerminal(%q)", tc.name)

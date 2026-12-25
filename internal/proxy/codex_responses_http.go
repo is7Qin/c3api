@@ -164,7 +164,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 //
 //   - 会话路径（sel.Conversation，选号时已保证 p.conversations != nil）：会话簿
 //     按 (缓存域, API key, 对话标识) 合成身份；本副本命中零 Redis。
-//   - 槽位路径：`sel.IdentityFor(first)`，不带也不捕获 turn-state（Sink=nil）。
+//   - 槽位路径：传入 `sel.HandleOrDetached().Thread()`，由 sdkbridge 按 payload 组装身份。
 func (p *Proxy) codexRequestPrep(ctx context.Context, sel *api.Selection, cred *domain.AccountCredential, payload []byte) (sdkbridge.Prepared, sdkbridge.CallRequest, error) {
 	prep, err := p.codex.Prepare(cred)
 	if err != nil {
@@ -451,8 +451,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 就等于计 0（spec gemini-to-resp §6.3 / backlog-behavior-fixes S2）。
 			// 判定用 `info.usageTerminal()`（Completed || Incomplete；data.type 或
 			// event 名，**不**吃空行门：截断末帧 token 照计，见
-			// classifyResponsesFrame）。取值走 responsesCompletedUsage（无类型门）
-			// ——不要换成 responsesTerminalUsage：那会对同一帧再分类一次。
+			// classifyResponsesFrame）。responsesCompletedUsage 只取值，不再分类。
 			// 首个命中后跳过（终态事件唯一）。
 			if !sample.usageTaken && info.usageTerminal() {
 				if hit, ok := responsesCompletedUsage(ev.Data); ok {
@@ -479,7 +478,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err != nil && sdkbridge.IsFatal(err) {
 		p.codex.FatalPrepared(prep, err)
 	}
-	// 客户端终态（§3.3）：直连车道由 isResponsesTerminal 观察上游帧；转换车道用
+	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
 	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
 	sawContent, terminalSeen := sample.sawContent, sample.terminalSeen
 	clientTerminalSeen := terminalSeen
@@ -686,8 +685,7 @@ type codexStreamPlan struct {
 	finish func() []byte
 	// terminalDone 客户端终态是否已产出（converted 专用 = mapper.Done；direct =
 	// nil）。用于（a）错误出口判断「客户端已见终态，不再追加第二条」，（b）尾随
-	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，它用 isResponsesTerminal
-	// 直接观察上游帧。
+	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，直接观察帧分类的 info.Terminal。
 	terminalDone func() bool
 	// holdPrelude 开启 sserelay 的前导帧暂存（spec sse-predelivery-failover §4）：
 	// **只有直连 plan**（原样透传 Responses 字节、客户端协议 == 上游协议）置 true；
