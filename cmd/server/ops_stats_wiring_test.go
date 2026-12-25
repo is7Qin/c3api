@@ -160,6 +160,25 @@ func TestConversationWorkerSatisfiesStatsProvider(t *testing.T) {
 	}
 }
 
+// The worker counters are process-wide; per-dispatch samples require the cached client hook too.
+func TestCodexWSFallbackWiring(t *testing.T) {
+	_, file := wiringParse(t, "wiring_codex.go")
+	calls := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || !isPkgCall(call, "sdkbridge", "NewCodex") {
+			return true
+		}
+		calls++
+		opts, ok := call.Args[len(call.Args)-1].(*ast.CompositeLit)
+		require.True(t, ok && isPkgTypeLit(opts, "sdkbridge", "Options"))
+		require.True(t, isPkgSelector(litValue(opts, "WSFallbackObserver"), "proxy", "CaptureCodexWSFallback"),
+			"NewCodex must wire WSFallbackObserver to proxy.CaptureCodexWSFallback")
+		return false
+	})
+	require.Equal(t, 1, calls)
+}
+
 // TestCountTokensCapabilityKeyWiredToProxy S2 接线门（spec backlog-cleanup-2 §4 S2.4）：
 // `cap_count_tokens_unsupported` 的**读口是 proxy 的进程级计数器**（
 // `proxy.GeminiCountTokensUnsupported`），组合根必须把它注入 worker——否则键永远是

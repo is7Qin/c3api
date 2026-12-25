@@ -74,8 +74,8 @@ func classifyStreamExit(ctx context.Context, out *sserelay.Output, err error, us
 // caller、不排空 loop）时 no-op。
 func carryStreamUsage(ctx context.Context, usage AttemptUsage, ttft *int64) {
 	if d := dispatchFromContext(ctx); d != nil {
-		d.carriedUsage = usage
-		d.carriedTTFT = ttft
+		d.base.Usage = usage
+		d.base.Timing.TTFTMS = ttft
 	}
 }
 

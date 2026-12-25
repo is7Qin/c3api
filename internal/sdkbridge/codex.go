@@ -38,7 +38,8 @@ type Codex struct {
 	failure  FailureHandler // 统一失效回调；nil = no-op（测试/未装配）
 	rotation RotationDeps
 	// wsCache 每个 client 的 WS 空闲连接上限（构造期参数；见 Options.WSConnCache）。
-	wsCache int
+	wsCache      int
+	onWSFallback func(context.Context, WSFallbackEvent)
 	// egress 出口池（构造期注入；M3 取代旧的单个 http.RoundTripper 字段）。
 	// SDK 客户端的 transport 是**构造期**参数，所以出口只能按账号在 clientFor
 	// 构造时注入（`eg.NoCompression().Transport`——同一出口派生的关闭自动压缩连接池，见
@@ -235,6 +236,19 @@ type codexEntry struct {
 	usageMu sync.Mutex
 }
 
+// WS 回退只转交 SDK 裁定的值和枚举，原因与阶段的日志标签由 SDK 定义。
+type WSFallbackEvent = codexsdk.WSFallbackEvent
+type WSFallbackReason = codexsdk.WSFallbackReason
+
+const (
+	WSFallbackLocalOversize = codexsdk.WSFallbackLocalOversize
+	WSFallbackPeer1009      = codexsdk.WSFallbackPeer1009
+	WSFallbackUpgrade426    = codexsdk.WSFallbackUpgrade426
+	WSFallbackHandshake     = codexsdk.WSFallbackHandshake
+	WSFallbackPrewarm       = codexsdk.WSFallbackPrewarm
+	WSFallbackBusiness      = codexsdk.WSFallbackBusiness
+)
+
 // Options 构造期开关（零值 = 生产默认）。
 type Options struct {
 	// WSConnCache 每个 HTTPClient 的 WS 空闲连接上限；0 = 生产默认
@@ -248,6 +262,8 @@ type Options struct {
 	WarnGate *WarnGate
 	// InstanceSrc 复用组合根的实例来源，仅用于进程诊断。
 	InstanceSrc string
+	// WSFallbackObserver 由 SDK 在调用或读流时同步通知。不同调用可能并发；不得阻塞、保留 ctx 或做 I/O。
+	WSFallbackObserver func(context.Context, WSFallbackEvent)
 }
 
 // NewCodex 构造 codex 适配层。failure 为统一失效回调（适配层构造注册
@@ -267,7 +283,11 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 	wsCache := codexWSConnCacheCapacity
 	warnGate := (*WarnGate)(nil)
 	var instanceSrc string
+	var onWSFallback func(context.Context, WSFallbackEvent)
 	for _, o := range opts {
+		if o.WSFallbackObserver != nil {
+			onWSFallback = o.WSFallbackObserver
+		}
 		if o.InstanceSrc != "" {
 			instanceSrc = o.InstanceSrc
 		}
@@ -291,6 +311,7 @@ func NewCodex(failure FailureHandler, egressPool *egress.Pool, clients *ClientTa
 		egress:        egressPool,
 		rotation:      rotation,
 		wsCache:       wsCache,
+		onWSFallback:  onWSFallback,
 		usageSem:      make(chan struct{}, usageFetchConcurrency),
 		usageTTL:      defaultUsageSnapshotTTL,
 		usageCooldown: defaultUsageCooldown,
@@ -722,6 +743,7 @@ func (a *Codex) clientOnEgress(e *codexEntry, eg *egress.Client, transport domai
 			// 也不要用 WithTimeout 替代——那是整段请求的硬上限，会切断长流。缓存里的空闲
 			// 连接不在等待、不计时；取用时才开始算。
 			codexsdk.WithWSConnCache(a.wsCache),
+			codexsdk.WithWSFallbackObserver(a.onWSFallback),
 		)
 		// 首帧守卫（SDK 侧 opt-in，默认关闭）：开关只由条目的 `firstFrameGuard`
 		// 决定，而它只由 `buildSIWCAuth` 置位 ⇒ 作用域恒等于「siwc 凭据」，这里的
