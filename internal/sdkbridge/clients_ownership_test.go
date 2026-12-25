@@ -41,7 +41,7 @@ func TestBPSEgressOnlyBatchAuthorizesResources(t *testing.T) {
 	source := BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: egA}
 	_, err := adapter.Prepare(t.Context(), source)
 	require.ErrorIs(t, err, ErrBPSEgressRequired)
-	d := bpsRetain(cred, egA, egB)
+	d := retainFrom(cred, 2, 2, egA, egB)
 	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{d}})
 	first := prepareBPS(t, adapter, cred, egA, source.Format)
 	require.ErrorIs(t, adapter.Probe(t.Context(), cred, egB), ErrBPSEgressRequired, "probe must use primary")
@@ -72,7 +72,7 @@ func TestBPSEgressOnlyBatchAuthorizesResources(t *testing.T) {
 	require.ErrorIs(t, adapter.Probe(t.Context(), cred, egA), ErrBPSEgressRequired)
 	require.Zero(t, pool.Size(), "missing membership cannot create a pool client")
 	require.NoError(t, adapter.Close())
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 4, Directives: []domain.AccountResourceDirective{bpsRetain(cred, pool.Direct())}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 4, Directives: []domain.AccountResourceDirective{retainFrom(cred, 2, 2, pool.Direct())}})
 	_, err = adapter.Prepare(t.Context(), source)
 	require.Error(t, err)
 	require.Empty(t, adapter.table.Accounts())
@@ -189,7 +189,7 @@ func TestUsageLaneKeepsRegisteredProxyBucket(t *testing.T) {
 		"usage 的 Direct/HTTP 组合必须保留")
 
 	// 再一批同出口配置：直连桶是 usage 的合法组合，同样不得被摘。
-	applyUniverse(t, a.clients, 2, map[int64]*egress.Client{cred.AccountID: &proxy})
+	a.clients.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{retainFrom(*cred, 1, 1, &proxy)}})
 	require.Same(t, usageClient, testCachedClient(a, e, clientKey{}))
 
 	// 代理请求继续命中同一 client（跨窗口不重连的前提）。
@@ -350,7 +350,7 @@ func TestApplyBatchDoesNotInferDeletionsFromAbsence(t *testing.T) {
 
 	// 只点名 7（保留直连键）：8 没有被任何指令提及。
 	a.clients.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{
-		{AccountID: 7, Action: domain.ResourceRetain, Keep: []domain.EgressResourceKey{{}}},
+		{AccountID: 7, Action: domain.ResourceRetain, Keep: []domain.RetainedEgress{{Since: 1}}},
 	}})
 	require.Same(t, keep8, a.clients.Get(8),
 		"未被指令提及的账号资源保持不动（表不推断删除；漏掉的账号由下一批点名回收）")

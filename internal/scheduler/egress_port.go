@@ -63,6 +63,7 @@ type accountEgress struct {
 	client    *egressapi.Client
 	set       *egressSet // 直连和单项不分配集合
 	primaryOK bool
+	keep      []domain.RetainedEgress // 只在账号全集中签发；非 nil 即不可变，至少含辅助直连。
 
 	identityRevision, failureEpoch, bpsAuthEpoch int64
 }

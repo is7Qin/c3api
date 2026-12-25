@@ -37,8 +37,8 @@ type selection struct {
 	Selection
 	lease leaseToken // acc == nil 表示无租约
 	// 即使 OAuth 三元组为空，快照也会计算摘要。零值留给无租约的句柄。
-	payloadDigest        [32]byte
-	credentialGeneration uint64 // 与载荷同源的静态代际，仅供本实例判定先后。
+	payloadDigest [32]byte
+	version       *staticVersion // 与载荷同源的静态代际和资源批次，不持有静态根。
 	// session 本次预留认领的 codex 会话（仅 codex 凭据；nil = 无会话——非 codex
 	// 面不认领）。Release 归还；Thread/StepIdentity 经它读写。
 	session *identitypool.Session
@@ -100,14 +100,17 @@ func (s *selection) StepIdentity() {
 // 同一次快照读，否则"内容属于某一版、代际属于另一版"会让 SDK 侧的事件围栏失准。
 // K 与 E 一起冻结在租借上（不是再读快照）——请求准备路径因此没有第二次静态读。
 //
-// CredentialDigest 与 CredentialGeneration 也只读预留时冻结的那一份；
+// 摘要、静态代际和资源批次也只读预留时冻结的那一份；
 // Ext 为 nil 时仅扩展列为空，已认领的租约仍携带这些版本事实。
 func (s *selection) Credential() domain.AccountCredential {
 	cred := domain.CredentialFromExt(s.Ext)
 	cred.IdentityRevision = s.identityRevision()
 	cred.FailureEpoch = s.failureEpoch()
 	cred.CredentialDigest = s.payloadDigest
-	cred.CredentialGeneration = s.credentialGeneration
+	if s.version != nil {
+		cred.CredentialGeneration = s.version.generation
+		cred.ResourceGeneration = s.version.resourceGen
+	}
 	return cred
 }
 

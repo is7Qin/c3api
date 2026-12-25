@@ -25,7 +25,7 @@ func TestBPSEgressResourcesShareBatch(t *testing.T) {
 	bound := pool.For(egress.Spec{Scheme: "http", Host: "test.invalid", Port: 8000})
 	key := domain.EgressResourceKey(egress.ResourceKey(bound))
 	old := domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{{AccountID: 2,
-		Action: domain.ResourceRetain, Primary: key, PrimaryOK: true, Keep: []domain.EgressResourceKey{key, {}}, IdentityRevision: 7}}}
+		Action: domain.ResourceRetain, Primary: key, PrimaryOK: true, Keep: []domain.RetainedEgress{{Key: key, Since: 1}, {Since: 1}}, IdentityRevision: 7}}}
 	resources.ApplyBatch(old)
 	require.ElementsMatch(t, []int64{1, 2}, resources.Accounts())
 	_, err = provider.Prepare(&domain.AccountCredential{AccountID: 2, PATKey: "test-2"})

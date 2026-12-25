@@ -136,8 +136,9 @@ func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) a
 	for _, id := range held {
 		removeIfMissing(id)
 	}
+	batch := resourceBatch(r.gen, universe, r.universe, r.pendingDeletes)
 	r.universe = universe
-	return accountConfig{gen: r.gen, egress: universe, applied: &r.applied, batch: resourceBatch(r.gen, universe, r.pendingDeletes)}
+	return accountConfig{gen: r.gen, egress: universe, applied: &r.applied, batch: batch}
 }
 
 // resourceBatch 把「账号全集 → 当前出口」翻译成**资源指令**（策略的唯一定义点）：
@@ -150,30 +151,18 @@ func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) a
 //     账号全集差分，在这里落实成点名删除；传输表不做任何"没被提到就删"的推断）。
 //
 // 没有会话池的账号同样在全集里（池注册表差分看不见它们）。
-func resourceBatch(gen uint64, universe map[int64]accountEgress, removed map[int64]uint64) domain.ResourceBatch {
-	direct := domain.EgressResourceKey{}
+func resourceBatch(gen uint64, universe, previous map[int64]accountEgress, removed map[int64]uint64) domain.ResourceBatch {
 	directives := make([]domain.AccountResourceDirective, 0, len(universe)+len(removed))
 	for id, eg := range universe {
-		d := domain.AccountResourceDirective{
-			AccountID: id, Action: domain.ResourceRetain, PrimaryOK: eg.primaryOK,
+		// 只写新装载的项。组级沿用的项和静默轮重发的整个 universe 都已签发。
+		if eg.keep == nil {
+			eg.keep = eg.signKeep(gen, previous[id].keep)
+			universe[id] = eg
+		}
+		directives = append(directives, domain.AccountResourceDirective{
+			AccountID: id, Action: domain.ResourceRetain, Keep: eg.keep, Primary: eg.keep[0].Key, PrimaryOK: eg.primaryOK,
 			IdentityRevision: eg.identityRevision, FailureEpoch: eg.failureEpoch, BPSAuthEpoch: eg.bpsAuthEpoch,
-		}
-		if set := eg.set; set != nil {
-			d.Keep = make([]domain.EgressResourceKey, 0, len(set.active)+1)
-			for _, i := range set.active {
-				d.Keep = append(d.Keep, set.members[i].key)
-			}
-		} else if eg.primaryOK {
-			if k := domain.EgressResourceKey(egressapi.ResourceKey(eg.client)); k != direct {
-				d.Keep = make([]domain.EgressResourceKey, 1, 2)
-				d.Keep[0] = k
-			}
-		}
-		if len(d.Keep) != 0 {
-			d.Primary = d.Keep[0]
-		}
-		d.Keep = append(d.Keep, direct) // 辅助直连不改变 PrimaryOK。
-		directives = append(directives, d)
+		})
 	}
 	for id := range removed {
 		directives = append(directives, domain.AccountResourceDirective{
@@ -181,6 +170,42 @@ func resourceBatch(gen uint64, universe map[int64]accountEgress, removed map[int
 		})
 	}
 	return domain.ResourceBatch{Gen: gen, Directives: directives}
+}
+
+// signKeep 只与上批签发的同账号规格比较，不等锁外应用。顺序不变时直接复用；
+// 有变化才按键查找（最多 16 个代理加直连），每账号独立持有一片，不牵住整批。
+func (eg accountEgress) signKeep(gen uint64, previous []domain.RetainedEgress) []domain.RetainedEgress {
+	var buf [domain.MaxAccountProxies + 1]domain.EgressResourceKey
+	keys := buf[:0]
+	if set := eg.set; set != nil {
+		for _, i := range set.active {
+			keys = append(keys, set.members[i].key)
+		}
+	} else if eg.primaryOK {
+		if k := domain.EgressResourceKey(egressapi.ResourceKey(eg.client)); k != (domain.EgressResourceKey{}) {
+			keys = append(keys, k)
+		}
+	}
+	keys = append(keys, domain.EgressResourceKey{}) // 辅助直连不改变 PrimaryOK。
+	if len(keys) == len(previous) {
+		i := 0
+		for i < len(keys) && keys[i] == previous[i].Key {
+			i++
+		}
+		if i == len(keys) {
+			return previous
+		}
+	}
+	prior := domain.AccountResourceDirective{Keep: previous}
+	keep := make([]domain.RetainedEgress, len(keys))
+	for i, key := range keys {
+		since, ok := prior.RetainedSince(key)
+		if !ok {
+			since = gen
+		}
+		keep[i] = domain.RetainedEgress{Key: key, Since: since}
+	}
+	return keep
 }
 
 // hasDropped 报告这份 `Accounts()` 快照里是否有账号**已不在账号全集里**——即
@@ -219,9 +244,9 @@ func (s *Scheduler) pruneEgress(batch domain.ResourceBatch) []*egressapi.Client 
 	}
 	active := make(map[[16]byte]struct{}, pool.Size())
 	for _, d := range batch.Directives {
-		for _, key := range d.Keep {
-			if key != (domain.EgressResourceKey{}) {
-				active[key] = struct{}{}
+		for _, r := range d.Keep {
+			if r.Key != (domain.EgressResourceKey{}) {
+				active[r.Key] = struct{}{}
 			}
 		}
 	}

@@ -31,7 +31,7 @@ func TestProbeFirstEnabledEgressBPSHealth(t *testing.T) {
 	other := pool.For(a.AdditionalProxies[1].EgressSpec())
 	d := domain.AccountResourceDirective{AccountID: a.ID, IdentityRevision: 3, FailureEpoch: 5, BPSAuthEpoch: 2,
 		Action: domain.ResourceRetain, PrimaryOK: true, Primary: egress.ResourceKey(primary),
-		Keep: []domain.EgressResourceKey{egress.ResourceKey(primary), egress.ResourceKey(other), {}}}
+		Keep: []domain.RetainedEgress{{Key: egress.ResourceKey(primary), Since: 1}, {Key: egress.ResourceKey(other), Since: 1}, {Since: 1}}}
 	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{d}})
 	adapter := sdkbridge.NewBPSWithTable(nil, table, nil)
 	var clients []*egress.Client
@@ -65,7 +65,7 @@ func TestProbeFirstEnabledEgressBPSHealth(t *testing.T) {
 	require.Len(t, clients, 3, "全部不可用时不得调用 BPS")
 	require.NoError(t, a.SetProxyIDs(nil))
 	require.Error(t, fn(context.Background(), key), "a stale probe cannot authorize direct egress")
-	d.Primary, d.Keep = domain.EgressResourceKey{}, []domain.EgressResourceKey{{}}
+	d.Primary, d.Keep = domain.EgressResourceKey{}, []domain.RetainedEgress{{Since: 1}}
 	table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{d}})
 	require.NoError(t, fn(context.Background(), key))
 	require.Len(t, clients, 4)

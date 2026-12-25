@@ -117,7 +117,7 @@ func TestBPSOwnerRebind(t *testing.T) {
 	// successor must not orphan the still active refresh owner.
 	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{{AccountID: cred.AccountID, Action: domain.ResourceDelete}}})
 	cred.IdentityRevision, cred.BPSAuthEpoch = 8, 7
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{retainFrom(cred, 3, 3, egB)}})
 	waiting := prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponses)
 	waitCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -136,7 +136,7 @@ func TestBPSOwnerRebind(t *testing.T) {
 	require.ErrorIs(t, <-waitDone, context.Canceled)
 	require.False(t, waiting.entry.auth.Status().Fatal)
 	cred.FailureEpoch++
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 4, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 4, Directives: []domain.AccountResourceDirective{retainFrom(cred, 3, 3, egB)}})
 	require.NoError(t, waiting.Close())
 	current := prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponses)
 	require.NotSame(t, waiting.entry.auth, current.entry.auth)
@@ -162,7 +162,7 @@ func TestBPSOwnerRebind(t *testing.T) {
 	require.NoError(t, old.Close())
 
 	cred.IdentityRevision = 9
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 5, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egA)}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 5, Directives: []domain.AccountResourceDirective{retainFrom(cred, 5, 3, egA)}})
 	rebound := prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses)
 	require.NotSame(t, current.entry.auth, rebound.entry.auth)
 	at, err := rebound.entry.auth.AccessToken(ctx)
@@ -182,7 +182,7 @@ func TestBPSOwnerRebind(t *testing.T) {
 	require.True(t, at == "refreshed")
 	cred.IdentityRevision, cred.BPSAuthEpoch = 10, 0
 	cred.OAuthRefreshToken = "new-login"
-	restarted.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}})
+	restarted.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{retainFrom(cred, 2, 1, egB)}})
 	login := prepareBPS(t, restarted, cred, egB, domain.FormatOpenAIResponses)
 	at, err = login.entry.auth.AccessToken(ctx)
 	require.NoError(t, err)

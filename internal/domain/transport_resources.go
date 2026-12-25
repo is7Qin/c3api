@@ -33,6 +33,12 @@ const (
 	ResourceDelete
 )
 
+// RetainedEgress 是配置权威签发的账号出口。Since 是本次连续保留的首批 Gen（含）。
+type RetainedEgress struct {
+	Key   EgressResourceKey
+	Since uint64
+}
+
 // AccountResourceDirective 一条**账号级**资源指令。Action 与 Keep 都是显式值：
 // 表只执行，不做差分、不补默认、不推断"没被提到的账号该怎么办"。
 type AccountResourceDirective struct {
@@ -40,13 +46,23 @@ type AccountResourceDirective struct {
 	Action    AccountResourceAction
 	// Keep 该账号要保留的出口资源键（仅 ResourceRetain 有意义）。**配置权威负责**
 	// 把"直连恒保留"之类的策略折进来——表不认识这条策略。
-	Keep []EgressResourceKey
+	Keep []RetainedEgress
 	// Primary 为首个可用业务出口。只有 PrimaryOK 且 Primary 为零才允许业务直连；
 	// Keep 中的直连键也可仅供辅助面使用，不能据此授权。
 	Primary   EgressResourceKey
 	PrimaryOK bool
 	// 与出口配置取自同一账号版本；BPSAuthEpoch 为零时由凭据面沿用 K。
 	IdentityRevision, FailureEpoch, BPSAuthEpoch int64
+}
+
+// RetainedSince 在保留集内按规格找连续区间起点（最多 MaxAccountProxies 个代理加直连）。
+func (d AccountResourceDirective) RetainedSince(key EgressResourceKey) (uint64, bool) {
+	for _, r := range d.Keep {
+		if r.Key == key {
+			return r.Since, true
+		}
+	}
+	return 0, false
 }
 
 // ResourceBatch 一个配置批次的不可变资源指令：`Gen` 是批次代号（配置权威在

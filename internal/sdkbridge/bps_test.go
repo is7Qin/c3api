@@ -78,17 +78,7 @@ func bpsCredential(t *testing.T) domain.AccountCredential {
 }
 
 func bpsRetain(cred domain.AccountCredential, members ...*egress.Client) domain.AccountResourceDirective {
-	d := domain.AccountResourceDirective{AccountID: cred.AccountID, Action: domain.ResourceRetain,
-		IdentityRevision: cred.IdentityRevision, FailureEpoch: cred.FailureEpoch, BPSAuthEpoch: cred.BPSAuthEpoch,
-		PrimaryOK: len(members) > 0}
-	for _, eg := range members {
-		if key := egressDigest(eg); key != (domain.EgressResourceKey{}) {
-			d.Keep = append(d.Keep, key)
-		}
-	}
-	d.Keep = append(d.Keep, domain.EgressResourceKey{})
-	d.Primary = d.Keep[0]
-	return d
+	return retainFrom(cred, 1, 1, members...)
 }
 
 func configuredBPS(t *testing.T, rdb *redis.Client, pool *egress.Pool, failure FailureHandler, ds ...domain.AccountResourceDirective) *BPS {
@@ -170,7 +160,7 @@ func TestBPSEgressABA(t *testing.T) {
 	require.NoError(t, a2.Close())
 	_, err = a2.client.Responses(t.Context(), payload)
 	require.ErrorIs(t, err, bpssdk.ErrClientClosed)
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{d}})
+	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{retainFrom(cred, 3, 1, egA, egB)}})
 	require.NotSame(t, a1.client, prepareBPS(t, adapter, cred, egA, domain.FormatOpenAIResponses).client)
 	require.Same(t, firstPeer.client, prepareBPS(t, adapter, peer, egA, domain.FormatOpenAIResponses).client)
 	require.Zero(t, shared.closed.Load(), "retiring a bucket must not drain a borrowed egress pool")

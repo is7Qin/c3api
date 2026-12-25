@@ -103,7 +103,8 @@ func (t *BPSClientTable) ApplyBatch(batch domain.ResourceBatch) {
 		var primary *egress.Client
 		var others []*egress.Client
 		if d.Action == domain.ResourceRetain && d.PrimaryOK {
-			for _, key := range d.Keep {
+			for _, member := range d.Keep {
+				key := member.Key
 				if key == d.Primary {
 					primary, _ = t.pool.Lookup(key)
 				} else if key != (domain.EgressResourceKey{}) { // auxiliary direct is never a business route

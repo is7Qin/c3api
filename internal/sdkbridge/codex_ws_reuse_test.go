@@ -411,10 +411,11 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 			egB := pool.For(egress.New("http", "127.0.0.1", 8001, "", ""))
 			// Only the loopback TLS harness is reachable, even with the original frozen handle.
 			egA.NoCompression().Transport = wsReuseTransport(t, old)
-			apply := func(gen uint64, keep ...*egress.Client) {
-				a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{bpsRetain(*cred, keep...)}})
+			apply := func(gen uint64, d domain.AccountResourceDirective) {
+				a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{d}})
 			}
-			apply(1, egA, egB)
+			apply(1, retainFrom(*cred, 1, 1, egA, egB))
+			withdrawn := retainFrom(*cred, 1, 1, egB)
 			defer applyUniverse(t, a.clients, 4, nil)
 			const ws = domain.CodexResponsesTransportWS
 			id := newWSReuseSess("inst").identity()
@@ -434,7 +435,7 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 				egress.CloseClients(pool.Detach(map[[16]byte]struct{}{egB.Spec.Key(): {}}))
 			}
 			if mode != "out-of-order" {
-				apply(2, egB)
+				apply(2, withdrawn)
 			}
 			key := clientKey{proxy: egressDigest(egA), transport: ws.Key()}
 			if mode == "disabled" {
@@ -446,9 +447,10 @@ func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
 				require.NotSame(t, egA, nextA)
 				nextA.NoCompression().Transport = wsReuseTransport(t, fresh)
 			}
-			apply(3, nextA, egB)
+			// A 从第 3 批起重获资格；即使撤销批晚到，B 与辅助直连也一直保留。
+			apply(3, retainFrom(*cred, 3, 1, nextA, egB))
 			if mode == "out-of-order" {
-				apply(2, egB)
+				apply(2, withdrawn)
 				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "detached pool survived an overtaken withdrawal")
 			} else if mode != "disabled" {
 				call(delayed, egA)

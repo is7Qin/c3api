@@ -66,6 +66,9 @@ type AccountCredential struct {
 	// CredentialGeneration 是预留时与摘要同源的静态视图代际，非缓存键。
 	// 仅在同实例、同一正 K 内有序；代际或摘要为零均无序。二者都不得落库或写日志。
 	CredentialGeneration uint64 `json:"-"`
+	// ResourceGeneration 是预留所用静态根对应的资源批次，仅用于传输缓存。
+	// 无租约或未装配资源表时为零；不参与凭据版本比较，不落库、不写日志。
+	ResourceGeneration uint64 `json:"-"`
 }
 
 // RotationWrite 是一次 OAuth 轮转回写（SDK 自刷新成功后落库）的**值对象**。

@@ -7,6 +7,7 @@ package scheduler
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestMultiEgressReconcile(t *testing.T) {
 	k9 := domain.EgressResourceKey(proxySpec("http", "p9.example", 3128, "", "").Key())
 	require.Len(t, table.batch(0).Directives, 1)
 	d := table.batch(0).Directives[0]
-	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, d.Keep)
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, keepKeys(d))
 	require.True(t, d.PrimaryOK)
 	require.Equal(t, k7, d.Primary)
 	require.Equal(t, int64(13), d.IdentityRevision)
@@ -50,18 +51,141 @@ func TestMultiEgressReconcile(t *testing.T) {
 	require.Same(t, after, s.View().static.groups[20].accounts[0])
 	require.True(t, after.static.Load().routable)
 	require.NotEqual(t, planKeyOf(before.static.Load()), planKeyOf(after.static.Load()))
-	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, table.batch(1).Directives[0].Keep)
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, keepKeys(table.batch(1).Directives[0]))
 	require.Equal(t, 3, pool.Size())
 
 	// 只移除一个组的引用，重派生另一组叶时不能丢失成员。
 	loader.set(10, nil)
 	s.InvalidateGroups([]int64{10})
-	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, table.batch(2).Directives[0].Keep)
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k8, k9}, keepKeys(table.batch(2).Directives[0]))
 	require.Equal(t, 3, pool.Size())
 	loader.set(20, []*domain.Account{a})
 	s.InvalidateGroups([]int64{20})
 	require.Equal(t, 2, pool.Size(), "组级重载也要摘除不再生效的规格")
-	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, d.Keep, "旧批次不变")
+	require.ElementsMatch(t, []domain.EgressResourceKey{direct, k7, k9}, keepKeys(d), "旧批次不变")
+}
+
+func TestMultiEgressRetainedSince(t *testing.T) {
+	// X 与 Y 共享 A；表从未为它们创建条目。99 是静默轮需要回收的迟到资源。
+	table := newRecordingResources(99)
+	cfg := testCfg()
+	cfg.Egress, cfg.ClientResources = newFakeEgressPool(), table
+	x := multiEgressAccount(t)
+	a, b := x.Proxy, x.AdditionalProxies[1]
+	y := proxyAcc(t, 2, x.Template, a)
+	loader := newMemLoader(map[int64][]*domain.Account{10: {x, y}})
+	s := newSchedWithCfg(t, cfg, loader)
+	ka, kb := domain.EgressResourceKey(a.EgressSpec().Key()), domain.EgressResourceKey(b.EgressSpec().Key())
+	direct := domain.EgressResourceKey{}
+	retained := func(batch domain.ResourceBatch, id int64) domain.AccountResourceDirective {
+		t.Helper()
+		d, ok := retainedDirective(batch, id)
+		require.True(t, ok, "batch %d missing account %d", batch.Gen, id)
+		return d
+	}
+	first := table.batch(0)
+	require.NotZero(t, first.Gen)
+	firstX := retained(first, x.ID)
+
+	// 两次组更新之间不发布路由；区间取决于签发顺序而非路由是否生效。
+	onlyB := *x
+	onlyB.ProxyID, onlyB.Proxy = &b.ID, b
+	onlyB.AdditionalProxyIDs, onlyB.AdditionalProxies = nil, nil
+	loader.set(10, []*domain.Account{&onlyB, y})
+	s.InvalidateGroups([]int64{10})
+	withdrawn := retained(table.batch(1), x.ID)
+	_, kept := withdrawn.RetainedSince(ka)
+	require.False(t, kept)
+	require.Equal(t, []domain.RetainedEgress{{Key: kb, Since: first.Gen}, {Since: first.Gen}}, withdrawn.Keep)
+
+	ba := onlyB
+	ba.AdditionalProxyIDs, ba.AdditionalProxies = []int64{a.ID}, []*domain.Proxy{a}
+	loader.set(10, []*domain.Account{&ba, y})
+	s.InvalidateGroups([]int64{10})
+	restored := table.batch(2)
+	xNow := retained(restored, x.ID)
+	require.Equal(t, kb, xNow.Primary)
+	sinceB, ok := xNow.RetainedSince(kb)
+	require.True(t, ok)
+	require.Equal(t, first.Gen, sinceB)
+	sinceYA, ok := retained(restored, y.ID).RetainedSince(ka)
+	require.True(t, ok)
+	require.Equal(t, first.Gen, sinceYA)
+	sinceXA, ok := xNow.RetainedSince(ka)
+	require.True(t, ok)
+	require.Equal(t, restored.Gen, sinceXA)
+	sinceDirect, ok := xNow.RetainedSince(direct)
+	require.True(t, ok)
+	require.Equal(t, first.Gen, sinceDirect)
+
+	// 同配置全量重载，再用静默轮重发同一份全集，旧批次的顺序与区间都不变。
+	c := loader.probeCounts()
+	s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
+	require.NoError(t, s.InvalidateAllSync())
+	s.compileOnce()
+	require.True(t, s.publishedViewWhole())
+	before := s.View()
+	s.backstopTick(t.Context())
+	require.Same(t, before, s.View())
+	require.Nil(t, s.publisher.pending, "静默轮只重发资源指令，不暂存路由")
+	require.Equal(t, []int64{99}, table.deleted(4))
+	for _, i := range []int{2, 3, 4} {
+		require.Equal(t, []domain.RetainedEgress{{Key: kb, Since: first.Gen}, {Key: ka, Since: restored.Gen}, {Since: first.Gen}}, retained(table.batch(i), x.ID).Keep)
+	}
+
+	loader.set(10, []*domain.Account{y})
+	require.NoError(t, s.InvalidateAllSync())
+	require.Contains(t, table.deleted(5), x.ID)
+	loader.set(10, []*domain.Account{&ba, y})
+	require.NoError(t, s.InvalidateAllSync())
+	readded := table.batch(6)
+	require.Equal(t, []domain.RetainedEgress{{Key: kb, Since: readded.Gen}, {Key: ka, Since: readded.Gen}, {Since: readded.Gen}}, retained(readded, x.ID).Keep)
+	require.Equal(t, []domain.RetainedEgress{{Key: ka, Since: first.Gen}, {Since: first.Gen}}, retained(readded, y.ID).Keep)
+	require.Equal(t, []domain.RetainedEgress{{Key: ka, Since: first.Gen}, {Key: kb, Since: first.Gen}, {Since: first.Gen}}, firstX.Keep)
+}
+
+// 静态叶与池在计时外解析。每次完整重建 1000 账号全集并签发，不复用静默轮的已签发输入。
+func BenchmarkResourceBatch(b *testing.B) {
+	for _, n := range []int{1, 3, 16} {
+		a := acc(1, egressTestTpl(), 1)
+		a.Proxy = egressTestProxy()
+		a.ProxyID = &a.Proxy.ID
+		for i := 1; i < n; i++ {
+			px := egressTestProxy()
+			px.ID += int64(i)
+			px.Port += i
+			a.AdditionalProxyIDs = append(a.AdditionalProxyIDs, px.ID)
+			a.AdditionalProxies = append(a.AdditionalProxies, px)
+		}
+		rows := make([]*domain.Account, 1000)
+		for i := range rows {
+			row := *a
+			row.ID = int64(i + 1)
+			rows[i] = &row
+		}
+		pool := newFakeEgressPool()
+		_, byID, err := buildSnapshots(map[int64][]*domain.Account{10: rows}, nil, pool, newTemplateDigestCache())
+		require.NoError(b, err)
+		for _, mode := range []string{"cold", "repeat"} {
+			b.Run(mode+"/"+strconv.Itoa(n), func(b *testing.B) {
+				var r accountRuntime
+				if mode == "repeat" {
+					_, err := r.fullLocked(byID, nil, pool, nil)
+					require.NoError(b, err)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if mode == "cold" {
+						r.gen, r.universe = 0, nil
+					}
+					cfg, err := r.fullLocked(byID, nil, pool, nil)
+					if err != nil || len(cfg.batch.Directives) != len(rows) || len(cfg.batch.Directives[0].Keep) != n+1 {
+						b.Fatal("incomplete resource batch", err)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestMultiEgressReconcileAliases(t *testing.T) {
@@ -76,7 +200,7 @@ func TestMultiEgressReconcileAliases(t *testing.T) {
 	s := newSchedWithCfg(t, cfg, loader)
 	shared := pool.For(proxySpec("socks5", "10.1.2.3", 1080, "u", "p"))
 	key := domain.EgressResourceKey(shared.Spec.Key())
-	require.Equal(t, []domain.EgressResourceKey{key, {}}, table.batch(0).Directives[0].Keep)
+	require.Equal(t, []domain.EgressResourceKey{key, {}}, keepKeys(table.batch(0).Directives[0]))
 	require.Equal(t, 1, pool.Size())
 	set := s.View().static.byID[1].static.Load().egressSet
 	require.Len(t, set.members, 3)
@@ -110,6 +234,8 @@ func TestMultiEgressReconcileAliases(t *testing.T) {
 	require.Equal(t, int64(14), d.IdentityRevision)
 	require.Equal(t, int64(15), d.FailureEpoch)
 	require.Equal(t, int64(12), d.BPSAuthEpoch)
+	firstGen := table.batch(0).Gen
+	require.Equal(t, []domain.RetainedEgress{{Key: key, Since: firstGen}, {Since: firstGen}}, d.Keep, "代理别名和 K 变更不打断同一规格的区间")
 
 	off := multiEgressAccount(t)
 	off.Proxy.Enabled, off.AdditionalProxies[1].Enabled = false, false
@@ -119,7 +245,7 @@ func TestMultiEgressReconcileAliases(t *testing.T) {
 	_, err = s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
 	require.Error(t, err)
 	require.Zero(t, pool.Size())
-	require.Equal(t, []domain.EgressResourceKey{{}}, table.batch(2).Directives[0].Keep)
+	require.Equal(t, []domain.EgressResourceKey{{}}, keepKeys(table.batch(2).Directives[0]))
 	require.False(t, table.batch(2).Directives[0].PrimaryOK, "保留辅助直连并不授权业务直连")
 }
 
@@ -143,7 +269,7 @@ func TestMultiEgressReconcilePrimaryAccess(t *testing.T) {
 	require.Len(t, cfg.batch.Directives, 1)
 	d = cfg.batch.Directives[0]
 	require.False(t, d.PrimaryOK)
-	require.Equal(t, []domain.EgressResourceKey{{}}, d.Keep)
+	require.Equal(t, []domain.EgressResourceKey{{}}, keepKeys(d))
 
 	cfg, err = r.fullLocked(nil, []*domain.Account{acc(1, a.Template, 4)}, nil, nil)
 	require.NoError(t, err)
@@ -342,8 +468,8 @@ func TestMultiEgressLastMembershipRefresh(t *testing.T) {
 			require.EqualValues(t, 14, d.IdentityRevision)
 			require.EqualValues(t, 11, d.BPSAuthEpoch)
 			require.True(t, d.PrimaryOK)
-			require.Equal(t, []domain.EgressResourceKey{first.Keep[1], first.Primary, {}}, d.Keep)
-			require.Equal(t, first.Keep[1], d.Primary)
+			require.Equal(t, []domain.EgressResourceKey{first.Keep[1].Key, first.Primary, {}}, keepKeys(d))
+			require.Equal(t, first.Keep[1].Key, d.Primary)
 			require.Equal(t, 2, pool.Size())
 			s.backstopTick(t.Context())
 			require.Equal(t, 2, table.count(), "quiet backstop, no future write needed")

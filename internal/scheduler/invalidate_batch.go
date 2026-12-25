@@ -197,7 +197,7 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	// 全量装载的全集差分发现（§3.3b-4）。
 	cfg := s.accounts.mergedLocked(byID, s.clientAccounts())
 	sv := newStaticView(m, byID, pools)
-	s.publisher.stageLocked(sv)
+	s.publisher.stageLocked(sv, cfg.gen)
 	// 与全量重载使用同一批资源指令，锁内摘表、锁外关闭。
 	reclaim.egress = s.pruneEgress(cfg.batch)
 	reclaim.config = &cfg

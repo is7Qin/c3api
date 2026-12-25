@@ -130,7 +130,7 @@ func TestPoolDisappearanceOnlyRetiresThreads(t *testing.T) {
 
 	// 账号资源先建立（配置批次登记它：保留键只有直连）。
 	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{
-		{AccountID: 7, Action: domain.ResourceRetain, Keep: []domain.EgressResourceKey{{}}},
+		{AccountID: 7, Action: domain.ResourceRetain, Keep: []domain.RetainedEgress{{Since: 1}}},
 	}})
 	_, err := adapter.Prepare(cred)
 	require.NoError(t, err)

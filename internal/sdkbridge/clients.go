@@ -33,7 +33,6 @@ package sdkbridge
 //   - 账号被移除后迟到的写入不可能重建出账号级可复用桶；账号重新加回时是全新条目。
 
 import (
-	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -321,16 +320,16 @@ func (t *ClientTable) ApplyBatch(batch domain.ResourceBatch) {
 					since = 0 // 首次对该条目应用配置，仍在集合中的线路未被摘除。
 				}
 				for key := range e.routeSince {
-					if !slices.Contains(d.Keep, key) {
+					if _, kept := d.RetainedSince(key); !kept {
 						delete(e.routeSince, key)
 					}
 				}
-				for _, key := range d.Keep {
-					if _, ok := e.routeSince[key]; !ok {
-						e.routeSince[key] = since
+				for _, member := range d.Keep {
+					if _, ok := e.routeSince[member.Key]; !ok {
+						e.routeSince[member.Key] = since
 					}
 				}
-				dropped = append(dropped, pruneBucketsLocked(e.clients, d.Keep)...)
+				dropped = append(dropped, pruneBucketsLocked(e.clients, d)...)
 			}
 		}
 	}
@@ -399,13 +398,13 @@ func (t *ClientTable) invalidateOlder(accountID int64, sourceRevision int64) boo
 // pruneBucketsLocked 摘除不在保留集里的桶并返回它们（调用方持锁、锁外关闭）。
 // 保留集由配置权威给出（含它认可的直连键）；**只看 proxy 维**：同出口换传输是
 // 合法变体，旧桶不得因此误删。
-func pruneBucketsLocked(m map[clientKey]clientBucket, keep []domain.EgressResourceKey) []*codexsdk.HTTPClient {
+func pruneBucketsLocked(m map[clientKey]clientBucket, d domain.AccountResourceDirective) []*codexsdk.HTTPClient {
 	if len(m) == 0 {
 		return nil
 	}
 	var dropped []*codexsdk.HTTPClient
 	for k, c := range m {
-		if !c.egress.Detached() && slices.Contains(keep, k.proxy) {
+		if _, kept := d.RetainedSince(k.proxy); kept && !c.egress.Detached() {
 			continue
 		}
 		dropped = append(dropped, c.client)
