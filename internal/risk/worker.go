@@ -140,18 +140,14 @@ type batchRow struct {
 	times []int64
 }
 
-func (e *Engine) flush(ctx context.Context) error {
+// Close can take exclusive ownership of the remaining queue on timeout.
+// Producers share this lock; Redis I/O is always outside the barrier.
+func (e *Engine) takeBatch() (map[sessionID]*batchRow, int) {
+	e.queueMu.RLock()
+	defer e.queueMu.RUnlock()
 	n := len(e.queue)
 	if n == 0 {
-		return nil
-	}
-	p := e.view.Load().policy
-	if ctx.Err() != nil || p.Mode == "" || p.Mode == "off" {
-		for range n {
-			<-e.queue
-		}
-		e.writeLost.Add(int64(n))
-		return ctx.Err()
+		return nil, 0
 	}
 	rows := make(map[sessionID]*batchRow)
 	for range n {
@@ -166,6 +162,19 @@ func (e *Engine) flush(ctx context.Context) error {
 			r.queued = q
 		}
 		r.times = append(r.times, q.At.UnixMicro())
+	}
+	return rows, n
+}
+
+func (e *Engine) flush(ctx context.Context) error {
+	rows, n := e.takeBatch()
+	if n == 0 {
+		return nil
+	}
+	p := e.view.Load().policy
+	if ctx.Err() != nil || p.Mode == "" || p.Mode == "off" {
+		e.writeLost.Add(int64(n))
+		return ctx.Err()
 	}
 	var batch []any
 	pending := n
@@ -200,6 +209,15 @@ func (e *Engine) Close(ctx context.Context) error {
 		select {
 		case <-e.done:
 		case <-ctx.Done():
+			// Any in-flight batch is already owned by the worker. Only
+			// abandon entries it has not taken, without waiting on I/O.
+			e.queueMu.Lock()
+			n := len(e.queue)
+			for range n {
+				<-e.queue
+			}
+			e.writeLost.Add(int64(n))
+			e.queueMu.Unlock()
 			e.closeErr = ctx.Err()
 			return e.closeErr
 		}

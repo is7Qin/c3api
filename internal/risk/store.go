@@ -54,10 +54,21 @@ end
 local function cutoff(id)
   return math.max(tonumber(redis.call('HGET',meta,id) or 0),tonumber(redis.call('HGET',meta,'before') or 0))
 end
-local function remove(id,at)
+local function remove(id,expiry)
+  -- Only a manual release fences triggers. Keep just the interval and
+  -- count for a renewal observed before expiry but flushed after purge.
+  if expiry then
+    local row = redis.call('HGET',details,id)
+    if row then
+      local first,count = string.match(row,'^(%d+):%d+:(%d+):')
+      redis.call('HSET',meta,'expired:'..id,first..':'..count..':'..decimal(expiry))
+    end
+  else
+    redis.call('HSET',meta,id,decimal(math.max(now,cutoff(id))))
+    redis.call('HDEL',meta,'expired:'..id)
+  end
   redis.call('ZREM',idx,id)
   redis.call('HDEL',details,id)
-  redis.call('HSET',meta,id,decimal(math.max(at,cutoff(id))))
   redis.call('ZADD',deleted,change(id),id)
 end
 local function trim()
@@ -67,8 +78,8 @@ local function trim()
   local before = tonumber(redis.call('HGET',meta,'before') or 0)
   for i=1,#old,2 do
     local id = old[i]
-    before = math.max(before,tonumber(redis.call('HGET',meta,id)))
-    redis.call('HDEL',meta,id)
+    before = math.max(before,tonumber(redis.call('HGET',meta,id) or 0))
+    redis.call('HDEL',meta,id,'expired:'..id)
     if not redis.call('ZSCORE',idx,id) then redis.call('ZREM',changes,id) end
   end
   redis.call('ZREMRANGEBYRANK',deleted,0,extra-1)
@@ -83,15 +94,16 @@ end
 // Metadata stays opaque to Lua (in particular, int64 IDs never go through
 // cjson doubles). Every script writes at most 256 rows plus a bounded purge.
 const mutateLua = common + `
-redis.call('HSETNX',meta,'epoch',ARGV[2])
-purge()
 local cap,release = tonumber(ARGV[3]),ARGV[4]
-local active = redis.call('ZCOUNT',idx,'('..ARGV[1],'+inf')
-local full,stale = 0,0
 if release ~= '' then
   local row = redis.call('HGET',details,release)
-  if not row or tonumber(string.match(row,'^(%d+):')) <= now then remove(release,now) end
+  if row and tonumber(string.match(row,'^%d+:(%d+):')) > now then return {-1,0} end
 end
+redis.call('HSETNX',meta,'epoch',ARGV[2])
+purge()
+if release ~= '' then remove(release) end
+local active = redis.call('ZCOUNT',idx,'('..ARGV[1],'+inf')
+local full,stale = 0,0
 for i=5,#ARGV,4 do
   local id,expires,metadata = ARGV[i],tonumber(ARGV[i+1]),ARGV[i+2]
   local score = tonumber(redis.call('ZSCORE',idx,id) or 0)
@@ -106,7 +118,16 @@ for i=5,#ARGV,4 do
   if count > 0 then
     if score == 0 and active >= cap then full=full+count
     else
-      if score == 0 then active=active+1
+      if score == 0 then
+        active=active+1
+        local expired = redis.call('HGET',meta,'expired:'..id)
+        if expired then
+          local f,n,untilAt = string.match(expired,'^(%d+):(%d+):(%d+)$')
+          if first < tonumber(untilAt) then
+            first=math.min(first,tonumber(f)); count=count+tonumber(n)
+          end
+          redis.call('HDEL',meta,'expired:'..id)
+        end
       else
         local old = redis.call('HGET',details,id)
         local f,l,n,data = string.match(old,'^(%d+):(%d+):(%d+):(.*)$')
@@ -152,6 +173,9 @@ func (e *Engine) mutate(ctx context.Context, now int64, capacity int, release st
 	counts, err := cmd.Int64Slice()
 	if err != nil || len(counts) != 2 {
 		return domain.ErrRiskUnavailable
+	}
+	if counts[0] == -1 {
+		return domain.ErrRiskConflict
 	}
 	e.capacityDropped.Add(counts[0])
 	e.staleDropped.Add(counts[1])

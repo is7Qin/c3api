@@ -147,6 +147,67 @@ func testLifecycle(t *testing.T, c *redis.Client) {
 	require.Nil(t, b.view.Load().shards[digest(1, "client-session")[0]], "empty shards must release map storage")
 }
 
+func TestRiskRenewalAcrossExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		peer  bool
+		at    time.Time
+		count int
+		first time.Time
+	}{
+		{"before", false, base.Add(time.Hour - 200*time.Millisecond), 2, base},
+		{"peer-purged", true, base.Add(time.Hour - 200*time.Millisecond), 2, base},
+		{"exact-expiry", true, base.Add(time.Hour), 1, base.Add(time.Hour)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, clock := t.Context(), base
+			a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 1)
+			a.Observe(event("renew"))
+			a.tick(ctx)
+			clock = tc.at
+			ev := event("renew")
+			ev.Model = "latest"
+			a.Observe(ev)
+			clock = base.Add(time.Hour + 100*time.Millisecond)
+			if tc.peer {
+				b.tick(ctx)
+				require.Empty(t, search(t, b, domain.RiskFilter{}).Rows)
+			}
+			a.tick(ctx)
+			b.tick(ctx)
+			rows := search(t, b, domain.RiskFilter{}).Rows
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.count, rows[0].Count)
+			require.Equal(t, tc.first, rows[0].FirstAt)
+			require.Equal(t, tc.at, rows[0].LastAt)
+			require.Equal(t, tc.at.Add(time.Hour), rows[0].ExpiresAt)
+			require.Equal(t, "latest", rows[0].Model)
+			require.True(t, b.Match(1, "renew", clock, clock))
+		})
+	}
+}
+
+func TestRiskReleaseClockConflict(t *testing.T) {
+	ctx, clock := t.Context(), base
+	a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 1)
+	adminClock := base.Add(500 * time.Millisecond)
+	b.now = func() time.Time { return adminClock }
+	clock = base.Add(time.Second)
+	a.Observe(event("skew"))
+	a.tick(ctx)
+	id := search(t, b, domain.RiskFilter{}).Rows[0].ID
+	require.ErrorIs(t, b.Release(ctx, id), domain.ErrRiskConflict, "a stale release must not falsely acknowledge a live mark")
+	require.Equal(t, 1, search(t, a, domain.RiskFilter{}).Total)
+	adminClock = clock.Add(time.Second)
+	require.NoError(t, b.Release(ctx, id))
+	require.Empty(t, search(t, a, domain.RiskFilter{}).Rows)
+	clock = adminClock.Add(time.Second)
+	a.Observe(event("skew"))
+	a.tick(ctx)
+	require.ErrorIs(t, b.Release(ctx, id), domain.ErrRiskConflict)
+	require.Equal(t, clock, search(t, a, domain.RiskFilter{}).Rows[0].FirstAt)
+}
+
 func TestRiskSearch(t *testing.T) {
 	ctx, clock := t.Context(), base
 	mr := miniredis.RunT(t)

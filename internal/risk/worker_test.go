@@ -74,6 +74,44 @@ func TestRiskWorkerBoundaries(t *testing.T) {
 	require.Equal(t, int64(2), b.Stats().(stats).WriteLost)
 }
 
+func TestRiskWorkerCloseTimeout(t *testing.T) {
+	ctx := t.Context()
+	started, resume := make(chan struct{}), make(chan struct{})
+	first := true
+	s := &settings{read: func() {
+		if first {
+			first = false
+			return
+		}
+		close(started)
+		<-resume
+	}}
+	e := New(s, testRedis(t, miniredis.RunT(t).Addr()), nil)
+	require.NoError(t, e.SavePolicy(ctx, domain.RiskPolicy{Mode: "observe", TTLHours: 1, Capacity: 1}))
+	require.NoError(t, e.Start(ctx))
+	e.Wake()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not enter reload")
+	}
+	e.Observe(event("queued-during-reload"))
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	err := e.Close(canceled)
+	close(resume)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-e.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+	require.Empty(t, e.queue)
+	require.Equal(t, int64(1), e.Stats().(stats).WriteLost)
+	require.ErrorIs(t, e.Close(ctx), context.Canceled)
+	require.Equal(t, int64(1), e.Stats().(stats).WriteLost)
+}
+
 func TestRiskWorkerWake(t *testing.T) {
 	ctx := t.Context()
 	s := &settings{err: errors.New("offline")}

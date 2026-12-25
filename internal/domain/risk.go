@@ -45,5 +45,6 @@ type RiskPage struct {
 
 var (
 	ErrRiskInvalid     = errors.New("invalid risk control input")
+	ErrRiskConflict    = errors.New("risk session changed; refresh and retry")
 	ErrRiskUnavailable = errors.New("risk control unavailable")
 )
