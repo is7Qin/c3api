@@ -5,18 +5,24 @@
 package sdkbridge
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
 )
 
-// 统计口径漂移门禁。/ops/workers 的 conv_*/shape_* 键是对外契约（openapi.yaml 的
+// 统计口径漂移门禁。/ops/workers 的会话 worker 键是对外契约（openapi.yaml 的
 // WorkerStatus.stats description 与 web locales 的 ops.stats.* 都按它渲染）。SDK 增删
 // 一个计数器和本包漏改一个字段，在运行时表现为"前端少一格/多一格"，没有别的地方会红。
 //
@@ -25,11 +31,7 @@ func TestBookStatsKeysMatchSDK(t *testing.T) {
 	book := newTestBook(newChanConvStore())
 	var n atomic.Int64
 	w := NewConversationWorker(book, nil, ConversationWorkerConfig{LocalRejects: n.Load})
-
-	raw, err := json.Marshal(w.Stats())
-	require.NoError(t, err)
-	var got map[string]int64
-	require.NoError(t, json.Unmarshal(raw, &got))
+	got := conversationStatsJSON(t, w)
 
 	// 两个「进程级读口」键不是 SDK 结构体字段（计数所有权在 proxy 的转发面）：
 	// conv_local_rejects（转换面本地拒绝）与 cap_count_tokens_unsupported
@@ -41,6 +43,17 @@ func TestBookStatsKeysMatchSDK(t *testing.T) {
 	for _, f := range reflect.VisibleFields(reflect.TypeFor[codexsdk.ShapeStats]()) {
 		want["shape_"+snakeCase(f.Name)] = true
 	}
+	// 数字后缀前有下划线，不能直接用 snakeCase。
+	fallback := map[string]string{
+		"LocalOversize":  "local_oversize",
+		"Peer1009":       "peer_1009",
+		"Upgrade426":     "upgrade_426",
+		"CooldownBypass": "cooldown_bypass",
+	}
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[codexsdk.WSFallbackStats]()) {
+		require.Contains(t, fallback, f.Name)
+		want["ws_fallback_"+fallback[f.Name]] = true
+	}
 	keys := map[string]bool{}
 	for k := range got {
 		keys[k] = true
@@ -50,34 +63,21 @@ func TestBookStatsKeysMatchSDK(t *testing.T) {
 	// 本地拒绝计数来自注入的读口（计数所有权仍在 proxy 的转发面）。
 	before := got["conv_local_rejects"]
 	n.Add(1)
-	raw, err = json.Marshal(w.Stats())
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(raw, &got))
-	require.Equal(t, before+1, got["conv_local_rejects"])
+	require.Equal(t, before+1, conversationStatsJSON(t, w)["conv_local_rejects"])
 
 	// 能力边界键同构：注入的读口 +1 ⇒ 快照 +1（不是常量、不是漏接线）。
 	var caps atomic.Int64
 	w2 := NewConversationWorker(book, nil, ConversationWorkerConfig{
 		LocalRejects: n.Load, CountTokensUnsupported: caps.Load,
 	})
-	raw2, err := json.Marshal(w2.Stats())
-	require.NoError(t, err)
-	var capsGot map[string]int64
-	require.NoError(t, json.Unmarshal(raw2, &capsGot))
-	require.Zero(t, capsGot["cap_count_tokens_unsupported"])
+	require.Zero(t, conversationStatsJSON(t, w2)["cap_count_tokens_unsupported"])
 	caps.Add(3)
-	raw2, err = json.Marshal(w2.Stats())
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(raw2, &capsGot))
-	require.Equal(t, int64(3), capsGot["cap_count_tokens_unsupported"],
+	require.Equal(t, int64(3), conversationStatsJSON(t, w2)["cap_count_tokens_unsupported"],
 		"cap_count_tokens_unsupported 必须读注入的读口（nil = 恒 0，非零 = 透传）")
 
 	// nil 读口（未接线形态）恒 0，不得 panic。
-	raw3, err := json.Marshal(NewConversationWorker(book, nil, ConversationWorkerConfig{}).Stats())
-	require.NoError(t, err)
-	var nilGot map[string]int64
-	require.NoError(t, json.Unmarshal(raw3, &nilGot))
-	require.Zero(t, nilGot["cap_count_tokens_unsupported"])
+	unwired := NewConversationWorker(book, nil, ConversationWorkerConfig{})
+	require.Zero(t, conversationStatsJSON(t, unwired)["cap_count_tokens_unsupported"])
 }
 
 var snakeBoundary = regexp.MustCompile(`([a-z0-9])([A-Z])|([A-Z]+)([A-Z][a-z])`)
@@ -88,7 +88,79 @@ func snakeCase(s string) string {
 	return strings.ToLower(s)
 }
 
-// TestOpsWorkerStatsExactKeys 把 `/ops/workers` 的**键清单写成字面量**（42 条）。
+func conversationStatsJSON(t *testing.T, w *ConversationWorker) map[string]int64 {
+	t.Helper()
+	raw, err := json.Marshal(w.Stats())
+	require.NoError(t, err)
+	var got map[string]int64
+	require.NoError(t, json.Unmarshal(raw, &got))
+	return got
+}
+
+func TestConversationWorkerWSFallbackDeltas(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var upgrades atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isWebsocketUpgrade(r) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, transportHTTPCompletedEvent)
+			return
+		}
+		switch upgrades.Add(1) {
+		case 1:
+			w.Header().Set("x-codex-websocket-max-message-bytes", "1")
+		case 2, 3: // 读到请求帧后以 1009 关闭。
+		default:
+			w.WriteHeader(http.StatusUpgradeRequired)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		if _, _, err := c.Read(ctx); err == nil {
+			_ = c.Close(websocket.StatusMessageTooBig, "")
+		}
+	}))
+	defer srv.Close()
+	client := codexsdk.NewHTTPClient(codexsdk.PAT("test"),
+		codexsdk.WithTransport(newOfficialRewriteTransport(t, srv.URL)),
+		codexsdk.WithResponsesTransport(codexsdk.TransportWS))
+	defer client.CloseWSIdleConnections()
+	id := testSlotIdentity("inst", "thread")
+	worker := NewConversationWorker(newTestBook(newChanConvStore()), nil, ConversationWorkerConfig{})
+	steps := []struct {
+		key   string
+		calls int64
+	}{
+		{"ws_fallback_local_oversize", 1},
+		{"ws_fallback_peer_1009", 2},
+		{"ws_fallback_upgrade_426", 1},
+		{"ws_fallback_cooldown_bypass", 3},
+	}
+	for _, step := range steps {
+		before := conversationStatsJSON(t, worker)
+		for range step.calls {
+			_, err := client.Responses(ctx, []byte(`{"model":"gpt-5.6","input":[]}`), id)
+			require.NoError(t, err, step.key)
+		}
+		after := conversationStatsJSON(t, worker)
+		for _, stat := range steps {
+			require.Contains(t, before, stat.key)
+			require.Contains(t, after, stat.key)
+			var want int64
+			if stat.key == step.key {
+				want = step.calls
+			}
+			require.Equal(t, want, after[stat.key]-before[stat.key], "%s → %s", step.key, stat.key)
+		}
+	}
+	require.Equal(t, int64(4), upgrades.Load(), "冷却期间不再握手")
+}
+
+// TestOpsWorkerStatsExactKeys 把 `/ops/workers` 的**键清单写成字面量**（47 条）。
 //
 // TestBookStatsKeysMatchSDK 用 reflect 从 SDK 结构体推期望集，能抓"SDK 加了字段而
 // 我们没跟"；但它抓不到"json tag 被改名"这类漂移——那两边会一起变。这一条是**冻结
@@ -97,10 +169,7 @@ func snakeCase(s string) string {
 func TestOpsWorkerStatsExactKeys(t *testing.T) {
 	book := newTestBook(newChanConvStore())
 	w := NewConversationWorker(book, nil, ConversationWorkerConfig{})
-	raw, err := json.Marshal(w.Stats())
-	require.NoError(t, err)
-	var got map[string]int64
-	require.NoError(t, json.Unmarshal(raw, &got))
+	got := conversationStatsJSON(t, w)
 
 	want := []string{
 		"cap_count_tokens_unsupported",
@@ -146,8 +215,12 @@ func TestOpsWorkerStatsExactKeys(t *testing.T) {
 		"shape_prewarm_unchained",
 		"shape_prewarms",
 		"shape_unknown_models",
+		"ws_fallback_cooldown_bypass",
+		"ws_fallback_local_oversize",
+		"ws_fallback_peer_1009",
+		"ws_fallback_upgrade_426",
 	}
-	require.Len(t, want, 43, "cap_ 前缀新增一键（spec backlog-cleanup-2 §4 S2）")
+	require.Len(t, got, 47)
 	require.Equal(t, len(want), len(got), "键数变了：新增/删除统计必须同步 openapi 与 web locales")
 	for _, k := range want {
 		_, ok := got[k]

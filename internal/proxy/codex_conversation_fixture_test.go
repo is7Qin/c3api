@@ -166,7 +166,7 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 	wctx, wcancel := context.WithCancel(context.Background())
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
-	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
+	codexAdapter := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	return New(cfg, sched, rec, clients, auth, nil, nil, errlogW, Deps{Codex: codexAdapter, Conversations: o.book})
 }
 
@@ -185,11 +185,12 @@ type convWire struct {
 // created + response.metadata（ts-<序号>）+ completed。statuses 按序弹出（HTTP
 // 每次 POST / WS 每次握手各弹一个；耗尽 = 200）。
 type convUpstream struct {
-	mu          sync.Mutex
-	wires       []*convWire
-	statuses    []int
-	seq         int
-	firstWSItem string // 可选：替换首个 WS 业务轮的 output_item.done
+	mu            sync.Mutex
+	wires         []*convWire
+	statuses      []int
+	seq           int
+	firstWSItem   string               // 可选：替换首个 WS 业务轮的 output_item.done
+	closeBusiness websocket.StatusCode // 非零：收到业务帧后不发任何文本，直接关闭
 }
 
 func newConvUpstream(t *testing.T, statuses ...int) (*httptest.Server, *convUpstream) {
@@ -259,6 +260,10 @@ func (u *convUpstream) serve(w http.ResponseWriter, r *http.Request) {
 			evs[1], u.firstWSItem = u.firstWSItem, ""
 		}
 		u.mu.Unlock()
+		if u.closeBusiness != 0 && !isPrewarmFrame(msg) {
+			_ = c.Close(u.closeBusiness, "private-close-marker")
+			return
+		}
 		meta := `{"type":"response.metadata","response_id":"` + id + `","headers":{"x-codex-turn-state":"` + fmt.Sprintf("ts-%d", seq) + `"}}`
 		evs = append(evs[:1], append([]string{meta}, evs[1:]...)...)
 		for _, ev := range evs {
@@ -369,6 +374,12 @@ func (w *convWire) identity(frame int) convIdentity {
 // postConv 向网关发 /v1/responses（key = ck-1/ck-2，hdr 附加头），读完并返回状态码。
 func postConv(t *testing.T, p *Proxy, key, body string, hdr map[string]string) (int, string) {
 	t.Helper()
+	rec := postConvRecorder(t, p, key, body, hdr)
+	return rec.Code, rec.Body.String()
+}
+
+func postConvRecorder(t *testing.T, p *Proxy, key, body string, hdr map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
@@ -377,7 +388,7 @@ func postConv(t *testing.T, p *Proxy, key, body string, hdr map[string]string) (
 	}
 	rec := httptest.NewRecorder()
 	AIRouter(p).ServeHTTP(rec, req)
-	return rec.Code, rec.Body.String()
+	return rec
 }
 
 // wsConvSession 经网关开一条 WS 会话：写 frames，每帧读到 response.completed 为止，

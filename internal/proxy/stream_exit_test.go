@@ -88,8 +88,11 @@ func TestClassifyStreamExitCarriesOnlyWhenUncommitted(t *testing.T) {
 		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 		kind := classifyStreamExit(ctx, o, errors.New("read boom"), u, &ttft)
 		require.Equal(t, streamExitUncommitted, kind)
-		require.Equal(t, u, d.carriedUsage)
-		require.Same(t, &ttft, d.carriedTTFT)
+		require.Equal(t, u, d.base.Usage)
+		require.Same(t, &ttft, d.base.Timing.TTFTMS)
+		// Pending failure data must never override terminal facts from the caller.
+		own := AttemptOutcome{Usage: AttemptUsage{InputTokens: 5}, Timing: AttemptTiming{TTFTMS: new(int64(20))}}
+		require.Equal(t, own, mergeDispatchBase(ctx, own))
 	})
 
 	t.Run("committed does not carry", func(t *testing.T) {
@@ -100,8 +103,8 @@ func TestClassifyStreamExitCarriesOnlyWhenUncommitted(t *testing.T) {
 		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 		kind := classifyStreamExit(ctx, o, errors.New("read boom"), u, &ttft)
 		require.Equal(t, streamExitCommitted, kind)
-		require.Zero(t, d.carriedUsage.InputTokens)
-		require.Nil(t, d.carriedTTFT)
+		require.Zero(t, d.base.Usage)
+		require.Nil(t, d.base.Timing.TTFTMS)
 	})
 
 	t.Run("self-cancel write failure maps to writeFailed", func(t *testing.T) {

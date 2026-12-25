@@ -344,7 +344,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	// request-local stash per plan-backed dispatched request, only when the
 	// quality recorder is wired; a dispatch without a canonical plan attempt
 	// never arms the stash and fabricates no fact.
-	// settle runs last (registered first): the completion walk emits exactly
+	// settle runs after cleanup (outer defer): the completion walk emits exactly
 	// once on recorded chains, or records the Close-row signal on
 	// panic/abandon/no-terminal.
 	var flow *foldOwner
@@ -352,7 +352,14 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		flow = newFoldOwner(p.qualityRecorder, p.pipelineFlowAppend)
 	}
 	panicked := false
-	defer func() { flow.settle(panicked) }()
+	var fallbacks []wsFallbackSample
+	defer func() {
+		flow.settle(panicked)
+		// Synchronous logging must not precede retry decisions, cleanup or settlement.
+		if !panicked && len(fallbacks) != 0 {
+			p.warnWSFallbacks(reqID, format, st.routeFormat, fallbacks)
+		}
+	}()
 	// ponytail: panic guard — any panic in attempt.call must release leased slot, otherwise concurrency leaks.
 	defer func() {
 		if rc := recover(); rc != nil {
@@ -443,6 +450,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// （包装器不得进入 classifyFailoverAttempt / attempt_logs / 规则引擎）。
 		callErr = unwrapPreDelivery(callErr, st)
 		if handled {
+			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
 		}
 		latency := time.Since(callStart)
@@ -488,12 +496,14 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
 				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport, evidence.facts)
 			}
+			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			return
 		}
 		// plan-aware retry gating: committed/ambiguous/client-cancel/hard-continuation
 		// do not migrate. The typed retry matrix consumes the canonical attempt
 		// identity; without a plan there is no failover lane at all.
 		sel.HandleOrDetached().Release()
+		fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 		if !p.shouldRetryWithPlan(r.Context(), failure, st.hardContinuation) || dispatched >= maxAttempts {
 			break
 		}

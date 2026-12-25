@@ -457,9 +457,14 @@ func TestCodexMessageFallbackIdentity(t *testing.T) {
 				_, rdb := newTestGateRedis(t)
 				rdb.AddHook(&convFixtureRedis{ctx: t.Context()})
 				book := sdkbridge.NewBook(rdb)
+				logs := &captureLogStore{}
 				p := newConvTestProxy(t, up.URL, convTestOpts{
-					accs: []convTestAcc{{id: 10, maxConc: 1}}, transport: domain.CodexResponsesTransportWS, book: book,
+					accs: []convTestAcc{{id: 10, maxConc: 1}}, transport: domain.CodexResponsesTransportWS, book: book, logs: logs,
 				})
+				fx := fallbackLog(t, p, 10, sdkbridge.WSFallbackLocalOversize)
+				attempts := &captureAttemptSink{}
+				p.SetAttemptLogs(attempts)
+				before := sdkbridge.WSFallbackStatsSnapshot()
 
 				// 复用连接时握手顺序不是业务顺序；每次同步请求返回后只看各连接新增的帧和 POST。
 				seen := make(map[*convWire]int)
@@ -491,8 +496,10 @@ func TestCodexMessageFallbackIdentity(t *testing.T) {
 						key = tc.lastKey
 					}
 					body := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"input":[{"role":"user","content":[{"type":"input_text","text":%q}]}]}`, stream, input)
-					code, out := postConv(t, p, key, body, tc.hdr)
-					require.Equal(t, http.StatusOK, code, out)
+					rec := postConvRecorder(t, p, key, body, tc.hdr)
+					out := rec.Body.String()
+					require.Equal(t, http.StatusOK, rec.Code, out)
+					require.Equal(t, "ws", rec.Header().Get(headerUpstreamTransport))
 					if stream {
 						require.Contains(t, out, `"type":"response.completed"`)
 					} else {
@@ -518,6 +525,23 @@ func TestCodexMessageFallbackIdentity(t *testing.T) {
 					require.Equal(t, id.metaWindow, id.windowHdr)
 				}
 				require.Equal(t, []bool{true, false, true}, businessWS, "业务请求应走 WS → POST → WS")
+				before.LocalOversize++
+				require.Equal(t, before, sdkbridge.WSFallbackStatsSnapshot())
+				require.Empty(t, attempts.snapshot())
+				require.NoError(t, p.rec.Close(t.Context()))
+				rows := storeRows(logs)
+				require.Len(t, rows, 3)
+				for _, row := range rows {
+					require.Equal(t, domain.ErrNone, row.ErrorType)
+					require.EqualValues(t, 30, row.TotalTokens)
+					require.Equal(t, stream, row.TTFTMS != nil)
+				}
+				samples := fx.records(t)
+				require.Len(t, samples, 1)
+				requireFallbackSample(t, samples[0], rows[1].RequestID, "openai-responses", "local_oversize", "codex-pat", 10)
+				require.Greater(t, samples[0]["frame_bytes"].(float64), float64(20000))
+				require.Equal(t, float64(8192), samples[0]["advertised_limit_bytes"])
+				require.Equal(t, true, samples[0]["ws_reused"])
 			})
 		}
 	}
