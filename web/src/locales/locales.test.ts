@@ -79,6 +79,10 @@ const DYNAMIC_SENTINELS = [
   // 否则页面显示英文蛇形字段名。P5 新增的 retention 计数（usage_org_group_hourly
   // 分区 DROP）曾漏登记——这里显式钉住（与 P4 org_transfer 同型先例）。
   'ops.stats.last_dropped_org_group_partitions',
+  'ops.stats.ws_fallback_local_oversize',
+  'ops.stats.ws_fallback_peer_1009',
+  'ops.stats.ws_fallback_upgrade_426',
+  'ops.stats.ws_fallback_cooldown_bypass',
   // 切片 C（spec temp-grant-reclaim）的孤儿授信回收 worker：worker 显示名按
   // `ops.workers.<name>` 动态查表（web/src/pages/ops.tsx），新计数字段 `ops.stats.<键>`
   // 同理——漏登记时页面显示原始蛇形名（`temp-reclaim` / `last_reclaimed`），

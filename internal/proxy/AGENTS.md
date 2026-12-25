@@ -319,6 +319,12 @@
 - `failoverLoopWithPlan` 先记录、归还租约，按 `CanRetry` 和 `failover_attempts` 决定是否继续。已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，沿用原调度策略。只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`。缺省同号等待 5 秒，所有退避加 0 至 1 秒抖动，合计上限 10 秒，每个请求只等一次。默认 `seed-429` 仍会冷却，禁止同号。
 - `BeginDelay` 占等待人数、缓冲容量和用户、Key、账号名额，保留已有用户和 Key 执行许可，不订阅并发释放。唤醒后用 `refreshGate` 重验，重用原计划和每跳价格预检。退避和后续派发共用失败派发开始时的预算，WS 预算只覆盖拨号。WS 停泊期间沿用唯一的 `wsAdmissionRead`，出现后继帧头即放弃重派，观察到断连或停机按 499 或 503 收尾。真实同号派发在 flow 中记 `retry`，跨号记 `failover`，放弃等待或预留不产生 attempt。
 
+## Codex Responses WS → HTTP 回退观测
+
+- `codex-conversation` 的 `ws_fallback_*` 是 SDK 进程级决策计数，不是实际 POST 或成功次数。`local_oversize` 是本地写前超限；`peer_1009` 是本条消息首个文本帧前对端以 1009 关闭（不能据此推断限制来源）；`upgrade_426` 是后端握手被拒；`cooldown_bypass` 只计数，不告警。选择的传输仍是 WS。
+- 缓存客户端经 `CaptureCodexWSFallback` 同步写入当前 `dispatchObservation`，包括流式读体时才决定的回退；无 owner 不补造归属。`failoverLoopWithPlan` 在本跳完成后按 `(template_id, 客户端 format, reason)` 独立领取每进程一分钟的非滑动窗口，只保留命中的标量。表不逐出，按历史模板 ID × 有限格式 × 三种原因增长。正常退出在清理和 `flow.settle` 后按跳序写 `codex websocket fallback to http`；时间戳不是决策时刻，后续重试可能延迟写出，panic 不写。
+- 按 `request_id` 和 `attempt_ordinal` 关联。握手不带长度和复用字段；消息的 `frame_bytes` 是最终 WS JSON 字节数，`advertised_limit_bytes=0` 表示未知，`ws_reused` 表示本次取用缓存连接。只读 SDK 事实，不扫描正文、不记录模型或身份材料，不改变重试、健康、计费。回退 HTTP 若又触发既有 4xx 指纹或 403 证据，各自独立观测。
+
 ## 关键不变量
 
 - **金额单位（spec money-unit-scale）：最小金额单位 = 1e-9 USD**（旧「毫分」1e-5 的
@@ -537,7 +543,7 @@
   排空窗口仍按节拍落盘）；`Close` 在停机预算内最后 Flush 一次，预算耗尽返回错误（不静默
   nil）；`FlushNow` 是测试屏障。`Stats()`
   扁平键：`conv_*` = `ConversationStats` 全部字段 + `conv_local_rejects`，`shape_*` =
-  `ShapeStatsSnapshot()` 全部字段；改字段须同步 `openapi.yaml` `WorkerStatus.stats` 注释与
+  `ShapeStatsSnapshot()` 全部字段，`ws_fallback_*` = `WSFallbackStatsSnapshot()` 全部字段，`cap_*` = 端点能力边界拒绝；改字段须同步 `openapi.yaml` `WorkerStatus.stats` 注释与
   `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`（`TestConversationWorkerStatsKeys` 对齐 SDK 字段）。
 - 客户端断连不进 failover 分类，未交付记 499（WS 已交付后中止沿用 200/abort）。网关本地错误
   不回显上游原文；原生 WS 的上游事件仍逐帧转发。Codex WS 面不喂任何客户端头（握手头只来自

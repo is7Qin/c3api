@@ -17,12 +17,9 @@ import (
 
 // Codex 会话簿 worker：会话簿的轮次写经有界队列异步落 Redis，本 worker 按固定节拍
 // 调 Book.Flush 排空；停机时在预算内最后 Flush 一次（尽量不丢已入队的轮次记录）。
-// Stats() 暴露会话簿计数（conv_*）、本地拒绝计数（conv_local_rejects）、进程级整形
-// 计数（shape_*）与能力边界拒绝计数（cap_count_tokens_unsupported）。
-//
-// 三个前缀是**语义分区**（`cmd/server/ops_stats_wiring_test.go` 的前缀门机械钉住）：
-// conv_ = 会话簿/转换面本地拒绝，shape_ = 进程级整形，cap_ = 端点能力边界拒绝（请求
-// 正确、能力不承载——不是上游故障，因此既不算 conv_ 也不算 error）。
+// Stats() 的四个语义前缀由 `cmd/server/ops_stats_wiring_test.go` 钉住：
+// conv_ = 会话簿/转换面本地拒绝，shape_ = 进程级整形，cap_ = 端点能力边界拒绝，
+// ws_fallback_ = SDK 选择从 WS 回退或直接绕过 WS 走 HTTP 的决策。
 //
 // 为什么在 sdkbridge 而不是 proxy：它 100% 是会话簿的生命周期（Flush 节拍、写入队列
 // 的停机预算、计数器折叠），与 HTTP/WS 转发语义无关；而它的验收必须直接替换 SDK 的
@@ -172,11 +169,11 @@ func (w *ConversationWorker) Close(ctx context.Context) error {
 
 // conversationWorkerStats /ops/workers 观测快照（handler.StatsProvider 形态）。
 // json 键清单同步义务：openapi.yaml WorkerStatus.stats description + web locales
-// ops.stats.*（前端缺 key 兜底显示原始字段名）。conv_* = 会话簿计数 + 本地拒绝；
-// shape_* = 进程级整形计数；cap_* = 端点能力边界拒绝计数。
+// ops.stats.*（前端缺 key 兜底显示原始字段名）。
 type conversationWorkerStats struct {
 	BookStats
 	ShapeStats
+	WSFallbackStats
 	ConvLocalRejects          int64 `json:"conv_local_rejects"`
 	CapCountTokensUnsupported int64 `json:"cap_count_tokens_unsupported"`
 }
@@ -194,6 +191,7 @@ func (w *ConversationWorker) Stats() any {
 	return conversationWorkerStats{
 		BookStats:                 w.book.Stats(),
 		ShapeStats:                ShapeStatsSnapshot(),
+		WSFallbackStats:           WSFallbackStatsSnapshot(),
 		ConvLocalRejects:          rejects,
 		CapCountTokensUnsupported: capRejects,
 	}

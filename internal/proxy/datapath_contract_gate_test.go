@@ -110,7 +110,8 @@ const (
 	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
 	// files_admission.go、files.go 和 files_upload.go 复用 firstDispatch 和现有租约释放点。
 	// retry_delay.go 只借用请求、计划和等待额度，租约释放仍在 dispatch 骨架。
-	datapathScanFiles     = 73
+	// codex_ws_fallback.go 只接收派发观测和标量，不接触 Selection 或租约。
+	datapathScanFiles     = 74
 	datapathContractSites = 102
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47

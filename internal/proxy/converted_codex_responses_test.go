@@ -90,7 +90,11 @@ func newConvertedCodexTestProxy(t *testing.T, credType credential.Type, accounts
 	// 出口池：调度器快照与 codex 适配层用**同一个**（M3 起 codex 客户端的
 	// transport 取自 sel.Egress.HTTP().Transport，两者不同源就等于没接线——
 	// 请求会绕过测试替身直接打真实 codex 端点）。
-	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
+	rt := newProxyOfficialRewriteTransportWithAssert(t, upstream)
+	if credType == credential.TypeSIWC {
+		rt = newFirstFrameGuardTransport(t, upstream)
+	}
+	egPool := testEgressPool(rt)
 	// 线程退役与配置批次（活跃集 + 账号删除）出口与生产同形：先构造共享表，再交给调度器与适配层。
 	codexClients := sdkbridge.NewClientTable()
 	schedCfg.Egress = egPool
@@ -120,7 +124,7 @@ func newConvertedCodexTestProxy(t *testing.T, credType credential.Type, accounts
 	wctx, wcancel := context.WithCancel(context.Background())
 	require.NoError(t, errlogW.Start(wctx))
 	t.Cleanup(func() { wcancel(); _ = errlogW.Close(context.Background()) })
-	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{})
+	codex := sdkbridge.NewCodex(failure, egPool, codexClients, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	p := New(cfg, sched, rec, clients, auth, nil, nil, errlogW, Deps{Codex: codex})
 	return p, store
 }
