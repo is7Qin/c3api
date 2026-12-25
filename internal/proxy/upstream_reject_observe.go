@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 
@@ -336,7 +337,8 @@ func truncateRunes(s string, max int) string {
 // 时是 responses 形：`input[]`/`input[].type`）。客户端原始形状在该点不可得；
 // 平台面整形只删不增，故被删类型会出现在指纹里——这正是观测意图。
 func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, truncated bool) {
-	root := gjson.ParseBytes(body)
+	// 仅在本函数内同步只读借用 body，返回的三个字段必须持有独立字节。
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
 	if !root.IsObject() {
 		// 非对象请求体（JSON 顶层数组/标量）：没有协议键可采。仍然回答「无键」，
 		// 不伪造成截断——指纹面本来就是空的。
@@ -352,6 +354,9 @@ func upstreamRejectFingerprint(body []byte) (topKeys, typeHist, keyHist string, 
 
 	sort.Strings(scan.topKeys)
 	topKeys, topTrunc := upstreamRejectShapeField(strings.Join(scan.topKeys, ","), scan.topClipped)
+	if len(scan.topKeys) == 1 {
+		topKeys = strings.Clone(topKeys) // 单键 Join 直接返回原串；多键和直方图已复制。
+	}
 	typeHist, typeTrunc := upstreamRejectHistogram(scan.typeHits, upstreamRejectTypeDistinctMax)
 	keyHist, keyTrunc := upstreamRejectHistogram(scan.keyHits, upstreamRejectKeyDistinctMax)
 	return topKeys, typeHist, keyHist, scan.overBudget || scan.depthClipped || topTrunc || typeTrunc || keyTrunc
@@ -383,7 +388,8 @@ func (s *upstreamRejectScan) walk(v gjson.Result, depth int) {
 	memberDepth := depth + 1
 	v.ForEach(func(k, val gjson.Result) bool {
 		name := k.Str
-		excluded := object && upstreamRejectNameExcluded(name)
+		// 根 input 是 Responses 协议项；非根 input 可能是工具实参，整棵跳过。
+		excluded := object && (upstreamRejectNameExcluded(name) || (depth != 0 && name == "input"))
 		if !excluded && s.nodes >= upstreamRejectNodeMax {
 			s.overBudget = true
 			return false

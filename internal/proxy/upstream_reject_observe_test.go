@@ -161,6 +161,46 @@ func TestUpstreamRejectObserveLogContract(t *testing.T) {
 	}
 }
 
+func TestUpstreamRejectObserveToolInput(t *testing.T) {
+	// 实参的直接成员是深度 6 的标量，不能靠深度裁剪隐藏泄漏或节点超限。
+	var large strings.Builder
+	for i := range 20001 {
+		large.WriteString(`"k` + strconv.Itoa(i) + `":0,`)
+	}
+	for _, tc := range []struct{ name, content, want string }{
+		{"type first", `{"type":"tool_use","input":{"type":"private_value"}}`, "tool_use=1"},
+		{"input first", `{"input":{"type":"private_value"},"type":"tool_use"}`, "tool_use=1"},
+		{"large input", `{"type":"tool_use","input":{` + large.String() + `"type":"private_value"}},{"type":"text"}`, "text=1,tool_use=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetUpstreamRejectGate()
+			fx := newRejectWarnFixture(t)
+			p := &Proxy{log: fx.logger}
+			body := []byte(`{"messages":[{"content":[` + tc.content + `]}]}`)
+			p.observeUpstreamReject("req-tool", domain.FormatAnthropic, "", 42, 8, "",
+				api.AttemptLanePrimary, 400, body, []byte(`{"error":{"code":"bad_tool"}}`))
+
+			recs := fx.records(t)
+			require.Len(t, recs, 1)
+			logBytes, err := os.ReadFile(fx.path)
+			require.NoError(t, err)
+			require.NotContains(t, string(logBytes), "private_value")
+			require.Equal(t, tc.want, recs[0]["req_type_hist"])
+			require.Equal(t, false, recs[0]["req_shape_trunc"])
+		})
+	}
+}
+
+func TestUpstreamRejectObserveOwnedFingerprint(t *testing.T) {
+	b := []byte(`{"input":[{"type":"message","content":[{"type":"input_text"}]},{"type":"function_call_output","output":[{"type":"input_image"}]}]}`)
+	top, types, keys, cut := upstreamRejectFingerprint(b)
+	clear(b)
+	require.Equal(t, "input", top)
+	require.Equal(t, "function_call_output=1,input_image=1,input_text=1,message=1", types)
+	require.Equal(t, "content=1,input=1,output=1,type=2", keys)
+	require.False(t, cut)
+}
+
 func TestUpstreamRejectObserveGateConcurrent(t *testing.T) {
 	var gate sync.Map
 	startTime := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC).UnixNano()
@@ -212,10 +252,17 @@ func BenchmarkUpstreamRejectGateSuppressed(b *testing.B) {
 }
 
 func BenchmarkUpstreamRejectFingerprint(b *testing.B) {
-	body := []byte(`{"type":"message"}`)
-	b.ReportAllocs()
-	for b.Loop() {
-		upstreamRejectFingerprint(body)
+	for _, tc := range []struct{ name, body string }{
+		{"small", `{"type":"message"}`},
+		{"1MiB", `{"type":"message","text":"` + strings.Repeat("x", 1<<20) + `"}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				upstreamRejectFingerprint(body)
+			}
+		})
 	}
 }
 

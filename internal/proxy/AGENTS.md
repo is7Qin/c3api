@@ -562,9 +562,10 @@
     观测点之后执行；其中**删除类**只会让被删类型留在指纹里（包装/映射类会新增结构，
     不改变该结论），这正是观测意图（要答「哪种请求形状被拒」，
     不是「平台最后放行了什么」）。
-  - **实现顺序固定**（`gjson` 的 `[]byte` 入口会把整个文档复制一次，`max_body_size`
-    默认 64 MiB）：①触发判据 ②取 `up_code`（零复制单键扫描 `strip_scan.go` 原语）
-    ③查限频门 ④门放行后才建直方图与 `logx.*` 字段 ⑤`Warn`。
+  - **实现顺序固定**：①触发判据 ②取 `up_code`（零复制单键扫描 `strip_scan.go` 原语）
+    ③查限频门 ④门放行后才建直方图与 `logx.*` 字段 ⑤`Warn`。仅在 `upstreamRejectFingerprint`
+    内同步只读借用请求体，避免 `gjson.ParseBytes` 整体复制。三个返回字段均持有独立字节：
+    单个合法顶层键须 `strings.Clone`（`Join` 会返回原串），多键和直方图已在拼接时复制。
   - **限频键 `(template_id, format, up_code)` 1/min，包级 `sync.Map`**（照
     `bodyPatchWarnGate` 先例）；`up_code` 入键前**复制并截断 ≤64**（不得持有 `respBody`
     子串）。**该表无逐出**（同 `bodyPatchWarnGate`）：基数由「上游码集 ×
@@ -585,10 +586,11 @@
     `{"a":{"b":{"c":{"d":{"e":{"f":1}}}}}}` 都不置）；数组分支不得无界递归。
     `metadata`/`client_metadata`/
     `turn_metadata`（`*metadata` 后缀）、`*.properties`/`*.schema`/`*.json_schema`/
-    `*.arguments`/`*.headers` 的**整棵子树不下探**——不占节点/深度预算、不置
+    `*.arguments`/`*.headers` 和**非根 `input`** 的整棵子树不下探——不占节点/深度预算、不置
     `trunc`、容器名不进 `req_key_hist`；顶层键名面 `req_top_keys` 仍按顶层键集合
-    输出（含 `metadata` 等容器名）。客户端内容面：两万成员的 `metadata` 不得把被拒
-    item 类型挤出日志。**脱敏覆盖范围 = 四个上游自由文本字段**
+    输出（含 `metadata` 等容器名）。Messages 的 `tool_use.input` 是工具实参，不采其中的
+    `type`，也不挤掉相邻类型；Responses 根 `input` 下的内容和工具结果类型仍可见。
+    **脱敏覆盖范围 = 四个上游自由文本字段**
     （`up_message`/`up_code`/`up_type`/`up_param`）：四者都是上游可控文本，进
     `logx` 前一律过 `redactPatchKey(…, upstreamKey)`（上游回显的账号 key 不得进进程
     日志，见 `AGENTS.md` 反模式 #12；空 key 零分配快路径，脱敏只在限频门放行后
