@@ -54,8 +54,7 @@ type priceSnapshot struct {
 const pricingReloadPage = 1000
 
 // pricingReloadDetachTimeout 定价写面统一出口内 DB 重载的有界超时：脱离请求 ctx
-// （WithoutCancel）避免客户端断开吞掉快照换代，有界避免写面被慢装载拖住
-// （先例 reloadSupplierView，service.go）。
+// （WithoutCancel）避免客户端断开吞掉快照换代，有界避免写面被慢装载拖住。
 const pricingReloadDetachTimeout = 30 * time.Second
 
 // ReloadPricingAndNotifyCompiler 快照重载 + 编译通知（定价写面统一出口）：

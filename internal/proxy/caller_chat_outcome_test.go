@@ -114,6 +114,34 @@ func TestChatStreamingSuccessPreservesProtocolBytesAndUsage(t *testing.T) {
 	require.Equal(t, int64(7), store.logs[0].OutputTokens)
 }
 
+func TestChatStreamingUsageEventName(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix  string
+		input, output int64
+	}{
+		{"data-only", "", 5, 7},
+		{"message", "event: message\n", 5, 7},
+		{"progress", "event: progress\n", 0, 0},
+		{"Message", "event: Message\n", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := tc.prefix + `data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":7}}` + "\n\n" +
+				`data: {"choices":[],"usage":null}` + "\n\ndata: [DONE]\n\n"
+			up := rawSSEUpstream(t, wire)
+			store := &captureLogStore{}
+			p := newTestProxyTimeoutLogs(t, up.URL, 1, store)
+			rec := postChatStream(t, p)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Equal(t, wire, rec.Body.String())
+			rows := drainLogs(t, p, store)
+			require.Len(t, rows, 1)
+			require.Equal(t, domain.ErrNone, rows[0].ErrorType)
+			require.Equal(t, tc.input, rows[0].InputTokens)
+			require.Equal(t, tc.output, rows[0].OutputTokens)
+		})
+	}
+}
+
 func TestChatNonStreamingSuccessPreservesUsageAndTTFT(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()

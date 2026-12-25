@@ -25,7 +25,7 @@ import (
 // **为什么经 `internal/sdkbridge` 而不是直接 import codex-sdk**：SDK 只允许出现在
 // sdkbridge（`internal/sdkbridge/boundary_gate_test.go` 的双向白名单）。门禁要遍历
 // 全量码表 ⇒ 走 `sdkbridge.QuotaCodes()`（转发 SDK 的只读枚举）与
-// `sdkbridge.UpstreamCodeStatus`，于是本文件的 import 边是
+// `sdkbridge.UpstreamStatusFrom(code, "")`，于是本文件的 import 边是
 // `domain_test → {domain, sdkbridge}`，而 sdkbridge 反向 import domain（`codex.go`
 // 等 49 个文件）。这**不是环**：`domain_test` 是外部测试包，是**独立于 `domain` 的
 // 另一个包**，也没有任何包 import 它，因此 `domain_test → sdkbridge → domain` 这条链
@@ -68,7 +68,7 @@ func TestUsageFaceCodeParity(t *testing.T) {
 				require.NotEmpty(t, why, "例外 %q 必须写理由", key)
 				continue
 			}
-			status, hit := sdkbridge.UpstreamCodeStatus(key)
+			status, hit := sdkbridge.UpstreamStatusFrom(key, "")
 			require.Truef(t, hit,
 				"容量族键 %q 不在 SDK 配额族里：数据面会把它当未知码（5xx + 客户端 502），"+
 					"探测面却判限流；要么加进 SDK 的 upstreamQuotaStatusCodes，要么写进例外清单并给理由", key)

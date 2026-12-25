@@ -132,8 +132,8 @@ var responseCreateTypeBytes = []byte("response.create")
 
 // wsClientFrameHook 构造 relayWS 的**客户端→上游**帧 hook（spec §7.2/§7.4/§10 P4）：
 //   - 无该格式层或 body 面为空（无 set/delete）⇒ nil（relayWS 快路径，零成本）；
-//   - 返回闭包后逐帧先做**零分配首键字节扫描**（scanKeyValue，与
-//     isResponsesCompleted/isResponsesCreated 同款）判顶层 type == "response.create"；
+//   - 返回闭包后逐帧由 isResponseCreateFrame 零分配扫描顶层 type，
+//     只按裸字节精确匹配 "response.create"；
 //     未命中（response.cancel / 其他控制帧 / 非 JSON）返回 nil = 原样转发，**字节
 //     不变、不复制帧、不解析帧**；
 //   - 命中才执行 body patch——**复用 bodyPatch**（domain.ApplyRequestPatch 是唯一

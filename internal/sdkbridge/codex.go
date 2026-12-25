@@ -731,10 +731,7 @@ func closeWSIdleConns(clients []*codexsdk.HTTPClient) {
 // 第二例）。判"codex 用量上游失败"只许用本包的值或 codexproto.ErrKindUpstream，
 // 不要拿 serviceerr 的那个取代它。
 
-// ErrAuthExpired 凭据失效分类错误（GetUsageSnapshot 错误面——IsFatal 纯判定
-// 零副作用：usage 查询面不重复上报不摘除——凭据失效由会话路径（Dial/
-// Responses）经 FatalAuth 上报，防循环；凭据变更后 entry sig 重建自然恢复。
-// upstream_error 映射输入）。
+// ErrAuthExpired 是 GetUsageSnapshot 的凭据失效分类错误。分类本身不补报、不摘除条目。
 //
 // 保留为**值**（老调用方与老测试认它）；新的判定请用 &codexproto.Error 的 Kind。
 var ErrAuthExpired = errors.New("codex: usage auth expired")
@@ -1197,16 +1194,12 @@ func fromSDKUsage(u *codexsdk.UsageStatus) *domain.CodexUsageSnapshot {
 //
 // 语义（§2 接线）：建立到上游的 Responses WebSocket 连接——Auth 是账号级长存的
 // 句柄（at 缓存/单飞/rt 轮换在 Auth 内，与 HTTP 面共享；WS 连接本身 per-请求不
-// 缓存）。id 是本次连接的身份（握手头 + 帧内 metadata + ts 落点）；opts 由网关侧
-// 组装（codex_responses_ws.go——WithPingInterval(0) 等；SDK 侧按 codex 形状归一
-// WS 帧）；端点归 SDK 官方默认（wss://chatgpt.com/backend-api/codex/responses，
-// transport 观察为 https）。错误翻译（translateDialError）：
+// 缓存）。id 是本次连接的身份（握手头 + 帧内 metadata + ts 落点）；DialCall 经
+// CallRequest.wsIdentity 传入 WithConversation 或 WithFirstFrame，这里追加出口
+// WithTransport。WS 帧归一与默认端点由 SDK 负责。错误翻译（translateDialError）：
 //   - *DialError → 信封包装（EnvelopeError——StatusCode()/RawJSON()/Unwrap
 //     链，Refreshed 语义保留：已轮转重连一次仍失败 → 网关避免双份刷新）
-//   - 裸错误（401 轮转路径 refresh 失败——client.go:391-394 透传，不包
-//     DialError）→ translateError 既有双分支：fatal 类（RefreshOAuthError /
-//     AccountDisabledError）→ 统一回调单次上报 + 原样透传（网关"该请求不转
-//     移"，IsFatal 判定）；RefreshError/网络 → 原样透传（网关正常 failover）
+//   - 其余错误交给 translateError；账号级 fatal 去重上报并原样返回，是否换号由网关决定。
 //
 // 读帧空闲上限（仅 WS）不在这里设：SDK 默认 5 分钟（对齐上游
 // DEFAULT_STREAM_IDLE_TIMEOUT_MS；只计"一次取帧等待里没有任何可交付帧"，Ping/Pong
@@ -1637,8 +1630,7 @@ func asFatal(err error) error {
 	return nil
 }
 
-// IsFatal 网关侧 fatal 判定（§5：Dial 裸错误 fatal 类 → 该请求不转移，由
-// handleCodexDialError 调用）：与 asFatal 同构导出（errors.As 穿透信封链）。
+// IsFatal 仅判定错误链是否包含账号级终止错误，不决定请求是否重试。
 func IsFatal(err error) bool { return asFatal(err) != nil }
 
 // --- domain ↔ codexsdk 双向转换（集中本文件 + 转换单测防漂移） ---

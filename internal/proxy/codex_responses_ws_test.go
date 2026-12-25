@@ -1346,21 +1346,12 @@ func TestCodexWSAdapterMissing(t *testing.T) {
 
 // --- 心跳单源（30s 节奏——本地可编程面） ---
 
-// manualWSPingUpstream 手动 WS 服务端（心跳计数专用）：coder/websocket 的
-// ping 帧由库内部自动回 pong、不向应用面暴露（read.go readLoop→handleControl），
-// 帧级计数需手动解析：Hijack + 101 + 逐帧读（掩码解包）→ ping 计数/时间戳 +
-// 回 pong + 数据帧回声 + 关闭帧回执。
-type manualWSPingUpstream struct {
-	mu        sync.Mutex
-	pings     []time.Time
-	closeCode int
-}
-
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-func newManualWSPingUpstream(t *testing.T) (*httptest.Server, *manualWSPingUpstream) {
+// newManualWSPingUpstream 手动解析 WS 帧，记录 Ping 到达时刻并原样回送 Pong 载荷。
+func newManualWSPingUpstream(t *testing.T) (*httptest.Server, <-chan time.Time) {
 	t.Helper()
-	m := &manualWSPingUpstream{}
+	pingTimes := make(chan time.Time, 3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _, err := w.(http.Hijacker).Hijack()
 		if err != nil {
@@ -1406,16 +1397,13 @@ func newManualWSPingUpstream(t *testing.T) (*httptest.Server, *manualWSPingUpstr
 				payload[i] ^= mask[i%4]
 			}
 			switch opcode {
-			case 0x9: // ping → 计数 + 回 pong（payload 必须回显——coderws Ping
-				// 按 payload 匹配 activePings conn.go:328-332）
-				m.mu.Lock()
-				m.pings = append(m.pings, time.Now())
-				m.mu.Unlock()
+			case 0x9: // ping → 回 pong（coderws 按 payload 匹配）
+				select {
+				case pingTimes <- time.Now():
+				default: // 观测不能阻塞 Pong
+				}
 				_ = writeManualFrame(conn, 0x0A, payload)
 			case 0x8: // close → 回执
-				m.mu.Lock()
-				m.closeCode = int(binary.BigEndian.Uint16(payload))
-				m.mu.Unlock()
 				_ = writeManualFrame(conn, 0x08, payload)
 				return
 			case 0x1: // text → 回声
@@ -1424,13 +1412,7 @@ func newManualWSPingUpstream(t *testing.T) (*httptest.Server, *manualWSPingUpstr
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv, m
-}
-
-func (m *manualWSPingUpstream) pingsSnapshot() []time.Time {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return append([]time.Time(nil), m.pings...)
+	return srv, pingTimes
 }
 
 // writeManualFrame 手动 WS 帧写出（服务端侧，不掩码）：7-bit 直接长度 +
@@ -1449,12 +1431,10 @@ func writeManualFrame(conn net.Conn, opcode byte, payload []byte) error {
 	return err
 }
 
-// TestCodexWSHeartbeatCadence 心跳单源节奏：编排层 30s（测试缩短 200ms）节奏
-// 发 WS ping——SDK 已 WithPingInterval(0) 禁内部心跳（单一所有者），仅编排层
-// ticker；pong 由上游自动回（Ping 解除阻塞）；节奏断言（间隔 ≈ 200ms，无双
-// 源翻倍速率）。
+// TestCodexWSHeartbeatCadence 只有 relayWS 定时发 Ping（30s，测试缩短到 200ms）。
+// 上游回 Pong 解除阻塞，检查 Ping 间隔没有因双重心跳而缩短。
 func TestCodexWSHeartbeatCadence(t *testing.T) {
-	up, m := newManualWSPingUpstream(t)
+	up, pingTimes := newManualWSPingUpstream(t)
 	pat := "pat-1"
 	store := &captureLogStore{}
 	p, _ := newTestCodexWSProxy(t, credential.TypeCodexPAT,
@@ -1465,6 +1445,7 @@ func TestCodexWSHeartbeatCadence(t *testing.T) {
 	defer srv.Close()
 	c := dialResponsesWS(t, srv)
 	defer c.CloseNow()
+	start := time.Now()
 	require.NoError(t, c.Write(context.Background(), websocket.MessageText,
 		[]byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
 	// 排空回声帧（背景读——注意：coderws Read 的 ctx 过期会拆连接，绝不能用
@@ -1484,26 +1465,23 @@ func TestCodexWSHeartbeatCadence(t *testing.T) {
 		}
 	}()
 
-	// 等 ≥3 个 ping（窗口 2s——200ms 节奏 3 个需 ~600ms；慢机余量足）
-	deadline := time.Now().Add(2 * time.Second)
-	for len(m.pingsSnapshot()) < 3 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	var pings [3]time.Time
+	watchdog := time.After(2 * time.Second)
+	for i := range pings {
+		select {
+		case pings[i] = <-pingTimes:
+		case <-watchdog:
+			t.Fatalf("2s 内只收到 %d 个 Ping", i)
+		}
 	}
-	pings := m.pingsSnapshot()
-	require.Len(t, pings, 3, "编排层心跳必须按节奏到达（200ms×3）")
-	require.LessOrEqual(t, len(pings), 8, "无双源翻倍速率（SDK 心跳已禁）")
-	// 间隔断言：≈200ms 节奏（[50ms, 500ms]——慢机 ticker 抖动余量）
+	// 单个间隔允许调度抖动；从首帧发送前计时，避免首次观测延迟缩短测量跨度。
 	for i := 1; i < len(pings); i++ {
 		gap := pings[i].Sub(pings[i-1])
-		require.GreaterOrEqual(t, gap, 50*time.Millisecond, "无翻倍速率（双源）")
-		require.LessOrEqual(t, gap, 500*time.Millisecond, "节奏不塌缩")
+		require.GreaterOrEqual(t, gap, 50*time.Millisecond, "相邻 Ping 过密")
+		require.LessOrEqual(t, gap, 500*time.Millisecond, "相邻 Ping 间隔过长")
 	}
-	// 会话正常收尾（客户端关闭 → abort 记录——与 aiclient 路径同语义；上游
-	// 关闭传播帧为 no-op：relayCancel 已先拆 SDK 连接，与 aiclient 路径行为
-	// 等价——该面不单独断言）。relay 收尾异步（client-loop 错误传播 → 分类 →
-	// finish → 槽释放）：等槽释放（relay 完成）后关 recorder 排空再断言。
-	// 注：abort 双轨（usage_logs 放行 + err_logs 错误明细）——store 可能有 2
-	// 条，按 error_type 匹配断言。
+	require.GreaterOrEqual(t, pings[2].Sub(start), 5*p.wsHeartbeatInterval/2, "第三个 Ping 到达过早，疑似双倍心跳")
+	// relay 先释放槽位再报告结果；客户端关闭后分别等槽位释放和 abort 记录（任一轨）。
 	c.CloseNow()
 	require.Eventually(t, func() bool {
 		ri, ok := p.sched.Runtime(10)

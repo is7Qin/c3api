@@ -385,7 +385,7 @@ func (f *anthropicUsageFrame) mergeToolUse(dst *domain.ToolCallCounts) {
 	}
 }
 
-// responsesCompletedUsage 流式 response.completed 帧 → 元组 + ok（
+// responsesCompletedUsage 提取 HTTP 已分类的 completed / incomplete 帧用量（
 // 前缀 response.usage.*；cr/cc 在 input_tokens_details.cached_tokens /
 // cache_write_tokens）。显式 null / 缺失 → ok=false（调用方保留此前值）。
 func responsesCompletedUsage(data []byte) (usageTuple, bool) {
@@ -408,32 +408,6 @@ func responsesBodyUsage(data []byte) (usageTuple, bool) {
 		return usageTuple{}, false
 	}
 	return usageFieldsFromInterval(raw, inputTokensKeyBytes, outputTokensKeyBytes, inputTokensDetailsKeyBytes), true
-}
-
-// responsesTerminalUsage 流式热路径的**字节入口**（只有裸字节、没有帧分类结果的
-// 站点用它，例如 WS 轮的 `round.observeTerminal`）：终态帧 → 元组 + ok。
-//
-// 判据**不自己比字节**：复用 `classifyResponsesData`（帧分类唯一实现，含 wire 前缀
-// 快路），接受 `response.completed` **或** `response.incomplete`。此前这里自带一份
-// `bytes.Equal(type, completedTypeBytes)`，于是 incomplete 帧恒返 false——
-// 而 `response.incomplete` 的 usage 是那一轮**唯一**的用量（`max_output_tokens`
-// 截断是合法的一轮），漏取等于计 0（spec backlog-behavior-fixes S2）。
-//
-// **不含 failed**：`response.failed` 也带 `response.usage`，但那一轮没有可交付产出，
-// 记账走错误行（见 `respFrameKind.usageTerminal`）。
-//
-// 已有 `responsesFrameInfo` 的站点（`caller_responses` / `codex_responses_http`）与
-// 已有 `respFrameKind` 的站点（`ws_relay`）**不要**走本函数：它们各自的谓词
-// （`info.usageTerminal()` / `kind.usageTerminal()`）是同一事实的零成本形态，再调
-// 本函数等于每帧多分类一次（§10-3 的口径）。
-//
-// missing 语义与其余提取同族：终态命中但 response.usage 缺失或为 null（error 终态
-// 形状）→ ok=false（调用方保留此前累积值，不用零值覆盖）。
-func responsesTerminalUsage(data []byte) (usageTuple, bool) {
-	if !classifyResponsesData(data).usageTerminal() {
-		return usageTuple{}, false
-	}
-	return responsesCompletedUsage(data)
 }
 
 // --- 字节扫描 helper（spec 2026-08-15-gc-opt-ab gjson 多遍扫描 →
@@ -1120,8 +1094,8 @@ func (c *respStreamCounts) reset() {
 }
 
 // onFrame HTTP 全车道唯一计数入口（spec §4.10）：入参是**已分类**的帧种类
-// （classifyResponsesFrame 一次解析，四车道共用唯一实现）——本函数不再自行扫
-// type/JSON 键。空行门（截断末帧不计 calls）已在分类器内完成（R7.3）。
+// （classifyResponsesFrame 一次分类），不再扫描 type。空行门（截断末帧不计 calls）
+// 已在分类器内完成（R7.3）。
 func (c *respStreamCounts) onFrame(kind respFrameKind, data []byte) {
 	switch kind {
 	case respFrameItemDone:

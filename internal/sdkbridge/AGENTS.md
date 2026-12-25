@@ -11,9 +11,11 @@
     池派生的 `eg.Codex.Transport`（关闭自动压缩的独立连接池，`egressCodexTransport`）；
     `eg.Codex == nil` 时回退 `eg.HTTP.Transport`——只为测试里手写的 `egress.Client`
     字面量，生产不会出现。
-  - 每请求身份由 proxy 给出：`ResponsesPrepared`/`StreamBodyPrepared` 收 `codexsdk.Identity`
-    （会话路径由 SDK 会话簿 `Prepare` 合成，槽位路径为 `Selection.IdentityFor`）；WS 拨号
-    `DialPrepared` 透传 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`。
+  - proxy 传入 `CallRequest`，由本层组装身份。HTTP 会话路径经 SDK 会话簿 `Prepare`，
+    槽位路径由 `ThreadHandle.identity` 按 `Frame` 组装；WS 拨号
+    `DialCall` 经 `wsIdentity` 传入 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`，
+    `DialPrepared` 追加出口 `WithTransport`。只有网关 `relayWS` 定时发 Ping（30s，Pong 超时 10s）；
+    读帧空闲上限由 SDK 默认值控制，Ping/Pong 不续期。
   - **会话簿的取舍在选号侧，不在本层**（spec `platform-session-sticky-slots` §2.4）：
     SIWC 打平台面（`store=false`，原生 WS 仅同连接临时续接），SDK 对「平台面 +
     WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），且那个错误不是
@@ -220,33 +222,31 @@
 - **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
   `inband-input-error-kind` + `siwc-quota-error-semantics` + `upstream-failure-faces`）：
   `UpstreamStatusFrom(code, typ string) (int, bool)` 是「上游错误载荷 → HTTP 等价状态」的
-  **唯一归因入口**：`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的
+  **唯一归因入口**：先查 `code`，未命中时 `typ` **只查耗尽族**（`usage_limit_reached` 的
   实证承载就是 `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error`
-  之类静默升格成 429）。`UpstreamCodeStatus(code)` 保留为 `typ` 空载的旧名（薄包装，
-  签名与语义零变化）。本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
+  之类静默升格成 429）。仅查码用 `UpstreamStatusFrom(code, "")`。
+  本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
   档位的第二套映射——码表只有 SDK 里的一份，现在是**两族**
   （`upstreamInputStatusCodes`：12 个输入内容类码（含 6 个音频输入码）⇒ 400；
   `upstreamQuotaStatusCodes`：**8** 个配额/限流族码 ⇒ 429，内含**耗尽族 4 码**），网关只
   消费结论。
-  `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本），唯一消费者是
-  `internal/domain` 的 `TestUsageFaceCodeParity`——双向一致门禁靠它遍历 SDK 侧，因此
+  `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本）。
+  `internal/domain` 的 `TestUsageFaceCodeParity` 双向一致门禁靠它遍历 SDK 侧，因此
   门禁本身**不需要** import `codexsdk`，`boundary_gate_test.go` 的白名单不变。
-  `QuotaExhaustionCodes() []string` / `IsQuotaExhaustion(code)` 转发 SDK 的**耗尽族子枚举**
-  （4 码；两组不交、并集 == `QuotaCodes()` 全集，由 SDK 侧分区用例钉住）。它同时驱动
-  「429 归因」与「相对冷却下限 10m」两件事——一个枚举两处消费，宿主不得自建码集。
+  `QuotaExhaustionCodes()` 转发 SDK 的耗尽族枚举供测试核对；生产的 `typ` 回退和
+  相对冷却下限 10m 都用 SDK 的 `IsQuotaExhaustion` 判断成员资格。
   `HTTPErrorCode(err) string` 是**首帧守卫路径的码回读口**：`errors.AsType[*codexsdk.HTTPError]`
   沿 `EnvelopeError.Unwrap` 链取 `HTTPError.Code`（无则空串）。`Code` 只在守卫路径非空——
   守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，这是网关
   唯一能回读该码的转发点；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
   恒空 ⇒ 调用方按「无码」退回 BASE 规则档位冷却。
-  `ok=false` = 空码 / 未知码 / 任何不在表内的输入；**表内码的大小写变体照常命中**
+  `ok=false` = `code` 未命中且 `typ` 也未命中耗尽族；**表内码的大小写变体照常命中**
   （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
   但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内
   `rate_limit_exceeded` 是两个键，照旧 `ok=false`）。
-  `ok=false` 是**正常返回值**，
-  调用方必须退回 BASE 口径（5xx + 保留换号），**不得**把 0 当成功状态、也不得把未知码
-  猜成 4xx。这是本包存在的结构性理由：`internal/proxy` 的 `boundary_gate_test.go` 只
-  允许本包 import `codexsdk`，proxy 要查码表只能经这里。
+  `ok=false` 由调用方兜底：流内载荷归因中 SSE 按 5xx 处理，原生 WS 可先用顶层
+  `status`（400..599）。不得把 0 当成功状态或从未知码猜测 4xx。生产代码仅本包
+  可 import `codexsdk`（`internal/sdkbridge/boundary_gate_test.go`）。
 
 ## Codex Responses 403 诊断
 
@@ -504,8 +504,7 @@
 - 2026-12（`upstream-failure-faces`）：
   - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
     `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）与 `HTTPErrorCode(err)`（首帧守卫
-    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）；
-    `UpstreamCodeStatus` 成为 `typ` 空载的薄包装。
+    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）。
   - `siwc_cred.go` 在 `buildSIWCAuth` 里给条目置 `firstFrameGuard = true`（**唯一置位
     点**：凭据类型在那里已经定了），`codex.go` 的 `clientOnEgress` 据此对 SDK 客户端
     调 `EnableFirstFrameGuard()`——平台面的「200 之后、内容帧之前」错误声明因此在
@@ -522,9 +521,8 @@
     `TestFailureRetryWorkerRejectsEmptySource` / `TestQuotaExhaustionCodes` /
     `TestUpstreamStatusFrom`。
 - 2026-12（`siwc-quota-error-semantics`）：新增 `QuotaCodes()`（转发 SDK 配额族枚举，
-  排序副本；唯一消费者是 `internal/domain` 的双向一致门禁）；`upstream_status.go` 的
+  排序副本，供 `internal/domain` 的双向一致门禁使用）；`upstream_status.go` 的
   契约注释与本节从「输入内容类码 ⇒ 400」改为「输入族 400 + 配额族 429」。
-  `UpstreamCodeStatus` 签名与语义零变化（仍然只转发、不持有副本）。
 - 2026-12（`codex-siwc-login` S2a）：新增 `siwc_cred.go`（SIWC domain→SDK 映射 +
   `buildSIWCAuth`）；`codexEntry.expiresAt` 从裸字段改为 `atomic.Pointer[time.Time]`
   槽，`rotateWriteback` 读槽（codex 面仍是构造期旧值，SIWC 面是最近一次轮转的真实
@@ -582,7 +580,7 @@ go test ./internal/sdkbridge/ -run TestSDKImportsOnlyInBridge -count=1
 go test ./internal/sdkbridge/ -run TestStreamBodyOnce -count=1
 go test ./internal/sdkbridge/ -run 'TestGenerateImageOnce|TestSearchOnce|TestOneShot' -count=1
 go test ./internal/sdkbridge/ -run TestCodexEgressTransportNoAutoGzip -count=1
-go test ./internal/sdkbridge/ -run 'TestUpstreamCodeStatus|TestUpstreamStatusFrom|TestQuotaExhaustionCodes' -count=1
+go test ./internal/sdkbridge/ ./internal/domain/ -run '^Test(UpstreamStatusFrom|QuotaCodes|QuotaExhaustionCodes|UsageFaceCodeParity)' -count=1
 go test ./internal/sdkbridge/ -run 'TestWarnPlatformGeneric|TestSIWCPlatformBody' -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestHandleFailureStale|TestClientTableRaisesFailureEpochOnReuse|TestCredentialFailureDroppedWarns' -count=1 -v
 go test ./internal/sdkbridge/ -run 'TestCodexUnprepared|TestCodexCredentialMethodsDoNotBypassPrepare|TestCodexPrepared' -count=1 -v

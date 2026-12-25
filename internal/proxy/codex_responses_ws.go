@@ -24,8 +24,8 @@ import (
 // 面现在只经 sdkbridge —— 本包不再 import codex-sdk）。与 aiclient 路径同构的编
 // 排（合一骨架 relayWS + 传输适配抽 5 方法传输接口
 // wsRelayTransport，见 ws_relay.go）：双向帧中继（客户端帧经 SDK 按 codex
-// 形状归一）/ 帧分类与 usage 嗅探（`classifyResponsesFrame` + `responsesTerminalUsage`
-// 复用）/ 关闭分类（relayClassify/recordClose 复用）/ 心跳（30s Ping + 10s
+// 形状归一）/ `round.observeWS` 经 `classifyResponsesWSData` 分类，按轮采样用量
+// （`round.observeWSTerminal`）/ 关闭分类（round.classifyClose）/ 心跳（30s Ping + 10s
 // pong 超时同款）——
 // 差异收口在本文件：传输面 = *sdkbridge.Stream（具体薄壳，五方法纯转发，
 // SDK 的 *codexsdk.Client 经此壳实现 wsRelayTransport）与每帧判死钩子
@@ -50,24 +50,15 @@ var errCodexExtMissing = errors.New("codex account missing account_ext snapshot 
 
 // dialCodexWS 组装一次 codex WS Dial（凭当前请求选中账号 cred）：
 //   - 凭据线：sel.Ext 快照 → AccountCredential 派生（relay 线；热路径零 DB）
-//   - 端点归 SDK 官方默认（wss://chatgpt.com/backend-api/codex/responses）
-//   - 会话身份（请求数据）：会话路径（sel.Conversation）经 WithConversation 由
-//     会话簿逐帧合成（Dial 的 id 传零值，turn-state 由会话簿按轮次管理）；槽位
-//     路径 Dial 收 sel.IdentityFor(first)，不带也不捕获 turn-state
-//   - frame 是本次尝试将要写出的首帧（已按当次 sel 改写模型）：用于判定
-//     Turn.First 与握手的 routing-hint/turn-metadata（WithConversation /
-//     WithFirstFrame）；不经 codexRequestPrep，不会二次 Prepare
-//   - WithPingInterval(0)：禁 SDK 内部心跳（心跳单源——编排层 30s+10s）
+//   - 端点、帧整形和握手头由 SDK 按 profile 选择，不透传客户端头（spec §12）
+//   - 会话路径经 WithConversation 由会话簿逐帧合成身份；槽位路径传入
+//     sel.HandleOrDetached().Thread()，由 sdkbridge 按首帧组装身份（WithFirstFrame）
+//   - 只有 relayWS 主动发送心跳（每 30s Ping，等待 Pong 最多 10s）
 //   - WS 读帧空闲上限由 SDK 默认值负责（300s = 上游 DEFAULT_STREAM_IDLE_TIMEOUT_MS；
 //     只计"一次取帧等待里没有任何可交付帧"，Ping/Pong 不续命）。本车道不设、也不许
 //     用 WithTimeout 替代——那是整段请求上限，会切断长流。代价要记住：上游 relay 走
 //     pull，轮与轮之间静默超过预算时 SDK 会关掉整条会话（不可复用、不重试），客户端
 //     收到 1011；这是对齐真实客户端的取舍（见 SDK TRANSPORT.md）
-//   - SDK 侧按 codex 形状归一（无条件，不可关）：WS 19 键白名单过滤 + 强制
-//     store:false——违禁顶层键（如 max_output_tokens）被剥、store 恒 false
-//     （对齐真实 codex；归一后 prepareFrame 照常注入 client_metadata）
-//   - 透传头：**无**（spec §12）—— 该面只发 SDK 自己写的头，客户端头一律不递；
-//     握手头仅来自 SDK（伪装身份、beta、session 四元组、Authorization）。
 //
 // 返回本次连接的**来源凭据句柄**（prep）：判死帧的事件回流必须带这个版本
 // （`FatalPrepared`），不能按 accountID 重新取"此刻的条目"——那会毒化管理面
@@ -89,18 +80,11 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, r
 	if err != nil {
 		return nil, sdkbridge.Prepared{}, facts, err
 	}
-	// 会话路径：身份由会话簿逐帧合成（Dial 的 id 必须为零值，且不与 WithFirstFrame
-	// 同设）；槽位路径：按首帧判定 Turn.First。两条路径的握手 routing-hint 与
-	// turn-metadata 都按随后第一次 Send 的帧计算：frame 必须与 relayWS 实际写出的
-	// 首帧逐字节相同（调用方传同一份字节）。
-	// 身份与首帧一次给全（CallRequest）：会话路径由会话簿按三元组合成，槽位路径取
-	// 线程句柄；两侧的 Turn.First 与握手 routing-hint 都由**同一份 frame** 判定。
+	// 身份判定和首次 Send 必须使用同一份首帧（已按本次 sel 改写模型）。
 	call := sdkbridge.CallRequest{Thread: sel.HandleOrDetached().Thread(), Frame: frame}
 	if req, ok := p.bookRequest(r.Context(), sel, prep); ok {
 		call.Book = p.conversations.Call(req, frame)
 	}
-	// 裁决（spec §12）：codex 面不透传任何客户端头，握手头全由 SDK 生成（伪装身份、
-	// beta、session 四元组、Authorization）；此处不喂任何客户端头。
 	// 拨号超时上限同款（黑洞上游不回 101）：超时 → SDK dialStatus(nil)=0 →
 	// DialError{StatusCode:0} → handleCodexDialError 既有 default 分支连接级
 	// 转移（零新分支；wrapped ctx 取消不向上传播，不落 499）。
@@ -200,10 +184,6 @@ func sniffCodexWSDeath(f []byte) error {
 	}
 	return sdkbridge.ClassifyFatal(f)
 }
-
-// 伪装身份注入源：api.Selection.IdentityFor 一次给全四元组
-// （installation_id / session_id / thread_id / window_id，全部取自槽状态）——
-// proxy 不再回账号 ext 拼装，杜绝 installation 双源。
 
 // bufferedTransport 单帧回放：给"首帧判死预读"用。
 //

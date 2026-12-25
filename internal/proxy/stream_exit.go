@@ -179,7 +179,7 @@ func (e clientStreamError) writeFrame(out *sserelay.Output, format domain.Reques
 // （Chat/Responses/Images = OpenAI 形态；Anthropic = type:error 信封）。
 //
 // clientTerminalSeen 表示**客户端已经收到过终态事件**（Responses 车道才有意义：
-// 透传车道由 isResponsesTerminal 观察，转换车道由 mapper.Done 判定）。已见终态
+// 透传车道观察 classifyResponsesFrame 返回的 Terminal，转换车道由 mapper.Done 判定）。已见终态
 // 时不再追加 response.failed 第二条终态——一条流两个终态会让客户端与记账自相
 // 矛盾（spec-responses-terminal-truth §3.3/§3.4）。
 func writeClientStreamError(out *sserelay.Output, format domain.RequestFormat, err error, clientTerminalSeen bool) {

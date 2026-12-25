@@ -38,12 +38,10 @@ var wsDialTimeout = 15 * time.Second
 // 编排语义与 SSE caller 同构：鉴权/门禁/选号/failover/记录复用骨架组件，差异
 // 只在传输面（WS 升级 + 双向事件帧转发 + usage 嗅探 + 心跳）。
 //
-// 热路径纪律（架构定稿 §5）：流式中间帧零解析直转——账目分层：网关层零解析
-// 零分配（帧分类只走 `responses_frame.go` 的 `classifyResponsesFrame`——
-// wire 前缀快路 + `scanKeyValue` 回退的单遍字节扫描、精确 type 判定，无子串
-// 预筛；用量只认 `usageTerminal()` = completed|incomplete）；库层
-// （coder/websocket）每帧 io.ReadAll 物化 + permessage-deflate 往返属库内
-// 账目，非网关责任。终态帧（completed/incomplete/failed）才触发轮收尾；
+// 热路径纪律（架构定稿 §5）：round.observeWS 经 classifyResponsesWSData 分类，
+// 先取裸 type，按需处理转义键和值。已开轮的普通 delta 零新增分配；仅对归属本轮的
+// completed/incomplete 由 round.observeWSTerminal 复用生命周期扫描结果采集用量。
+// coder/websocket 每帧 io.ReadAll 物化与 permessage-deflate 往返属库内账目。
 // 首帧（response.create = 请求帧）才做模型改写
 // （ModelMapping 语义，与 setModel 同构）——也是 图像剥离的帧级预处理点。
 
@@ -259,13 +257,9 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	r = r.WithContext(ctx)
 	p := a.p
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
-		// codex 独立 relay 变体：SDK Dial 路径——快照派生 cred 直供
-		// 适配层（不经 credentialFor 单字符串路径：codex 凭据为复合结构
-		// oauth_token+refresh_token+expires_at+pat+accountID，单字符串契约表
-		// 达不了——注册表未注册 codex 类型，见 dialCodexWS 注释），伪装四元
-		// 组 + 心跳单源全部在 dialCodexWS 与 *sdkbridge.Stream（codex_responses_ws.go /
-		// sdkbridge/stream.go）；
-		// 该面**不递任何客户端头**（spec §12：只发 SDK 自己写的头），故不存在"头部族剥离清单"这种东西。
+		// dialCodexWS 从快照取复合凭据直供适配层，不经 credentialFor 单字符串路径。
+		// 握手头由 SDK 按 profile 生成，不透传客户端头（spec §12）。
+		// 只有 relayWS 定时发 Ping，*sdkbridge.Stream 只转发。
 		// 首帧按**当次** sel 改写模型（故障转移换号时映射可能不同）；同一份字节
 		// 既给拨号（握手头与 Turn.First 的依据）又给 relay 写出——二者必须逐字节相同。
 		frame := prepareWSFirstFrame(st, sel, reqModel, false)
@@ -517,8 +511,8 @@ const (
 // abort；其余（上游错误关闭/网络错误/心跳失联）→ 错误。约定：至少一个槽非 nil
 // （首退者必记录）。
 //
-// completed 由调用方在 up-loop 内用**既有**的 isResponsesCompleted 判定后传入
-// （ws_relay.go），本函数不重新解析帧。
+// round.classifyClose 传入 round.completed()（本轮已观测到 completed 或 incomplete），
+// 本函数不重新解析帧。
 func relayClassify(upClose *websocket.CloseError, upErr, clientErr, pingErr error, completed bool) (relayEnd, error) {
 	switch {
 	case completed:
