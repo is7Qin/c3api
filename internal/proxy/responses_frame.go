@@ -22,7 +22,7 @@ import (
 // 判据分层（全部零分配、可内联）：
 //  1. wire 快路：OpenAI 族约定 type 恒首键，data 以 `{"type":"` 开头 ⇒ 直接比
 //     字面量（不解析）；快路无法判定时回退；
-//  2. 回退：scanKeyValue 精确定位 type（type 非首键 / 多行 data / 顶层前有空白）；
+//  2. 回退：HTTP 单遍定位裸 type 和解码后的错误声明；WS 沿用 scanKeyValue；
 //  3. 空行门：截断末帧（ev.Raw 无结尾空行）不计 calls、不算终态（R7.3/Q9）——
 //     但 **usage 的 Completed 不设门**：token 照计（#35：截断 completed 帧 token
 //     计入、calls 不计），故 Completed 在门之前计算。
@@ -126,15 +126,32 @@ const respTypeWirePrefix = `{"type":"`
 // classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
-	typ := responsesDataType(ev.Data)
-	kind := respFrameKindOf(typ)
 	// event 名（`event:` 行）带来的两个事实一次算完（spec ws-close-truth §3 D1b-1）：
 	// BASE 为 Completed 付一次 bytes.Equal、为 Terminal 再付三次，而热路径主体
 	// （delta）的 event 名是 26 字节 ⇒ 一次长度 switch 就落 default，全假。
 	eventCompleted, eventIncomplete, eventTerminal := eventNameFacts(ev.Event)
+	eventError := len(ev.Event) == len("error") && bytes.EqualFold(ev.Event, []byte("error"))
+	var raw []byte
+	var declared bool
+	if wire := responsesWireValue(ev.Data); wire != nil {
+		raw = responsesWireType(wire)
+	} else {
+		raw, declared = scanResponsesFrameType(ev)
+	}
+	typ := responsesTypeText(raw)
+	// As for WS, no lifecycle or error declaration ends in .delta. A
+	// truncated delta is still content; independent event names win above.
+	const delta = ".delta"
+	if !eventTerminal && !eventError && len(typ) >= len(delta) && string(typ[len(typ)-len(delta):]) == delta {
+		return responsesFrameInfo{Kind: respFrameOther, Content: true}
+	}
+	if len(typ) >= len("error") && len(typ) <= 6*len("error") && (typ[0] == 'e' || typ[0] == '\\') {
+		declared = string(typ) == "error" || endsWithBlankLine(ev.Raw) && modelStringEquals(raw, "error")
+	}
+	kind := respFrameKindOf(typ)
 	info := responsesFrameInfo{
 		Kind:       kind,
-		ErrorEvent: string(typ) == "error" || len(ev.Event) == len("error") && bytes.EqualFold(ev.Event, []byte("error")),
+		ErrorEvent: declared || eventError,
 		// Completed / Incomplete **必须门前算**（#35：截断终态帧的 token 照计）。
 		Completed:  kind == respFrameCompleted || eventCompleted,
 		Incomplete: kind == respFrameIncomplete || eventIncomplete,
@@ -143,11 +160,6 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 		// 截断的结构帧仍不是内容。未知字符串 type 落 respFrameOther ⇒ 算内容
 		// （fail-safe 方向：宁可少一次冷却，不可错罚健康账号；见 I7）。
 		Content: kind == respFrameOther || kind == respFrameItemDone,
-	}
-	// A missing literal type may be escaped or a bare error envelope. An
-	// escaped "error" value must start with 'e' or '\'; never rescan response.*.
-	if !info.ErrorEvent && (typ == nil || len(typ) > len("error") && (typ[0] == 'e' || typ[0] == '\\')) {
-		info.ErrorEvent = responsesErrorFallback(ev, typ)
 	}
 	// 空行门（R7.3/Q9）：relay 把 EOF 处的半截末行也当帧派发（relay.go:454-475），
 	// 截断帧即便 type 已完整也不得计 calls/算终态。Completed 在门之前算好——
@@ -165,16 +177,54 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 	return info
 }
 
-// Only the veto observes decoded declarations. Keep the raw kind for delivery,
-// terminal and usage. Each escaped ASCII character occupies at most six bytes.
-func responsesErrorFallback(ev sserelay.Event, typ []byte) bool {
-	if !endsWithBlankLine(ev.Raw) || len(typ) > 6*len("error") || typ != nil && bytes.IndexByte(typ, '\\') < 0 {
-		return false
+// A quoted empty string and a missing or non-string type have different kinds.
+func responsesTypeText(raw []byte) []byte {
+	if len(raw) < 2 || raw[0] != '"' {
+		return nil
 	}
-	var fields [2][]byte
-	scanUniqueTopLevelKeys(ev.Data, []string{"type", "error"}, fields[:])
-	return modelStringEquals(fields[0], "error") ||
-		len(ev.Event) == 0 && fields[0] == nil && len(fields[1]) > 0 && fields[1][0] == '{'
+	return raw[1 : len(raw)-1]
+}
+
+// Keep the first literal type for delivery and billing. Only when it is absent
+// may an escaped key or bare error object supply the veto, never a frame kind.
+func scanResponsesFrameType(ev sserelay.Event) ([]byte, bool) {
+	data := ev.Data
+	i := skipSpace(data, 0)
+	if i == len(data) || data[i] != '{' {
+		return nil, false
+	}
+	var escaped, envelope []byte
+	for i = skipSpace(data, i+1); i < len(data) && data[i] == '"'; i = skipSpace(data, i+1) {
+		next := skipJSONString(data, i)
+		if next < 0 {
+			break
+		}
+		key := data[i:next]
+		i = skipSpace(data, next)
+		if i == len(data) || data[i] != ':' {
+			break
+		}
+		start := skipSpace(data, i+1)
+		end := skipValue(data, start)
+		if end <= start {
+			break
+		}
+		value := data[start:end]
+		switch {
+		case string(key) == `"type"`:
+			return value, false
+		case len(key) > len(`"type"`) && escaped == nil && modelStringEquals(key, "type"):
+			escaped = value
+		case len(key) >= len(`"error"`) && len(ev.Event) == 0 && envelope == nil && modelStringEquals(key, "error"):
+			envelope = value
+		}
+		i = skipSpace(data, end)
+		if i == len(data) || data[i] != ',' {
+			break
+		}
+	}
+	return nil, endsWithBlankLine(ev.Raw) && (modelStringEquals(escaped, "error") ||
+		escaped == nil && len(envelope) > 0 && envelope[0] == '{')
 }
 
 // eventNameFacts `event:` 行 ⇒ (Completed, Incomplete, Terminal) 三个事实。单次
@@ -208,21 +258,31 @@ func classifyResponsesData(data []byte) respFrameKind {
 	return respFrameKindOf(responsesDataType(data))
 }
 
-// HTTP 与 WS 共用原始 type 视图；空字符串与没有 type 仍有区别。
-func responsesDataType(data []byte) []byte {
-	// 快路：`{"type":"` 前缀 ⇒ 直接对 type 值做字面比较（不解析、不分配）。
+// HTTP 与 WS 共用 wire 快路。保留开引号，转义值可直接用原区间比较；
+// 命中前缀但没有闭引号时不重新扫描。
+func responsesWireValue(data []byte) []byte {
 	if len(data) >= len(respTypeWirePrefix) && string(data[:len(respTypeWirePrefix)]) == respTypeWirePrefix {
-		typ := data[len(respTypeWirePrefix):]
-		if i := bytes.IndexByte(typ, '"'); i >= 0 {
-			return typ[:i]
-		}
-		return nil
+		return data[len(respTypeWirePrefix)-1:]
+	}
+	return nil
+}
+
+func responsesWireType(wire []byte) []byte {
+	if i := bytes.IndexByte(wire[1:], '"'); i >= 0 {
+		return wire[:i+2]
+	}
+	return nil
+}
+
+func responsesDataType(data []byte) []byte {
+	if wire := responsesWireValue(data); wire != nil {
+		return responsesTypeText(responsesWireType(wire))
 	}
 	start, end, ok := scanKeyValue(data, typeKeyBytes)
-	if !ok || start >= len(data) || data[start] != '"' {
+	if !ok {
 		return nil
 	}
-	return data[start+1 : end-1]
+	return responsesTypeText(data[start:end])
 }
 
 // Only a missing literal selector needs the escaped-key fallback. Request

@@ -358,6 +358,38 @@ func TestResponsesFrameContentTruthTable(t *testing.T) {
 	}
 }
 
+// Decoded declarations only inform replay. Delivery, counting and billing still
+// use the first literal type and the independent event-name facts.
+func TestClassifyResponsesFrameDecodedDeclarations(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ev   sserelay.Event
+		err  bool
+	}{
+		{"escaped delta key", dataOnlyFrame([]byte(`{"ty\u0070e":"response.output_text.delta","delta":"ok"}`)), false},
+		{"escaped terminal value", dataOnlyFrame([]byte(`{"type":"response.complet\u0065d"}`)), false},
+		{"named only", namedFrame("response.completed", []byte(`{"response":{"id":"ok"}}`)), false},
+		{"named delta without type", namedFrame("response.output_text.delta", []byte(`{"delta":"ok"}`)), false},
+		{"error event with delta", namedFrame("Error", frameDeltaData), true},
+		{"literal after escaped", dataOnlyFrame([]byte(`{"ty\u0070e":"error","type":"response.completed"}`)), false},
+		{"literal before escaped", dataOnlyFrame([]byte(`{"id":1,"type":"response.output_text.delta","ty\u0070e":"error"}`)), false},
+		{"escaped key", dataOnlyFrame([]byte(`{"error":{},"ty\u0070e":"error"}`)), true},
+		{"escaped value", dataOnlyFrame([]byte(`{"type":"\u0065\u0072\u0072\u006f\u0072","error":{}}`)), true},
+		{"escaped lookalike", dataOnlyFrame([]byte(`{"type":"er\u0072or_extra","error":{}}`)), false},
+		{"escaped key lookalike", dataOnlyFrame([]byte(`{"ty\u0070e":"response.in_progress","error":{}}`)), false},
+		{"bare", dataOnlyFrame([]byte(`{"er\u0072or":{}}`)), true},
+		{"non-object", dataOnlyFrame([]byte(`{"error":null}`)), false},
+		{"truncated", truncatedFrame("", []byte(`{"ty\u0070e":"error"}`)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := referenceFrameInfo(tc.ev)
+			want.ErrorEvent = tc.err
+			require.Equal(t, want, classifyResponsesFrame(tc.ev))
+			require.Zero(t, testing.AllocsPerRun(100, func() { _ = classifyResponsesFrame(tc.ev) }))
+		})
+	}
+}
+
 // --- B3 零分配：分类器每条分支 ---
 // TestClassifyResponsesFrameZeroAlloc 快路（具名/data-only）/ 回退（type 非首键）/
 // 空行门早退 / event 名终态四分支（+ WS 裸 data 版回退）都必须 AllocsPerRun==0。
@@ -395,15 +427,20 @@ func TestClassifyResponsesFrameZeroAlloc(t *testing.T) {
 
 // --- B3 基准：delta 具名 / delta data-only / completed / item.done ---
 
-// BenchmarkClassifyResponsesFrame 每帧分类成本（四个子基准）。目标量级：普通 delta
+// BenchmarkClassifyResponsesFrame 每帧分类成本。目标量级：普通 delta
 // 帧 ≈10 ns/帧（旧实现 2–4 次 scanKeyValue，≈50–105 ns）。零分配。
 func BenchmarkClassifyResponsesFrame(b *testing.B) {
+	// Large successful frames expose a second traversal after a literal type miss.
+	delta := `"delta":"` + string(bytes.Repeat([]byte("x"), 64<<10)) + `"}`
 	cases := []struct {
 		name string
 		ev   sserelay.Event
 	}{
 		{"delta_named", namedFrame("response.output_text.delta", frameDeltaData)},
 		{"delta_data_only", dataOnlyFrame(frameDeltaData)},
+		{"delta_later_type", dataOnlyFrame([]byte(`{"id":1,"type":"response.output_text.delta",` + delta))},
+		{"delta_escaped_key", dataOnlyFrame([]byte(`{"ty\u0070e":"response.output_text.delta",` + delta))},
+		{"delta_named_no_type", namedFrame("response.output_text.delta", []byte(`{`+delta))},
 		{"completed", dataOnlyFrame(frameCompletedData)},
 		{"item_done", dataOnlyFrame(frameDoneData)},
 	}
