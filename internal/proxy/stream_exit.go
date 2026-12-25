@@ -92,92 +92,123 @@ func terminalCloseOut(ctx context.Context, err error, terminalSeen, writeFailed 
 		!errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled)
 }
 
-// clientStreamError 只用于客户端写出。code 为空时沿用各协议既有错误形状。
+// clientStreamError 是安全的错误投影。code 为空时沿用各协议既有错误形状。
 type clientStreamError struct{ message, code string }
 
-func (e clientStreamError) inputEnvelope() map[string]any {
-	return map[string]any{"error": map[string]string{
-		"type": "invalid_request_error", "code": e.code, "message": e.message,
-	}}
+// 只有 SSE 的 event: error 带顶层 type；字段顺序与原 JSON 字节一致。
+type responsesInputEnvelope struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+	Type string `json:"type,omitempty"`
+}
+
+func (e clientStreamError) inputEnvelope() (v responsesInputEnvelope) {
+	v.Error.Code, v.Error.Message, v.Error.Type = e.code, e.message, "invalid_request_error"
+	return v
 }
 
 // responseErrorSource 先选定码和所属对象，其他字段按需在同层读取，不复制整帧。
 type responseErrorSource struct {
-	raw          []byte
-	prefix, code string
+	raw           []byte
+	code, message string
 }
 
 func (s responseErrorSource) field(name string) string {
-	return gjson.GetBytes(s.raw, s.prefix+name).Str
+	return gjson.GetBytes(s.raw, name).Str
+}
+
+// 只借用首个同名对象。逐字段查完整路径可能跨重复的 error 键拼接诊断。
+func responseErrorObject(raw []byte, key string) []byte {
+	var field [1][]byte
+	scanUniqueTopLevelKeys(raw, []string{key}, field[:])
+	return field[0]
 }
 
 func selectResponseError(raw []byte, guardCode string, event bool) responseErrorSource {
 	if !gjson.ValidBytes(raw) {
 		return responseErrorSource{code: guardCode}
 	}
-	s := responseErrorSource{raw: raw, prefix: "error.", code: guardCode}
+	s := responseErrorSource{code: guardCode}
 	if guardCode != "" {
 		// 守卫已选定码，即使是 response.failed 也不能改选另一层的码。
-		for _, prefix := range [...]string{"error.", "detail.", "response.error."} {
-			s.prefix = prefix
-			if s.field("code") == guardCode || (prefix != "detail." && s.field("type") == guardCode) {
+		for _, key := range [...]string{"error", "detail", "response"} {
+			s.raw = responseErrorObject(raw, key)
+			if key == "response" {
+				s.raw = responseErrorObject(s.raw, "error")
+			}
+			if s.field("code") == guardCode || (key != "detail" && s.field("type") == guardCode) {
 				return s
 			}
 		}
 		return responseErrorSource{code: guardCode}
 	}
+	s.raw = responseErrorObject(raw, "error")
 	if event {
 		switch gjson.GetBytes(raw, "type").Str {
 		case "response.failed":
-			s.prefix = "response.error."
+			s.raw = responseErrorObject(responseErrorObject(raw, "response"), "error")
 		case "error":
-			// 只有缺失、null、空串才回退顶层；未知码或非字符串不可被覆盖。
-			inner := gjson.GetBytes(raw, "error.code")
-			if inner.Type != gjson.Null && (inner.Type != gjson.String || inner.Str != "") {
-				s.code = inner.Str
-				return s
+			// 内码缺失、null 或空串时才允许顶层字符串码接管；两层都无码仍选内层。
+			inner := gjson.GetBytes(s.raw, "code")
+			s.code = inner.Str
+			if inner.Type == gjson.Null || inner.Type == gjson.String && inner.Str == "" {
+				if outer := gjson.GetBytes(raw, "code").Str; outer != "" {
+					s.raw, s.code = raw, outer
+				}
 			}
-			s.prefix = ""
+			return s
 		}
 	}
 	s.code = s.field("code")
 	return s
 }
 
-// responsesInputError 只投影已归因的直连 Responses 输入拒绝，不改规则/日志所用的 body。
-// 客户端保留原有的包装链语义，观测则只接受直接读错。
+// 只有已归因的输入族 400 才取文案；保留未截断的同层原值供限频后的脱敏。
+func (s *responseErrorSource) inputError(status int) clientStreamError {
+	if status != http.StatusBadRequest || s.code == "" {
+		return clientStreamError{}
+	}
+	if mapped, ok := sdkbridge.UpstreamStatusFrom(s.code, ""); !ok || mapped != http.StatusBadRequest {
+		return clientStreamError{}
+	}
+	if s.raw != nil {
+		s.message = s.field("message")
+	}
+	message := s.message
+	if strings.TrimSpace(message) == "" {
+		message = ""
+	}
+	return clientStreamError{message: domain.TruncateErrMsg(message), code: strings.ToLower(s.code)}
+}
+
+// SDK 事件只能复用本跳已确认的投影，不能从历史 HTTPError.Code 或读标记猜来源。
+// PayloadError 按 relay 已选字段投影；普通 HTTP 400 仅在已提交时读取标准信封。
 func responsesInputError(cause error, body []byte, status int, committed bool) clientStreamError {
 	if status != http.StatusBadRequest {
 		return clientStreamError{}
 	}
-	var code, message string
-	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
-		code, message = pe.Code, pe.Message
-	} else {
-		guardCode := sdkbridge.HTTPErrorCode(cause)
-		event, fallback := guardCode != "", false
-		if !event {
-			event, fallback = sdkbridge.ResponsesErrorSource(cause)
-		}
-		if !event && !committed {
-			return clientStreamError{} // 普通 HTTP 400 未提交时原样透传。
-		}
-		if len(body) == 0 && (event || fallback) {
-			body, _ = sdkbridge.ResponsesReadPayload(cause)
-			if body == nil {
-				body = upstreamBody(cause)
-			}
-		}
-		source := selectResponseError(body, guardCode, event)
-		code, message = source.code, source.field("message")
+	if event, ok := errors.AsType[*responsesEventFailure](cause); ok {
+		return event.input
 	}
-	if mapped, ok := sdkbridge.UpstreamStatusFrom(code, ""); !ok || mapped != http.StatusBadRequest {
+	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
+		source := responseErrorSource{code: pe.Code, message: pe.Message}
+		return source.inputError(status)
+	}
+	if !committed {
 		return clientStreamError{}
 	}
-	if strings.TrimSpace(message) == "" {
-		message = ""
+	if len(body) == 0 {
+		raw, fallback := sdkbridge.ResponsesReadPayload(cause)
+		if !fallback {
+			return clientStreamError{}
+		}
+		body = raw
 	}
-	return clientStreamError{message: domain.TruncateErrMsg(message), code: strings.ToLower(code)}
+	source := selectResponseError(body, "", false)
+	return source.inputError(status)
 }
 
 func writeResponsesStreamError(out *sserelay.Output, err error, status int, terminalSeen bool) {

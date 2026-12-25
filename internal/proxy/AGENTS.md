@@ -562,7 +562,8 @@
     不改变该结论），这正是观测意图（要答「哪种请求形状被拒」，
     不是「平台最后放行了什么」）。
   - **实现顺序固定**：①触发判据 ②取 `up_code`（普通 HTTP 走 `strip_scan.go` 原语，
-    `PayloadError` 直接取 `Code`，WS 按 `selectResponseError` 选定同层对象，转换前保留读错）
+    `PayloadError` 直接取 `Code`，SDK 守卫/聚合/WS 复用当次选定的原始对象及原码，
+    不从投影后的信封反推 `param`；非输入的已提交 WS 读错仍以当次直接标记为准）
     ③查限频门 ④门放行后才取其余诊断、建直方图与 `logx.*` 字段 ⑤`Warn`。仅在 `upstreamRejectFingerprint`
     内同步只读借用请求体，避免 `gjson.ParseBytes` 整体复制。三个返回字段均持有独立字节：
     单个合法顶层键须 `strings.Clone`（`Join` 会返回原串），多键和直方图已在拼接时复制。
@@ -750,7 +751,7 @@
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - **in-band 错误码 ⇒ 码表状态（两族：输入内容族 4xx / 配额族 429）**（spec
     `inband-input-error-kind` + `siwc-quota-error-semantics`）：上游在流内投递的载荷带
-    **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（12 码，含
+    **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（13 码，含订阅能力拒绝和
     6 个音频输入码，如 `invalid_audio_format`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
     不冷却；**配额/限流族**（8 码，如 `subscription_sharing_usage_limit_exceeded` /
     `usage_limit_reached` / `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支
@@ -799,14 +800,18 @@
     其余 6 处未提交出口仍是既有信封/既有 body。4xx 行 `err_logs.error_message` 仍用
     整段 RawJSON（`pipeline.go` 4xx 分支取 `string(respBody)`；`error_message_contains`
     是子串匹配）；429 行 `error_message` 含上游 message（pipeline 429 分支无 `callErr` 兜底）。
-    **客户端只在直连 Responses 流式错误写出时投影**（`responsesInputError`）：归因 400
-    且 `sdkbridge.UpstreamStatusFrom(code, "")` 确认输入族时才带小写规范码。未提交与
-    前跳已提交的 sink 还要求规则输出 400 且无自定义文案；当跳已提交直接用 `f.Status`，
-    不二次分类。重建 HTTP 400 信封为 `error.{type:invalid_request_error,code,message}`，
-    已提交则 `event: error`（顶层 `type:error` + 同一 `error`）与唯一 `response.failed`
-    携带相同 code/message。只有载荷、首帧守卫或 SDK 明确标记的 WS 读错是事件；
-    `sdkbridge.MarkWSReadError` 和 `ResponsesReadAdvice` 都通过 SDK 的 `ResponsesWSBody`
-    识别本次 WS 读体与首 text 前 1009 回退。原生 HTTP 读体上的同名方法无法证明来源。
+    **SDK 事件输入拒绝在进入规则和记录前投影**（`codexResponsesError`）：实际 400 且
+    `sdkbridge.UpstreamStatusFrom(code, "")` 确认输入族。调用期经 `ResponsesCallEvent`
+    只取直接事件（首帧守卫沿用已选码、聚合器只取选中对象、WS 取同层字段），读期只认
+    `MarkWSReadError` 证明的当次 WS 帧，不查历史链。非流式、直连与转换的未提交分支
+    只把 `error.{type:invalid_request_error,code:小写原码,message:同层有界文案}` 交给
+    规则、健康、`err_logs`、`attempt_logs` 与各协议写出；附加字段不再可匹配。
+    自定义文案仍优先，仅改状态也不恢复原帧。非输入（含 429）不改处置与记录体。
+    直连 Responses 流的 `responsesInputError` 复用投影；`PayloadError` 仍仅在写出时重建。
+    未提交与前跳已提交的 sink 要求规则输出 400 且无自定义文案；当跳已提交直接用 `f.Status`，
+    不二次分类。已提交只写 `event: error` 与唯一 `response.failed`，两帧同码同文案，记账用文案。
+    `MarkWSReadError` 和 `ResponsesReadAdvice` 都通过 SDK 的 `ResponsesWSBody` 识别本次
+    WS 读体与首 text 前 1009 回退。原生 HTTP 读体上的同名方法无法证明来源。
     标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
     `error.code` 和同层 `error.message`，不从 `type` 猜来源。判死及其他读错不投影，
     正常交付的 `response.failed` 不拦截。

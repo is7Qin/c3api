@@ -494,7 +494,11 @@ func streamFailureOf(ctx context.Context, kind streamExitKind, cause error) stre
 func (f streamFailure) handled(err error) (int, []byte, bool, error) {
 	if f.Status >= 400 && f.Status < 500 {
 		pe, _ := err.(*sserelay.PayloadError)
-		if raw, _ := sdkbridge.ResponsesReadPayload(err); pe != nil || raw != nil {
+		read := err
+		if event, ok := err.(*responsesEventFailure); ok && event.input.code != "" {
+			read = event.Err // 只认本次 WS 读体的输入投影，未提交诊断信封不是读标记。
+		}
+		if raw, _ := sdkbridge.ResponsesReadPayload(read); pe != nil || raw != nil {
 			return f.Status, nil, true, err
 		}
 	}
@@ -519,6 +523,9 @@ func userFacingFailureMessage(et domain.ErrorType, cause error) *string {
 // failureMessage 归因文本（与日志 error_message 同一口径，复用 causeMessage）：
 // 上游信封 message 优先，退 err.Error()，两者都空 ⇒ 空串（落库保持 NULL 语义）。
 func failureMessage(cause error) string {
+	if event, ok := cause.(*responsesEventFailure); ok && event.input.code != "" {
+		return event.input.message // 同源文案已经有界；空值不回退 SDK 错误文本。
+	}
 	if m := causeMessage(cause); m != nil {
 		return *m
 	}

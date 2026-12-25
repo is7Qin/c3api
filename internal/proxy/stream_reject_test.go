@@ -17,8 +17,10 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -64,12 +66,146 @@ func postStreamRejectAfterHeartbeat(t *testing.T, p *Proxy, up *sessionWSUpstrea
 	return resp, string(beat) + string(data)
 }
 
+const capabilityWSReject = `{"type":"error","status":400,"headers":{"x":"header-only"},"response":{"id":"id-only","output":["output-only"]},"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected","param":"param-only","extra":"extra-only"}}`
+
+// The same event must be safe before rules and both log queues, not just when
+// the direct Responses sink rebuilds a 400. A real HTTP 400 is not an event.
+func TestResponsesEventVisibility(t *testing.T) {
+	const code = "subscription_sharing_unsupported_capability"
+	const safe = `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected"}}`
+	const failed = `{"type":"response.failed","headers":{"x":"header-only"},"response":{"id":"id-only","output":["output-only"],"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected","param":"param-only","extra":"extra-only"}}}`
+	const messages = `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+	for _, lane := range []struct {
+		name, path, request string
+		dir                 domain.ProtocolConvert
+	}{
+		{"guard", "/v1/responses", siwcGuardPayload, ""},
+		{"aggregate", "/v1/responses", `{"model":"gpt-4o","input":"hi"}`, ""},
+		{"chat", "/v1/chat/completions", messages, domain.ProtocolConvertChatToResp},
+		{"messages", "/v1/messages", messages, domain.ProtocolConvertMessToResp},
+		{"gemini", "/v1beta/models/gpt-4o:streamGenerateContent?alt=sse", geminiBody, domain.ProtocolConvertGeminiToResp},
+	} {
+		for _, tc := range []struct {
+			name, wantCode string
+			status         int
+			then           domain.RuleThen
+		}{
+			{"known", "context_length_exceeded", 400, domain.RuleThen{}},
+			{"default", code, 400, domain.RuleThen{}},
+			{"status", code, 422, domain.RuleThen{ResponseCode: new(422)}},
+			{"message", code, 400, domain.RuleThen{CustomMessage: new("custom rejection")}},
+			{"http", code, 400, domain.RuleThen{}},
+			{"quota", "usage_limit_reached", 429, domain.RuleThen{}},
+		} {
+			t.Run(lane.name+"/"+tc.name, func(t *testing.T) {
+				resetUpstreamRejectGate()
+				raw := strings.Replace(failed, code, tc.wantCode, 1)
+				reply := preDeliveryReply{200, sseData("response.created", t6RespCreated) + sseData("response.failed", raw)}
+				if tc.name == "http" {
+					reply = preDeliveryReply{400, raw}
+				}
+				up, mock := newPreDeliveryUpstream(t, "/v1/responses", reply)
+				var rules []domain.Rule
+				if tc.name == "status" || tc.name == "message" {
+					rules = []domain.Rule{
+						{Name: "private", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("4xx"), ErrorMessageContains: new("extra-only")}, Then: domain.RuleThen{ResponseCode: new(418)}},
+						{Name: "public", Enabled: true, Priority: 2, When: domain.RuleWhen{Kind: new("4xx"), ErrorMessageContains: new(code)}, Then: tc.then},
+					}
+				}
+				n, upstream := 2, 400
+				if tc.status == 429 {
+					n, upstream = 1, 429
+				}
+				f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportHTTP, n, len(rules) == 0, rules...)
+				for i, a := range f.accounts {
+					acc, tpl := *a, *a.Template
+					tpl.CredentialType = credential.TypeSIWC
+					acc.Template, acc.Ext = &tpl, siwcGuardExt(acc.ID, "fixture-at", "fixture-rt")
+					f.accounts[i] = &acc
+				}
+				f.reload(t)
+				if lane.dir != "" {
+					f.key("ck-1", 1, lane.dir)
+				}
+				fx := newRejectWarnFixture(t)
+				fx.attach(f.Proxy)
+				r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.request))
+				r.Header.Set("Authorization", "Bearer ck-1")
+				w := f.serve(r)
+				wire := w.Body.String()
+				row := f.drain(t, 1, upstream)
+				require.Equal(t, 1, mock.attempts())
+				require.Equal(t, tc.status, w.Code, wire)
+				attempt := f.attempts.snapshot()[0]
+				require.NotNil(t, row.ErrorMessage)
+				require.NotNil(t, attempt.ErrorMessage)
+				attemptMessage := *attempt.ErrorMessage
+				f.sched.FlushRules()
+				if tc.status == 429 {
+					require.Equal(t, "rate limited", gjson.Get(wire, "error.message").Str)
+					want := raw
+					if lane.name == "aggregate" {
+						want = "rejected"
+					}
+					require.Equal(t, want, *row.ErrorMessage)
+					require.Equal(t, want, attemptMessage)
+					require.Len(t, f.health.throttles(), 1)
+				} else {
+					require.Empty(t, f.health.throttles())
+					want := strings.Replace(safe, code, tc.wantCode, 1)
+					if tc.name == "http" {
+						require.Equal(t, raw, *row.ErrorMessage)
+						require.Equal(t, raw, attemptMessage)
+						if lane.dir != domain.ProtocolConvertGeminiToResp {
+							require.Equal(t, raw, wire)
+						}
+					} else {
+						require.JSONEq(t, want, *row.ErrorMessage)
+						require.JSONEq(t, want, attemptMessage)
+						for _, marker := range []string{"id-only", "output-only", "param-only", "header-only", "extra-only"} {
+							require.NotContains(t, wire+*row.ErrorMessage+attemptMessage, marker)
+						}
+						if lane.dir != domain.ProtocolConvertGeminiToResp {
+							if tc.name == "message" {
+								want = `{"error":{"type":"upstream_error","message":"custom rejection"}}`
+							}
+							require.JSONEq(t, want, wire)
+						}
+					}
+					if lane.dir == domain.ProtocolConvertGeminiToResp {
+						msg := "upstream rejected request"
+						if tc.name == "message" {
+							msg = "custom rejection"
+						}
+						require.EqualValues(t, tc.status, gjson.Get(wire, "error.code").Int())
+						require.Equal(t, msg, gjson.Get(wire, "error.message").Str)
+					}
+				}
+				if tc.name != "http" {
+					rejects := fx.rejects(t)
+					require.Len(t, rejects, 1)
+					reject := rejects[0]
+					require.Equal(t, tc.wantCode, reject["up_code"])
+					require.Equal(t, "rejected", reject["up_message"])
+					require.Equal(t, "param-only", reject["up_param"])
+				}
+			})
+		}
+	}
+}
+
 func TestStreamRejectDelivery(t *testing.T) {
-	const (
-		limits   = `{"type":"codex.rate_limits"}`
-		wsReject = `{"type":"error","status":400,"error":{"code":"context_length_exceeded","message":"input too long","param":"input"}}`
-		conflict = `{"type":"error","code":"context_length_exceeded","message":"outer","param":"tools","error":{"message":"inner"}}`
-	)
+	t.Run("context", func(t *testing.T) { testStreamRejectDelivery(t, "context_length_exceeded", "input too long") })
+	t.Run("capability", func(t *testing.T) {
+		testStreamRejectDelivery(t, "subscription_sharing_unsupported_capability", "rejected")
+	})
+}
+
+func testStreamRejectDelivery(t *testing.T, code, rejection string) {
+	const limits = `{"type":"codex.rate_limits"}`
+	sseReject := fmt.Sprintf(`{"type":"error","error":{"code":%q,"message":%q,"param":"input"}}`, code, rejection)
+	wsReject := strings.Replace(sseReject, `"type":"error"`, `"type":"error","status":400`, 1)
+	conflict := fmt.Sprintf(`{"type":"error","code":%q,"message":"outer","param":"tools","error":{"message":"inner"}}`, code)
 	for _, lane := range append(preDeliveryLanes(), preDeliveryLane{name: "ws"}) {
 		for _, tc := range []struct {
 			name, content         string
@@ -90,7 +226,7 @@ func TestStreamRejectDelivery(t *testing.T) {
 				var sink *captureAttemptSink
 				var heartbeat *sessionWSUpstream
 				var calls func() int
-				message, param := "input too long", ""
+				message, param := rejection, ""
 				if lane.name == "ws" {
 					var up *httptest.Server
 					param = "input"
@@ -115,7 +251,7 @@ func TestStreamRejectDelivery(t *testing.T) {
 					sink = &captureAttemptSink{}
 					p.SetAttemptLogs(sink)
 				} else {
-					last, content := inputReject, tc.content
+					last, content := sseReject, tc.content
 					if tc.name == "conflict" {
 						last, message = conflict, "inner"
 					}
@@ -141,15 +277,17 @@ func TestStreamRejectDelivery(t *testing.T) {
 				}
 				require.Equal(t, tc.http, resp.StatusCode, body)
 				require.Equal(t, 1, calls())
+				safe := fmt.Sprintf(`{"error":{"type":"invalid_request_error","code":%q,"message":%q}}`, code, message)
 				if tc.http == 400 {
-					requireInputErrorHTTP(t, resp, body)
+					require.Contains(t, resp.Header.Get("Content-Type"), "application/json")
+					require.JSONEq(t, safe, body)
 				} else {
 					if tc.name == "heartbeat" {
 						require.Contains(t, body, ": keepalive\n")
 					} else {
 						require.Contains(t, body, tc.content)
 					}
-					requireInputErrorFrames(t, body, "context_length_exceeded", message)
+					requireInputErrorFrames(t, body, code, message)
 				}
 				usageRows, errRows := drainSurface(t, p, store, errStore)
 				require.Len(t, usageRows, tc.usage)
@@ -166,13 +304,15 @@ func TestStreamRejectDelivery(t *testing.T) {
 				if tc.commit == "" {
 					require.Nil(t, row.CommitState)
 					if lane.name != "ws" {
-						for _, msg := range []*string{row.ErrorMessage, attempts[0].ErrorMessage} {
-							require.NotNil(t, msg)
-							require.JSONEq(t, `{"error":{"type":"error","message":"input too long"}}`, *msg)
-						}
+						safe = fmt.Sprintf(`{"error":{"type":"error","message":%q}}`, message) // PayloadError.RawJSON has no code.
+					}
+					for _, msg := range []*string{row.ErrorMessage, attempts[0].ErrorMessage} {
+						require.NotNil(t, msg)
+						require.JSONEq(t, safe, *msg)
 					}
 				} else {
 					require.Equal(t, &tc.commit, row.CommitState)
+					require.Equal(t, &message, row.ErrorMessage)
 				}
 				p.sched.FlushRules()
 				require.Empty(t, testHealthSink.eventsFor(10))
@@ -184,7 +324,7 @@ func TestStreamRejectDelivery(t *testing.T) {
 				rejects := fx.rejects(t)
 				require.Len(t, rejects, 1)
 				r := rejects[0]
-				require.Equal(t, "context_length_exceeded", r["up_code"])
+				require.Equal(t, code, r["up_code"])
 				require.Equal(t, float64(400), r["up_status"])
 				require.Equal(t, message, r["up_message"])
 				require.Equal(t, param, r["up_param"])
@@ -194,6 +334,66 @@ func TestStreamRejectDelivery(t *testing.T) {
 				require.Equal(t, "input,model,stream", r["req_top_keys"])
 			})
 		}
+	}
+}
+
+func TestStreamRejectWSDiagnostics(t *testing.T) {
+	const noMessage = `{"type":"error","status":422,"headers":{"x":"header-only"},"error":{"code":"other_rejection","param":"param-only","extra":"extra-only"}}`
+	const noFields = `{"type":"error","status":400,"headers":{"x":"header-only"},"extra":"extra-only"}`
+	t.Run("budget marker after prewarm", func(t *testing.T) {
+		resetUpstreamRejectGate()
+		fx := newRejectWarnFixture(t)
+		up, mock := newCodexWSScriptUpstream(t, noFields)
+		mock.prewarmScript = []string{noFields}
+		f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+		body, err := f.streamFailure(t, domain.CodexResponsesTransportWS)
+		require.Nil(t, body)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(errGatewayUpstreamTimeout)
+		cause := markGatewayBudget(ctx, codexCallError(ctx, err))
+		fx.attach(f.Proxy).observeUpstreamReject("id", domain.FormatOpenAIResponses, "", 1, 1, "", api.AttemptLanePrimary, statusOf(cause), []byte(retryRequest), upstreamBody(cause), cause)
+		rejects := fx.rejects(t)
+		require.Len(t, rejects, 1)
+		require.Empty(t, rejects[0]["up_message"])
+	})
+	for _, tc := range []struct {
+		phase, frame              string
+		wire, upstream            int
+		code, typ, param, message string
+	}{
+		{"prewarm", noMessage, 502, 422, "other_rejection", "", "param-only", ""},
+		{"aggregate", noMessage, 502, 422, "other_rejection", "", "param-only", ""},
+		{"empty", noFields, 400, 400, "", "", "", ""},
+		{"created", wsErrFrame429, 429, 429, "", "usage_limit_reached", "", "You've reached your usage limit."},
+		{"delta", wsErrFrame429, 200, 429, "", "usage_limit_reached", "", "You've reached your usage limit."},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			resetUpstreamRejectGate()
+			fx := newRejectWarnFixture(t)
+			script := []string{t6RespCreated, tc.frame}
+			if tc.phase == "delta" {
+				script = []string{t6RespCreated, respTermDelta, tc.frame}
+			}
+			up, mock := newCodexWSScriptUpstream(t, script...)
+			request := retryRequest
+			switch tc.phase {
+			case "prewarm", "empty":
+				mock.prewarmScript = []string{tc.frame}
+			case "aggregate":
+				request = `{"model":"gpt-4o","input":"hi"}`
+			}
+			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+			resp, _ := postPreDelivery(t, fx.attach(f.Proxy), request)
+			require.Equal(t, tc.wire, resp.StatusCode)
+			rejects := fx.rejects(t)
+			require.Len(t, rejects, 1)
+			r := rejects[0]
+			require.EqualValues(t, tc.upstream, r["up_status"])
+			require.Equal(t, tc.message, r["up_message"])
+			require.Equal(t, tc.code, r["up_code"])
+			require.Equal(t, tc.typ, r["up_type"])
+			require.Equal(t, tc.param, r["up_param"])
+		})
 	}
 }
 
@@ -276,6 +476,22 @@ func TestStreamRejectSourceBoundary(t *testing.T) {
 		marked := sdkbridge.MarkWSReadError(body, err)
 		raw, _ := sdkbridge.ResponsesReadPayload(marked)
 		require.NotEmpty(t, raw)
+		require.Empty(t, responsesInputError(fmt.Errorf("old: %w", marked), nil, 400, true), "a nested read marker is not this exchange")
+		// A non-input converted envelope is not itself evidence; only the original
+		// read marker may authorize this observation.
+		var converted sdkbridge.ResponsesWSAttempt
+		ctxWS := converted.Bind(t.Context(), domain.CodexResponsesTransportWS)
+		unknown := codexReadHTTPError(body, 400, `{"type":"error","status":400,"error":{"code":"unknown","message":"bad"},"extra":"private"}`)
+		env := codexResponsesError(ctxWS, unknown, codexReadSource(unknown))
+		require.JSONEq(t, `{"error":{"code":"unknown","message":"bad"}}`, string(upstreamBody(env)))
+		status, _, _, _ := (streamFailure{Status: 400}).handled(env)
+		require.Zero(t, status)
+		diagnostic := codexReadSource(unknown).withDiagnostics(env)
+		var typed *sdkbridge.EnvelopeError
+		require.ErrorAs(t, diagnostic, &typed)
+		require.Same(t, env, typed)
+		status, _, _, _ = (streamFailure{Status: 400}).handled(diagnostic)
+		require.Zero(t, status, "uncommitted diagnostics are not committed read evidence")
 		pe := &sserelay.PayloadError{Code: "context_length_exceeded", Message: "input too long"}
 		for _, cause := range []error{io.ErrUnexpectedEOF, err, fmt.Errorf("old: %w", marked), fmt.Errorf("old: %w", pe),
 			sdkbridge.NewEnvelopeError(400, inputStatusReject, marked), bpsTestRawError{body: inputStatusReject}, &streamTruncated{content: true}} {

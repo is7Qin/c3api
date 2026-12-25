@@ -40,7 +40,7 @@ type retryFixture struct {
 	health recordingHealthSink
 }
 
-func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool) *retryFixture {
+func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool, rules ...domain.Rule) *retryFixture {
 	t.Helper()
 	require.NotNil(t, rt)
 	f := &retryFixture{}
@@ -54,8 +54,11 @@ func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexR
 			Ext: codexWSExt(id, fmt.Sprintf("test-%d", id), fmt.Sprintf("fixture-%d", id))})
 	}
 	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
-	if !seed {
-		_, err := store.CreateRule(t.Context(), domain.Rule{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}})
+	if !seed && len(rules) == 0 {
+		rules = []domain.Rule{{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}}
+	}
+	for _, r := range rules {
+		_, err := store.CreateRule(t.Context(), r)
 		require.NoError(t, err)
 	}
 	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
@@ -707,7 +710,7 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 		objects  = `{"type":"error","status":400,"error":{"message":{"x":"private-marker"},"code":["private-marker"],"type":{"x":"private-marker"}}}`
 		overload = `{"type":"error","status_code":503,"headers":{"X-Trace":"private-marker"},"error":{"message":"overload","extra":"private-marker"}}`
 	)
-	rate := strings.Replace(retryTurn, `"code"`, `"headers":{"Retry-After":13,"X-Trace":"private-marker"},"code"`, 1)
+	rate := strings.Replace(retryTurn, `"code"`, `"headers":{"Retry-After":13,"X-Trace":"private-marker"},"param":"turn-only","code"`, 1)
 	for _, stream := range []bool{false, true} {
 		messages := fmt.Sprintf(`{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream)
 		action := "generateContent"
@@ -730,6 +733,7 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 				{"prewarm", flat, "bad input", 400, [4]int{1, 1, 0, 0}},
 				{"create", flat, "bad input", 400, [4]int{1, 1, 1, 0}},
 				{"nested", nested, "bad input", 400, [4]int{1, 1, 1, 0}},
+				{"capability", capabilityWSReject, "rejected", 400, [4]int{1, 1, 1, 0}},
 				{"objects", objects, "upstream rejected request", 400, [4]int{1, 1, 1, 0}},
 				{"exhausted", overload, "overload", 503, [4]int{1, 1, 1, 0}},
 				{"passthrough_429", rate, "busy", 429, [4]int{1, 1, 1, 0}},
@@ -737,8 +741,16 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 				{"upgrade", flat, "", 400, [4]int{1, 0, 0, 0}},
 				{"fallback_426", flat, "", 400, [4]int{1, 0, 0, 1}},
 				{"fallback_1009", flat, "", 400, [4]int{1, 1, 1, 1}},
+				{"http", capabilityWSReject, "", 400, [4]int{0, 0, 0, 1}},
+				{"upgrade", capabilityWSReject, "", 400, [4]int{1, 0, 0, 0}},
+				{"fallback_426", capabilityWSReject, "", 400, [4]int{1, 0, 0, 1}},
+				{"fallback_1009", capabilityWSReject, "", 400, [4]int{1, 1, 1, 1}},
 			} {
-				t.Run(fmt.Sprintf("%s/stream=%t/%s", lane.dir, stream, tc.phase), func(t *testing.T) {
+				name := tc.phase
+				if tc.raw == capabilityWSReject && tc.message == "" {
+					name += "-capability"
+				}
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", lane.dir, stream, name), func(t *testing.T) {
 					var up *httptest.Server
 					var ws *codexWSUpstream
 					if tc.phase == "fallback_1009" {
@@ -776,6 +788,12 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 						}
 						return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, ContentLength: int64(len(tc.raw)), Body: io.NopCloser(strings.NewReader(tc.raw))}, nil
 					}), transport, accounts, tc.phase != "passthrough_429")
+					var fx *rejectWarnFixture
+					if tc.status == 429 {
+						resetUpstreamRejectGate()
+						fx = newRejectWarnFixture(t)
+						fx.attach(f.Proxy)
+					}
 					f.key("ck-1", 1, lane.dir)
 					r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
 					r.Header.Set("Authorization", "Bearer ck-1")
@@ -785,6 +803,10 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 					require.Equal(t, tc.status, w.Code)
 					if tc.status == 429 {
 						require.Equal(t, "13", w.Header().Get("Retry-After"))
+						rejects := fx.rejects(t)
+						require.Len(t, rejects, 1)
+						require.Equal(t, "turn-only", rejects[0]["up_param"])
+						require.NotContains(t, w.Body.String(), "turn-only")
 					}
 					body := w.Body.String()
 					if lane.dir == domain.ProtocolConvertGeminiToResp {
@@ -798,7 +820,23 @@ func TestCodexConvertedWSRejection(t *testing.T) {
 							require.True(t, gjson.Get(body, "error.code").Str == "invalid_prompt", "lost input diagnostic")
 						}
 					}
-					if tc.message != "" {
+					if tc.message == "" {
+						require.Equal(t, &tc.raw, row.ErrorMessage)
+						require.Equal(t, &tc.raw, f.attempts.snapshot()[0].ErrorMessage)
+					} else {
+						if tc.raw == flat || tc.raw == nested || tc.raw == capabilityWSReject {
+							want := `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"bad input"}}`
+							if tc.raw == capabilityWSReject {
+								want = `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected"}}`
+							}
+							for _, msg := range []*string{row.ErrorMessage, f.attempts.snapshot()[0].ErrorMessage} {
+								require.NotNil(t, msg)
+								require.JSONEq(t, want, *msg)
+							}
+							if lane.dir != domain.ProtocolConvertGeminiToResp {
+								require.JSONEq(t, want, body)
+							}
+						}
 						require.False(t, strings.Contains(body, "private-marker") || gjson.Get(body, "status").Exists() || gjson.Get(body, "status_code").Exists(), "event fields leaked")
 						for _, msg := range []*string{row.ErrorMessage, f.attempts.snapshot()[0].ErrorMessage} {
 							require.True(t, msg != nil && strings.Contains(*msg, tc.message) && !strings.Contains(*msg, "private-marker"), "unsafe or missing persisted diagnostic")

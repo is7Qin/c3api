@@ -217,28 +217,72 @@ type codex403Failure struct {
 func (e *codex403Failure) Error() string { return e.err.Error() }
 func (e *codex403Failure) Unwrap() error { return e.err }
 
-// The SDK keeps the entire WS event as RawJSON. Only its scalar diagnostics
-// belong in an HTTP error body. Preserve the SDK cause for retry and 403 evidence.
-func convertedCodexWSError(ctx context.Context, err error) error {
-	frame := sdkbridge.ConvertedWSFrame(ctx, err)
-	if len(frame) == 0 {
-		return err
+// Only the failing SDK boundary can establish event provenance. The selected
+// object is for diagnostics; the envelope alone feeds rules and persistence.
+type responsesEventFailure struct {
+	*sdkbridge.EnvelopeError
+	source responseErrorSource
+	input  clientStreamError
+}
+
+func (e *responsesEventFailure) Unwrap() error { return e.EnvelopeError }
+
+// Only an uncommitted, verified event needs to carry diagnostics alongside
+// its existing envelope. An empty selection still rules out raw-body logging.
+func (s responseErrorSource) withDiagnostics(err error) error {
+	if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
+		return &responsesEventFailure{EnvelopeError: env, source: s}
 	}
-	detail := map[string]string{"message": "upstream rejected request"}
-	if gjson.ValidBytes(frame) {
-		v := gjson.ParseBytes(frame)
-		if msg := emOr(v.Get("error.message").Str, v.Get("message").Str); strings.TrimSpace(msg) != "" {
-			detail["message"] = truncateRunes(msg, domain.ErrMsgMaxLen)
-		}
-		if code := emOr(v.Get("error.code").Str, v.Get("code").Str); code != "" && len(code) <= upstreamRejectCodeMaxLen {
-			detail["code"] = code
-		}
-		if typ := v.Get("error.type").Str; typ != "" && len(typ) <= upstreamRejectCodeMaxLen {
-			detail["type"] = typ
+	return err
+}
+
+func codexCallError(ctx context.Context, err error) error {
+	raw, guardCode, selected := sdkbridge.ResponsesCallEvent(err)
+	if raw == nil {
+		return codexResponsesError(ctx, err, responseErrorSource{})
+	}
+	var source responseErrorSource
+	if selected { // Aggregation already selected the bare error object.
+		source = responseErrorSource{raw: raw, code: gjson.GetBytes(raw, "code").Str}
+	} else {
+		source = selectResponseError(raw, guardCode, true)
+	}
+	return source.withDiagnostics(codexResponsesError(ctx, err, source))
+}
+
+func codexReadSource(err error) responseErrorSource {
+	raw, fallback := sdkbridge.ResponsesReadPayload(err)
+	if raw == nil || fallback || statusOf(err) != http.StatusBadRequest {
+		return responseErrorSource{}
+	}
+	return selectResponseError(raw, "", true)
+}
+
+func codexResponsesError(ctx context.Context, err error, source responseErrorSource) error {
+	if source.code != "" {
+		if input := source.inputError(statusOf(err)); input.code != "" {
+			body, _ := json.Marshal(input.inputEnvelope())
+			return &responsesEventFailure{sdkbridge.NewEnvelopeError(http.StatusBadRequest, string(body), err), source, input}
 		}
 	}
-	body, _ := json.Marshal(map[string]any{"error": detail})
-	return sdkbridge.NewEnvelopeError(statusOf(err), string(body), err)
+	// Other converted WS errors retain the existing scalar-only envelope.
+	if frame := sdkbridge.ConvertedWSFrame(ctx, err); len(frame) != 0 {
+		detail := map[string]string{"message": "upstream rejected request"}
+		if gjson.ValidBytes(frame) {
+			if msg := emOr(gjson.GetBytes(frame, "error.message").Str, gjson.GetBytes(frame, "message").Str); strings.TrimSpace(msg) != "" {
+				detail["message"] = truncateRunes(msg, domain.ErrMsgMaxLen)
+			}
+			if code := emOr(gjson.GetBytes(frame, "error.code").Str, gjson.GetBytes(frame, "code").Str); code != "" && len(code) <= upstreamRejectCodeMaxLen {
+				detail["code"] = code
+			}
+			if typ := gjson.GetBytes(frame, "error.type").Str; typ != "" && len(typ) <= upstreamRejectCodeMaxLen {
+				detail["type"] = typ
+			}
+		}
+		body, _ := json.Marshal(map[string]any{"error": detail})
+		err = sdkbridge.NewEnvelopeError(statusOf(err), string(body), err)
+	}
+	return err
 }
 
 // nonstreamCodexResponses 直连 codex resp 非流式（薄封装 core：注入直连 output——
@@ -291,7 +335,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
-		err = convertedCodexWSError(ctx, err)
+		err = codexCallError(ctx, err)
 		code, rb := statusOf(err), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
@@ -390,7 +434,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
-		err = convertedCodexWSError(ctx, err)
+		err = codexCallError(ctx, err)
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
@@ -537,10 +581,14 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		readErr := err
+		var source responseErrorSource
 		if transport == domain.CodexResponsesTransportWS {
-			// 转换信封只供既有处置；观测需要本次读体的直接标记和原始字段。
 			readErr = sdkbridge.MarkWSReadError(resp.Body, err)
-			err = convertedCodexWSError(ctx, readErr)
+			source = codexReadSource(readErr)
+			err = codexResponsesError(ctx, readErr, source)
+			if _, ok := err.(*responsesEventFailure); ok {
+				readErr = err // 投影已保留所选的原始字段，无需观测时重扫。
+			}
 		}
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
 		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
@@ -565,6 +613,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start)), commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
+			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
+			if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
+				if raw, fallback := sdkbridge.ResponsesReadPayload(readErr); raw != nil && !fallback {
+					if env.Status != http.StatusBadRequest {
+						source = selectResponseError(raw, "", true)
+					}
+					err = source.withDiagnostics(err)
+				}
+			}
 			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 			// body 带上游原文（SDK *HTTPError.RawJSON）：否则 429 行的 ErrorMessage
 			// 恒空（pipeline.go:355-358 从 body 取 message），"网关侧看不到为什么"的

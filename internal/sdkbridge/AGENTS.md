@@ -227,7 +227,7 @@
   之类静默升格成 429）。仅查码用 `UpstreamStatusFrom(code, "")`。
   本包（以及 proxy）**禁止**持有任何码集副本、禁止自己写 status↔
   档位的第二套映射——码表只有 SDK 里的一份，现在是**两族**
-  （`upstreamInputStatusCodes`：12 个输入内容类码（含 6 个音频输入码）⇒ 400；
+  （`upstreamInputStatusCodes`：13 个输入内容类码（含订阅能力拒绝和 6 个音频输入码）⇒ 400；
   `upstreamQuotaStatusCodes`：**8** 个配额/限流族码 ⇒ 429，内含**耗尽族 4 码**），网关只
   消费结论。
   `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本）。
@@ -237,9 +237,13 @@
   相对冷却下限 10m 都用 SDK 的 `IsQuotaExhaustion` 判断成员资格。
   `HTTPErrorCode(err) string` 是**首帧守卫路径的码回读口**：`errors.AsType[*codexsdk.HTTPError]`
   沿 `EnvelopeError.Unwrap` 链取 `HTTPError.Code`（无则空串）。`Code` 只在守卫路径非空——
-  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，这是网关
-  唯一能回读该码的转发点；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
+  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，网关
+  的冷却判据仍由它回读；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
   恒空 ⇒ 调用方按「无码」退回 BASE 规则档位冷却。
+  该回读**不能证明事件来源**。`ResponsesCallEvent` 仅在 Responses 调用失败时接受直接的
+  `*EnvelopeError → *codexsdk.HTTPError`，通过 SDK `ResponsesEventPayload()` 借用守卫/WS
+  的事件原文或聚合器选定的裸错误对象；普通 HTTP 非 2xx、升级拒绝及嵌套历史错误均不算。
+  读体期只认 `MarkWSReadError` 的当次直接标记，`ResponsesReadPayload` 区分事件与惰性 HTTP 回退。
   `ok=false` = `code` 未命中且 `typ` 也未命中耗尽族；**表内码的大小写变体照常命中**
   （SDK 侧只做 `strings.ToLower` 归一，别把 `ok=false` 读成「大小写不同就不命中」——
   但也**只有**大小写变体命中：`RateLimitExceeded` 归一成 `ratelimitexceeded`，与表内

@@ -165,14 +165,22 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	if code < 400 || code >= 500 || len(body) == 0 {
 		return
 	}
+	// 未收尾的本跳拒绝可能在投影后被网关标记预算到期。只剥本层，不回溯历史错误。
+	if budget, ok := cause.(gatewayBudgetError); ok && len(respBody) != 0 {
+		cause = budget.err
+	}
 	// 只认直接来源，不从错误链取历史事件。PayloadError.RawJSON 已丢失 code。
 	pe, _ := cause.(*sserelay.PayloadError)
+	event, _ := cause.(*responsesEventFailure)
 	raw, fallback := sdkbridge.ResponsesReadPayload(cause)
 	var source responseErrorSource
 	var rawCode string
 	switch {
 	case pe != nil:
 		rawCode = pe.Code
+	case event != nil:
+		source = event.source
+		rawCode = source.code
 	case raw != nil:
 		source = selectResponseError(raw, "", !fallback)
 		rawCode = source.code
@@ -183,7 +191,7 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	}
 	// 门键只持有独立短串；普通 HTTP 的未截短码已由 upstreamRejectCode 复制。
 	upCode := truncateRunes(rawCode, upstreamRejectCodeMaxLen)
-	if pe != nil || raw != nil || len(upCode) != len(rawCode) {
+	if pe != nil || event != nil || raw != nil || len(upCode) != len(rawCode) {
 		upCode = strings.Clone(upCode)
 	}
 	if !upstreamRejectGateAllow(templateID, format, upCode) {
@@ -194,8 +202,11 @@ func (p *Proxy) observeUpstreamReject(reqID string, format, routeFormat domain.R
 	switch {
 	case pe != nil:
 		typ, message = pe.Type, sanitizeLogText(pe.Message)
-	case raw != nil:
-		typ, param, message = source.field("type"), source.field("param"), sanitizeLogText(source.field("message"))
+	case event != nil || raw != nil:
+		if event == nil || event.input.code == "" {
+			source.message = source.field("message")
+		}
+		typ, param, message = source.field("type"), source.field("param"), sanitizeLogText(source.message)
 	default:
 		resp := gjson.ParseBytes(respBody)
 		typ, param = resp.Get("error.type").String(), resp.Get("error.param").String()
