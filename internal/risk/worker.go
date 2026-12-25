@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package risk
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/is7qin/c3api/internal/worker"
+)
+
+// Event is passed by value at an attributable rejection. Zero At means now.
+// Session, Source and Model may be borrowed until Observe returns.
+type Event struct {
+	UserID, KeyID, GroupID, AccountID int64
+	Session, Source, Model            string
+	At                                time.Time `json:"-"`
+}
+
+type queued struct {
+	Event
+	until int64
+}
+
+func validSource(s string) bool {
+	switch s {
+	case "session-id", "x-session-id", "thread-id", "prompt_cache_key", "conversation_id", "session_id":
+		return true
+	}
+	return false
+}
+
+func (e *Engine) Observe(ev Event) {
+	if !e.CanObserve() || ev.KeyID <= 0 || !validSource(ev.Source) || !validSession(ev.Session) {
+		return
+	}
+	p := e.view.Load().policy
+	if p.Mode != "observe" && p.Mode != "enforce" {
+		return
+	}
+	if ev.At.IsZero() {
+		ev.At = e.now()
+	}
+	ev.At = ev.At.UTC()
+	ev.Session, ev.Source = strings.Clone(ev.Session), strings.Clone(ev.Source)
+	if !validSession(ev.Model) {
+		ev.Model = "" // oversized or sensitive model metadata cannot suppress a valid rejection
+	} else {
+		ev.Model = strings.Clone(ev.Model)
+	}
+	q := queued{ev, ev.At.Add(time.Duration(p.TTLHours) * time.Hour).UnixMicro()}
+	// Only rejection producers participate in the one-time shutdown barrier.
+	if !e.queueMu.TryRLock() {
+		e.queueDropped.Add(1)
+		return
+	}
+	defer e.queueMu.RUnlock()
+	if e.closed.Load() {
+		return
+	}
+	select {
+	case e.queue <- q:
+	default:
+		e.queueDropped.Add(1)
+	}
+}
+
+func (e *Engine) Name() string { return "risk" }
+
+func (e *Engine) Start(ctx context.Context) error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.done != nil || e.closed.Load() {
+		return errors.New("risk worker already started or closed")
+	}
+	e.refresh(ctx)
+	e.tick(ctx)
+	loop, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	e.cancel = cancel
+	e.done = worker.GoLoop(loop, e.Name(), e.log, e.loop)
+	return nil
+}
+
+func (e *Engine) Wake() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) refresh(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	e.reload(ctx)
+}
+
+func (e *Engine) loop(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	backstop := time.NewTicker(30 * time.Second)
+	defer backstop.Stop()
+	// A shutdown signal must not masquerade as a policy failure or abort
+	// an in-flight write. Each operation imposes its own timeout.
+	work := context.WithoutCancel(ctx)
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-backstop.C:
+			e.refresh(work)
+			continue
+		case <-e.wake:
+			e.refresh(work)
+		case <-t.C:
+			if e.view.Load().policy.Mode == "" {
+				e.refresh(work)
+			}
+		}
+		if ctx.Err() == nil {
+			e.tick(work)
+		}
+	}
+}
+
+func (e *Engine) tick(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	if e.flush(ctx) != nil || e.sync(ctx) != nil {
+		e.syncErrors.Add(1)
+		e.log.Warn("risk session sync failed")
+	}
+}
+
+// Coalesce to one write per identity. Keep only trigger times in addition to
+// the newest metadata so Redis can split a batch spanning a release exactly.
+type batchRow struct {
+	queued
+	times []int64
+}
+
+func (e *Engine) flush(ctx context.Context) error {
+	n := len(e.queue)
+	if n == 0 {
+		return nil
+	}
+	p := e.view.Load().policy
+	if ctx.Err() != nil || p.Mode == "" || p.Mode == "off" {
+		for range n {
+			<-e.queue
+		}
+		e.writeLost.Add(int64(n))
+		return ctx.Err()
+	}
+	rows := make(map[sessionID]*batchRow)
+	for range n {
+		q := <-e.queue
+		id := digest(q.KeyID, q.Session)
+		r := rows[id]
+		if r == nil {
+			r = &batchRow{}
+			rows[id] = r
+		}
+		if !r.At.After(q.At) {
+			r.queued = q
+		}
+		r.times = append(r.times, q.At.UnixMicro())
+	}
+	var batch []any
+	pending := n
+	for id, r := range rows {
+		batch = appendRow(batch, id, r)
+		n -= len(r.times)
+		if n != 0 && len(batch) < batchSize*rowArgs {
+			continue
+		}
+		if err := e.mutate(ctx, e.now().UnixMicro(), p.Capacity, "", batch); err != nil {
+			e.writeLost.Add(int64(pending))
+			return err // an ambiguous result must never be retried
+		}
+		pending = n
+		batch = batch[:0]
+	}
+	return nil
+}
+
+func (e *Engine) Close(ctx context.Context) error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.closed.Load() {
+		return e.closeErr
+	}
+	// No producer can pass its final admission check once draining begins.
+	e.queueMu.Lock()
+	e.closed.Store(true)
+	e.queueMu.Unlock()
+	if e.cancel != nil {
+		e.cancel()
+		select {
+		case <-e.done:
+		case <-ctx.Done():
+			e.closeErr = ctx.Err()
+			return e.closeErr
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	e.closeErr = e.flush(ctx)
+	return e.closeErr
+}
+
+type stats struct {
+	QueueDropped    int64 `json:"risk_queue_dropped"`
+	CapacityDropped int64 `json:"risk_capacity_dropped"`
+	StaleDropped    int64 `json:"risk_stale_dropped"`
+	WriteLost       int64 `json:"risk_write_lost"`
+	SyncErrors      int64 `json:"risk_sync_errors"`
+	PolicyErrors    int64 `json:"risk_policy_errors"`
+}
+
+func (e *Engine) Stats() any {
+	return stats{e.queueDropped.Load(), e.capacityDropped.Load(), e.staleDropped.Load(), e.writeLost.Load(), e.syncErrors.Load(), e.policyErrors.Load()}
+}
+
+var _ worker.Worker = (*Engine)(nil)

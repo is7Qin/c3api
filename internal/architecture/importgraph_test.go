@@ -543,6 +543,8 @@ var allowRules = []allowRule{
 	// 改为显式 allow 这条**窄**边："生产方 → 行契约"，与 repository → qualitymodel
 	// 同为"实现 → 契约"方向，两侧都只依赖 domain，不可能成环。
 	{from: "internal/quality", to: []string{"internal/domain", "internal/qualitymodel", "internal/worker", "pkg/logx"}},
+	// risk 只依赖共享值类型、循环监督与日志；策略持久化走消费方 Settings 端口。
+	{from: "internal/risk", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
 	// R1-a：规则引擎不再 import repository（窄接口 ruleStore 定义在包内，repository.RuleStore
 	// 结构上自动满足），只引用 internal/storeerr 的 ErrConflict 哨兵。
 	{from: "internal/rule", to: []string{"internal/domain", "internal/storeerr", "internal/worker", "pkg/logx"}},
@@ -839,7 +841,8 @@ const (
 	//   前值：a782e06cb7f2458ddfdf62821e11fdad24329ba3fb3542ad78f052ac13341cb0（本单之前）
 	// bounded-admission：新增 internal/admission 显式空白名单；仅 scheduler 的 to
 	// 加 internal/admission（账号容量信号与首次预留票据），不改 all/deny 或债务账本。
-	allowMatrixFingerprint = "35f1ff4a1c9c5a4cf3bbdc3aa20f6b40e86fa67308b2c6b7e9db56ba9478d385"
+	// risk：新增独立会话计费策略 worker 的窄白名单，未改其它包、all/deny 或账本。
+	allowMatrixFingerprint = "0ff6cc158587ade4ce5414c4a198fe2fcb174aef2002cb09cb39a8a746d14b03"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy
