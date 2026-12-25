@@ -113,7 +113,7 @@ type round struct {
 
 // newRound 连接的第 1 轮：轮起点 = 连接开始时刻（单轮 WS 车道因此与旧行为同值）。
 func newRound(base string, start time.Time) *round {
-	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen, ws: wsRounds{creates: &wsCreates{}}}
+	return &round{base: base, index: 1, StartedAt: start, state: RoundOpen, ws: wsRounds{creates: &wsCreates{}, started: start.UnixNano()}}
 }
 
 // requestID 本轮派生的 request_id（§6.2）：index==1 → base；index>=2 → base#rK。
@@ -152,7 +152,7 @@ func (r *round) roll(now time.Time) {
 		r.ws.last = r.ws.active
 	}
 	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
-	r.ws.lifecycleID, r.ws.unsolicited = false, false
+	r.ws.lifecycleID, r.ws.unsolicited, r.ws.started = false, false, 0
 	r.index++
 	r.StartedAt = now
 	r.state = RoundOpen
@@ -220,7 +220,7 @@ func (r *round) observeWSTerminal(p *Proxy, event *wsLifecycle, sel *api.Selecti
 // Record 只入内存队列，DeductQuota 紧随其后做内存准入扣减——不新增时序语义。
 // **永不 Release**：Selection 租约是连接级的，release 只在连接收尾的 defer 调
 // 一次（§6.4；release 本身已是 CAS 幂等，故不新增 guard）。
-func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
+func (r *round) settle(ctx context.Context, p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 	if r.billingSettled {
 		return
 	}
@@ -228,6 +228,10 @@ func (r *round) settle(p *Proxy, sel *api.Selection, l *domain.UsageLog) {
 	// ACK 或首次下行写失败时，已观测到工具计数也不代表本轮已交付。
 	billable := logBillable(l)
 	if billable {
+		if l.CacheReadTokens > 0 && !r.ws.unsolicited && p.risk != nil && p.bill != nil && p.bill.Resolver != nil {
+			rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+			l.BillCacheAsInput = rm.riskMatch(p.risk, r.ws.started)
+		}
 		p.applyBilling(l)
 	}
 	if p.cfg.UsageCapture {
@@ -301,5 +305,5 @@ func (p *Proxy) settleRound(ctx context.Context, r *round, sel *api.Selection, r
 		logWithCtx(ctx, p.buildRoundLog(r, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, r.usage)),
 		CommitResponseStarted,
 	)
-	r.settle(p, sel, l)
+	r.settle(ctx, p, sel, l)
 }

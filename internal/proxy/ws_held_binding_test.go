@@ -71,7 +71,7 @@ func TestWSRoundHeldSuccessor(t *testing.T) {
 					writeCtx, stop := context.WithCancel(t.Context())
 					defer stop()
 					done := make(chan error, 1)
-					go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, []byte(wsRoundCreate)) }()
+					go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, []byte(wsRoundCreate), 0) }()
 					<-w.started
 					require.True(t, observe(roundWireCreated("b")))
 					observe(first)

@@ -130,11 +130,11 @@ func TestRoundG16dSettleTwiceIsIdempotent(t *testing.T) {
 	rd := newRound(newReqID(), time.Now())
 	l := withCommit(logWithCtx(ctx, p.buildRoundLog(rd, 10, sel.AccountID, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, usageTuple{it: 2, ot: 2})), CommitResponseStarted)
 
-	rd.settle(p, sel, l)
+	rd.settle(ctx, p, sel, l)
 	require.True(t, rd.billingSettled, "首次结算置位")
 	cost := l.Cost
 	require.Positive(t, cost, "价目命中（成本非零才可能观测到重复扣费）")
-	rd.settle(p, sel, l) // 第二次：必须整段短路
+	rd.settle(ctx, p, sel, l) // 第二次：必须整段短路
 	require.True(t, rd.billingSettled)
 
 	require.NoError(t, p.rec.Close(context.Background()))

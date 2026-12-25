@@ -1050,7 +1050,7 @@ func TestWSRoundIndependentCreatedOverflow(t *testing.T) {
 				writeCtx, stopWrite := context.WithCancel(t.Context()) // cancellation can precede the verdict
 				defer stopWrite()
 				done := make(chan error, 1)
-				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil) }()
+				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil, 0) }()
 				<-w.started
 				require.True(t, observe(roundWireCompleted("b", 2, 3)))
 				require.True(t, observe(roundWireCreated("c")))
@@ -1117,7 +1117,7 @@ func TestWSRoundConfirmedDeltaDoesNotWaitForWriter(t *testing.T) {
 	r.state = RoundCompletedWithUsage
 	r.ws.active, _ = wsID([]byte(`"a"`))
 	c := r.ws.creates
-	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate)))
+	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate), 0))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	got := make(chan bool, 1)
@@ -1138,7 +1138,7 @@ func (r *round) writeNextWSCreate(ctx context.Context, up wsRelayTransport, sel 
 	if create, msg := siwcClientCreate(frame, sel.Model); !create || msg != "" {
 		return fmt.Errorf("expected SIWC create, got %q", msg)
 	}
-	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model))
+	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model), 0)
 }
 
 func TestWSRoundFirstDeltaZeroAlloc(t *testing.T) {
@@ -1188,7 +1188,7 @@ func BenchmarkWSRoundFirstDelta(b *testing.B) {
 			ft := &firstWriteFailTransport{} // first Write with a nil error is a no-op
 			for range b.N {
 				ft.failed.Store(false)
-				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil); err != nil {
+				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil, 0); err != nil {
 					b.Fatal(err)
 				}
 			}

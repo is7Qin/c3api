@@ -319,6 +319,10 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 // readAndParseFormatBody 读请求体并解析格式差异段（multipart / JSON 校验、查重、取值及 tier 策略）。
 // 仅 Chat 可随 body 借用原始 messages 数组。okParsed=false 表示已写出错误响应。
 func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body, messages []byte, okParsed bool) {
+	rm.ingressHeaders = r.Header
+	if p.risk != nil && p.bill != nil && p.bill.Resolver != nil && format != domain.FormatOpenAIImages {
+		rm.billingRisk, rm.requestStart = p.risk, start.UnixNano()
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, p.cfg.MaxBodySize))
 	if err != nil {
 		// 保**哨兵指针**（不新造 formatError）：errBodies 的预编码表按指针命中，

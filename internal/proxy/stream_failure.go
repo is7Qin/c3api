@@ -240,6 +240,8 @@ type streamFailure struct {
 	// 只有耗尽族的码带它（`quotaCooldownFloor` 是唯一判据）；载体是相对时长而不是
 	// 绝对时刻——健康面只有一套时钟（`sink.go` 的 `Throttle(ttl)`）。
 	CooldownFloor *time.Duration
+	// Only a WS claim surviving its write verdict can publish this rejection.
+	riskAt int64 // Unix nanoseconds; no frame or message storage
 }
 
 // upstreamStatusOf 取「这次失败对应的上游状态码」，供**未提交出口**（8 处

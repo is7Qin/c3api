@@ -31,11 +31,15 @@ type wsCreates struct {
 	published atomic.Uint64 // two units per confirmed create; low bit = pending Write
 	consumed  uint64        // same units, owned by the upstream reader
 	verdict   chan bool
+	// Latest write only. If a later create overtakes an unclaimed ticket its
+	// start is no longer provable, so skip the charge rather than guess.
+	pendingAt   int64 // protected by mu
+	confirmedAt atomic.Int64
 }
 
 // Confirmed tickets always precede an in-flight intent. Only the latter
 // needs to rendezvous with the writer: the SDK may still reject it locally.
-func (c *wsCreates) claim() (bool, <-chan bool) {
+func (c *wsCreates) claim() (bool, <-chan bool, int64) {
 	n := c.published.Load()
 	if n == c.consumed+1 {
 		c.mu.Lock()
@@ -44,14 +48,20 @@ func (c *wsCreates) claim() (bool, <-chan bool) {
 		if n == c.consumed+1 {
 			c.published.Store(c.consumed) // reserved here; Write must not post it again
 			c.verdict = make(chan bool, 1)
-			return true, c.verdict
+			return true, c.verdict, c.pendingAt
 		}
 	}
 	if n == c.consumed {
-		return false, nil
+		return false, nil, 0
 	}
 	c.consumed += 2
-	return true, nil
+	started := c.confirmedAt.Load()
+	// A writer publishes its pending bit before changing confirmedAt. A
+	// failed write may restore the count but never changes the timestamp.
+	if c.published.Load() != c.consumed {
+		started = 0
+	}
+	return true, nil, started
 }
 
 // Only after cancellation and writing.Wait: there are no reversible intents left.
@@ -59,7 +69,7 @@ func (c *wsCreates) remaining() uint64 {
 	return (c.published.Load() - c.consumed) / 2
 }
 
-func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte) error {
+func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte, started int64) error {
 	// Fence registration against the final snapshot after cancellation.
 	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
@@ -68,6 +78,7 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 	}
 	c.writing.Add(1)
 	base := c.published.Load()
+	c.pendingAt = started
 	c.published.Store(base + 1)
 	c.mu.Unlock()
 	written := false
@@ -78,6 +89,7 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 			c.verdict = nil
 		} else {
 			if written {
+				c.confirmedAt.Store(started)
 				base += 2
 			}
 			c.published.Store(base)
@@ -230,6 +242,7 @@ type wsRounds struct {
 	created      bool
 	lifecycleID  bool // ID seen in created or a success, not inferred from an item or delta
 	unsolicited  bool
+	started      int64                  // ingress start for billing, not response arrival (StartedAt); zero if unknown
 	result       AttemptResult          // settled failure/cancellation, never a second health event
 	legacy       *sserelay.PayloadError // ambiguous, statusless third-party first-round payload
 }
@@ -509,7 +522,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 		if success && !named || named && (id == r.ws.active || id == r.ws.siwcBase || r.ws.active.size == 0 && r.ws.priorID(id)) {
 			return false
 		}
-		ok, verdict := r.ws.creates.claim()
+		ok, verdict, started := r.ws.creates.claim()
 		if !ok && !created {
 			return false
 		}
@@ -517,7 +530,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict, independent: created}
 		}
 		r.roll(time.Now())
-		r.ws.unsolicited = !ok
+		r.ws.unsolicited, r.ws.started = !ok, started
 	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
@@ -640,7 +653,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 			if r.state != RoundOpen || r.ws.priorID(event.id) || early != nil {
 				return false
 			}
-			ok, verdict := r.ws.creates.claim()
+			ok, verdict, started := r.ws.creates.claim()
 			if !ok {
 				return false
 			}
@@ -650,7 +663,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 				r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
 			}
 			r.roll(time.Now())
-			r.ws.active, r.ws.lifecycleID = event.id, true
+			r.ws.active, r.ws.lifecycleID, r.ws.started = event.id, true, started
 		}
 		r.ws.created = true
 		return true
@@ -700,6 +713,9 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 			pe = wsPayloadError(f)
 		}
 		failure = classifyPayloadFailure(pe, event.status, pe.Error())
+		if failure.Status == 400 && p.risk.CanObserve() && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex && cyberRejection(pe.Code) {
+			failure.riskAt = time.Now().UnixNano()
+		}
 	}
 	// An anonymous error can be ambiguous for the first round but terminal
 	// for its provisional replacement. Decide per receiver, not per frame.
@@ -730,6 +746,11 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 }
 
 func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
+	if failure.riskAt != 0 && !r.ws.unsolicited && !r.billingSettled {
+		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
+			rm.observeRisk(p.risk, sel.AccountID, reqModel, time.Unix(0, failure.riskAt))
+		}
+	}
 	base := mergeDispatchBase(ctx, wsDispatchedBase(sel, reqModel, r.StartedAt))
 	sent := r.businessN > 0
 	var outcome AttemptOutcome

@@ -30,6 +30,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/quality"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/supplier"
@@ -84,6 +85,7 @@ type Proxy struct {
 	auth    *Auth
 	log     *logx.Logger
 	bill    *BillingHooks // 计费钩子；nil = 计费全关
+	risk    *risk.Engine
 	// errlog 错误明细落盘 worker（分表设计；nil = 未装配——拒绝/异常路径只聚
 	// 合统计不落 err_logs 明细，测试/未装配形态）。与计费 flusher 完全解耦。
 	errlog *usage.ErrLogWorker
@@ -186,6 +188,7 @@ type Deps struct {
 	// Conversations Codex 会话簿（带对话标识的 Codex 请求由它合成身份，Redis 跨副本
 	// 共享；main 恒构造）。nil 只出现在测试 → 带对话标识的请求也走槽位路径。
 	Conversations *sdkbridge.Book
+	Risk          *risk.Engine // nil disables session observation and billing changes.
 }
 
 // New 构造代理。bill 为计费钩子（nil = 计费全关——现有调用点/测试兼容）。
@@ -195,7 +198,7 @@ type Deps struct {
 func New(cfg Config, sched *scheduler.Scheduler, rec *usage.Recorder, clients *aiclient.Factory, auth *Auth, log *logx.Logger, bill *BillingHooks, errlog *usage.ErrLogWorker, deps Deps) *Proxy {
 	p := &Proxy{
 		cfg: cfg, sched: sched, rec: rec, clients: clients, auth: auth,
-		log: log, bill: bill, errlog: errlog,
+		log: log, bill: bill, errlog: errlog, risk: deps.Risk,
 		codex: deps.Codex, bps: deps.BPS, conversations: deps.Conversations, qualityRecorder: deps.Recorder, cont: deps.Continuation, contBinder: deps.ContBind,
 		wsHeartbeatInterval: responsesWSHeartbeatInterval,
 		wsConns:             newWSRegistry(),
@@ -360,6 +363,8 @@ func pricingPromptTokens(l *domain.UsageLog) int64 {
 
 // applyBilling 计费计算（统一 PriceEntry/variants 解析，零 DB）。
 func (p *Proxy) applyBilling(l *domain.UsageLog) {
+	marked := l.BillCacheAsInput
+	l.BillCacheAsInput = false
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
 	}
@@ -387,6 +392,16 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 		p.log.Warn("billing price lookup failed", logx.String("model", model))
 		l.BillingTier = "no_price"
 		return
+	}
+	// Tier selection uses gross prompt tokens, invariant under the split. Only
+	// the billable row changes, before price snapshots, costs and quota.
+	if marked && l.CacheReadTokens > 0 && logBillable(l) {
+		if l.InputTokens > math.MaxInt64-l.CacheReadTokens {
+			p.billingOverflow(l)
+			return
+		}
+		l.InputTokens += l.CacheReadTokens
+		l.CacheReadTokens = 0
 	}
 	if rp.InputPerM != nil {
 		l.PriceInputMillis = rp.InputPerM
@@ -750,7 +765,8 @@ func (p *Proxy) recordRejected(ctx context.Context, reqID string, groupID, accou
 		m := domain.TruncateErrMsg(msg)
 		l.ErrorMessage = &m
 	}
-	p.enqueueRejectedErr(l) // 明细（err_logs 普通队列：风暴采样丢弃面）
+	l.BillCacheAsInput = false // Local rejects do not pass through applyBilling.
+	p.enqueueRejectedErr(l)    // 明细（err_logs 普通队列：风暴采样丢弃面）
 }
 
 // enqueueRejectedErr 拒绝行投递（架构审查：拒绝类行走普通队列——风暴采样
@@ -768,6 +784,7 @@ func (p *Proxy) recordLog(l *domain.UsageLog) {
 	if !p.cfg.UsageCapture {
 		return
 	}
+	l.BillCacheAsInput = false // No pricing on this path.
 	p.routeLog(l)
 }
 
@@ -935,6 +952,13 @@ type reqMeta struct {
 	hasConv    bool
 	convHeader string
 	convBody   []byte
+	// Borrowed only until completion. Header selection is Session-Id first,
+	// unlike convHeader. Body aliases reuse convBody, not the whole JSON.
+	ingressHeaders http.Header
+	bodyKey        uint8 // frameAffinityKeys index, valid only when convBody is present
+	riskObserved   bool
+	billingRisk    *risk.Engine // HTTP only; WS settles each confirmed round separately.
+	requestStart   int64        // Unix nanoseconds, before guard/admission
 }
 
 // payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
@@ -959,6 +983,9 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		l.KeyID = rm.meta.KeyID
 		l.ClientIP = rm.clientIP
 		l.FreeOnly = rm.freeOnly
+		if l.CacheReadTokens > 0 && !rm.riskObserved && rm.billingRisk != nil {
+			l.BillCacheAsInput = rm.riskMatch(rm.billingRisk, rm.requestStart)
+		}
 		if rm.hasTier {
 			l.BillingTier = rm.tier.String()
 		}

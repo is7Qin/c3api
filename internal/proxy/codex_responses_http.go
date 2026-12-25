@@ -291,6 +291,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
+		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, riskAggregate)
 		err = convertedCodexWSError(ctx, err)
 		code, rb := statusOf(err), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
@@ -390,6 +391,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
+		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, riskHTTPBody)
 		err = convertedCodexWSError(ctx, err)
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
 		err = markGatewayBudget(ctx, err)
@@ -411,18 +413,23 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// survives an error declaration; selectors never become status or message.
 	var sample struct {
 		it, ot, cr, cc int64
+		ttft           *int64
+		counts         respStreamCounts
 		usageTaken     bool
 		terminalSeen   bool // direct only; conversion uses mapper.Done
 		sawContent     bool
 		veto           bool
 	}
-	var ttft *int64
-	var counts respStreamCounts
+	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
-	var observeError func([]byte)
-	if sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend {
-		observeError = func(data []byte) {
+	streamCtx := ctx // immutable: the post-relay TTFT context must not escape into callbacks
+	backend := sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend
+	observeError := func(data []byte) {
+		if backend {
 			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
+		}
+		if p.risk.CanObserve() {
+			p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
 		}
 	}
 	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
@@ -448,8 +455,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 一事实（旧实现每帧 counters 2 次 + 终态 1 次 + usage 嗅探 1 次全扫）。
 			info := classifyResponsesFrame(ev)
 			// Converted lanes may drop an error before an unrelated read fails.
-			if info.ErrorEvent && plan.mapper != nil && observeError != nil {
-				observeError(ev.Data)
+			if info.ErrorEvent {
+				if plan.mapper != nil {
+					observeError(ev.Data)
+				} else if p.risk.CanObserve() {
+					p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
+				}
+			} else if (info.Rejected || info.Terminal && !info.usageTerminal()) && p.risk.CanObserve() {
+				// Raw source bytes survive a mapping/drop only for this callback.
+				p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
 			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
 			counts.onFrame(info.Kind, ev.Data)
@@ -466,9 +480,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// （旧 SDK 只对真实 data 行回调——纯注释/控制帧、仅 [DONE] 不计；
 			// 保真「输出前、drop 帧也记」）。
 			claim := bytes.TrimSpace(ev.Data)
-			if ttft == nil && len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
+			if sample.ttft == nil && len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
 				ms := time.Since(start).Milliseconds()
-				ttft = &ms
+				sample.ttft = &ms
 			}
 			// usage 只在终态帧上取：completed 与 **incomplete** 都算终态——
 			// 流式截断（response.incomplete）带的 usage 是这一轮唯一的用量，漏掉
@@ -530,6 +544,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err == nil && sample.usageTaken {
 		sel.HandleOrDetached().StepIdentity()
 	}
+	ttft := sample.ttft
 	if ttft != nil {
 		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 	}
@@ -538,11 +553,14 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err != nil {
 		if transport == domain.CodexResponsesTransportWS {
 			err = sdkbridge.MarkWSReadError(resp.Body, err)
+		}
+		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, riskBodyRead)
+		if transport == domain.CodexResponsesTransportWS {
 			err = convertedCodexWSError(ctx, err)
 		}
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
 		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
-		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && observeError != nil && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
+		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && backend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
 			advice.Forbidden = true
 		}
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。

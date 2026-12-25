@@ -197,11 +197,15 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			var typ websocket.MessageType
 			var f []byte
 			var err error
+			var started int64
 			if pending != nil {
-				typ, f, err = pending.read()
+				typ, f, err = pending.read() // began during admission: no reliable start
 				pending = nil
 			} else {
 				typ, f, err = client.Read(r.Context())
+				if p.risk != nil && p.bill != nil {
+					started = time.Now().UnixNano() // before validation, patching or a blocked Write
+				}
 			}
 			if err != nil {
 				setErr(&clientErr, err)
@@ -239,7 +243,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				create = modelStringEquals(wsClientType(f), "response.create")
 			}
 			if create {
-				err = creates.write(relayCtx, up, typ, f)
+				err = creates.write(relayCtx, up, typ, f, started)
 			} else {
 				err = up.Write(relayCtx, typ, f)
 			}
@@ -675,7 +679,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 			commit := commitStateFor(rd.businessN > 0, false, false)
 			l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
 			l.ErrorMessage = redactLogKey(f.message(), upstreamKeyOf(sel))
-			rd.settle(p, sel, l)
+			rd.settle(logCtx, p, sel, l)
 		}
 		if pending == 0 {
 			break
