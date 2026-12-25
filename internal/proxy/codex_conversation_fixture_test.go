@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -127,6 +128,14 @@ func newConvTestProxy(t *testing.T, upstream string, o convTestOpts) *Proxy {
 	require.NoError(t, re.Reload(context.Background()))
 	egPool := testEgressPool(newProxyOfficialRewriteTransportWithAssert(t, upstream))
 	codexClients := sdkbridge.NewClientTable()
+	t.Cleanup(func() {
+		// httptest.Server 不关闭已劫持的 WS。夹具私有表用最大批次号收尾，避免被判为旧批次。
+		batch := domain.ResourceBatch{Gen: math.MaxUint64}
+		for _, id := range codexClients.Accounts() {
+			batch.Directives = append(batch.Directives, domain.AccountResourceDirective{AccountID: id, Action: domain.ResourceDelete})
+		}
+		codexClients.ApplyBatch(batch)
+	})
 	sched := scheduler.New(scheduler.Config{
 		SyncInterval: time.Hour, Egress: egPool,
 		RetireThread: codexClients.RetireThread, ClientResources: codexClients,
