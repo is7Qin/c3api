@@ -67,6 +67,8 @@ type OpsOptions struct {
 	// PricingSync——*pricing.SyncWorker 方法集是超集，满足它）；nil =
 	// 未装配 → 端点 500，与旧 service nil-fetcher 降级语义一致）。
 	PricingSync PricingSync
+	// Risk is independent of general settings. An unwired control surface returns 503.
+	Risk RiskControl
 	// AttemptSampling 尝试明细采样丢弃计数面（/api/admin/ops/attempts/{request_id}
 	// 的 sampling 段；实现 = (*usage.AttemptLogWorker).Dropped 的方法值）。handler
 	// 只需要丢弃总数，不要整个 worker（Enqueue/Close 属于写路径）。

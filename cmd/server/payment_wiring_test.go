@@ -98,6 +98,7 @@ var cmdServerInternalImports = []string{
 	wiringModulePath + "/internal/proxy",
 	wiringModulePath + "/internal/quality",
 	wiringModulePath + "/internal/repository",
+	wiringModulePath + "/internal/risk",
 	wiringModulePath + "/internal/rule",
 	// 规则判定落库（P5-1）：从 scheduler 迁出后由装配根构造，构造序钉在 rule_wiring_test。
 	wiringModulePath + "/internal/rulepersist",

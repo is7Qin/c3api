@@ -374,6 +374,28 @@ const (
 	RequestFormatOpenaiSearch      RequestFormat = "openai-search"
 )
 
+// Defines values for RiskMode.
+const (
+	RiskModeEnforce RiskMode = "enforce"
+	RiskModeObserve RiskMode = "observe"
+	RiskModeOff     RiskMode = "off"
+)
+
+// Defines values for RiskSource.
+const (
+	RiskConversationID RiskSource = "conversation_id"
+	RiskPromptCacheKey RiskSource = "prompt_cache_key"
+	RiskSessionHeader  RiskSource = "session-id"
+	RiskSessionID      RiskSource = "session_id"
+	RiskThreadHeader   RiskSource = "thread-id"
+	RiskXSessionHeader RiskSource = "x-session-id"
+)
+
+// Defines values for RiskType.
+const (
+	CyberPolicy RiskType = "cyber_policy"
+)
+
 // Defines values for SIWCLoginResultStatus.
 const (
 	Authorized     SIWCLoginResultStatus = "authorized"
@@ -3023,6 +3045,99 @@ type RedemptionUseListResponse struct {
 // RequestFormat defines model for RequestFormat.
 type RequestFormat string
 
+// RiskFilter Combine filters with AND. All bounds are inclusive. Omit unused filters; submit an empty object for the first unfiltered page.
+type RiskFilter struct {
+	AccountId *int64 `json:"account_id,omitempty"`
+
+	// Cursor Opaque record identifier, also used as a pagination cursor.
+	Cursor      *RiskRecordID `json:"cursor,omitempty"`
+	ExpiresFrom *time.Time    `json:"expires_from,omitempty"`
+	ExpiresTo   *time.Time    `json:"expires_to,omitempty"`
+	FirstFrom   *time.Time    `json:"first_from,omitempty"`
+	FirstTo     *time.Time    `json:"first_to,omitempty"`
+	GroupId     *int64        `json:"group_id,omitempty"`
+	KeyId       *int64        `json:"key_id,omitempty"`
+	LastFrom    *time.Time    `json:"last_from,omitempty"`
+	LastTo      *time.Time    `json:"last_to,omitempty"`
+
+	// Limit Page size (default 20).
+	Limit               *int      `json:"limit,omitempty"`
+	MaxCount            *int      `json:"max_count,omitempty"`
+	MaxRemainingSeconds *int64    `json:"max_remaining_seconds,omitempty"`
+	MinCount            *int      `json:"min_count,omitempty"`
+	MinRemainingSeconds *int64    `json:"min_remaining_seconds,omitempty"`
+	Mode                *RiskMode `json:"mode,omitempty"`
+
+	// Model Case-sensitive substring (at most 256 UTF-8 bytes).
+	Model *string `json:"model,omitempty"`
+
+	// SessionId Exact client session ID (at most 256 UTF-8 bytes).
+	SessionId *string     `json:"session_id,omitempty"`
+	Source    *RiskSource `json:"source,omitempty"`
+	Type      *RiskType   `json:"type,omitempty"`
+	UserId    *int64      `json:"user_id,omitempty"`
+}
+
+// RiskMode defines model for RiskMode.
+type RiskMode string
+
+// RiskPage defines model for RiskPage.
+type RiskPage struct {
+	Capacity int `json:"capacity"`
+
+	// NextCursor Opaque cursor for the next scan window or null at the end.
+	NextCursor *string `json:"next_cursor"`
+
+	// Now Server time used to evaluate expiry and remaining whole seconds.
+	Now  time.Time     `json:"now"`
+	Rows []RiskSession `json:"rows"`
+
+	// Total All active marks regardless of filters.
+	Total int `json:"total"`
+
+	// Warning True when total reaches at least 80% of capacity.
+	Warning bool `json:"warning"`
+}
+
+// RiskPolicy Observe records cyber_policy rejections without changing charges. Enforce bills cache reads as ordinary input on subsequent requests for all active marks, including observed marks. Client and upstream usage stay unchanged. Off stops marking and charging without clearing records. TTL changes apply only to new or renewed marks.
+type RiskPolicy struct {
+	// Capacity Lowering the cap does not evict existing marks.
+	Capacity int      `json:"capacity"`
+	Mode     RiskMode `json:"mode"`
+	TtlHours int      `json:"ttl_hours"`
+}
+
+// RiskRecordID Opaque record identifier, also used as a pagination cursor.
+type RiskRecordID = string
+
+// RiskSession defines model for RiskSession.
+type RiskSession struct {
+	AccountId int64     `json:"account_id"`
+	Count     int       `json:"count"`
+	ExpiresAt time.Time `json:"expires_at"`
+	FirstAt   time.Time `json:"first_at"`
+	GroupId   int64     `json:"group_id"`
+
+	// Id Opaque record identifier, also used as a pagination cursor.
+	Id     RiskRecordID `json:"id"`
+	KeyId  int64        `json:"key_id"`
+	LastAt time.Time    `json:"last_at"`
+	Mode   RiskMode     `json:"mode"`
+	Model  string       `json:"model"`
+
+	// SessionId Original client session ID. Sensitive; do not log or use in URLs.
+	SessionId string     `json:"session_id"`
+	Source    RiskSource `json:"source"`
+	Type      RiskType   `json:"type"`
+	UserId    int64      `json:"user_id"`
+}
+
+// RiskSource defines model for RiskSource.
+type RiskSource string
+
+// RiskType defines model for RiskType.
+type RiskType string
+
 // RoutingFlowEdge 一条聚合边（合并层行；最早代际为同边多代折叠的最小值）
 type RoutingFlowEdge struct {
 	AccountId int64 `json:"account_id"`
@@ -5460,6 +5575,12 @@ type PostRedemptionCodesBatchDeactivateJSONRequestBody = BatchDeactivateRequest
 // PostRedemptionCodesIdDeactivateJSONRequestBody defines body for PostRedemptionCodesIdDeactivate for application/json ContentType.
 type PostRedemptionCodesIdDeactivateJSONRequestBody = DeactivateRequest
 
+// PutRiskPolicyJSONRequestBody defines body for PutRiskPolicy for application/json ContentType.
+type PutRiskPolicyJSONRequestBody = RiskPolicy
+
+// SearchRiskSessionsJSONRequestBody defines body for SearchRiskSessions for application/json ContentType.
+type SearchRiskSessionsJSONRequestBody = RiskFilter
+
 // CreateRuleJSONRequestBody defines body for CreateRule for application/json ContentType.
 type CreateRuleJSONRequestBody = RuleCreate
 
@@ -5807,6 +5928,18 @@ type ServerInterface interface {
 	// 某码的兑换记录（审计；码缺失 → 404）
 	// (GET /redemption-codes/{id}/uses)
 	GetRedemptionCodesIdUses(w http.ResponseWriter, r *http.Request, id int64, params GetRedemptionCodesIdUsesParams)
+	// Get this gateway's confirmed session billing policy
+	// (GET /risk/policy)
+	GetRiskPolicy(w http.ResponseWriter, r *http.Request)
+	// Replace the entire session billing policy
+	// (PUT /risk/policy)
+	PutRiskPolicy(w http.ResponseWriter, r *http.Request)
+	// Search current, unexpired sessions (admin only; never put client IDs in URLs)
+	// (POST /risk/sessions/search)
+	SearchRiskSessions(w http.ResponseWriter, r *http.Request)
+	// Release one mark by its opaque record ID, not the client session ID
+	// (DELETE /risk/sessions/{id})
+	DeleteRiskSession(w http.ResponseWriter, r *http.Request, id RiskRecordID)
 	// 路由 flow 聚合（完整链边；按 terminal_at 归属窗口）
 	// (GET /routing/flow)
 	GetRoutingFlow(w http.ResponseWriter, r *http.Request, params GetRoutingFlowParams)
@@ -6518,6 +6651,30 @@ func (_ Unimplemented) PostRedemptionCodesIdDeactivate(w http.ResponseWriter, r 
 // 某码的兑换记录（审计；码缺失 → 404）
 // (GET /redemption-codes/{id}/uses)
 func (_ Unimplemented) GetRedemptionCodesIdUses(w http.ResponseWriter, r *http.Request, id int64, params GetRedemptionCodesIdUsesParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// Get this gateway's confirmed session billing policy
+// (GET /risk/policy)
+func (_ Unimplemented) GetRiskPolicy(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// Replace the entire session billing policy
+// (PUT /risk/policy)
+func (_ Unimplemented) PutRiskPolicy(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// Search current, unexpired sessions (admin only; never put client IDs in URLs)
+// (POST /risk/sessions/search)
+func (_ Unimplemented) SearchRiskSessions(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// Release one mark by its opaque record ID, not the client session ID
+// (DELETE /risk/sessions/{id})
+func (_ Unimplemented) DeleteRiskSession(w http.ResponseWriter, r *http.Request, id RiskRecordID) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -9634,6 +9791,73 @@ func (siw *ServerInterfaceWrapper) GetRedemptionCodesIdUses(w http.ResponseWrite
 	handler.ServeHTTP(w, r)
 }
 
+// GetRiskPolicy operation middleware
+func (siw *ServerInterfaceWrapper) GetRiskPolicy(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetRiskPolicy(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutRiskPolicy operation middleware
+func (siw *ServerInterfaceWrapper) PutRiskPolicy(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutRiskPolicy(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// SearchRiskSessions operation middleware
+func (siw *ServerInterfaceWrapper) SearchRiskSessions(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SearchRiskSessions(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DeleteRiskSession operation middleware
+func (siw *ServerInterfaceWrapper) DeleteRiskSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id RiskRecordID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DeleteRiskSession(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetRoutingFlow operation middleware
 func (siw *ServerInterfaceWrapper) GetRoutingFlow(w http.ResponseWriter, r *http.Request) {
 
@@ -12241,6 +12465,18 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/redemption-codes/{id}/uses", wrapper.GetRedemptionCodesIdUses)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/risk/policy", wrapper.GetRiskPolicy)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/risk/policy", wrapper.PutRiskPolicy)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/risk/sessions/search", wrapper.SearchRiskSessions)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/risk/sessions/{id}", wrapper.DeleteRiskSession)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/routing/flow", wrapper.GetRoutingFlow)

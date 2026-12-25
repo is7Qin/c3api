@@ -62,6 +62,8 @@ type Change struct {
 	Keys bool `json:"keys,omitempty"`
 	// Settings settings 快照变更（UpdateSetting）→ settings 快照重载。
 	Settings bool `json:"settings,omitempty"`
+	// Risk wakes only the independent risk policy worker. No session data travels here.
+	Risk bool `json:"risk,omitempty"`
 	// Rules 规则表变更（规则 CRUD）→ 规则表重载（重载清窗口计数，全实例
 	// 同步执行语义）。
 	Rules bool `json:"rules,omitempty"`
@@ -83,7 +85,7 @@ type Change struct {
 // IsEmpty 所有变更位为 false 且 Groups 为空。V/Src 不参与判定。
 func (c Change) IsEmpty() bool {
 	return !c.Users && !c.Templates && !c.Clients && !c.Multipliers &&
-		!c.Keys && !c.Settings && !c.Rules && !c.Pricing && !c.ManagementKeys && !c.SupplierView && len(c.Groups) == 0
+		!c.Keys && !c.Settings && !c.Risk && !c.Rules && !c.Pricing && !c.ManagementKeys && !c.SupplierView && len(c.Groups) == 0
 }
 
 // Marshal 序列化 Change（含载荷守卫）：估算 marshal 后长度 > maxPayloadBytes

@@ -7,9 +7,12 @@ package main
 import (
 	"context"
 	"sync/atomic"
+	"time"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/invalidate"
 	"github.com/is7qin/c3api/internal/notify"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/snapshot"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -22,6 +25,23 @@ type schedGroupPub struct{ p *notify.Publisher }
 
 func (a schedGroupPub) PublishGroups(ctx context.Context, gids []int64) {
 	_ = a.p.Publish(ctx, notify.Change{Groups: gids}) // 失败由 Publisher 记 Warn，SDK 轮转无定时收敛保证
+}
+
+// riskAdmin publishes only after the engine has persisted and locally confirmed a policy.
+// A lost notification is repaired by the worker's independent 30s reconciliation.
+type riskAdmin struct {
+	*risk.Engine
+	pub *notify.Publisher
+}
+
+func (a riskAdmin) SavePolicy(ctx context.Context, p domain.RiskPolicy) error {
+	if err := a.Engine.SavePolicy(ctx, p); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	_ = a.pub.Publish(ctx, notify.Change{V: 1, Risk: true})
+	return nil
 }
 
 // svcReloader dispatcher 的配置类直连面（不经去抖器）：settings 同步重载
@@ -44,6 +64,7 @@ type svcReloader interface {
 // 是设计约束（避免依赖环），适配只能在依赖两者的最外层做。
 type dispatcher struct {
 	inv       *invalidate.Debouncer
+	riskWake  func()             // nonblocking, independent of settings and auth snapshots
 	svc       svcReloader        // *service.Service（Apply settings/pricing 分支同步刷新 + FullRefresh）
 	snapshots *snapshot.Registry // 五路快照注册表（NOTIFY scope 分发 + 断线重连全量刷新）
 	log       *logx.Logger       // nil = 静默（测试）
@@ -76,6 +97,9 @@ type dispatcher struct {
 // 次 DB 读——低频路径，时序见上）外 Mark 路径零锁零 DB。无返回值：内部失败
 // 独立 Warn 消化，不透传（NOTIFY 是事件提示，透传只会造成 listener 侧双 Warn）。
 func (d *dispatcher) Apply(ctx context.Context, ch notify.Change) {
+	if ch.Risk && d.riskWake != nil {
+		d.riskWake()
+	}
 	if ch.Users {
 		d.inv.Users()
 	}
@@ -137,6 +161,9 @@ func (d *dispatcher) reloadScopes(ctx context.Context, scopes ...string) {
 // → 恒全量刷新。多实例 pre-LISTEN 漏窗内的 SDK 轮转不推进 C/K，调度探针
 // 看不到，auth-sync 也不读调度快照；后续相关组重载或重连全量刷新可补齐。
 func (d *dispatcher) FullRefresh(ctx context.Context) error {
+	if d.riskWake != nil {
+		d.riskWake() // also cover the gap between worker startup and the first LISTEN
+	}
 	if d.bootLoaded.CompareAndSwap(true, false) {
 		// 首连 + 启动首刷全成功：五路 ReloadAll 已在 main 启动序全部成功执行，
 		// 重复为纯冗余——跳过，仅补 ReloadSettings（svc 不在注册表内）。
