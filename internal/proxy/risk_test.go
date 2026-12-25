@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -22,6 +24,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/risk"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // The real worker owns the queue, policy transitions and Redis publication.
@@ -101,18 +104,19 @@ func TestRiskSessionSource(t *testing.T) {
 }
 
 const (
-	riskError     = `{"type":"error","error":{"code":"CyBeR_PoLiCy","message":"fixture"}}`
-	riskFailed    = `{"type":"response.failed","response":{"id":"a","status":"failed","error":{"code":"cyber_policy","message":"fixture"}}}`
-	riskRejected  = `{"type":"response.rejected","code":"cyber_policy","message":"fixture"}`
-	riskNonstream = `{"model":"gpt-4o","input":"hi"}`
-	riskWSCreate  = `{"type":"response.create","model":"gpt-4o","input":"hi","conversation_id":"ws"}`
-	riskChat      = `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	riskError         = `{"type":"error","error":{"code":"CyBeR_PoLiCy","message":"fixture"}}`
+	riskFailed        = `{"type":"response.failed","response":{"id":"a","status":"failed","error":{"code":"cyber_policy","message":"fixture"}}}`
+	riskRejected      = `{"type":"response.rejected","code":"cyber_policy","message":"fixture"}`
+	riskNonstream     = `{"model":"gpt-4o","input":"hi"}`
+	riskWSCreate      = `{"type":"response.create","model":"gpt-4o","input":"hi","conversation_id":"ws"}`
+	riskChat          = `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	riskChatNonstream = `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
 )
 
 func riskPost(p *Proxy, payload, session string) *httptest.ResponseRecorder {
 	r, _ := entryRequest(payload, map[string]string{"Authorization": "Bearer ck-1", "Session-Id": session, "Thread-Id": "thread"})
 	w := httptest.NewRecorder()
-	if payload == riskChat {
+	if payload == riskChat || payload == riskChatNonstream {
 		p.HandleChat(w, r)
 	} else {
 		p.HandleResponses(w, r)
@@ -134,8 +138,11 @@ func TestRiskGatewayMarkers(t *testing.T) {
 		{"stream HTTP malformed type", siwcGuardPayload, codexHTTPStep{status: 400, body: `{"type":42,"code":"cyber_policy"}`}, false},
 		{"nonstream HTTP malformed type", riskNonstream, codexHTTPStep{status: 400, body: `{"type":42,"code":"cyber_policy"}`}, false},
 		{"nonstream HTTP null type", riskNonstream, codexHTTPStep{status: 400, body: `{"type":null,"code":"cyber_policy","message":"fixture"}`}, false},
-		// SDK-selected code-only error and a direct POST of these exact bytes are indistinguishable.
-		{"nonstream HTTP bare code", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy"}`}, true},
+		// Same bytes as the selected failure objects above, but no SDK event provenance.
+		{"nonstream HTTP bare code", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy"}`}, false},
+		{"nonstream HTTP code and message", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy","message":"fixture"}`}, false},
+		{"nonstream HTTP flat event", riskNonstream, codexHTTPStep{status: 400, body: `{"type":"error","code":"cyber_policy","message":"fixture"}`}, false},
+		{"nonstream selected extras", riskNonstream, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","response":{"status":"failed","error":{"code":"cyber_policy","message":"fixture","extra":"not-projected"}}}`}}, true},
 		{"nonstream HTTP null message", riskNonstream, codexHTTPStep{status: 400, body: `{"message":null,"code":"cyber_policy"}`}, false},
 		{"nonstream HTTP metadata", riskNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy","metadata":{"id":"a"}}`}, false},
 		{"nonstream HTTP metadata with message", riskNonstream, codexHTTPStep{status: 400, body: `{"object":"event","code":"cyber_policy","message":"fixture"}`}, false},
@@ -144,13 +151,22 @@ func TestRiskGatewayMarkers(t *testing.T) {
 		{"postcommit", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{respTermDelta, riskError}}, true},
 		{"terminal", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
 		{"rejected", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{riskRejected}}, true},
-		{"converted before mapping", riskChat, codexHTTPStep{status: 200, events: []string{riskError, riskFailed}}, true},
+		{"event only rejected", siwcGuardPayload, codexHTTPStep{status: 200, raw: []string{sseData("response.rejected", `{"response":{"error":{"code":"cyber_policy"}}}`)}}, true},
+		{"rejected owns response", riskChat, codexHTTPStep{status: 200, events: []string{`{"type":"response.rejected","response":{"error":{"code":"cyber_policy"}},"error":{"code":"invalid_prompt"}}`}}, true},
+		{"rejected ignores sibling", riskChat, codexHTTPStep{status: 200, events: []string{`{"type":"response.rejected","response":{"error":{"code":"invalid_prompt"}},"code":"cyber_policy"}`}}, false},
+		{"converted original error", riskChat, codexHTTPStep{status: 200, events: []string{riskError}}, true},
+		{"converted error and failed", riskChat, codexHTTPStep{status: 200, events: []string{riskError, riskFailed}}, true},
+		{"converted HTTP 400", riskChat, codexHTTPStep{status: 400, body: riskError}, true},
+		{"converted selected object", riskChatNonstream, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
+		{"converted unselected object", riskChatNonstream, codexHTTPStep{status: 400, body: `{"code":"cyber_policy","message":"fixture"}`}, false},
+		{"converted HTTP flat code", riskChat, codexHTTPStep{status: 400, body: `{"code":"cyber_policy"}`}, false},
 		{"converted terminal", riskChat, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
 		{"large error", siwcGuardPayload, codexHTTPStep{status: 200, raw: []string{sseData("error", `{"code":"cyber_policy","message":"`+strings.Repeat("x", 5000)+`"}`)}}, true},
 		{"SIWC typed", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{riskFailed}}, true},
 		{"SIWC typed wins", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`}}, false},
 		{"SIWC guard detail", siwcGuardPayload, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","detail":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`}}, true},
 		{"nonstream HTTP not a selected error", riskNonstream, codexHTTPStep{status: 400, body: `{"error":{"message":"other"},"code":"cyber_policy"}`}, false},
+		{"HTTP conflicting declarations", riskNonstream, codexHTTPStep{status: 400, body: `{"error":{"code":"cyber_policy"},"error":{"code":"invalid_prompt"}}`}, false},
 		{"nonstream event metadata", riskNonstream, codexHTTPStep{status: 400, body: `{"type":"metadata","code":"cyber_policy"}`}, false},
 		{"event only terminal", siwcGuardPayload, codexHTTPStep{status: 200, raw: []string{sseData("response.failed", `{"response":{"error":{"code":"cyber_policy"}}}`)}}, true},
 		{"terminal selected code", riskChat, codexHTTPStep{status: 200, events: []string{`{"type":"response.failed","response":{"error":{"code":"invalid_prompt"}},"error":{"code":"cyber_policy"}}`}}, false},
@@ -169,7 +185,7 @@ func TestRiskGatewayMarkers(t *testing.T) {
 			accounts := map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-fixture")}
 			var p *Proxy
 			switch {
-			case tc.payload == riskChat:
+			case tc.payload == riskChat || tc.payload == riskChatNonstream:
 				p, _ = newConvertedCodexTestProxy(t, credential.TypeCodexPAT, accounts, up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, logs)
 			case strings.HasPrefix(tc.name, "SIWC"):
 				testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
@@ -188,6 +204,25 @@ func TestRiskGatewayMarkers(t *testing.T) {
 				require.Zero(t, calls.callsN())
 			} else {
 				require.Equal(t, 1, calls.callsN(), w.Body.String())
+				if tc.step.status == http.StatusBadRequest {
+					require.Equal(t, http.StatusBadRequest, w.Code)
+					require.Equal(t, tc.step.body, w.Body.String())
+				}
+			}
+			switch tc.name {
+			case "nonstream selected object", "nonstream selected typed", "nonstream selected extras", "converted selected object", "precommit", "SIWC typed":
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				require.JSONEq(t, `{"error":{"code":"cyber_policy","message":"fixture","type":"invalid_request_error"}}`, w.Body.String())
+			case "nonstream selected code only", "SIWC guard detail":
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				require.JSONEq(t, `{"error":{"code":"cyber_policy","message":"","type":"invalid_request_error"}}`, w.Body.String())
+			case "SIWC typed wins":
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				require.JSONEq(t, `{"error":{"code":"invalid_prompt","message":"","type":"invalid_request_error"}}`, w.Body.String())
+			case "postcommit":
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Contains(t, w.Body.String(), respTermDelta)
+				requireInputErrorFrames(t, w.Body.String(), "cyber_policy", "fixture")
 			}
 			marks := riskMarks(t, p.risk)
 			if !tc.want {
@@ -210,39 +245,117 @@ func TestRiskGatewayMarkers(t *testing.T) {
 }
 
 func TestRiskHTTPOverWS(t *testing.T) {
+	const flat = `{"type":"error","status":400,"code":"cyber_policy"}`
 	for _, tc := range []struct {
-		name, frame    string
-		fallback, want bool
+		name, payload, frame string
+		fallback, want       bool
 	}{
-		{"precommit", `{"type":"error","status":400,"code":"cyber_policy"}`, false, true},
-		{"error is not a terminal", `{"type":"error","status":400,"error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, false, false},
-		{"terminal", riskFailed, false, true},
-		{"HTTP fallback", riskError, true, true},
-		{"HTTP fallback is not a terminal", riskFailed, true, false},
+		{"precommit", siwcGuardPayload, flat, false, true},
+		{"postcommit", siwcGuardPayload, flat, false, true},
+		{"converted", riskChat, flat, false, true},
+		{"nonstream", riskNonstream, flat, false, true},
+		{"error is not a terminal", siwcGuardPayload, `{"type":"error","status":400,"error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, false, false},
+		{"terminal", siwcGuardPayload, riskFailed, false, true},
+		{"rejected", siwcGuardPayload, riskRejected, false, true},
+		{"rejected status", siwcGuardPayload, `{"type":"response.rejected","status":400,"response":{"error":{"code":"cyber_policy"}}}`, false, true},
+		{"HTTP fallback", siwcGuardPayload, riskError, true, true},
+		{"HTTP fallback is not a terminal", siwcGuardPayload, riskFailed, true, false},
+		{"HTTP fallback flat", siwcGuardPayload, flat, true, false},
+		{"converted HTTP fallback", riskChat, riskError, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var up *httptest.Server
+			var ws *codexWSUpstream
+			var posts *codexHTTPUpstream
 			if tc.fallback {
-				ws, _ := newCodexWSCloseUpstream(t, 1009)
-				post, _ := newCodexHTTPUpstream(t, codexHTTPStep{status: 400, body: tc.frame})
+				var get, post *httptest.Server
+				get, ws = newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+				post, posts = newCodexHTTPUpstream(t, codexHTTPStep{status: 400, body: tc.frame})
 				mux := http.NewServeMux()
-				mux.Handle("GET /", ws.Config.Handler)
+				mux.Handle("GET /", get.Config.Handler)
 				mux.Handle("POST /", post.Config.Handler)
 				up = httptest.NewServer(mux)
 				t.Cleanup(up.Close)
+			} else if tc.name == "postcommit" {
+				up, ws = newCodexWSScriptUpstream(t, respTermDelta, tc.frame)
 			} else {
-				up, _ = newCodexWSScriptUpstream(t, tc.frame)
+				up, ws = newCodexWSScriptUpstream(t, tc.frame)
 			}
-			p, _ := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-fixture")}, &captureLogStore{})
+			accounts := map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-fixture")}
+			var p *Proxy
+			if tc.payload == riskChat {
+				p, _ = newConvertedCodexTestProxy(t, credential.TypeCodexPAT, accounts, up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, &captureLogStore{}, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
+			} else {
+				p, _ = newWSErrProxy(t, up.URL, accounts, &captureLogStore{})
+			}
 			p.risk = newGatewayRisk(t, "enforce")
-			w := riskPost(p, siwcGuardPayload, "session")
+			w := riskPost(p, tc.payload, "session")
+			require.Len(t, ws.framesSnapshot(), 1)
+			switch {
+			case tc.fallback:
+				require.Equal(t, 1, posts.callsN())
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				require.Equal(t, tc.frame, w.Body.String())
+			case tc.name == "terminal" || strings.HasPrefix(tc.name, "rejected"):
+				require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+				require.Contains(t, w.Body.String(), tc.frame)
+			case tc.name == "postcommit":
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Contains(t, w.Body.String(), respTermDelta)
+				requireInputErrorFrames(t, w.Body.String(), "cyber_policy", "")
+			default:
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				if tc.frame == flat {
+					require.JSONEq(t, `{"error":{"code":"cyber_policy","message":"","type":"invalid_request_error"}}`, w.Body.String())
+				}
+			}
 			marks := riskMarks(t, p.risk)
 			if tc.want {
 				require.Len(t, marks, 1, "%d %s", w.Code, w.Body.String())
+				require.Equal(t, 1, marks[0].Count)
 			} else {
-				require.Equal(t, 400, w.Code)
 				require.Empty(t, marks)
 			}
+		})
+	}
+}
+
+// An earlier SDK call or relay failure can surface in a transport error chain.
+// No new HTTP error response, managed WS read or direct SSE declaration occurred.
+func TestRiskIgnoresErrorHistory(t *testing.T) {
+	for _, phase := range []string{"call", "aggregate", "read", "payload"} {
+		t.Run(phase, func(t *testing.T) {
+			var prior error
+			posts := 0
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				posts++
+				_ = r.Body.Close()
+				if prior == nil {
+					return &http.Response{Request: r, StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(riskError))}, nil
+				}
+				err := fmt.Errorf("history: %w", prior)
+				if phase == "call" {
+					return nil, err
+				}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(iotest.ErrReader(err))}, nil
+			})
+			f := newRetryFixture(t, rt, domain.CodexResponsesTransportHTTP, 1, true)
+			if phase == "payload" {
+				prior = &sserelay.PayloadError{Code: "cyber_policy"}
+			} else {
+				_, prior = f.streamFailure(t, domain.CodexResponsesTransportHTTP)
+				require.Equal(t, 400, statusOf(prior))
+				require.Equal(t, riskError, string(upstreamBody(prior)))
+			}
+			payload := siwcGuardPayload
+			if phase == "aggregate" {
+				payload = riskNonstream
+			}
+			f.risk = newGatewayRisk(t, "observe")
+			before := posts
+			riskPost(f.Proxy, payload, "session")
+			require.Equal(t, before+1, posts)
+			require.Empty(t, riskMarks(t, f.risk))
 		})
 	}
 }
@@ -272,6 +385,7 @@ func TestRiskWSDeclaration(t *testing.T) {
 			marks := riskMarks(t, s.p.risk)
 			if tc.want {
 				require.Len(t, marks, 1)
+				require.Equal(t, 1, marks[0].Count)
 			} else {
 				require.Empty(t, marks)
 			}

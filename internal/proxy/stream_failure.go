@@ -492,6 +492,21 @@ func streamFailureOf(ctx context.Context, kind streamExitKind, cause error) stre
 	return streamFailure{ET: domain.ErrAbort, Message: msgClientAbortedBeforeDone}
 }
 
+// handled 在收尾完成后只回传可观测的本跳 4xx，不合成 body，不重开分类。
+func (f streamFailure) handled(err error) (int, []byte, bool, error) {
+	if f.Status >= 400 && f.Status < 500 {
+		pe, _ := err.(*sserelay.PayloadError)
+		read := err
+		if event, ok := err.(*responsesEventFailure); ok && event.input.code != "" {
+			read = event.Err // 只认本次 WS 读体的输入投影，未提交诊断信封不是读标记。
+		}
+		if raw, _ := sdkbridge.ResponsesReadPayload(read); pe != nil || raw != nil {
+			return f.Status, nil, true, err
+		}
+	}
+	return 0, nil, true, nil
+}
+
 // userFacingFailureMessage 落库 error_message 的统一出口：abort / timeout 落
 // 可读文案（§3.2 禁止库内部文本），其余类别沿用 causeMessage（上游信封原文优先）。
 // 空 = 无原因（落库保持 NULL 语义）。
@@ -510,6 +525,9 @@ func userFacingFailureMessage(et domain.ErrorType, cause error) *string {
 // failureMessage 归因文本（与日志 error_message 同一口径，复用 causeMessage）：
 // 上游信封 message 优先，退 err.Error()，两者都空 ⇒ 空串（落库保持 NULL 语义）。
 func failureMessage(cause error) string {
+	if event, ok := cause.(*responsesEventFailure); ok && event.input.code != "" {
+		return event.input.message // 同源文案已经有界；空值不回退 SDK 错误文本。
+	}
 	if m := causeMessage(cause); m != nil {
 		return *m
 	}

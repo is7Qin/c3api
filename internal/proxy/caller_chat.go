@@ -114,7 +114,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 			// 在补写前的真实事实，不是出口构造的常量），clientCancel 由出口归因派生。
 			commit := commitStateFor(framesSent, writeFailed, clientEnded(exit, f))
 			_ = p.reportChatOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, f, commit)
-			return 0, nil, true, nil
+			return f.handled(err)
 		}
 		// 流式成功：携带 TTFT 与已聚合的 usage 经 typed outcome 统一记录，保证 exactly-one 观测与记录归一。
 		base := mergeDispatchBase(ctx, chatDispatchedBase(sel, reqID, reqModel, start))

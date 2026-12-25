@@ -242,7 +242,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
 			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
-			return 0, nil, true, nil
+			return f.handled(err)
 		}
 		oc := base
 		oc.Result = ResultSuccess

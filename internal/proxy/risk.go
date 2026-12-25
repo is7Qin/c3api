@@ -5,7 +5,6 @@ package proxy
 import (
 	"context"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"net/http"
 	"strings"
@@ -83,87 +82,60 @@ func cyberRejection(code string) bool {
 type riskOrigin uint8
 
 const (
-	riskHTTPBody  riskOrigin = iota
-	riskAggregate            // SDK may return only the selected failure object
-	riskBodyRead             // needs an SDK source marker or a relay PayloadError
+	riskHTTPBody riskOrigin = iota
 	riskErrorFrame
 	riskTerminalFrame
 )
 
-// Only inspect declared failures. A selected error object owns its code;
-// siblings and the response subtree of a plain error are not alternatives.
+// Relay declarations also include event-only names and response.rejected.
+// A terminal's response.error object owns its code, even if empty.
 func riskDeclaration(raw []byte, origin riskOrigin) string {
 	if !jsontext.Value(raw).IsValid() {
 		return ""
 	}
-	var top [4][]byte
-	scanUniqueTopLevelKeys(raw, []string{"error", "code", "response", "type"}, top[:])
-	typ := errorSelector(top[3], nil)
-	if origin == riskErrorFrame && (typ == "response.failed" || typ == "response.rejected") {
-		origin = riskTerminalFrame
+	if origin == riskErrorFrame {
+		switch errorSelector(responseErrorObject(raw, "type"), nil) {
+		case "response.failed", "response.rejected":
+			origin = riskTerminalFrame
+		}
 	}
 	if origin == riskTerminalFrame {
-		var nested [1][]byte
-		scanUniqueTopLevelKeys(top[2], []string{"error"}, nested[:])
-		if len(nested[0]) > 0 && nested[0][0] == '{' {
-			top[0], top[1] = nested[0], nil
+		s := selectResponseEnvelope(responseErrorObject(raw, "response"), false)
+		if len(s.raw) != 0 && s.raw[0] == '{' {
+			return s.code
 		}
 	}
-	var inner [1][]byte
-	scanUniqueTopLevelKeys(top[0], []string{"code"}, inner[:])
-	if c := inner[0]; c != nil && string(c) != "null" && string(c) != `""` {
-		return errorSelector(c, nil)
-	}
-	switch origin {
-	case riskAggregate:
-		// The SDK returns the same 400 for a selected failure object and a
-		// POST with those exact bytes. Accept only the flat error schema.
-		if top[0] != nil || top[1] == nil || top[3] != nil && typ != "error" && !strings.HasSuffix(typ, "_error") {
-			return ""
-		}
-		var selected struct {
-			Code    string         `json:"code"`
-			Type    string         `json:"type"`
-			Message jsontext.Value `json:"message"`
-			Param   string         `json:"param"`
-		}
-		if json.Unmarshal(raw, &selected, json.RejectUnknownMembers(true)) != nil || len(selected.Message) != 0 && selected.Message[0] != '"' {
-			return ""
-		}
-	case riskErrorFrame, riskTerminalFrame:
-	default:
-		return ""
-	}
-	return errorSelector(top[1], nil)
+	return selectResponseEnvelope(raw, origin != riskHTTPBody).code
 }
 
-// SDK call errors and managed WS read errors retain their own source. An
-// unrelated HTTP Body.Read error is not evidence about this exchange.
-func (p *Proxy) riskHTTPError(ctx context.Context, accountID int64, model string, err error, origin riskOrigin) {
+// Only the SDK call sites supply a body. A read must have its own relay
+// payload, projected WS event, or direct marker for a lazy HTTP fallback.
+func (p *Proxy) riskHTTPError(ctx context.Context, accountID int64, model string, err error, body []byte) {
 	if !p.risk.CanObserve() || ctx.Err() != nil {
 		return
 	}
-	if pe, ok := errors.AsType[*sserelay.PayloadError](err); ok {
+	if pe, ok := err.(*sserelay.PayloadError); ok {
 		p.riskHTTPCode(ctx, accountID, model, pe.Code)
 		return
 	}
 	if statusOf(err) != http.StatusBadRequest || sdkbridge.IsFatal(err) || sdkbridge.ResponsesRetryAdvice(err).Unsent {
 		return
 	}
-	code := sdkbridge.HTTPErrorCode(err)
-	if code == "" {
-		event, fallback := sdkbridge.ResponsesErrorSource(err)
-		switch {
-		case event || len(sdkbridge.ConvertedWSFrame(ctx, err)) != 0:
-			origin = riskErrorFrame
-		case fallback:
-			origin = riskHTTPBody
-		case origin == riskBodyRead:
+	if event, ok := err.(*responsesEventFailure); ok {
+		p.riskHTTPCode(ctx, accountID, model, event.source.code)
+		return
+	}
+	if len(body) == 0 {
+		raw, fallback := sdkbridge.ResponsesReadPayload(err)
+		if !fallback {
 			return
 		}
-		code = riskDeclaration(upstreamBody(err), origin)
+		body = raw
+	} else if env, ok := err.(*sdkbridge.EnvelopeError); !ok || env.Err == nil || errors.Unwrap(env.Err) != nil {
+		// sdkCause preserves a wrapper when the HTTP error came from a transport's history.
+		return
 	}
-	p.riskHTTPCode(ctx, accountID, model, code)
+	p.riskHTTPCode(ctx, accountID, model, riskDeclaration(body, riskHTTPBody))
 }
 
 func (p *Proxy) riskHTTPCode(ctx context.Context, accountID int64, model, code string) {

@@ -23,6 +23,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -51,7 +52,7 @@ func requireInputErrorFrames(t *testing.T, body, code, message string) {
 	require.True(t, strings.HasSuffix(body, sseData("error", first.Raw)+sseData("response.failed", failed.Raw)), "body=%s", body)
 	msg, err := json.Marshal(message)
 	require.NoError(t, err)
-	require.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","code":%q,"message":%s}}`, code, msg), first.Raw)
+	require.Equal(t, fmt.Sprintf(`{"error":{"code":%q,"message":%s,"type":"invalid_request_error"},"type":"error"}`, code, msg), first.Raw)
 	created := failed.Get("response.created_at").Int()
 	require.Positive(t, created)
 	require.JSONEq(t, fmt.Sprintf(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","created_at":%d,"status":"failed","model":"","output":[],"error":{"code":%q,"message":%s}}}`, created, code, msg), failed.Raw)
@@ -70,6 +71,9 @@ func TestResponsesInputErrorWS(t *testing.T) {
 			{"flat", respTermDelta, `{"type":"error","code":"context_length_exceeded","message":"input too long"}`},
 			{"flat-null-status", respTermDelta, `{"type":"error","status":400,"code":"context_length_exceeded","message":"input too long","error":{"code":null,"message":"ignored"}}`},
 			{"flat-empty-status", "", `{"type":"error","status":400,"code":"context_length_exceeded","message":"input too long","error":{"code":"","message":"ignored"}}`},
+			{"tools", respTermDelta, strings.Replace(capabilityWSReject, "param-only", "tools", 1)},
+			{"blank", limits, strings.Replace(capabilityWSReject, "rejected", "  ", 1)},
+			{"terminal-capability", "", strings.Replace(inputFailed, "context_length_exceeded", "subscription_sharing_unsupported_capability", 1)},
 			{"terminal", "", inputFailed},
 			{"EOF", respTermDelta, ""},
 		} {
@@ -92,24 +96,36 @@ func TestResponsesInputErrorWS(t *testing.T) {
 				store := &captureLogStore{}
 				p, _ := newTestCodexRespProxy(t, typ, map[int64]*domain.AccountExt{10: ext}, up.URL, nil, nil, store,
 					withCodexResponsesTransport(domain.CodexResponsesTransportWS))
-				resp, body := postPreDelivery(t, p, siwcGuardPayload)
+				errStore := &captureLogStore{}
+				p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, errStore, nil)
+				resetUpstreamRejectGate()
+				fx := newRejectWarnFixture(t)
+				resp, body := postPreDelivery(t, fx.attach(p), siwcGuardPayload)
+				us, es := drainSurface(t, p, store, errStore)
+				terminal := gjson.Get(tc.last, "type").Str == "response.failed"
+				if terminal || tc.last == "" {
+					require.Empty(t, fx.rejects(t), "正常交付的失败终态与纯断流不采样")
+				}
 				creates := mock.framesSnapshot()
 				require.Len(t, creates, 1, "只算真实 create，不含预热")
 				require.Equal(t, "response.create", gjson.Get(creates[0], "type").Str)
 				p.sched.FlushRules()
 				require.Empty(t, testHealthSink.eventsFor(10))
-				if tc.last == inputFailed {
+				if terminal {
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
 					require.Equal(t, []string{"response.created", "response.failed"}, sseTopLevelTypes(body))
-					require.Contains(t, body, inputFailed, "正常交付的终态不得重建或追加")
-					rows := preDeliveryCodexRows(t, p, store, 1)
-					require.Equal(t, logTracks{usage: 1}, trackRows(rows))
-					require.Zero(t, rows[0].TotalTokens)
+					require.Contains(t, body, tc.last, "正常交付的终态不得重建或追加")
+					require.Empty(t, es)
+					require.Len(t, us, 1)
+					require.Equal(t, domain.ErrNone, us[0].ErrorType)
+					require.Zero(t, us[0].TotalTokens)
 					return
 				}
+				require.Len(t, es, 1)
+				row := es[0]
 				if tc.content == "" {
-					row := inbandErrRow(t, preDeliveryCodexRows(t, p, store, 1))
+					require.Empty(t, us)
 					require.Equal(t, domain.Err4xx, row.ErrorType)
 					require.Equal(t, http.StatusBadRequest, row.StatusCode)
 					require.Nil(t, row.CommitState)
@@ -119,7 +135,8 @@ func TestResponsesInputErrorWS(t *testing.T) {
 				require.Equal(t, http.StatusOK, resp.StatusCode, "body=%s", body)
 				require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
 				require.Contains(t, body, tc.content)
-				row := inbandErrRowDedup(t, preDeliveryCodexRows(t, p, store, 2))
+				require.Len(t, us, 1)
+				require.Same(t, row, us[0])
 				requireCommitState(t, row, CommitSentAmbiguous)
 				if tc.last == "" {
 					require.Equal(t, domain.ErrNetwork, row.ErrorType)
@@ -130,7 +147,17 @@ func TestResponsesInputErrorWS(t *testing.T) {
 				require.Equal(t, domain.Err4xx, row.ErrorType)
 				require.Equal(t, http.StatusBadRequest, row.StatusCode)
 				require.Equal(t, []string{"response.created", gjson.Get(tc.content, "type").Str, "error", "response.failed"}, sseTopLevelTypes(body))
-				requireInputErrorFrames(t, body, "context_length_exceeded", "input too long")
+				switch tc.name {
+				case "tools":
+					requireInputErrorFrames(t, body, "subscription_sharing_unsupported_capability", "rejected")
+					rejects := fx.rejects(t)
+					require.Len(t, rejects, 1)
+					require.Equal(t, "tools", rejects[0]["up_param"])
+				case "blank":
+					requireInputErrorFrames(t, body, "subscription_sharing_unsupported_capability", "")
+				default:
+					requireInputErrorFrames(t, body, "context_length_exceeded", "input too long")
+				}
 			})
 		}
 	}
@@ -146,7 +173,7 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 		resp, body := postStreamResponses(t, srv)
 		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 		require.Len(t, mock.framesSnapshot(), 1)
-		require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"invalid_prompt","message":"bad"}}`, string(body))
+		require.Equal(t, `{"error":{"code":"invalid_prompt","message":"bad","type":"invalid_request_error"}}`+"\n", string(body))
 	})
 	for _, tc := range []struct {
 		name, body string
@@ -187,6 +214,9 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 			up := httptest.NewServer(mux)
 			defer up.Close()
 			p, failures := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, &captureLogStore{})
+			resetUpstreamRejectGate()
+			fx := newRejectWarnFixture(t)
+			fx.attach(p)
 			if tc.heartbeat {
 				p.cfg.StreamKeepaliveInterval = 10 * time.Millisecond
 			}
@@ -214,6 +244,21 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 			}
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+			rejects := fx.rejects(t)
+			if tc.body == fatal {
+				require.Empty(t, rejects)
+			} else {
+				require.Len(t, rejects, 1)
+				require.EqualValues(t, tc.status, rejects[0]["up_status"])
+				if tc.body == raw {
+					require.Equal(t, "Invalid_Prompt", rejects[0]["up_code"])
+					require.Equal(t, "input", rejects[0]["up_param"])
+					require.Equal(t, "bad", rejects[0]["up_message"])
+				} else if tc.body == inputFailed || tc.name == "flat only" {
+					require.Empty(t, rejects[0]["up_code"])
+					require.Empty(t, rejects[0]["up_message"], "HTTP 回退不读事件字段，也不回落整帧")
+				}
+			}
 			if tc.body == raw && tc.status == 400 {
 				requireInputErrorFrames(t, string(data), "invalid_prompt", "bad")
 				return
@@ -296,6 +341,10 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		want      clientStreamError
 	}{
 		{"nested", `{"type":"error","code":"invalid_prompt","message":"outer","error":{"code":"Bio_Policy","message":"inner"}}`, 400, clientStreamError{code: "bio_policy", message: "inner"}},
+		{"duplicate parent", `{"type":"error","error":{"code":"invalid_prompt"},"error":{"message":"other-object"}}`, 400, clientStreamError{code: "invalid_prompt"}},
+		{"escaped scalar", `{"type":"error","e\u0072ror":{"code":"invalid_\u0070rompt","message":"same\u0020object"}}`, 400, clientStreamError{code: "invalid_prompt", message: "same object"}},
+		{"failed", inputFailed, 400, clientStreamError{code: "context_length_exceeded", message: "input too long"}},
+		{"object message", `{"type":"error","error":{"code":"invalid_prompt","message":{"private":true}}}`, 400, clientStreamError{code: "invalid_prompt"}},
 		{"flat", `{"type":"error","code":"invalid_prompt","message":"outer","error":{"message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},
 		{"null nested", `{"type":"error","status":400,"code":"invalid_prompt","message":"outer","error":{"code":null,"message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},
 		{"empty nested", `{"type":"error","status":400,"code":"invalid_prompt","message":"outer","error":{"code":"","message":"inner"}}`, 400, clientStreamError{code: "invalid_prompt", message: "outer"}},
@@ -313,7 +362,11 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		{"unrelated status", inputStatusReject, 403, clientStreamError{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cause := fmt.Errorf("wrapped: %w", codexReadHTTPError(body, tc.status, tc.raw))
+			marked := codexReadHTTPError(body, tc.status, tc.raw)
+			projected := codexResponsesError(t.Context(), marked, codexReadSource(marked))
+			require.ErrorIs(t, projected, marked)
+			require.Equal(t, tc.want, responsesInputError(projected, nil, tc.status, true))
+			cause := fmt.Errorf("wrapped: %w", projected)
 			got := responsesInputError(cause, nil, tc.status, true)
 			require.Equal(t, tc.want, got)
 			if got.code != "" {
@@ -355,6 +408,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 func TestResponsesInputErrorSIWCGuard(t *testing.T) {
 	for _, tc := range []struct{ name, failed string }{
 		{"nested", inputFailed},
+		{"capability", `{"type":"response.failed","response":{"id":"id-only","error":{"code":"Subscription_Sharing_Unsupported_Capability","message":"rejected","param":"tools"}}}`},
 		{"top", `{"type":"response.failed","error":{"code":"Context_Length_Exceeded","message":"input too long","param":"private"}}`},
 		{"conflict", `{"type":"response.failed","error":{"code":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"bio_policy","message":"ignored"}}}`},
 		{"same code", `{"type":"response.failed","error":{"code":"context_length_exceeded","message":"input too long"},"response":{"error":{"code":"context_length_exceeded","message":"ignored"}}}`},
@@ -377,6 +431,18 @@ func TestResponsesInputErrorSIWCGuard(t *testing.T) {
 				}, up.URL, nil, nil, &captureLogStore{})
 				resp, body := postPreDelivery(t, p, siwcGuardPayload)
 				require.Equal(t, len(scripts), mock.callsN())
+				if tc.name == "capability" {
+					require.NotContains(t, body, "id-only")
+					if face == "HTTP" {
+						require.Equal(t, 400, resp.StatusCode)
+						require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"rejected"}}`, body)
+					} else {
+						require.Equal(t, 200, resp.StatusCode)
+						require.Contains(t, body, ": keepalive")
+						requireInputErrorFrames(t, body, "subscription_sharing_unsupported_capability", "rejected")
+					}
+					return
+				}
 				if face == "HTTP" {
 					requireInputErrorHTTP(t, resp, body)
 					return

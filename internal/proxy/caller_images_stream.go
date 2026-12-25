@@ -251,7 +251,7 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 	buf.WriteString(`event: error` + "\ndata: ")
 	if format == domain.FormatOpenAIResponses && e.code != "" {
 		event := e.inputEnvelope()
-		event["type"] = "error"
+		event.Type = "error"
 		data, _ := json.Marshal(event)
 		buf.Write(data)
 	} else {

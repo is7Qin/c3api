@@ -129,14 +129,34 @@ func MarkWSReadError(body io.ReadCloser, err error) error {
 	return wsFrameError{wsReadError{he}}
 }
 
-// ResponsesErrorSource 区分事件（WS 错误帧或 HTTP 首帧守卫）与惰性 HTTP 回退。
-// 其他读错（含判死）不能凭 RawJSON 推断来源。
-func ResponsesErrorSource(err error) (event, fallback bool) {
-	if _, ok := errors.AsType[wsFallbackError](err); ok {
-		return false, true
+// ResponsesReadPayload 只借用本次读体直接标记的 SDK 原文；nil 表示无证据。
+// 不沿错误链回溯：普通读错可能包装另一次交换的拒绝。
+func ResponsesReadPayload(err error) (raw []byte, fallback bool) {
+	switch e := err.(type) {
+	case wsFrameError:
+		return e.Raw, false
+	case wsFallbackError:
+		return e.Raw, true
 	}
-	_, ws := errors.AsType[wsFrameError](err)
-	return ws || HTTPErrorCode(err) != "", false
+	return nil, false
+}
+
+// ResponsesCallEvent 只在 Responses 调用失败时借用本次事件。不能沿调用方或
+// sdkCause 的包装链寻找历史错误；普通 HTTP 非 2xx 和升级拒绝没有事件标记。
+func ResponsesCallEvent(err error) (raw []byte, guardCode string, selectedObject bool) {
+	env, ok := err.(*EnvelopeError)
+	if !ok || env == nil {
+		return nil, "", false
+	}
+	he, ok := env.Err.(*codexsdk.HTTPError)
+	if !ok {
+		return nil, "", false
+	}
+	raw, selectedObject = he.ResponsesEventPayload()
+	if raw == nil {
+		return nil, "", false
+	}
+	return raw, he.Code, selectedObject
 }
 
 // HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。
@@ -149,9 +169,7 @@ func ResponsesErrorSource(err error) (event, fallback bool) {
 // （HTTP 非 2xx、WS 升级失败、错误事件帧、合成失败终态）恒空 ⇒ 调用方拿到空串按
 // 「无码」处理，退回 BASE 的规则档位冷却。
 //
-// 这是网关回读该码的**唯一转发点**（`internal/proxy` 不 import SDK，见
-// `boundary_gate_test.go`）。SDK 错误可能被信封（`*EnvelopeError`）包装，
-// `errors.AsType` 沿 Unwrap 链取到 `*HTTPError`。
+// 冷却判定沿 Unwrap 链取码；这不能证明是本次调用的事件（见 ResponsesCallEvent）。
 func HTTPErrorCode(err error) string {
 	he, ok := errors.AsType[*codexsdk.HTTPError](err)
 	if !ok {

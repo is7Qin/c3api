@@ -117,7 +117,7 @@ func TestUpstreamRejectObserveLogContract(t *testing.T) {
 		`Remove unsupported input items.","param":"input","type":"invalid_request_error"}}`
 
 	p.observeUpstreamReject("req-obs-1", domain.FormatOpenAIResponses, "", 42, 7, "",
-		api.AttemptLanePrimary, 400, []byte(body), []byte(respBody))
+		api.AttemptLanePrimary, 400, []byte(body), []byte(respBody), nil)
 
 	recs := fx.records(t)
 	require.Len(t, recs, 1, "一次 4xx attempt ⇒ 恰一条 WARN")
@@ -159,6 +159,46 @@ func TestUpstreamRejectObserveLogContract(t *testing.T) {
 	for _, leak := range []string{"secret_marker", "user-private", "patient_id", "p-42"} {
 		require.NotContains(t, string(raw), leak, "WARN 不得打印客户端内容（%s）", leak)
 	}
+}
+
+func TestUpstreamRejectObserveToolInput(t *testing.T) {
+	// 实参的直接成员是深度 6 的标量，不能靠深度裁剪隐藏泄漏或节点超限。
+	var large strings.Builder
+	for i := range 20001 {
+		large.WriteString(`"k` + strconv.Itoa(i) + `":0,`)
+	}
+	for _, tc := range []struct{ name, content, want string }{
+		{"type first", `{"type":"tool_use","input":{"type":"private_value"}}`, "tool_use=1"},
+		{"input first", `{"input":{"type":"private_value"},"type":"tool_use"}`, "tool_use=1"},
+		{"large input", `{"type":"tool_use","input":{` + large.String() + `"type":"private_value"}},{"type":"text"}`, "text=1,tool_use=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetUpstreamRejectGate()
+			fx := newRejectWarnFixture(t)
+			p := &Proxy{log: fx.logger}
+			body := []byte(`{"messages":[{"content":[` + tc.content + `]}]}`)
+			p.observeUpstreamReject("req-tool", domain.FormatAnthropic, "", 42, 8, "",
+				api.AttemptLanePrimary, 400, body, []byte(`{"error":{"code":"bad_tool"}}`), nil)
+
+			recs := fx.records(t)
+			require.Len(t, recs, 1)
+			logBytes, err := os.ReadFile(fx.path)
+			require.NoError(t, err)
+			require.NotContains(t, string(logBytes), "private_value")
+			require.Equal(t, tc.want, recs[0]["req_type_hist"])
+			require.Equal(t, false, recs[0]["req_shape_trunc"])
+		})
+	}
+}
+
+func TestUpstreamRejectObserveOwnedFingerprint(t *testing.T) {
+	b := []byte(`{"input":[{"type":"message","content":[{"type":"input_text"}]},{"type":"function_call_output","output":[{"type":"input_image"}]}]}`)
+	top, types, keys, cut := upstreamRejectFingerprint(b)
+	clear(b)
+	require.Equal(t, "input", top)
+	require.Equal(t, "function_call_output=1,input_image=1,input_text=1,message=1", types)
+	require.Equal(t, "content=1,input=1,output=1,type=2", keys)
+	require.False(t, cut)
 }
 
 func TestUpstreamRejectObserveGateConcurrent(t *testing.T) {
@@ -212,10 +252,17 @@ func BenchmarkUpstreamRejectGateSuppressed(b *testing.B) {
 }
 
 func BenchmarkUpstreamRejectFingerprint(b *testing.B) {
-	body := []byte(`{"type":"message"}`)
-	b.ReportAllocs()
-	for b.Loop() {
-		upstreamRejectFingerprint(body)
+	for _, tc := range []struct{ name, body string }{
+		{"small", `{"type":"message"}`},
+		{"1MiB", `{"type":"message","text":"` + strings.Repeat("x", 1<<20) + `"}`},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := []byte(tc.body)
+			b.ReportAllocs()
+			for b.Loop() {
+				upstreamRejectFingerprint(body)
+			}
+		})
 	}
 }
 
@@ -227,7 +274,7 @@ func TestUpstreamRejectObserveGateKeyed(t *testing.T) {
 	p := &Proxy{log: fx.logger}
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	call := func(tpl int64, format domain.RequestFormat, respBody string) {
-		p.observeUpstreamReject("req-gate", format, "", 42, tpl, "", api.AttemptLanePrimary, 400, body, []byte(respBody))
+		p.observeUpstreamReject("req-gate", format, "", 42, tpl, "", api.AttemptLanePrimary, 400, body, []byte(respBody), nil)
 	}
 	bad := `{"error":{"code":"gate_code","message":"nope"}}`
 	call(101, domain.FormatOpenAIResponses, bad)
@@ -279,7 +326,7 @@ func TestUpstreamRejectObserveMessageSources(t *testing.T) {
 	for _, tc := range cases {
 		before := len(fx.records(t))
 		p.observeUpstreamReject("req-msg", domain.FormatOpenAIResponses, "", 42, tc.tpl, "",
-			api.AttemptLanePrimary, 400, body, []byte(tc.resp))
+			api.AttemptLanePrimary, 400, body, []byte(tc.resp), nil)
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
 		require.Equal(t, tc.want, recs[len(recs)-1]["up_message"], tc.name)
@@ -331,7 +378,7 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	for _, tc := range cases {
 		before := len(fx.records(t))
 		p.observeUpstreamReject("req-redact", domain.FormatOpenAIResponses, "", 42, tc.tpl, key,
-			api.AttemptLanePrimary, 401, body, []byte(tc.resp))
+			api.AttemptLanePrimary, 401, body, []byte(tc.resp), nil)
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
 		rec := recs[len(recs)-1]
@@ -356,7 +403,7 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	for _, echoed := range []string{"sk-live-key-A-0001", "sk-live-key-B-0002"} {
 		gateP.observeUpstreamReject("req-gate-key", domain.FormatOpenAIResponses, "", 42, 507,
 			echoed, api.AttemptLanePrimary, 401, body,
-			[]byte(`{"error":{"code":"`+echoed+`","message":"bad code"}}`))
+			[]byte(`{"error":{"code":"`+echoed+`","message":"bad code"}}`), nil)
 	}
 	gateRecs := gateFx.records(t)
 	require.Len(t, gateRecs, 2, "限频门键是未脱敏原码 ⇒ 两个被回显的 key 各自一条 WARN")
@@ -368,7 +415,7 @@ func TestUpstreamRejectObserveRedactsUpstreamKey(t *testing.T) {
 	resetUpstreamRejectGate()
 	const plain = `{"error":{"code":"plain_code","message":"plain text"}}`
 	p.observeUpstreamReject("req-plain", domain.FormatOpenAIResponses, "", 42, 503, "",
-		api.AttemptLanePrimary, 401, body, []byte(plain))
+		api.AttemptLanePrimary, 401, body, []byte(plain), nil)
 	recs := fx.records(t)
 	require.Equal(t, "plain text", recs[len(recs)-1]["up_message"], "空 key ⇒ 原样")
 }
@@ -403,7 +450,7 @@ func TestUpstreamRejectObserveUpstreamFieldBounds(t *testing.T) {
 	for _, tc := range cases {
 		before := len(fx.records(t))
 		p.observeUpstreamReject("req-caps", domain.FormatOpenAIResponses, "", 42, tc.tpl, "",
-			api.AttemptLanePrimary, 400, body, []byte(tc.resp))
+			api.AttemptLanePrimary, 400, body, []byte(tc.resp), nil)
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "%s：唯一 up_code ⇒ 不被限频抑制", tc.name)
 		got := recs[len(recs)-1][tc.field].(string)
@@ -431,7 +478,7 @@ func TestUpstreamRejectObserveRedactBeforeTruncate(t *testing.T) {
 		t.Helper()
 		before := len(fx.records(t))
 		p.observeUpstreamReject("req-order", domain.FormatOpenAIResponses, "", 42, tpl, key,
-			api.AttemptLanePrimary, 400, body, []byte(respBody))
+			api.AttemptLanePrimary, 400, body, []byte(respBody), nil)
 		recs := fx.records(t)
 		require.Len(t, recs, before+1, "唯一 up_code ⇒ 不被限频抑制")
 		return recs[len(recs)-1]
@@ -516,7 +563,7 @@ func TestUpstreamRejectObserveFingerprintBounds(t *testing.T) {
 	respBody := []byte(`{"error":{"code":"bounds","message":"nope"}}`)
 	observe := func(tpl int64, body string) map[string]any {
 		p.observeUpstreamReject("req-bounds", domain.FormatOpenAIResponses, "", 42, tpl, "",
-			api.AttemptLanePrimary, 400, []byte(body), respBody)
+			api.AttemptLanePrimary, 400, []byte(body), respBody, nil)
 		recs := fx.records(t)
 		return recs[len(recs)-1]
 	}
@@ -781,14 +828,14 @@ func TestUpstreamRejectObserveTriggerPredicate(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	respBody := []byte(`{"error":{"code":"predicate","message":"nope"}}`)
 
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 200, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 399, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 500, body, respBody)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, body, nil)
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, nil, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 200, body, respBody, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 399, body, respBody, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 500, body, respBody, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, body, nil, nil)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 400, nil, respBody, nil)
 	require.Empty(t, fx.records(t), "非 4xx / 任一空体 ⇒ 零输出（WS 车道结构性判据）")
 
-	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 499, body, respBody)
+	p.observeUpstreamReject("r", domain.FormatOpenAIResponses, "", 1, 301, "", api.AttemptLanePrimary, 499, body, respBody, nil)
 	require.Len(t, fx.records(t), 1, "4xx 且两侧体非空 ⇒ 一条")
 }
 

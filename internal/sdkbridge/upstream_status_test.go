@@ -5,8 +5,11 @@
 package sdkbridge
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"testing"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
@@ -16,7 +19,7 @@ import (
 )
 
 // upstreamInputCodes 输入内容族码集（spec-inband-input-error-kind §11）：
-// SDK 的输入内容族 12 码（含 6 个音频输入码），全部映射 400。
+// SDK 的输入内容族 13 码（含 6 个音频输入码），全部映射 400。
 //
 // 这张表只用于**断言**，不是生产码表——生产码表只有一份，在 SDK 的
 // `upstreamInputStatusCodes`（`UpstreamStatusForCode`）。用例专门写了第二处字面量，
@@ -24,6 +27,7 @@ import (
 // （或只转发一部分），这里与 SDK 的差异会立刻变红。
 var upstreamInputCodes = []string{
 	"context_length_exceeded",
+	"subscription_sharing_unsupported_capability",
 	"invalid_prompt",
 	"content_policy_violation",
 	"cyber_policy",
@@ -61,12 +65,11 @@ var upstreamQuotaCodes = []string{
 func TestResponsesWSReadMarker(t *testing.T) {
 	const raw = `{"type":"error","status":400,"error":{"code":"invalid_prompt"}}`
 	he := &codexsdk.HTTPError{StatusCode: 400, Raw: []byte(raw)}
-	event, fallback := ResponsesErrorSource(he)
-	require.False(t, event, "裸 HTTPError 不能证明来源")
-	require.False(t, fallback)
-	event, fallback = ResponsesErrorSource(MarkWSReadError(http.NoBody, he))
-	require.False(t, event, "裸 HTTP 流不能证明 WS 错误来源")
-	require.False(t, fallback)
+	for _, err := range []error{he, MarkWSReadError(http.NoBody, he)} {
+		got, fallback := ResponsesReadPayload(err)
+		require.Nil(t, got, "裸 HTTPError 或 HTTP 流不能证明 WS 错误来源")
+		require.False(t, fallback)
+	}
 	up := newWSReuseUpstream(t, "", wsReuseStep{created: true, id: "r1"})
 	a, _ := wsReuseCodex(t, up)
 	body := wsReuseStream(t, a, wsReuseCred(), newWSReuseSess("inst").identity(), domain.CodexResponsesTransportWS).Body
@@ -76,16 +79,55 @@ func TestResponsesWSReadMarker(t *testing.T) {
 	require.Zero(t, allocs)
 	require.ErrorIs(t, marked, he)
 	require.Equal(t, he.Error(), marked.Error())
-	event, fallback = ResponsesErrorSource(marked)
-	require.True(t, event)
-	require.False(t, fallback)
 	require.Equal(t, 400, marked.(interface{ StatusCode() int }).StatusCode())
 	require.Equal(t, raw, marked.(interface{ RawJSON() string }).RawJSON())
+	for _, tc := range []struct {
+		err      error
+		fallback bool
+	}{{marked, false}, {wsFallbackError{wsReadError{he}}, true}} {
+		got, fallback := ResponsesReadPayload(tc.err)
+		require.Equal(t, tc.fallback, fallback)
+		require.Equal(t, raw, string(got))
+		require.Same(t, &he.Raw[0], &got[0], "borrow the already owned SDK bytes")
+		for _, other := range []error{nil, he, NewEnvelopeError(400, raw, tc.err), &codexsdk.HTTPError{StatusCode: 400, Code: "invalid_prompt", Raw: he.Raw}} {
+			got, fallback := ResponsesReadPayload(other)
+			require.Nil(t, got, "only the current read marker proves provenance")
+			require.False(t, fallback)
+		}
+	}
+}
+
+func TestUpstreamStatusFromCallEvent(t *testing.T) {
+	const frame = `{"type":"response.failed","response":{"error":{"code":"Invalid_Prompt","message":"bad"}}}`
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader("data: " + frame + "\n\n"))}, nil
+	})
+	client := codexsdk.NewHTTPClient(codexsdk.SIWCToken("fixture"), codexsdk.WithTransport(rt))
+	client.EnableFirstFrameGuard()
+	_, err := client.StreamBody(t.Context(), []byte(`{"model":"gpt-4o","input":"hi"}`), codexsdk.Identity{})
+	he, ok := err.(*codexsdk.HTTPError)
+	require.True(t, ok)
+	env := NewEnvelopeError(400, frame, he)
+	raw, guardCode, selected := ResponsesCallEvent(env)
+	require.Equal(t, frame, string(raw))
+	require.Same(t, &he.Raw[0], &raw[0])
+	require.Equal(t, "Invalid_Prompt", guardCode)
+	require.False(t, selected)
+	history := fmt.Errorf("history: %w", he)
+	for _, other := range []error{nil, he, fmt.Errorf("history: %w", env), NewEnvelopeError(400, frame, history),
+		NewEnvelopeError(400, frame, sdkCause(he, history)), NewEnvelopeError(400, frame, &codexsdk.HTTPError{StatusCode: 400, Code: he.Code, Raw: he.Raw})} {
+		raw, guardCode, selected = ResponsesCallEvent(other)
+		require.Nil(t, raw)
+		require.Empty(t, guardCode)
+		require.False(t, selected)
+	}
 }
 
 // TestUpstreamStatusFromCodeOnly 独立断言输入族 400、配额族 429 与未命中 (0,false)。
 func TestUpstreamStatusFromCodeOnly(t *testing.T) {
-	t.Run("输入内容族 12 码 ⇒ 400", func(t *testing.T) {
+	t.Run("输入内容族 13 码 ⇒ 400", func(t *testing.T) {
 		for _, code := range upstreamInputCodes {
 			status, ok := UpstreamStatusFrom(code, "")
 			require.True(t, ok, "码 %q 必须命中码表", code)
@@ -232,7 +274,7 @@ func TestUpstreamStatusFrom(t *testing.T) {
 
 		// 反例（能力边界）：`error.type` 不是可靠的分档源，回退只覆盖有实证承载形状的
 		// 耗尽族。普通限流码落在 typ 上 ⇒ 未命中，调用方退回 BASE 的 5xx 口径。
-		for _, typ := range []string{"rate_limit", "rate_limit_exceeded", "rate_limit_error", "too_many_requests"} {
+		for _, typ := range []string{"rate_limit", "rate_limit_exceeded", "rate_limit_error", "too_many_requests", "subscription_sharing_unsupported_capability"} {
 			_, ok := UpstreamStatusFrom("", typ)
 			require.False(t, ok, "普通限流码 %q 落在 error.type 上不参与归因", typ)
 		}
