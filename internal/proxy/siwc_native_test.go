@@ -61,6 +61,8 @@ func TestSIWCRejectBeforeDispatch(t *testing.T) {
 					}
 					p, failures = newTestCodexRespProxy(t, credential.TypeSIWC, accounts, up.URL, nil, nil, logs, withCodexResponsesTransport(tr))
 				}
+				// 改用未启动的 worker，等 handler 返回后同步排空，避免首批落袋掩盖重复记录。
+				p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, logs, nil)
 				attempts := &captureAttemptSink{}
 				p.SetAttemptLogs(attempts)
 				srv, barrier := newBarrierServer(t, AIRouter(p))
@@ -82,6 +84,8 @@ func TestSIWCRejectBeforeDispatch(t *testing.T) {
 					require.JSONEq(t, `{"error":`+tc.want+`}`, string(body))
 				}
 				barrier.waitHandlers(t, 1, tc.name)
+				require.NoError(t, p.errlog.Close(t.Context()))
+				require.Zero(t, p.errlog.Queued())
 				require.Empty(t, attempts.snapshot())
 				require.Empty(t, hooks.httpBodies())
 				require.Empty(t, hooks.requests())
