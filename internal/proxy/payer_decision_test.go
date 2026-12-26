@@ -61,7 +61,7 @@ func TestPayerPersonalPrecheckRepricing(t *testing.T) {
 			require.NoError(t, bal.ReloadMultipliers(t.Context()))
 			check := func(l *domain.UsageLog) {
 				t.Helper()
-				p.applyBilling(logWithCtx(ctx, l))
+				p.applyBilling(ctx, logWithCtx(ctx, l), start.UnixNano(), nil)
 				require.Equal(t, int64(123), l.RawCost)
 				require.Equal(t, c.wantCost, l.Cost)
 			}

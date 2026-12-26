@@ -107,7 +107,7 @@ func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID s
 }
 
 func (p *Proxy) finishBPSLocalReject(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat) {
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
 }
 
 func (p *Proxy) rejectBPSHTTP(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery *streamDelivery) {

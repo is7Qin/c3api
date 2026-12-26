@@ -377,7 +377,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 	o.BusinessFrameSent = true
 	o.Terminal = true
 	emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.KindOK})
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), out.LogFormat(), http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), out.LogFormat(), http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
 	return http.StatusOK, nil, true, nil
 }
 
@@ -645,7 +645,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			emitCodexOutcome(ctx, p, sel, o, nil)
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start))
 			l.TTFTMS = ttft
-			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
 			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
@@ -705,7 +705,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
 		l.TTFTMS = ttft
 		l.ErrorMessage = f.message()
-		p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+		p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 		return f.handled(readErr)
 	}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
@@ -717,7 +717,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.KindOK})
 	l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrNone, ut, start))
 	l.TTFTMS = ttft
-	p.finish(sel, withCommit(l, CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 	return http.StatusOK, nil, true, nil
 }
 

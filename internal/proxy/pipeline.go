@@ -571,7 +571,7 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWrit
 		msg := "client closed request before upstream response"
 		l.ErrorMessage = &msg
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.finish(sel, l)
+		p.finish(ctx, start, sel, l)
 		// 返回同一文本：调用方的 attempt_logs 行必须与这行 err_logs 同文案
 		// （terminate=true 时这个返回值以前是空的，没有人读过它）。
 		return msg, true, limit
@@ -604,7 +604,7 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWrit
 			l.ErrorMessage = &msg
 		}
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.recordAttemptLog(sel, l) // 槽由循环释放（随后可能换号）
+		p.recordAttemptLog(ctx, start, sel, l) // 槽由循环释放（随后可能换号）
 		return msg, false, limit
 	}
 	// 私有诊断：连接错误或空体取原始原因；429/5xx 优先上游 message，
@@ -667,7 +667,7 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWrit
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, domain.Err4xx, usageTuple{}, start))
 		l.ErrorMessage = optionalMessage(lastErrMsg)
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.finish(sel, l)
+		p.finish(ctx, start, sel, l)
 		then, punish := p.sched.Classify(rule.Event{
 			AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code,
 			Model: sel.Model, ErrorMessage: lastErrMsg,

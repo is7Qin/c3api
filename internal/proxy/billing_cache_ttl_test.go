@@ -93,7 +93,7 @@ func TestApplyBillingCacheTTLNoPrice(t *testing.T) {
 	// ① 两价皆 nil（成本 0）→ 双 NULL，不伪造 &0。
 	p := cacheTTLTestProxy(t, domain.ResolvedPrices{})
 	l := cacheTTLTestLog(500, 300)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Nil(t, l.PriceCacheCreationMillis, "无价 ⇒ 均价 NULL")
 	require.Nil(t, l.PriceCacheCreation1hMillis, "无价 ⇒ 1h 列 NULL")
 	require.Zero(t, l.Cost, "两价皆 nil → 缓存写成本 0")
@@ -102,7 +102,7 @@ func TestApplyBillingCacheTTLNoPrice(t *testing.T) {
 	w5 := int64(375_000)
 	p = cacheTTLTestProxy(t, domain.ResolvedPrices{CacheWritePerM: &w5})
 	l = cacheTTLTestLog(500, 300)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.NotNil(t, l.PriceCacheCreationMillis)
 	require.Equal(t, int64(375_000), *l.PriceCacheCreationMillis)
 	require.Nil(t, l.PriceCacheCreation1hMillis, "1h 价 nil → 1h 列 NULL（成本已回退 5m）")
@@ -110,7 +110,7 @@ func TestApplyBillingCacheTTLNoPrice(t *testing.T) {
 
 	// ③ 纯 5m 行（无 1h 用量）：均价 = 5m 指针别名，1h 列 NULL。
 	l = cacheTTLTestLog(500, 0)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.True(t, l.PriceCacheCreationMillis == (&w5), "纯 5m 行均价 = CacheWritePerM 指针别名")
 	require.Nil(t, l.PriceCacheCreation1hMillis, "无 1h 用量 ⇒ 1h 列 NULL")
 
@@ -118,7 +118,7 @@ func TestApplyBillingCacheTTLNoPrice(t *testing.T) {
 	zero1h := int64(0)
 	p = cacheTTLTestProxy(t, domain.ResolvedPrices{CacheWritePerM: &w5, CacheWrite1hPerM: &zero1h})
 	l = cacheTTLTestLog(500, 300)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.NotNil(t, l.PriceCacheCreation1hMillis)
 	require.Zero(t, *l.PriceCacheCreation1hMillis)
 	require.NotNil(t, l.PriceCacheCreationMillis)
@@ -133,7 +133,7 @@ func TestApplyBillingCacheTTLOverflow(t *testing.T) {
 
 	const big = int64(1) << 62
 	l := cacheTTLTestLog(big, big/2)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	// 两种 TTL 各半 ⇒ 均价 487500；成本 = round(2^62 × 39/80)。
 	require.Equal(t, int64(2_248_196_933_983_351_603), l.Cost)
 	require.Equal(t, l.Cost, l.RawCost)
@@ -146,7 +146,7 @@ func TestApplyBillingCacheTTLOverflow(t *testing.T) {
 	huge := int64(1) << 61
 	p = cacheTTLTestProxy(t, domain.ResolvedPrices{CacheWritePerM: &huge, CacheWrite1hPerM: &huge})
 	l = cacheTTLTestLog(big, big/2)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Zero(t, l.Cost)
 	require.Zero(t, l.RawCost)
 	require.Equal(t, "price_overflow", l.BillingTier)

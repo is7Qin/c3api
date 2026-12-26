@@ -246,7 +246,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
-			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return f.handled(err)
 		}
 		oc := base
@@ -259,7 +259,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		p.observeDispatchOutcome(ctx, oc, health)
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
 		l.TTFTMS = ttft
-		p.finish(sel, withCommit(l, CommitResponseStarted))
+		p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	if err := validateNonStreamBody(body, validated); err != nil {
@@ -318,7 +318,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				out.Terminal = true
 				p.observeDispatchOutcome(ctx, out, nil)
 				writeErr(w, ferr)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
+				p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
 				return ferr.status, nil, true, nil
 			}
 		}
@@ -334,7 +334,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	out.BusinessFrameSent = true
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

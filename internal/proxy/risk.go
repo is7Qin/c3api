@@ -32,7 +32,7 @@ func (rm *reqMeta) riskSession(scratch []byte) (value, source string) {
 		if err != nil {
 			return "", ""
 		}
-		// Borrow the caller's private scratch just through Match/Observe. Match
+		// Borrow the caller's private scratch just through Verify/Observe. Verify
 		// copies to its digest buffer; Observe clones before enqueueing.
 		value, source = unsafe.String(unsafe.SliceData(decoded), len(decoded)), frameAffinityKeys[rm.bodyKey]
 	}
@@ -64,13 +64,30 @@ func (rm *reqMeta) credentialEcho(s string) bool {
 	return false
 }
 
-func (rm *reqMeta) riskMatch(e *risk.Engine, started int64) bool {
-	if rm == nil || !rm.HasAffinity || started <= 0 || !e.Enforcing() {
+// Only pricing may ask for a match. A WS connection reuses its verified
+// identity, never the lookup, which includes this round's start and expiry check.
+func (p *Proxy) riskMatch(ctx context.Context, keyID, started int64, memo *risk.Identity) bool {
+	if p.risk == nil || started <= 0 || keyID <= 0 {
 		return false
+	}
+	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+	if rm == nil || !rm.HasAffinity || rm.riskObserved || rm.meta.KeyID != keyID {
+		return false
+	}
+	q, ok := p.risk.Lookup(time.Unix(0, started), time.Now())
+	if !ok {
+		return false
+	}
+	if memo != nil && *memo != (risk.Identity{}) {
+		return q.Match(keyID, *memo)
 	}
 	var scratch [riskSessionWireMax]byte
 	value, _ := rm.riskSession(scratch[:0])
-	return e.Match(rm.meta.KeyID, value, time.Unix(0, started), time.Now())
+	id := risk.Verify(keyID, value)
+	if memo != nil {
+		*memo = id
+	}
+	return q.Match(keyID, id)
 }
 
 func cyberRejection(code string) bool {

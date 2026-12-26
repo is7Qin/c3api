@@ -105,7 +105,7 @@ func TestBillingPromptContext(t *testing.T) {
 				u.it, u.ot, u.cr, u.cc = chatUsageFromResponse(fmt.Appendf(nil, `{"usage":{"prompt_tokens":%d,"completion_tokens":1000,"prompt_tokens_details":{"cached_tokens":221000,"cache_write_tokens":1000}}}`, gross))
 				l := p.buildLog("r", 10, 1, "alias", "gpt-4o", domain.FormatOpenAIChat, 200, domain.ErrNone, u, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC))
 				l.BillingTier = tc.tier
-				p.applyBilling(l)
+				p.applyBilling(t.Context(), l, 0, nil)
 				want := tc.long
 				if i == 0 {
 					want = tc.short
@@ -128,7 +128,7 @@ func TestBillingPromptContextProtocols(t *testing.T) {
 		t.Run(fmt.Sprintf("%s/net=%d", format, want.it), func(t *testing.T) {
 			l := p.buildLog("r", 10, 1, "gpt-4o", "", format, 200, domain.ErrNone, u, start)
 			l.BillingTier = "priority"
-			p.applyBilling(l)
+			p.applyBilling(t.Context(), l, 0, nil)
 			requirePromptBill(t, l, want, prices, cost)
 		})
 	}

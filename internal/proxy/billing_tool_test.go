@@ -49,7 +49,7 @@ func toolBillingPrices(t *testing.T) map[string]*domain.PriceEntry {
 func TestApplyBillingToolCallComponent(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(22_500_130), l.Cost, "130（token）+ 2.25e7（工具）")
 	require.Equal(t, int64(22_500_000), l.Cost-130, "工具分量 = 2×1e7 + 1×2.5e6")
@@ -64,7 +64,7 @@ func TestApplyBillingToolCallComponent(t *testing.T) {
 func TestApplyBillingWebFetchZero(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebFetch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(130), l.Cost, "0 价工具不增加成本")
 	require.Equal(t, int64(1), l.CallCount, "但次数照常计")
@@ -79,7 +79,7 @@ func TestApplyBillingToolRowMissingIsFree(t *testing.T) {
 	delete(entries, "web_search")
 	p := toolTestProxy(t, entries, nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(130), l.Cost, "行缺失 → 该分量 0（无运行时兜底，R3.1）")
 	require.Nil(t, l.PricePerCallMillis, "行缺失 → 快照 NULL")
@@ -95,7 +95,7 @@ func TestApplyBillingToolRowWrongModeIsFree(t *testing.T) {
 	}
 	p := toolTestProxy(t, entries, nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(130), l.Cost, "mode=token 的按次价不得参与工具计价")
 	require.Nil(t, l.PricePerCallMillis, "错 mode → NULL（不是 1000）")
@@ -107,7 +107,7 @@ func TestApplyBillingMultiKindAllMissingSnapshotNull(t *testing.T) {
 	entries := map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()}
 	p := toolTestProxy(t, entries, nil)
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(130), l.Cost)
 	require.Equal(t, int64(3), l.CallCount, "次数照常聚合")
@@ -122,7 +122,7 @@ func TestApplyBillingImageAndToolSplit(t *testing.T) {
 	entries["gpt-4o"].PricePerImage = &v
 	p := toolTestProxy(t, entries, nil)
 	l := toolBillingLog(2, domain.ToolCallCounts{WebSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	// imageComp = 2×5400 = 10800；toolComp = 1e7 → component = 10_010_800
 	require.Equal(t, int64(10_010_930), l.Cost, "130 + 10_010_800")
@@ -137,7 +137,7 @@ func TestApplyBillingImageAndToolSplit(t *testing.T) {
 func TestApplyBillingImageNoPriceKeepsSnapshotNull(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), nil) // gpt-4o 无 PricePerImage
 	l := toolBillingLog(2, domain.ToolCallCounts{})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(130), l.Cost, "无按张价 → 图分量 0（token 照常）")
 	require.Equal(t, int64(2), l.CallCount)
@@ -151,7 +151,7 @@ func TestApplyBillingToolComponentOnAbortRow(t *testing.T) {
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 1})
 	l.ErrorType = domain.ErrAbort
 	l.StatusCode = 200
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, int64(10_000_130), l.Cost, "abort 行 = token + 工具（已交付 attempt 照常计费）")
 	require.Equal(t, int64(1), l.CallCount)
@@ -166,7 +166,7 @@ func TestApplyBillingNoPriceSkipsTools(t *testing.T) {
 	p := &Proxy{bill: &BillingHooks{Resolver: prices, Balances: bal}}
 
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	require.Equal(t, "no_price", l.BillingTier)
 	require.Zero(t, l.Cost)
@@ -179,13 +179,13 @@ func TestApplyBillingNoPriceSkipsTools(t *testing.T) {
 func TestApplyBillingToolMultiplier(t *testing.T) {
 	p := toolTestProxy(t, toolBillingPrices(t), map[int64]int{10: 15000}) // 组 10 ×1.5
 	l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Equal(t, int64(33_750_195), l.Cost, "(130 + 2.25e7) × 1.5")
 	require.Equal(t, int64(22_500_130), l.RawCost, "raw 保留乘前值（免费组也能看实际消耗）")
 
 	free := toolTestProxy(t, toolBillingPrices(t), map[int64]int{10: 0})
 	lf := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 2, FileSearch: 1})
-	free.applyBilling(lf)
+	free.applyBilling(t.Context(), lf, 0, nil)
 	require.Zero(t, lf.Cost, "免费组 cost=0")
 	require.Equal(t, int64(22_500_130), lf.RawCost, "免费组 raw 仍为实际消耗")
 }
@@ -214,7 +214,7 @@ func TestApplyBillingWideCallPrices(t *testing.T) {
 			p := toolTestProxy(t, entries, map[int64]int{10: tc.bp})
 			l := toolBillingLog(0, domain.ToolCallCounts{WebSearch: 1, FileSearch: 1})
 			l.InputTokens, l.OutputTokens = tc.tokens, 0
-			p.applyBilling(l)
+			p.applyBilling(t.Context(), l, 0, nil)
 			require.Equal(t, tc.raw, l.RawCost)
 			require.Equal(t, tc.cost, l.Cost)
 			require.Equal(t, tc.overflow, l.BillingTier == "price_overflow")
@@ -243,7 +243,7 @@ func TestApplyBillingOverflowIsNotMissingPrice(t *testing.T) {
 		{Format: domain.FormatOpenAIImages, Model: "image", ImageCalls: 1, CallCount: 1},
 		toolBillingLog(0, domain.ToolCallCounts{WebSearch: 1}),
 	} {
-		p.applyBilling(l)
+		p.applyBilling(t.Context(), l, 0, nil)
 		require.Equal(t, "price_overflow", l.BillingTier, l.Format)
 		require.Zero(t, l.RawCost)
 		require.Zero(t, l.Cost)
@@ -252,7 +252,7 @@ func TestApplyBillingOverflowIsNotMissingPrice(t *testing.T) {
 	}
 	// All three prices are resolved but an unused tool must not invalidate a bill.
 	l := toolBillingLog(0, domain.ToolCallCounts{FileSearch: 1})
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Equal(t, 130+domain.DefaultFileSearchToolCallPriceMillis, l.Cost)
 }
 
@@ -288,7 +288,7 @@ func TestApplyBillingSnapshotAllocs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			l := toolBillingLog(tc.calls, tc.tools)
-			allocs := testing.AllocsPerRun(50, func() { p.applyBilling(l) })
+			allocs := testing.AllocsPerRun(50, func() { p.applyBilling(t.Context(), l, 0, nil) })
 			require.Equal(t, tc.want, allocs, "快照分支分配口径（R4.3）")
 			require.NotNil(t, l.PricePerCallMillis)
 		})

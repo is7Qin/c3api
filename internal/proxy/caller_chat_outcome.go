@@ -120,6 +120,6 @@ func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFo
 	// Single owner observation (quality + bounded flow) + health marking; the
 	// finish releases the lease exactly once.
 	p.observeDispatchOutcome(ctx, outcome, health)
-	p.finish(sel, l)
+	p.finish(ctx, start, sel, l)
 	return nil
 }

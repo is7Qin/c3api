@@ -500,7 +500,7 @@ func TestProxyFinishBillingDisabledSkipsQuotaDeduction(t *testing.T) {
 	before := q.consumed.Load()
 
 	// When
-	p.finish(nil, &domain.UsageLog{KeyID: 1, Cost: 130})
+	p.finish(t.Context(), time.Time{}, nil, &domain.UsageLog{KeyID: 1, Cost: 130})
 
 	// Then
 	require.Equal(t, before, q.consumed.Load())

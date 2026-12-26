@@ -55,6 +55,7 @@ type view struct {
 	seen      *watermark
 	policy    domain.RiskPolicy
 	activated time.Time
+	marks     int // occupancy, including expired entries until purge
 	shards    [256]map[sessionID]mark
 }
 
@@ -67,22 +68,55 @@ func (e *Engine) CanObserve() bool {
 	return mode == "observe" || mode == "enforce"
 }
 
-// Enforcing allows the caller to skip decoding borrowed input before Match.
+// Enforcing reports the policy mode, even when there are no marks.
 func (e *Engine) Enforcing() bool {
 	return e != nil && e.view.Load().policy.Mode == "enforce"
 }
 
-func (e *Engine) Match(keyID int64, session string, started, now time.Time) bool {
-	if e == nil || keyID <= 0 {
-		return false
+// Identity is safe to reuse for one connection. It contains no session text,
+// policy, mark or timing evidence. The zero value never matches.
+type Identity struct {
+	keyID int64
+	id    sessionID
+}
+
+func Verify(keyID int64, session string) Identity {
+	if keyID <= 0 || !validSession(session) {
+		return Identity{}
+	}
+	return Identity{keyID, digest(keyID, session)}
+}
+
+// Lookup borrows a single immutable publication for one pricing decision.
+// Never retain it on the request or connection.
+type Lookup struct {
+	v            *view
+	started, now int64
+}
+
+func (e *Engine) Lookup(started, now time.Time) (Lookup, bool) {
+	if e == nil {
+		return Lookup{}, false
 	}
 	v := e.view.Load()
-	if v.policy.Mode != "enforce" || !started.After(v.activated) || started.After(now) || !validSession(session) {
+	if v == nil || v.policy.Mode != "enforce" || v.marks == 0 || !started.After(v.activated) || started.After(now) {
+		return Lookup{}, false
+	}
+	return Lookup{v, started.UnixMicro(), now.UnixMicro()}, true
+}
+
+func (q Lookup) Match(keyID int64, identity Identity) bool {
+	if q.v == nil || keyID <= 0 || keyID != identity.keyID {
 		return false
 	}
-	id := digest(keyID, session)
-	m, ok := v.shards[id[0]][id]
-	return ok && started.UnixMicro() > m.first && now.UnixMicro() < m.until
+	id := identity.id
+	m, ok := q.v.shards[id[0]][id]
+	return ok && q.started > m.first && q.now < m.until
+}
+
+func (e *Engine) Match(keyID int64, session string, started, now time.Time) bool {
+	q, ok := e.Lookup(started, now)
+	return ok && q.Match(keyID, Verify(keyID, session))
 }
 
 // One shallow root copy, one clone per changed shard, no metadata or raw IDs.
@@ -97,15 +131,17 @@ func (e *viewEdit) set(id sessionID, m mark) {
 		e.shards[i] = maps.Clone(e.shards[i])
 		e.dirty[i] = true
 	}
+	before := len(e.shards[i])
 	if m.until == 0 {
 		delete(e.shards[i], id)
 		if len(e.shards[i]) == 0 {
 			e.shards[i] = nil
 		}
-		return
+	} else {
+		if e.shards[i] == nil {
+			e.shards[i] = make(map[sessionID]mark)
+		}
+		e.shards[i][id] = m
 	}
-	if e.shards[i] == nil {
-		e.shards[i] = make(map[sessionID]mark)
-	}
-	e.shards[i][id] = m
+	e.marks += len(e.shards[i]) - before
 }

@@ -202,7 +202,7 @@ func TestPGGuardPipelineOrgPayerFreeMultiplier200(t *testing.T) {
 			}
 			row := logWithCtx(ingress, p.buildLog("r", f.group.ID, 0, c.model, "", c.format,
 				http.StatusOK, domain.ErrNone, c.usage, time.Now()))
-			p.recordAttemptLog(&api.Selection{}, row)
+			p.recordAttemptLog(ingress, time.Time{}, &api.Selection{}, row)
 			require.NoError(t, p.rec.Close(ctx))
 			_, err := f.repos.SettleBalanceBatch(ctx, 100, 1, 0)
 			require.NoError(t, err)

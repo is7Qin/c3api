@@ -457,11 +457,13 @@ func TestRiskWSKnownPrior(t *testing.T) {
 }
 
 func TestRiskWSTentative(t *testing.T) {
-	for _, verdict := range []string{"withdrawn", "confirmed", "released"} {
+	for _, verdict := range []string{"withdrawn", "confirmed", "released", "withdrawn-cache", "confirmed-cache"} {
 		s, _ := newWSRoundSession(t, credential.TypeCodexPAT, 4)
 		p := s.p
 		p.risk = newGatewayRisk(t, "observe")
-		if verdict == "released" {
+		cached := strings.HasSuffix(verdict, "-cache")
+		if cached || verdict == "released" {
+			p.bill = riskHooks(t)
 			riskMode(t, p.risk, "enforce")
 			p.risk.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "session-id"})
 			riskReady(t, p.risk, "ws")
@@ -473,9 +475,9 @@ func TestRiskWSTentative(t *testing.T) {
 		rm.meta = activeKey(1, 1, 10)
 		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 		r := newRound("ws", time.Now())
-		require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, roundWireCompleted("old", 1, 1)))
+		require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted("old"))))
 		tr := &firstWriteFailTransport{}
-		if verdict == "withdrawn" {
+		if strings.HasPrefix(verdict, "withdrawn") {
 			tr.err = io.ErrClosedPipe
 		}
 		w := &wsGatedWrite{wsRelayTransport: tr, writes: 1, started: make(chan struct{}), release: make(chan struct{})}
@@ -486,7 +488,11 @@ func TestRiskWSTentative(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("create not started")
 		}
-		require.False(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskFailed)))
+		frame := riskFailed
+		if cached {
+			frame = riskCompleted("provisional")
+		}
+		require.Equal(t, cached, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(frame)))
 		require.NotNil(t, r.ws.raced)
 		if verdict == "released" {
 			// Simulate a fast producer. Confirmation must not borrow the newer release.
@@ -501,6 +507,21 @@ func TestRiskWSTentative(t *testing.T) {
 		close(w.release)
 		require.ErrorIs(t, <-done, tr.err)
 		r.resolveRaced(p, ctx, sel, "gpt-4o", 10, <-r.ws.raced.verdict)
+		if cached {
+			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, nil, time.Now().UnixNano()))
+			require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted("next"))))
+			rows, errs := s.drain(t)
+			require.Empty(t, errs)
+			want := 2
+			if verdict == "confirmed-cache" {
+				want++
+			}
+			require.Len(t, rows, want)
+			for i := range want {
+				checkRiskSplit(t, roundRowOf(t, rows, i+1), true)
+			}
+			continue
+		}
 		marks := riskMarks(t, p.risk)
 		if verdict != "confirmed" {
 			require.Empty(t, marks)
@@ -569,7 +590,6 @@ func riskCompleted(id string) string {
 
 func checkRiskSplit(t *testing.T, l *domain.UsageLog, marked bool) {
 	t.Helper()
-	require.False(t, l.BillCacheAsInput, "the transient decision must not reach the recorder")
 	require.Equal(t, int64(2), l.CacheCreationTokens)
 	require.Equal(t, int64(3), l.OutputTokens)
 	require.Equal(t, int64(15), l.TotalTokens)
@@ -645,6 +665,79 @@ func riskBillingCtx(t testing.TB, p *Proxy, body string, start time.Time) (*reqM
 	return rm, context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 }
 
+func TestRiskSettlementStampSkipsIdentity(t *testing.T) {
+	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}, risk: newGatewayRisk(t, "enforce"), bill: riskHooks(t)}
+	start := time.Now()
+	rm, ctx := riskBillingCtx(t, p, `{"model":"gpt-4o","session_id":"session"}`, start)
+	// Poison only the decoder's source selector. A stamp or ineligible bill
+	// must not dereference the borrowed input, even in enforce mode.
+	rm.headerKey = uint8(len(sessionHeaders) + 1)
+	price := func(model string, reads int64, et domain.ErrorType) *domain.UsageLog {
+		l := logWithCtx(ctx, &domain.UsageLog{Model: model, CacheReadTokens: reads, ErrorType: et})
+		require.Equal(t, rm.meta.KeyID, l.KeyID)
+		p.applyBilling(ctx, l, start.UnixNano(), nil)
+		require.Equal(t, reads, l.CacheReadTokens)
+		return l
+	}
+	price("gpt-4o", 8, domain.ErrNone) // empty view
+	p.risk.Observe(risk.Event{KeyID: 1, Session: "session", Source: "session-id"})
+	riskReady(t, p.risk, "session")
+	start = time.Now()
+	price("gpt-4o", 0, domain.ErrNone)
+	price("gpt-4o", 8, domain.ErrAbort)
+	price("", 8, domain.ErrNone)
+	require.Equal(t, "no_price", price("missing", 8, domain.ErrNone).BillingTier)
+	p.bill.Resolver.(fixedToolPrices)["overflow"] = domain.ResolvedPrices{Overflow: true}
+	require.Equal(t, "price_overflow", price("overflow", 8, domain.ErrNone).BillingTier)
+	rm.riskObserved = true
+	price("gpt-4o", 8, domain.ErrNone)
+	rm.riskObserved = false
+	for _, mode := range []string{"observe", "off"} {
+		riskMode(t, p.risk, mode)
+		price("gpt-4o", 8, domain.ErrNone)
+	}
+}
+
+type riskPriceTransition struct {
+	PriceResolver
+	onResolve func(int64, string, int64, string)
+}
+
+func (f riskPriceTransition) ResolvePricesForGroup(group int64, model string, prompt int64, tier string, at time.Time) (domain.ResolvedPrices, bool) {
+	rp, ok := f.PriceResolver.ResolvePricesForGroup(group, model, prompt, tier, at)
+	f.onResolve(group, model, prompt, tier)
+	return rp, ok
+}
+
+func TestRiskSettlementUsesPostResolutionView(t *testing.T) {
+	e := newGatewayRisk(t, "enforce")
+	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}, risk: e, bill: riskHooks(t)}
+	e.Observe(risk.Event{KeyID: 1, Session: "a/b", Source: "session-id"})
+	riskReady(t, e, "a/b")
+	start := time.Now()
+	_, ctx := riskBillingCtx(t, p, `{"model":"gpt-4o","session_id":"a\/b"}`, start)
+	stamp := func() *domain.UsageLog {
+		l := logWithCtx(ctx, p.buildLog("r", 10, 10, "gpt-4o", "upstream-b", domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: 2, cr: 8, cc: 2, ot: 3}, start))
+		l.BillingTier = "priority"
+		return l
+	}
+	marked, normal := stamp(), stamp()
+	p.finish(ctx, start, nil, marked)
+	checkRiskSplit(t, marked, true)
+	p.bill.Resolver = riskPriceTransition{p.bill.Resolver, func(group int64, model string, prompt int64, tier string) {
+		require.Equal(t, int64(10), group)
+		require.Equal(t, "upstream-b", model)
+		require.Equal(t, int64(12), prompt)
+		require.Equal(t, "priority", tier)
+		riskMode(t, e, "off") // invalidates even a decision taken at entry to pricing
+	}}
+	p.finish(ctx, start, nil, normal)
+	require.Equal(t, int64(96), normal.Cost)
+	require.Equal(t, int64(168), marked.Cost)
+	require.Equal(t, int64(15), marked.TotalTokens)
+	checkRiskSplit(t, normal, false)
+}
+
 func TestRiskBillingBoundaries(t *testing.T) {
 	e := newGatewayRisk(t, "enforce")
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}, risk: e, bill: riskHooks(t)}
@@ -654,14 +747,15 @@ func TestRiskBillingBoundaries(t *testing.T) {
 	e.Observe(risk.Event{KeyID: 1, Session: "a/b", Source: "thread-id"})
 	riskReady(t, e, "a/b")
 	_, early := riskBillingCtx(t, p, body, start) // even the request body arrived after publication
-	rm, ctx := riskBillingCtx(t, p, body, time.Now())
 	bill := func(c context.Context, u usageTuple, et domain.ErrorType, commit CommitState) *domain.UsageLog {
-		l := withCommit(logWithCtx(c, p.buildLog("r", 10, 10, "gpt-4o", "", domain.FormatOpenAIResponses, 200, et, u, time.Now())), commit)
-		p.applyBilling(l)
+		l := withCommit(logWithCtx(c, p.buildLog("r", 10, 10, "gpt-4o", "", domain.FormatOpenAIResponses, 200, et, u, start)), commit)
+		p.finish(c, start, nil, l)
 		return l
 	}
 	u := usageTuple{it: 2, cr: 8, cc: 2, ot: 3}
 	checkRiskSplit(t, bill(early, u, domain.ErrNone, CommitResponseStarted), false)
+	start = time.Now()
+	rm, ctx := riskBillingCtx(t, p, body, start)
 	checkRiskSplit(t, bill(ctx, u, domain.ErrAbort, CommitNotSent), false)
 	checkRiskSplit(t, bill(ctx, u, domain.ErrAbort, CommitSentAmbiguous), true)
 	for _, session := range []string{"", "other", "expired"} {
@@ -670,15 +764,16 @@ func TestRiskBillingBoundaries(t *testing.T) {
 	}
 	for _, format := range []domain.RequestFormat{domain.FormatOpenAIImages, domain.FormatOpenAISearch} {
 		row := logWithCtx(ctx, p.buildLog("r", 10, 10, "gpt-4o", "", format, 200, domain.ErrNone, u, time.Now()))
-		p.applyBilling(row)
+		p.finish(ctx, start, nil, row)
 		require.Equal(t, int64(8), row.CacheReadTokens)
-		require.False(t, row.BillCacheAsInput)
+		require.Equal(t, int64(2), row.InputTokens)
 	}
 	hooks := p.bill
 	p.bill = nil
 	unpriced := bill(ctx, u, domain.ErrNone, CommitResponseStarted)
 	require.Equal(t, int64(8), unpriced.CacheReadTokens)
-	require.False(t, unpriced.BillCacheAsInput)
+	require.Zero(t, unpriced.Cost)
+	require.Nil(t, unpriced.PriceCacheReadMillis)
 	p.bill = hooks
 	rm.meta.KeyID = 2
 	checkRiskSplit(t, bill(ctx, u, domain.ErrNone, CommitResponseStarted), false)
@@ -704,20 +799,96 @@ func TestRiskBillingBoundaries(t *testing.T) {
 		checkRiskSplit(t, bill(ctx, u, domain.ErrNone, CommitResponseStarted), false)
 	}
 	riskReady(t, e, "a/b") // a start equal to activation is not subsequent
-	_, ctx = riskBillingCtx(t, p, body, time.Now())
+	start = time.Now()
+	_, ctx = riskBillingCtx(t, p, body, start)
 	checkRiskSplit(t, bill(ctx, u, domain.ErrNone, CommitResponseStarted), true)
+}
+
+func TestRiskSettlementWSIdentity(t *testing.T) {
+	e := newGatewayRisk(t, "enforce")
+	p := &Proxy{risk: e, bill: riskHooks(t)}
+	rm := wsEntry(`{"model":"gpt-4o","session_id":"a\/b"}`, nil)
+	rm.meta = activeKey(1, 1, 10)
+	ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
+	r := newRound("ws", time.Now())
+	settle := func(marked bool) {
+		u := usageTuple{it: 2, cr: 8, cc: 2, ot: 3}
+		l := logWithCtx(ctx, p.buildRoundLog(r, 10, 10, "gpt-4o", "", domain.FormatOpenAIResponsesWS, 200, domain.ErrNone, u))
+		r.settle(ctx, p, nil, l)
+		checkRiskSplit(t, l, marked)
+		r.roll(time.Now())
+	}
+	settle(false) // enforce-empty
+	// A parked reader publishes the header before the mark. Delivering
+	// its body and confirming its write afterwards must not move that start.
+	c := dialPatchWS(t, newPatchWSUpstream(t, &patchWSHooks{echo: true}), nil)
+	defer c.CloseNow()
+	msg := wsAdmissionRead{client: c}
+	msg.start(ctx, p)
+	require.NoError(t, c.Write(ctx, websocket.MessageText, []byte(riskWSCreate)))
+	waitAdmissionWSDone(t, msg.done)
+	e.Observe(risk.Event{KeyID: 1, Session: "a/b", Source: "session-id"})
+	riskReady(t, e, "a/b")
+	typ, frame, err := msg.read()
+	require.NoError(t, err)
+	require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, typ, frame, msg.started))
+	ok, verdict, started := r.ws.creates.claim()
+	require.True(t, ok)
+	require.Nil(t, verdict)
+	require.Positive(t, started)
+	r.ws.started = started
+	settle(false)
+	settle(false) // no known start, even though the row's creation time is available
+	r.ws.started = time.Now().UnixNano()
+	settle(true)
+	// Drop the borrowed token in the fixture: only the verified key-scoped
+	// identity can match subsequent rounds; the routing hash alone is unsafe.
+	rm.convBody = nil
+	r.ws.started = time.Now().UnixNano()
+	settle(true)
+	rm.meta.KeyID = 2
+	r.ws.started = time.Now().UnixNano()
+	settle(false)
+	rm.meta.KeyID = 1
+	settle(false) // even a warmed identity cannot substitute for a confirmed start
+	r.ws.started = time.Now().UnixNano()
+	settle(true)
 }
 
 func TestRiskWSTiming(t *testing.T) {
 	s, peers := newWSRoundSession(t, credential.TypeSIWC, 4)
 	e := newGatewayRisk(t, "enforce")
 	s.p.risk, s.p.bill, s.p.cfg.BillingCapture = e, riskHooks(t), true
-	s.client, s.done = (&admissionFixture{Proxy: s.p}).openWS(t, riskWSCreate)
+	done := make(chan struct{})
+	s.done = done
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		s.p.HandleResponsesWS(w, r)
+	}))
+	t.Cleanup(gw.Close)
+	s.client = dialPatchWS(t, gw, nil)
+	t.Cleanup(func() { _ = s.client.CloseNow() })
+	mark := func() {
+		// Release and the next create can occupy the same wall-clock tick.
+		// Place the synthetic trigger strictly past the microsecond fence;
+		// riskReady waits until a subsequent request can match.
+		e.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "session-id", At: time.Now().Add(time.Microsecond)})
+		riskReady(t, e, "ws")
+	}
+	// Round one starts before admission, not when the first message arrives.
+	mark()
+	require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(riskWSCreate)))
 	s.acceptFirst(t, peers)
 	s.reply(t, riskCompleted("a"))
+	release := func() {
+		page, err := e.Search(t.Context(), domain.RiskFilter{})
+		require.NoError(t, err)
+		require.Len(t, page.Rows, 1)
+		require.NoError(t, e.Release(t.Context(), page.Rows[0].ID))
+	}
+	release()
 	s.create(t) // reached the upstream before the mark; response arrives after it
-	e.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "session-id"})
-	riskReady(t, e, "ws")
+	mark()
 	s.reply(t, riskCompleted("b"))
 	s.create(t)
 	s.reply(t, riskCompleted("c"))
@@ -730,45 +901,78 @@ func TestRiskWSTiming(t *testing.T) {
 	riskReady(t, e, "ws")
 	s.create(t)
 	s.reply(t, riskCompleted("f"))
+	s.create(t)
+	release()
+	s.reply(t, riskCompleted("g"))
+	s.create(t)
+	mark()
+	s.reply(t, riskCompleted("h"))
+	s.create(t)
+	s.reply(t, riskCompleted("i"))
 	rows, errs := s.finish(t, ResultSuccess)
 	require.Empty(t, errs)
-	require.Len(t, rows, 6)
-	for i, marked := range []bool{false, false, true, false, false, true} {
+	require.Len(t, rows, 9)
+	for i, marked := range []bool{false, false, true, false, false, true, false, false, true} {
 		checkRiskSplit(t, roundRowOf(t, rows, i+1), marked)
 	}
 	require.Equal(t, int64(8), s.flow.snapshot()[0].Usage.CacheReadTokens)
 }
 
-func riskBillingRun(t testing.TB, marked bool) func() {
+var riskBillingCases = []string{"header", "plain", "no_cache", "empty", "miss", "marked", "ws_repeated"}
+
+func riskBillingRun(t testing.TB, name string) func() {
 	t.Helper()
 	e := newGatewayRisk(t, "enforce")
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}, risk: e, bill: riskHooks(t)}
-	if marked {
-		session := strings.Repeat("a", 256)
+	session, wire := "short", "short"
+	reads, want := int64(8), int64(168)
+	switch name {
+	case "empty", "marked", "ws_repeated": // maximum escaped identity
+		session, wire = strings.Repeat("a", 256), strings.Repeat("\\u0061", 256)
+	case "miss":
+		wire, want = "other", 96
+	case "no_cache":
+		reads, want = 0, 88
+	}
+	if name == "empty" {
+		want = 96
+	} else {
 		e.Observe(risk.Event{KeyID: 1, Session: session, Source: "thread-id"})
 		riskReady(t, e, session)
 	}
-	_, ctx := riskBillingCtx(t, p, `{"model":"gpt-4o","session_id":"`+strings.Repeat("\\u0061", 256)+`"}`, time.Now())
+	start := time.Now()
+	rm, ctx := riskBillingCtx(t, p, `{"model":"gpt-4o","session_id":"`+wire+`"}`, start)
+	if name == "header" {
+		rm.setEntryIdentity(http.Header{"Session-Id": {session}}, nil, domain.FormatOpenAIResponses)
+	}
+	r := newRound("ws", start)
 	var l domain.UsageLog
 	return func() {
-		l = domain.UsageLog{Model: "gpt-4o", Format: domain.FormatOpenAIResponses, GroupID: 10, InputTokens: 2, CacheReadTokens: 8, CacheCreationTokens: 2, OutputTokens: 3, TotalTokens: 15, ErrorType: domain.ErrNone}
-		p.applyBilling(logWithCtx(ctx, &l))
-		if marked && l.Cost != 168 || !marked && l.Cost != 96 {
-			t.Fatalf("unexpected charge: %d", l.Cost)
+		l = domain.UsageLog{Model: "gpt-4o", Format: domain.FormatOpenAIResponses, GroupID: 10, InputTokens: 2, CacheReadTokens: reads, CacheCreationTokens: 2, OutputTokens: 3, TotalTokens: 7 + reads, ErrorType: domain.ErrNone}
+		if name == "ws_repeated" {
+			l.Format = domain.FormatOpenAIResponsesWS
+			r.settle(ctx, p, nil, logWithCtx(ctx, &l))
+			r.roll(start)
+			r.ws.started = start.UnixNano()
+		} else {
+			p.finish(ctx, start, nil, logWithCtx(ctx, &l))
+		}
+		if l.Cost != want {
+			t.Fatalf("unexpected charge: %d, want %d", l.Cost, want)
 		}
 	}
 }
 
 func TestRiskBillingAllocations(t *testing.T) {
-	for _, marked := range []bool{false, true} {
-		require.Zero(t, testing.AllocsPerRun(200, riskBillingRun(t, marked)))
+	for _, name := range riskBillingCases {
+		require.Zero(t, testing.AllocsPerRun(200, riskBillingRun(t, name)), name)
 	}
 }
 
 func BenchmarkRiskBilling(b *testing.B) {
-	for _, name := range []string{"empty", "marked"} {
+	for _, name := range riskBillingCases {
 		b.Run(name, func(b *testing.B) {
-			run := riskBillingRun(b, name == "marked")
+			run := riskBillingRun(b, name)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {

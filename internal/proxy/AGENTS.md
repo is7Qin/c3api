@@ -419,9 +419,12 @@
   `cyber_policy` 输入拒绝时，每请求或已确认 WS 轮最多一次，由 `risk.Engine` 在入队前独立复制，
   原值仅在限时 Redis 管理记录中供管理员查看，不进日志、DB、指标或 Redis 键。词表与错误状态仍以 SDK 为准。
   `enforce` 仅在后续同网关 Key ID、同会话的可计费文本行把缓存读移入普通输入；不改总量、缓存写、
-  上游或下行、质量观测、健康与重试。收尾查本地视图，不新增请求级 I/O；HTTP 用准入前的起点，WS
-  后续轮用已确认 create 的入站时间，不能确定归属或起点时不加价。`BillCacheAsInput` 只是交付判定前的
-  临时布尔值，计价入口消费并清除，不携带请求指针或标识。
+  上游或下行、质量观测、健康与重试。`logWithCtx` 只盖章；`applyBilling` 以 gross 选档成功后、写价格快照前，
+  仅对 `logBillable` 且有缓存读的文本行同步查一次 `risk.Engine.Lookup`。关闭、观察或无标记时不解码身份；
+  不做请求级 I/O，不在日志上携带策略、请求指针或标识。HTTP 和 WS 首轮都用准入前的起点；WS 后续轮只用
+  已确认 create 的入站消息头时间（含停泊、分片），不用 `CreatedAt`。触发本轮、陈旧、归属或起点不明不加价。
+  仅 WS 上游读者可在 `wsCreates` 中跨轮复用已验证的 Key 绑定摘要，翻轮或回滚不复制；每次结算重查策略、
+  激活和过期时间，拒绝观测仍从原始有界来源提取。
   这不改变普通 HTTP 的 `RelayHeaders`，也不抹去独立的显式协议字段：Chat → Responses 与原生
   Responses 一样，静态上游可收到显式 `prompt_cache_key` 和 `prompt_cache_retention`（可信
   `request_patch` 最后生效）；SIWC 平台由 SDK 保留显式 body key、过滤 retention。两者都不根据

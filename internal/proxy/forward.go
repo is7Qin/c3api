@@ -313,14 +313,13 @@ func (p *Proxy) SetInstancesProvider(inst InstancesProvider) {
 	p.auth.SetInstancesProvider(inst)
 }
 
-// finish 收尾：释放并发槽 + 额度扣减（后扣模型，usage 已知）+ 计费计算 +
-// 记录用量（凡持有并发槽的路径必调）。无额度 key 无内存计数器 → 扣减
-// no-op（恒 0）。落库路由统一走 routeLog（分表原则：不计费不入 usage_logs）。
-func (p *Proxy) finish(sel *api.Selection, l *domain.UsageLog) {
+// finish 先释放并发槽，再计价、扣配额和记录用量。start 始终是准入前的请求起点，
+// 不随重试更新；ctx 和起点只同步借用，不写入待入队行。
+func (p *Proxy) finish(ctx context.Context, start time.Time, sel *api.Selection, l *domain.UsageLog) {
 	if sel != nil {
 		sel.HandleOrDetached().Release()
 	}
-	p.recordAttemptLog(sel, l)
+	p.recordAttemptLog(ctx, start, sel, l)
 }
 
 // recordAttemptLog 落账（计费 + 供应商盖章 + 入库），**不动并发槽**。
@@ -328,9 +327,9 @@ func (p *Proxy) finish(sel *api.Selection, l *domain.UsageLog) {
 // 拆出来的唯一理由：账号级终止的失败行要落，但请求还要换号继续——槽必须由
 // 故障转移循环在重试前统一释放（finish 会在这里就 Release，导致循环的
 // "release exactly once before retry" 变成双释放）。
-func (p *Proxy) recordAttemptLog(sel *api.Selection, l *domain.UsageLog) {
+func (p *Proxy) recordAttemptLog(ctx context.Context, start time.Time, sel *api.Selection, l *domain.UsageLog) {
 	if l != nil {
-		p.applyBilling(l)
+		p.applyBilling(ctx, l, start.UnixNano(), nil)
 		if p.cfg.BillingCapture {
 			delta := p.auth.DeductQuota(l.KeyID, l.Cost)
 			if delta > 0 && p.rec != nil {
@@ -359,9 +358,7 @@ func pricingPromptTokens(l *domain.UsageLog) int64 {
 }
 
 // applyBilling 计费计算（统一 PriceEntry/variants 解析，零 DB）。
-func (p *Proxy) applyBilling(l *domain.UsageLog) {
-	marked := l.BillCacheAsInput
-	l.BillCacheAsInput = false
+func (p *Proxy) applyBilling(ctx context.Context, l *domain.UsageLog, started int64, memo *risk.Identity) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
 	}
@@ -392,7 +389,7 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	}
 	// Tier selection uses gross prompt tokens, invariant under the split. Only
 	// the billable row changes, before price snapshots, costs and quota.
-	if marked && l.CacheReadTokens > 0 && logBillable(l) {
+	if l.CacheReadTokens > 0 && logBillable(l) && p.riskMatch(ctx, l.KeyID, started, memo) {
 		if l.InputTokens > math.MaxInt64-l.CacheReadTokens {
 			p.billingOverflow(l)
 			return
@@ -762,8 +759,7 @@ func (p *Proxy) recordRejected(ctx context.Context, reqID string, groupID, accou
 		m := domain.TruncateErrMsg(msg)
 		l.ErrorMessage = &m
 	}
-	l.BillCacheAsInput = false // Local rejects do not pass through applyBilling.
-	p.enqueueRejectedErr(l)    // 明细（err_logs 普通队列：风暴采样丢弃面）
+	p.enqueueRejectedErr(l) // 明细（err_logs 普通队列：风暴采样丢弃面）
 }
 
 // enqueueRejectedErr 拒绝行投递（架构审查：拒绝类行走普通队列——风暴采样
@@ -781,7 +777,6 @@ func (p *Proxy) recordLog(l *domain.UsageLog) {
 	if !p.cfg.UsageCapture {
 		return
 	}
-	l.BillCacheAsInput = false // No pricing on this path.
 	p.routeLog(l)
 }
 
@@ -950,8 +945,6 @@ type reqMeta struct {
 	headerKey      uint8 // selected sessionHeaders index + 1; zero means no header
 	plainModel     bool  // direct REST model is a validated, non-empty, unescaped string
 	riskObserved   bool
-	billingRisk    *risk.Engine // HTTP only; WS settles each confirmed round separately.
-	requestStart   int64        // Unix nanoseconds, before guard/admission
 }
 
 // payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
@@ -975,9 +968,6 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		l.KeyID = rm.meta.KeyID
 		l.ClientIP = rm.clientIP
 		l.FreeOnly = rm.freeOnly
-		if l.CacheReadTokens > 0 && !rm.riskObserved && rm.billingRisk != nil {
-			l.BillCacheAsInput = rm.riskMatch(rm.billingRisk, rm.requestStart)
-		}
 		if rm.hasTier {
 			l.BillingTier = rm.tier.String()
 		}
@@ -1143,7 +1133,7 @@ func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int
 	// 该列出现 `failed to get reader: failed to read frame header: EOF`）。原始
 	// error 仍在上一行的进程日志里（Warn，含完整错误链），不在用户可见字段。
 	l.ErrorMessage = userFacingFailureMessage(domain.ErrAbort, err)
-	p.finish(sel, l)
+	p.finish(ctx, start, sel, l)
 }
 
 // handleSelectError 选号失败写出（format 是**客户端**协议：gemini 走 google

@@ -60,7 +60,7 @@ func (p *Proxy) finishCodexInvalidBody(ctx context.Context, reqID string, groupI
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent)
 	em := codexInvalidBodyMsg
 	l.ErrorMessage = &em
-	p.finish(sel, l)
+	p.finish(ctx, start, sel, l)
 }
 
 // 只有桥层识别的专属错误才带 code；nil 复用既有预编码信封。

@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -35,6 +36,9 @@ type wsCreates struct {
 	// start is no longer provable, so skip the charge rather than guess.
 	pendingAt   int64 // protected by mu
 	confirmedAt atomic.Int64
+	// Reader-owned, like consumed. A tentative round rollback never copies or
+	// restores this connection's verified identity.
+	identity risk.Identity
 }
 
 // Confirmed tickets always precede an in-flight intent. Only the latter
@@ -242,7 +246,7 @@ type wsRounds struct {
 	created      bool
 	lifecycleID  bool // ID seen in created or a success, not inferred from an item or delta
 	unsolicited  bool
-	riskStale    bool                   // known prior ID before roll; never change relay or SIWC ownership
+	riskExcluded bool                   // known prior ID or triggering rejection; never change relay or SIWC ownership
 	started      int64                  // ingress start for billing, not response arrival (StartedAt); zero if unknown
 	result       AttemptResult          // settled failure/cancellation, never a second health event
 	legacy       *sserelay.PayloadError // ambiguous, statusless third-party first-round payload
@@ -532,7 +536,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict, independent: created}
 		}
 		r.roll(time.Now())
-		r.ws.unsolicited, r.ws.riskStale, r.ws.started = !ok, prior, started
+		r.ws.unsolicited, r.ws.riskExcluded, r.ws.started = !ok, prior, started
 	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
@@ -759,7 +763,8 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 }
 
 func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
-	if failure.riskEvent != nil && !r.ws.unsolicited && !r.ws.riskStale && !r.billingSettled {
+	if failure.riskEvent != nil && !r.ws.unsolicited && !r.ws.riskExcluded && !r.billingSettled {
+		r.ws.riskExcluded = true // never surcharge this triggering round
 		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
 			rm.observeRisk(p.risk, sel.AccountID, reqModel, *failure.riskEvent)
 		}

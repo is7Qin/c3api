@@ -194,6 +194,64 @@ func TestRiskView(t *testing.T) {
 	require.Equal(t, m, old.shards[id[0]][id])
 }
 
+func TestRiskExecutionView(t *testing.T) {
+	e := New(&settings{}, nil, nil)
+	e.now = func() time.Time { return base }
+	policy := domain.RiskPolicy{Mode: "enforce", TTLHours: 1, Capacity: 10}
+	require.NoError(t, e.SavePolicy(t.Context(), policy))
+	start, now := base.Add(time.Minute), base.Add(2*time.Minute)
+	id := Verify(1, "chat")
+	require.False(t, (Lookup{}).Match(1, id))
+	for _, empty := range []*Engine{nil, {}, e} {
+		_, ok := empty.Lookup(start, now)
+		require.False(t, ok)
+	}
+	a := digest(1, "chat")
+	b := a // a second occupant of the same shard
+	b[1]++
+	other := a
+	other[0]++
+	m := mark{base.UnixMicro(), base.Add(time.Hour).UnixMicro()}
+	edit := viewEdit{view: *e.view.Load()}
+	edit.set(a, m)
+	edit.set(a, m)
+	edit.set(b, m)
+	edit.set(other, mark{})
+	e.view.Store(&edit.view)
+	q, ok := e.Lookup(start, now)
+	require.True(t, ok)
+	require.True(t, q.Match(1, id))
+	require.False(t, q.Match(2, id))
+	require.False(t, q.Match(1, Identity{}))
+	require.Zero(t, Verify(1, "ck-example"))
+	require.Zero(t, Verify(0, "chat"))
+	expired, _ := e.Lookup(start, base.Add(time.Hour))
+	require.False(t, expired.Match(1, id), "expiry without purge")
+	for _, mode := range []string{"observe", "off"} {
+		policy.Mode = mode
+		require.NoError(t, e.SavePolicy(t.Context(), policy))
+		_, ok = e.Lookup(start, now)
+		require.False(t, ok)
+	}
+	policy.Mode = "enforce"
+	e.now = func() time.Time { return now }
+	require.NoError(t, e.SavePolicy(t.Context(), policy))
+	_, ok = e.Lookup(start, now)
+	require.False(t, ok, "reactivation after start")
+	later := now.Add(time.Minute)
+	remove := viewEdit{view: *e.view.Load()}
+	remove.set(b, mark{})
+	remove.set(b, mark{})
+	e.view.Store(&remove.view)
+	require.True(t, e.Match(1, "chat", later, later), "one of two occupants left")
+	last := viewEdit{view: *e.view.Load()}
+	last.set(a, mark{})
+	e.view.Store(&last.view)
+	_, ok = e.Lookup(later, later)
+	require.False(t, ok, "deleting the last mark disables lookup")
+	require.True(t, q.Match(1, id), "a decision must use its immutable view, not reload it")
+}
+
 func TestRiskSessionSafety(t *testing.T) {
 	for _, s := range []string{"", "\t", " 　 ", "a\n", "a\x00", "a\u0085", "\xff", strings.Repeat("a", 257),
 		"ck-example", " mk-example ", "sk-test", "rk-key", "Bearer test", "Basic token", "eyJtest.token.signature", "AIzaTest", "rt-token"} {
