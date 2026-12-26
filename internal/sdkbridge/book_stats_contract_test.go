@@ -97,6 +97,44 @@ func conversationStatsJSON(t *testing.T, w *ConversationWorker) map[string]int64
 	return got
 }
 
+// 直接经 bridge 触发 SDK 决策，不经过 proxy：不能顺带增加转换拒绝、端点拒绝或回退计数。
+func TestConversationWorkerSIWCShapeDeltas(t *testing.T) {
+	w := NewConversationWorker(newTestBook(newChanConvStore()), nil, ConversationWorkerConfig{})
+	send := newPlatformBodySender(t, siwcTestCred())
+	for _, tc := range []struct {
+		name, fields string
+		reject       bool
+	}{
+		{"tool_drops", `"tools":[{"type":"mcp"}]`, false},
+		{"harness_conversions", `"input":[{"type":"additional_tools","tools":[{"type":"function","name":"f"}]}]`, false},
+		{"choice_rejects", `"tools":[{"type":"mcp"}],"tool_choice":"required"`, true},
+		{"search_rejects", `"input":[{"type":"tool_search_output","execution":"client","call_id":"c1","tools":[]}]`, true},
+		{"legacy_rejects", `"input":[{"type":"agent_message","encrypted_content":"private"}]`, true},
+		{"native", `"tools":[{"type":"tool_search","execution":"client"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := conversationStatsJSON(t, w)
+			send(t, `{"model":"gpt-5","stream":true,`+tc.fields+`}`, tc.reject)
+			after := conversationStatsJSON(t, w)
+			want := map[string]int64{
+				"shape_siwc_tool_drops": 0, "shape_siwc_harness_conversions": 0,
+				"shape_siwc_choice_rejects": 0, "shape_siwc_search_rejects": 0, "shape_siwc_legacy_rejects": 0,
+				"conv_local_rejects": 0, "cap_count_tokens_unsupported": 0,
+				"ws_fallback_local_oversize": 0, "ws_fallback_peer_1009": 0,
+				"ws_fallback_upgrade_426": 0, "ws_fallback_cooldown_bypass": 0,
+			}
+			if tc.name != "native" {
+				want["shape_siwc_"+tc.name] = 1
+			}
+			for key, delta := range want {
+				require.Contains(t, before, key)
+				require.Contains(t, after, key)
+				require.Equal(t, delta, after[key]-before[key], key)
+			}
+		})
+	}
+}
+
 func TestConversationWorkerWSFallbackDeltas(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -160,7 +198,7 @@ func TestConversationWorkerWSFallbackDeltas(t *testing.T) {
 	require.Equal(t, int64(4), upgrades.Load(), "冷却期间不再握手")
 }
 
-// TestOpsWorkerStatsExactKeys 把 `/ops/workers` 的**键清单写成字面量**（47 条）。
+// TestOpsWorkerStatsExactKeys 把 `/ops/workers` 的**键清单写成字面量**（52 条）。
 //
 // TestBookStatsKeysMatchSDK 用 reflect 从 SDK 结构体推期望集，能抓"SDK 加了字段而
 // 我们没跟"；但它抓不到"json tag 被改名"这类漂移——那两边会一起变。这一条是**冻结
@@ -214,13 +252,18 @@ func TestOpsWorkerStatsExactKeys(t *testing.T) {
 		"shape_prewarm_rejections",
 		"shape_prewarm_unchained",
 		"shape_prewarms",
+		"shape_siwc_choice_rejects",
+		"shape_siwc_harness_conversions",
+		"shape_siwc_legacy_rejects",
+		"shape_siwc_search_rejects",
+		"shape_siwc_tool_drops",
 		"shape_unknown_models",
 		"ws_fallback_cooldown_bypass",
 		"ws_fallback_local_oversize",
 		"ws_fallback_peer_1009",
 		"ws_fallback_upgrade_426",
 	}
-	require.Len(t, got, 47)
+	require.Len(t, got, 52)
 	require.Equal(t, len(want), len(got), "键数变了：新增/删除统计必须同步 openapi 与 web locales")
 	for _, k := range want {
 		_, ok := got[k]
