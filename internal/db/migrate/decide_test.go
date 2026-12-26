@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 23 的二进制同时需要 2..23。
-	require.Equal(t, int64(23), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 25 的二进制同时需要 2..25。
+	require.Equal(t, int64(25), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -144,11 +144,12 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"head<23 的库上就是 42P01/42703；0023 是纯 DDL、无数据回填 ⇒ needsZeroInstances 不变）。"+
 			"0024 = 0024_subscription_contract（**contract**：temp_balances → users 外键改 CASCADE + "+
 			"orders 的两条部分唯一 + 一条同槽部分索引）**不抬水位**：它只收紧约束、不加表/列，"+
-			"新二进制在 head=23 / contract=13 的库上**静默** serve：head 闸门 db_head(23) >= RequiredVersion(23) 通过"+
+			"head=24 的二进制在 head=23 / contract=13 的库上**静默** serve：head 闸门 db_head(23) >= RequiredVersion(23) 通过"+
 			"（db_head(23) < binary_head(24) 本身不判 readonly，head=22 才 readonly）；"+
 			"contract 闸门只拦 db_contract > binary_contract，db_contract(13) < binary_contract(24) 不触发收缩判定；"+
 			"DBContract 前进到 24，**旧**二进制（BinaryContract 停在 0013 = 13）在 24 库上重启才 readonly"+
 			"（db_contract(24) > binary_contract(13)，非对称只朝一个方向）。"+
+			"0025 = accounts.additional_proxy_ids 与 bps_auth_epoch（ent 读取账号即依赖两列；旧实例不识别多出口与独立凭据代际）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }
@@ -172,11 +173,11 @@ func TestNeedsZeroInstances(t *testing.T) {
 		require.Equal(t, PhaseExpand, m.Phase,
 			"%04d 是停机清单里的迁移，阶段必须是 expand（contract 的闸门是 -allow-contract）", v)
 	}
-	// 0016 是当前唯一一条：它整体缩放全部金额列，混合版本窗口不可事后区分。
-	require.Equal(t, []int64{16}, NeedsZeroInstances())
+	// 0016 涉及金额单位；0025 不允许旧实例按单出口语义继续读写。
+	require.Equal(t, []int64{16, 25}, NeedsZeroInstances())
 
 	// 拷贝语义：调用方改返回值不得影响内部清单（preflight 每次部署都会读它）。
 	got := NeedsZeroInstances()
 	got[0] = 999
-	require.Equal(t, []int64{16}, NeedsZeroInstances(), "NeedsZeroInstances 必须返回拷贝")
+	require.Equal(t, []int64{16, 25}, NeedsZeroInstances(), "NeedsZeroInstances 必须返回拷贝")
 }

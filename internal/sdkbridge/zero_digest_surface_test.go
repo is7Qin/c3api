@@ -70,7 +70,7 @@ func TestZeroDigestSurfaceReusesDataPlaneEntry(t *testing.T) {
 		p1, err := a.Prepare(dataPlaneCred(zero, digestRotateOld))
 		require.NoError(t, err)
 		eg := a.DirectEgress()
-		c1, err := a.clientForEntry(p1.entry, eg, domain.CodexResponsesTransportDefault)
+		c1, err := a.clientForEntry(p1, eg, domain.CodexResponsesTransportDefault)
 		require.NoError(t, err)
 
 		// 额度面（零摘要）调用：条目与它的 client 桶都必须原地复用。
@@ -82,7 +82,7 @@ func TestZeroDigestSurfaceReusesDataPlaneEntry(t *testing.T) {
 			"复用条目保留**权威**摘要：零值不得覆盖数据面的版本事实")
 		require.Same(t, p1.entry, a.clients.Get(7), "表里的当前条目不变")
 
-		c2, err := a.clientForEntry(q, eg, domain.CodexResponsesTransportDefault)
+		c2, err := a.clientForEntry(Prepared{entry: q}, eg, domain.CodexResponsesTransportDefault)
 		require.NoError(t, err)
 		require.Same(t, c1, c2, "桶随条目复用：零摘要面不得重建连接池")
 	})

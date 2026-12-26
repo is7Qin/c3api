@@ -17,10 +17,8 @@ import (
 
 // planKeyFlags 是 planKey 里决策布尔**显式打包**的位集合。
 //
-// 为什么打包，而不是让三枚 bool「恰好相邻」：snapshotStatic 每叶一次堆分配、整块
-// 一次（state.go:138 的 atomic.Pointer[snapshotStatic]），尺寸只通过**分配类**起作用，
-// 而 Go 在 768 与 896 之间没有档位（760→768 档、776→896 档）⇒ planKey 多 8B 就多付
-// 128B/叶。要求是「多枚布尔只占一个 8B 字」。
+// 多枚布尔只占一个字节；planKey 与缓存投影共用同一类型。snapshotStatic
+// 内仅有 8B 余量，再增加字段要同时守住叶子与计划键尺寸门。
 //
 // 若靠「三枚 bool 相邻」，那条要求是**编译器对齐规则的副产品**而不是类型设计：
 //   - 把 bool 换成语义等价的 uint8 两状态枚举——内存一字不差——就会红；
@@ -55,6 +53,8 @@ const (
 	// The effective URL alone cannot distinguish inheritance from an
 	// account override equal to the template URL. That change must fence old plans.
 	planKeyManagedFiles
+	// 账号被禁用时 routable 恒为 false，但资源批仍须观察出口可用性变化。
+	planKeyNoPrimary
 )
 
 // has 报告 f 是否置位（零分配、可内联）。
@@ -135,10 +135,8 @@ type planKey struct {
 	// 快照未就绪时不得入选调度。落在键内使归属变更换新叶子 ⇒ 预留谓词读到的是
 	// 当前归属（否则叶子复用会带来陈旧归属读，正是静态读闭包门要防的缺陷）。
 	supplierUserID int64
-	// proxyDigest 出口代理规格摘要（spec-proxy-pool §3.4/§4.1）：scheme/host/
-	// port/认证四项的 egressapi.Spec.Key()。**身份类**（换出口 = 换上游看到的身份
-	// 第三维 ⇒ 本来就会推 K），但摘要仍独立进键：K 只证「变过」，计划还需要
-	// 「现在走哪条线」这一事实；未绑定 = 零值 Spec 的摘要（与任何真实代理不同）。
+	// proxyDigest 覆盖完整出口配置和独立的资源凭据代际（见 digestEgress）。
+	// K 只证「变过」，不能替代配置事实；中间项的启停、规格变化甚至不推进 K。
 	proxyDigest [16]byte
 	// flags 账号侧的两枚决策布尔 + 模板侧的 stripImageTools，**显式打包**成位集合
 	// （1 字节；理由见 planKeyFlags 的注释）。
@@ -214,36 +212,47 @@ func specOfDomain(p *domain.Proxy) egressapi.Spec {
 	return p.EgressSpec()
 }
 
-// routableFor 派生唯一决策位 Routable：**enabled ∧（未绑定 ∨ 绑定可用）**。
-//
-// 四个装载状态在这里收敛成一个 bool，不可用的**原因**（代理禁用 vs 绑定缺失）不
-// 进决策面——需要时按 `ProxyID != nil && Proxy == nil`（缺失）/ `Proxy != nil &&
-// !Proxy.Enabled`（禁用）现推，只用于日志与回显（spec §4.7、§5.1）。
-//
-// 形参是**值/指针本身**而不是 `*snapshotStatic`：让 `Proxy.Enabled` 这一跳发生在
-// 纯函数里，调用点因此可以把整指针交进来，不必自己下钻成 `$S.acc.Proxy.Enabled`。
-//
-// 但函数边界**本身不是门禁**：`routableFor(av.acc.Proxy.Enabled, ...)` 一样编译通过，
-// 扫描器也不会追进形参——把"原料只许在 reload 期读"寄托在这条约定上是不成立的。
-// 拦住它的是 static_read_closure_test.go 的"路径 × 函数"断言（proxyMaterialPathFuncs）：
-// 谁在消费期读 `$S.acc.Proxy` / `$S.acc.ProxyID` / `$S.acc.Enabled`，那条断言就红，除非
-// 在表里写明理由。
-//
-// 那条断言管**形状**（谁读），管不了**用途**：已经为装配而读的字段可以被拿去做别的
-// 判断（`if av.acc.ProxyID != nil { return false }` 不新增任何读者）。所以"绑了可用代理
-// 的账号必须仍被选中、绑了不可用代理的必须不被选中"由行为用例断言
-// （TestSelectEgressAlwaysResolved / TestSelectSkipsUnroutableProxy）——改变结论的
-// 过滤器在那里红。门禁与用例各守一半，缺一不可。
-func routableFor(enabled bool, proxyID *int64, px *domain.Proxy) bool {
-	if !enabled {
-		return false
+// cachedPlanKey 只保存派生字段；其余七个值字段已在同一片叶的 acc 中，
+// planKeyOf 直接读取。省下的 64B 正好容纳账号尾项、凭据代际及集合指针。
+type cachedPlanKey struct {
+	baseURL, cacheDomain     string
+	upstreamCostMultiplierBp int
+	proxyDigest              [16]byte
+	flags                    planKeyFlags
+	credentialType           credential.Type
+	tplDigests
+	codexResponsesTransport     string
+	groupIDsDigest, factsDigest [32]byte
+}
+
+// 出口资源身份：凭据代际 + 定宽有序的 (原始 ID, 规格键, 可用位)。
+// 单项可用性已在 flags；无绑定且无独立代际沿用原直连摘要。
+func digestEgress(id *int64, p *domain.Proxy, set *egressSet, epoch int64) [16]byte {
+	if id == nil && set == nil && epoch == 0 {
+		return specOfDomain(p).Key()
 	}
-	if proxyID == nil {
-		return true // 未绑定 = 直连（出口恒可用，不会"缺失"）
+	var buf [8 + domain.MaxAccountProxies*25]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(epoch))
+	n := 8
+	if set == nil {
+		if id != nil {
+			binary.BigEndian.PutUint64(buf[n:], uint64(*id))
+		}
+		key := specOfDomain(p).Key()
+		copy(buf[n+8:], key[:])
+		n += 24
+	} else {
+		for _, m := range set.members {
+			binary.BigEndian.PutUint64(buf[n:], uint64(m.id))
+			copy(buf[n+8:], m.key[:])
+			if m.available {
+				buf[n+24] = 1
+			}
+			n += 25
+		}
 	}
-	// 绑定：行被软删/不存在（px == nil）或代理被禁用 ⇒ 不可用（fail-closed，
-	// spec L8：残留窗口固定按不可用处置，与"删除即解绑"不冲突）。
-	return px != nil && px.Enabled
+	digest := sha256.Sum256(buf[:n])
+	return [16]byte(digest[:16])
 }
 
 // payloadKey 是只影响"叶子内容是否新鲜"的载荷：OAuth 访问令牌三元组只用于
@@ -327,8 +336,8 @@ var newTemplateDigestCache = func() *templateDigestCache {
 	return &templateDigestCache{entries: make(map[*domain.Template]tplDigests)}
 }
 
-// newSnapshotStatic 是 snapshotStatic 的**唯一构造函数**：一次派生全部 planKey
-// 并随不可变叶持有（planKeyOf 直接返回 av.key）。派生**内联**在本函数内（不得抽
+// newSnapshotStatic 是 snapshotStatic 的**唯一构造函数**：一次派生全部键摘要
+// 并随不可变叶持有。派生**内联**在本函数内（不得抽
 // 独立函数——否则静态读闭包门禁的读者归属变为该函数名）；先组装局部 k 再**单次**
 // av.key = k 赋值（不得逐字段写 av.key.x = …，否则门禁新增 $S.key.* 读路径）。
 // tpl 可为 nil：模板侧摘要取零值（保留零键契约，不 panic）。
@@ -339,14 +348,17 @@ var newTemplateDigestCache = func() *templateDigestCache {
 // 值为底，账号覆盖非空时优先。两者必须是同一套优先级，否则判据会在编译器认为
 // 「变化了」的场景下判等（或反之），复用分支与编译事实就此分叉。
 //
-// eg 是**已解析好的**出口 client（buildSnapshots 解析、恒非 nil）：把"解析"留在
-// 根不在静态读观测集内的 buildSnapshots，把"使用"留在热路径（spec §4.3）。
-func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int64, eg *egressapi.Client, digests *templateDigestCache) *snapshotStatic {
-	av := &snapshotStatic{acc: acc, tpl: tpl, groupIDs: append([]int64(nil), groupIDs...), egress: eg}
-	// 唯一决策位在**构造期一次定型**（不是装载器的活儿，也不是热路径的判断）：
-	// 之后候选过滤与计划 fence 都只读这一个 bool。放在 key 派生之前，使
-	// `k.flags` 的 planKeyRoutable 位与字段派生同源、不可能失配。
-	av.routable = routableFor(av.acc.Enabled, av.acc.ProxyID, av.acc.Proxy)
+// eg 已在装载期解析，候选资格与业务出口可用性同源。
+func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int64, eg accountEgress, digests *templateDigestCache) *snapshotStatic {
+	// BPS 的持久代际在账号行，随本叶独有的 Ext 交付，不能改写其它叶共享的源指针。
+	if acc.Ext != nil && tpl != nil && credential.ChannelOf(tpl.CredentialType) == credential.ChannelBPS {
+		ext := *acc.Ext
+		ext.BPSAuthEpoch = acc.BPSAuthEpoch
+		acc.Ext = &ext
+	}
+	av := &snapshotStatic{acc: acc, tpl: tpl, groupIDs: append([]int64(nil), groupIDs...),
+		egress: eg.client, egressSet: eg.set, egressOK: eg.primaryOK}
+	av.routable = av.acc.Enabled && av.egressOK
 	// 会话路径的两项账号级事实同样构造期定型（预留只拷字段，零分配）。仅 Codex
 	// 凭据填：非 Codex 面不走会话簿，零值即"无会话路径事实"。
 	if av.tpl != nil && credential.ChannelOf(av.tpl.CredentialType) == credential.ChannelCodex {
@@ -379,10 +391,7 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 		}
 	}
 	av.payload = payloadKey{payloadDigest: payloadDigestOf(oauthToken, oauthRefresh, oauthExpires)}
-	var k planKey
-	k.accountID = av.acc.ID
-	k.name = av.acc.Name
-	k.templateID = av.acc.TemplateID
+	var k cachedPlanKey
 	// 生效 baseURL：优先级只在 domain.EffectiveBaseURL 里定义一次（路由的
 	// AccountCandidateFingerprint 读的是同一个函数）。BPS 固定端点忽略账号覆盖；
 	// tpl == nil 时账号覆盖仍然生效（零键形状的既有语义）。
@@ -390,16 +399,15 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	// 凭据原文不再单独入键，但读点与改前逐行同源（闭包门禁把 `$S.acc.UpstreamKey`
 	// 与 `$S.acc.Ext.CodexPATKey` 都登记到 factsDigest 上）：provider 身份事实与
 	// 凭据原文在下面合成一枚摘要，不再各占一枚字段。
-	k.maxConcurrency = av.acc.MaxConcurrency
 	if av.acc.Enabled {
 		k.flags = k.flags.with(planKeyEnabled)
 	}
 	k.cacheDomain = normalizeCacheDomain(av.acc.CacheDomain)
 	k.upstreamCostMultiplierBp = domain.MultBp(av.acc.UpstreamCostMultiplierBp)
-	k.identityRevision = av.acc.IdentityRevision
-	k.failureEpoch = av.acc.FailureEpoch
-	k.supplierUserID = av.acc.SupplierUserID
-	k.proxyDigest = specOfDomain(av.acc.Proxy).Key()
+	k.proxyDigest = digestEgress(av.acc.ProxyID, av.acc.Proxy, av.egressSet, av.acc.BPSAuthEpoch)
+	if !av.egressOK {
+		k.flags = k.flags.with(planKeyNoPrimary)
+	}
 	if av.routable {
 		k.flags = k.flags.with(planKeyRoutable)
 	}
@@ -462,11 +470,7 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 				digests.misses++
 			}
 		}
-		k.modelsDigest = d.modelsDigest
-		k.formatModelsKey = d.formatModelsKey
-		k.supportedFormats = d.supportedFormats
-		k.modelMappingKey = d.modelMappingKey
-		k.upstreamPathsKey = d.upstreamPathsKey
+		k.tplDigests = d
 		k.codexResponsesTransport = tpl.CodexResponsesTransport.Key()
 	}
 	k.groupIDsDigest = digestInt64s(av.groupIDs)
@@ -474,14 +478,23 @@ func newSnapshotStatic(acc domain.Account, tpl *domain.Template, groupIDs []int6
 	return av
 }
 
-// planKeyOf 由快照静态视图读取计划有效性判据（canonical digest 复用：直接返回
-// newSnapshotStatic 一次派生的 av.key）。av 为 nil（首轮无旧快照）时返回零值键；
-// 调用方不得依赖零值比较做缺席判定——fence 必须显式处理缺席。
+// planKeyOf 仅在装载、编译期将缓存摘要与同一片叶的账号值拼成完整计划键。
+// 预留沿用编译事实，不逐请求重建。nil 仍表示首轮无旧叶。
 func planKeyOf(av *snapshotStatic) planKey {
 	if av == nil {
 		return planKey{}
 	}
-	return av.key
+	k := av.key
+	return planKey{
+		accountID: av.acc.ID, name: av.acc.Name, templateID: av.acc.TemplateID,
+		maxConcurrency: av.acc.MaxConcurrency, identityRevision: av.acc.IdentityRevision,
+		failureEpoch: av.acc.FailureEpoch, supplierUserID: av.acc.SupplierUserID,
+		baseURL: k.baseURL, cacheDomain: k.cacheDomain, upstreamCostMultiplierBp: k.upstreamCostMultiplierBp,
+		proxyDigest: k.proxyDigest, flags: k.flags, credentialType: k.credentialType,
+		modelsDigest: k.modelsDigest, formatModelsKey: k.formatModelsKey, supportedFormats: k.supportedFormats,
+		modelMappingKey: k.modelMappingKey, upstreamPathsKey: k.upstreamPathsKey,
+		codexResponsesTransport: k.codexResponsesTransport, groupIDsDigest: k.groupIDsDigest, factsDigest: k.factsDigest,
+	}
 }
 
 // payloadKeyOf 由快照静态视图读取**构造期缓存**的载荷摘要（$S.payload）：零调用、
@@ -505,13 +518,11 @@ func payloadKeyOf(av *snapshotStatic) payloadKey {
 // 这条由 payload_digest_gate_test.go 的 H1（AST 门禁）机械保证：谁在这里现场算
 // 摘要，谁就把"构造期一次定型"变成了"比较期再次派生"，键与叶会从两条路径分叉。
 //
-// 出口摘要这一项**从原料重算**（`specOfDomain(acc.Proxy).Key()`），不读 av.key 的
-// 缓存位：复用比较与构造期键因此各自独立地从 acc.Proxy 派生——任一处漏写出口都不会
-// 被另一处掩盖。其余字段仍是缓存键的读回（它们的源是标量/切片，构造期已一次定型；
-// 逐项重算只会把每次 reload 的成本翻倍，而不增加任何证据）。
+// 普通直连保留既有独立规格校验。绑定和独立凭据代际使用完整缓存键，
+// 仅凭首项重算会覆盖其余成员并错误复用旧叶。
 func staticKeyOf(av *snapshotStatic) staticKey {
 	k := staticKey{planKey: planKeyOf(av), payloadKey: payloadKeyOf(av)}
-	if av != nil {
+	if av != nil && av.acc.ProxyID == nil && av.egressSet == nil && av.acc.BPSAuthEpoch == 0 {
 		k.planKey.proxyDigest = specOfDomain(av.acc.Proxy).Key()
 	}
 	return k

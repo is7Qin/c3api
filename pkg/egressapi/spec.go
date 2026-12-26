@@ -49,11 +49,12 @@ type Spec struct {
 // 裸拼接会让 ("ab","c") 与 ("a","bc") 撞成同一个摘要，即改配置而键判等。
 func (s Spec) Key() [16]byte {
 	var lenBuf [8]byte
+	var port [20]byte // signed decimal int64, including sign
 	h := sha256.New()
 	parts := [5]string{
 		s.Scheme,
 		s.Host,
-		strconv.Itoa(s.Port),
+		string(strconv.AppendInt(port[:0], int64(s.Port), 10)),
 		s.Username,
 		s.Password,
 	}
@@ -64,9 +65,9 @@ func (s Spec) Key() [16]byte {
 		h.Write(lenBuf[:])
 		h.Write([]byte(p))
 	}
-	var out [16]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return [16]byte(sum[:16])
 }
 
 // Addr 返回 `host:port`（IPv6 自动补方括号）：M3 的 Dial/代理 URL 直接用它，

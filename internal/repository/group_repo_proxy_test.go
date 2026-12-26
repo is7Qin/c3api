@@ -15,6 +15,143 @@ import (
 	"github.com/is7qin/c3api/internal/repository"
 )
 
+func loadProxySnapshot(ctx context.Context, r *repository.Repository, gid int64, full bool) ([]*domain.Account, error) {
+	if full {
+		groups, err := r.Groups.LoadGroupsAccounts(ctx)
+		return groups[gid], err
+	}
+	return r.Groups.LoadGroupAccounts(ctx, gid)
+}
+
+// 账号扫描后阻塞模板扩展查询，另一连接可经真实写入口提交改绑，随后才读凭据。
+func loadAcrossProxyWrite(t *testing.T, r *repository.Repository, gid int64, full bool, write func()) ([]*domain.Account, error) {
+	t.Helper()
+	ctx := t.Context()
+	tx, err := pgSharedConn(t).Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `LOCK TABLE template_exts IN ACCESS EXCLUSIVE MODE`)
+	require.NoError(t, err)
+	type result struct {
+		rows []*domain.Account
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rows, err := loadProxySnapshot(ctx, r, gid, full)
+		done <- result{rows, err}
+	}()
+	waitProxyLock(t)
+	write()
+	require.NoError(t, tx.Commit(ctx))
+	loaded := <-done
+	return loaded.rows, loaded.err
+}
+
+func TestPGMultiProxySnapshotTransferRace(t *testing.T) {
+	for _, mode := range []string{"full", "group"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newPGReposShared(t)
+			ctx := t.Context()
+			id, gid := seedBPSProxyAccount(t, r)
+			a := seedSupplierUser(t, r, "owner-a@example.com")
+			b := seedSupplierUser(t, r, "owner-b@example.com")
+			p := seedPGProxyNamed(t, r, "platform")
+			pa := seedPGProxyOwned(t, r, a.ID, "private-a")
+			pb := seedPGProxyOwned(t, r, b.ID, "private-b")
+			bind := func(owner, tail int64) {
+				t.Helper()
+				_, err := r.UpdateAccountsBatch(ctx, []int64{id}, repository.AccountPatch{SupplierUserID: &owner, ProxyIDs: &[]int64{p, tail}})
+				require.NoError(t, err)
+			}
+			bind(a.ID, pa)
+			rows, err := loadAcrossProxyWrite(t, r, gid, mode == "full", func() { bind(b.ID, pb) })
+			require.ErrorIs(t, err, repository.ErrStaleRevision, "不能发布旧供应商与新私池的混合快照")
+			require.Nil(t, rows)
+			rows, err = loadProxySnapshot(ctx, r, gid, mode == "full")
+			require.NoError(t, err)
+			require.Len(t, rows, 1)
+			require.Equal(t, b.ID, rows[0].SupplierUserID)
+			require.Equal(t, []int64{p, pb}, rows[0].ProxyIDs())
+			require.Len(t, rows[0].AdditionalProxies, 1)
+			require.NotNil(t, rows[0].AdditionalProxies[0])
+			require.Equal(t, &b.ID, rows[0].AdditionalProxies[0].OwnerUID)
+			require.Equal(t, int64(9), rows[0].IdentityRevision)
+		})
+	}
+}
+
+// C 不变时仍须用凭据同一次扫描的出口和 K/E，不可丢弃同源投影。
+func TestPGMultiProxyWriteSnapshotRace(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	id, gid := seedBPSProxyAccount(t, r)
+	a := seedPGProxyNamed(t, r, "a")
+	b, err := r.Proxies.CreateProxy(ctx, createOf(domain.Proxy{Name: "b", Scheme: domain.ProxySchemeHTTP, Host: "b.example", Port: 3128, Enabled: true}))
+	require.NoError(t, err)
+	c, err := r.Proxies.CreateProxy(ctx, createOf(domain.Proxy{Name: "c", Scheme: domain.ProxySchemeHTTP, Host: "c.example", Port: 3128, Enabled: true}))
+	require.NoError(t, err)
+	for _, full := range []bool{true, false} {
+		require.NoError(t, r.Client.Account.UpdateOneID(id).SetProxyID(a).SetAdditionalProxyIds([]int64{b}).SetIdentityRevision(7).ClearBpsAuthEpoch().Exec(ctx))
+		rows, err := loadAcrossProxyWrite(t, r, gid, full, func() {
+			require.NoError(t, r.Client.Account.UpdateOneID(id).SetProxyID(b).SetAdditionalProxyIds([]int64{c}).SetIdentityRevision(8).SetBpsAuthEpoch(7).Exec(ctx))
+		})
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		got := rows[0]
+		require.Equal(t, int64(8), got.IdentityRevision)
+		require.Equal(t, []int64{b, c}, got.ProxyIDs(), "old exits must never be paired with the new K")
+		require.Equal(t, int64(7), got.BPSAuthEpoch)
+		require.Equal(t, b, got.Proxy.ID)
+		require.Len(t, got.AdditionalProxies, 1)
+		require.Equal(t, c, got.AdditionalProxies[0].ID)
+	}
+}
+
+func TestPGMultiProxyMissingAndCorrupt(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	tpl := seedPGTemplateNamed(t, r, "tpl")
+	g := seedPGGroup(t, r, "g")
+	acc := seedPGAccount(t, r, tpl.ID, "acct")
+	require.NoError(t, r.SetAccountGroups(ctx, acc.ID, []int64{g.ID}))
+	p := seedPGProxyNamed(t, r, "p")
+	for _, tail := range [][]int64{{999998, p}, {p, p}, {0, p}} {
+		require.NoError(t, r.Client.Account.UpdateOneID(acc.ID).SetProxyID(999999).SetAdditionalProxyIds(tail).Exec(ctx))
+		groups, err := r.Groups.LoadGroupsAccounts(ctx)
+		require.NoError(t, err)
+		rows, err := r.Groups.LoadGroupAccounts(ctx, g.ID)
+		require.NoError(t, err)
+		for _, members := range [][]*domain.Account{groups[g.ID], rows} {
+			require.Len(t, members, 1)
+			got := members[0]
+			require.Nil(t, got.Proxy)
+			require.Equal(t, tail, got.AdditionalProxyIDs)
+			first, ok := got.FirstEnabledProxy()
+			if tail[0] == 999998 {
+				require.True(t, ok)
+				require.Equal(t, p, first.ID)
+				require.Len(t, got.AdditionalProxies, 2)
+				require.Nil(t, got.AdditionalProxies[0])
+			} else {
+				require.False(t, ok, "corrupt bindings must not become direct or partially routable")
+			}
+		}
+	}
+	// 历史坏首项 0 不等于 SQL NULL；管理员显式清空必须修复绑定，并推进 K。
+	require.NoError(t, r.Client.Account.UpdateOneID(acc.ID).SetProxyID(0).SetAdditionalProxyIds([]int64{}).Exec(ctx))
+	bad, err := r.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	_, usable := bad.FirstEnabledProxy()
+	require.False(t, usable)
+	_, err = r.UpdateAccountsBatch(ctx, []int64{acc.ID}, repository.AccountPatch{ProxyIDs: &[]int64{}})
+	require.NoError(t, err)
+	fixed, err := r.GetAccount(ctx, acc.ID)
+	require.NoError(t, err)
+	require.Nil(t, fixed.ProxyID)
+	require.Equal(t, bad.IdentityRevision+1, fixed.IdentityRevision)
+}
+
 // 装载展开的四状态矩阵（spec-proxy-pool §4.1 / §9.2 第 1 行）：**两个装载器**都必须
 // 按 `proxy_id` 把 `Proxy` 展开好，且**都不决定可用性**。
 //

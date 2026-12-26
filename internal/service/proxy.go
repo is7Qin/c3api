@@ -231,8 +231,7 @@ func (s *Service) UpdateProxy(ctx context.Context, id int64, in ProxyInput) erro
 	return nil
 }
 
-// DeleteProxy 软删 + 同事务解绑（仓库已实现：删条目的同一事务把指向它的账号
-// proxy_id 置 NULL，回落直连）→ 失效通知。
+// DeleteProxy 多出口引用须先改绑；单出口软删与解绑同事务，成功后失效通知。
 func (s *Service) DeleteProxy(ctx context.Context, id int64) error {
 	if err := mapRepoErr(s.store.DeleteProxy(ctx, id)); err != nil {
 		return err // 不存在/已软删 → 404
@@ -506,98 +505,56 @@ func proxyRedactedError(err error, p domain.Proxy) string {
 	return text
 }
 
-// proxyOwnerMatchesAccount 代理归属与目标账号归属的兼容性（spec §3.6 的共享子规则）：
-// 平台代理对任何账号成立；私池代理只对自己的账号成立。
-// 调用方各自负责「调用者有没有资格做这件事」与错误码，本函数只管归属兼容。
-func proxyOwnerMatchesAccount(owner *int64, targetSupplierUserID int64) bool {
-	if owner == nil {
-		return true // 平台代理：归属上不挑账号（"只有管理员能分配"是调用方的前置检查）
-	}
-	return targetSupplierUserID == *owner
-}
-
-// resolveBindableProxy 应用 spec §3.6 的**唯一绑定谓词**（一处实现，不散开）：
-//
-//	nil      = 不变（不校验——`AccountPatch.ProxyID == nil` 已表达「不变」）
-//	&0       = 解绑（回落直连，无需目标存在）
-//	&id>0    = 绑定：目标必须存活 ∧ 命中下面这张表，否则 ErrNotFound（404）
-//
-//	bindable(proxy, targetAccount, callerScope) =
-//	    proxy 存在且未软删
-//	  ∧ ( proxy.owner_uid == NULL ? callerScope 为空（管理员）      // 平台代理：仅管理员可分配
-//	                             : targetAccount.supplier_user_id == *proxy.owner_uid )
-//	                                                       // 私池代理：只能承载其主的流量
-//
-// 第二行（归属兼容）由 proxyOwnerMatchesAccount 承载，与转属守卫
-// checkTransferKeepsBinding 共用同一份实现；第一行（「调用者有没有资格分配平台代理」）
-// 是本入口自己的前置检查，错误码也只属于本入口（404）。
-//
-// 三条后果，都是有意的：
-//   - 平台池**不是公共池**：供应商面（scope.Set）绑平台代理 ⇒ 404（看不见也绑不上）；
-//   - 私池代理**管理员也不能挪给别人**（targetSupplier 必须等于 owner），否则供应商
-//     控制的出口会承载别人的流量（信任倒挂）；
-//   - 平台账号的 supplier_user_id 是 0 ⇒ 私池分支恒假 ⇒ 平台账号绑不上任何私池
-//     代理（等价于「平台账号只能绑平台代理」）。
-//
-// 越界一律 **404 而不是 403**：不泄露「别人有这条代理」这一事实。归属走
-// store.LookupProxyForBinding（跨 scope 读取——判的是「能不能绑」而非「能不能看」）。
-//
-// **谓词不看 enabled**（绑定校验因此不带它）：停用是运行期可用性，绑定关系是权限事实。
-// 允许「先绑好、后启用」的运维顺序，代价由 Routable 承担——停用条目的绑定会让账号
-// Routable=false 而不入选（§4.1），不会把流量送出去。
-//
-// 普通创建、OAuth/PAT 批量导入、设备码完成及 SIWC 发起/完成经 resolveCreationOwner
-// 校验初始绑定。幂等键命中只换凭据；已有账号改绑定只走 PatchAccount / UpdateAccountsBatch。
-func (s *Service) resolveBindableProxy(ctx context.Context, proxyID *int64, targetSupplierUserID int64) error {
-	if proxyID == nil || *proxyID <= 0 {
-		return nil
-	}
-	info, err := s.store.LookupProxyForBinding(ctx, *proxyID)
+// 创建、导入及登录都先校验显式绑定，不能在消耗一次性授权后才发现第二个出口非法。
+// 最终集合（含供应商不可见项）由仓储在行锁内合并、复核。
+func (s *Service) resolveBindableProxies(ctx context.Context, proxyID *int64, proxyIDs *[]int64, target int64) error {
+	ids, err := domain.RequestedProxyIDs(proxyID, proxyIDs)
 	if err != nil {
-		return mapRepoErr(err) // 不存在/已软删 → 404
+		return ErrInvalidInput
 	}
-	// 前置检查：平台代理只有管理员（无 scope）能分配。这不是归属兼容问题——私池代理
-	// 的分配资格由归属本身给出——所以留在本入口，且同样落 404（不泄露存在性）。
-	if info.OwnerUID == nil && domain.AccountScopeFrom(ctx).Set {
-		return fmt.Errorf("%w: proxy_id=%d is not bindable", ErrNotFound, *proxyID)
-	}
-	// 归属兼容（与转属守卫共用子规则）：私池代理只能承载其主的账号，管理员也遵守。
-	if !proxyOwnerMatchesAccount(info.OwnerUID, targetSupplierUserID) {
-		return fmt.Errorf("%w: proxy_id=%d is not bindable", ErrNotFound, *proxyID)
+	scope := domain.AccountScopeFrom(ctx)
+	seen := make(map[[16]byte]bool, len(ids))
+	for _, id := range ids {
+		p, err := s.store.GetProxy(ctx, id)
+		if err != nil {
+			return mapRepoErr(err)
+		}
+		if !scope.CanBindProxy(p.OwnerUID, target) {
+			return ErrNotFound
+		}
+		key := p.EgressSpec().Key()
+		if seen[key] {
+			return ErrInvalidInput
+		}
+		seen[key] = true
 	}
 	return nil
 }
 
-// checkTransferKeepsBinding 归属转移时的**既存绑定**守卫（spec §3.6 的第二个入口）。
-//
-// 谓词只在「显式给了 proxy_id」时被执行，于是有一个漏洞形状：补丁只把账号从供应商
-// A 转给 B（不碰 proxy_id），而该账号当前绑的是 **A 的私池代理** —— 写完之后那一行
-// 就落在谓词之外：B 的流量走 A 的出口。这不是理论问题，`ownership` 面本来就把
-// "把账号分配给供应商"做成一个普通字段更新。
-//
-// 处置：**400，要求调用方显式决定**——同一补丁里解绑（`"proxy_id": null`）或改绑
-// 新归属自己的代理。为什么不静默解绑：解绑会改掉出栈事实（从供应商出口切回直连），
-// 而调用方只说了"转属"；让一个隐式副作用改掉流量路径，比让人补一个字段更糟。为什么不
-// 静默放过：那条越权状态会一直存在，直到有人碰巧改绑定。
-//
-// 归属兼容与绑定入口共用 proxyOwnerMatchesAccount（同一条子规则、不同错误码：
-// 这里是 400 ⇒ 让调用方补字段；绑定入口是 404 ⇒ 不泄露存在性）。
-//
-// 平台代理不受此限：它是管理员分配的，转属后仍由管理员维护，没有跨租户信任问题
-// （子规则对 owner==nil 恒真，正是这一条）。
-func (s *Service) checkTransferKeepsBinding(ctx context.Context, proxyID *int64, fromSupplier, toSupplier int64) error {
-	if fromSupplier == toSupplier || proxyID == nil || *proxyID <= 0 {
-		return nil
+func (s *Service) checkAccountProxies(ctx context.Context, cur *domain.Account, p inputmodel.AccountPatch) error {
+	target := cur.SupplierUserID
+	if p.SupplierUserID != nil {
+		if domain.AccountScopeFrom(ctx).Set {
+			return ErrInvalidInput
+		}
+		target = *p.SupplierUserID
 	}
-	info, err := s.store.LookupProxyForBinding(ctx, *proxyID)
-	if err != nil {
-		return mapRepoErr(err)
+	if p.ProxyID != nil || p.ProxyIDs != nil {
+		return s.resolveBindableProxies(ctx, p.ProxyID, p.ProxyIDs, target)
 	}
-	if proxyOwnerMatchesAccount(info.OwnerUID, toSupplier) {
-		return nil // 平台代理恒真；私池代理的归属正好等于新归属
+	// 转属未显式改绑：既存私池不兼容则要求管理员显式改绑，不能静默解绑。
+	if target != cur.SupplierUserID {
+		for _, id := range cur.ProxyIDs() {
+			info, err := s.store.LookupProxyForBinding(ctx, id)
+			if err != nil {
+				return mapRepoErr(err)
+			}
+			if !domain.PlatformAccountScope().CanBindProxy(info.OwnerUID, target) {
+				return fmt.Errorf("%w: clear proxy_id or bind a proxy owned by the new owner", ErrInvalidInput)
+			}
+		}
 	}
-	return fmt.Errorf("%w: transferring the account would leave proxy_id=%d (owned by %d) bound to a %d account; clear proxy_id or bind a proxy owned by the new owner",
-		ErrInvalidInput, *proxyID, *info.OwnerUID, toSupplier)
+	return nil
 }
 
 // checkSupplierEgressHost 供应商自建出口的私网拒绝（spec §3.6）：只在 scope.Set 时生效

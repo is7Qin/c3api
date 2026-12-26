@@ -444,8 +444,8 @@ func TestCodexStaleEntryFatalDoesNotDisableAccount(t *testing.T) {
 // 仍是当前条目时摘除；指针已被替换 ⇒ no-op（不碰新条目）。
 func TestEvictIfCurrentOnlyDropsSourceEntry(t *testing.T) {
 	table := NewClientTable()
-	oldEntry := &codexEntry{accountID: 7, clients: map[clientKey]*codexsdk.HTTPClient{}}
-	newEntry := &codexEntry{accountID: 7, clients: map[clientKey]*codexsdk.HTTPClient{}}
+	oldEntry := &codexEntry{accountID: 7}
+	newEntry := &codexEntry{accountID: 7}
 	table.entries[7] = oldEntry
 	require.True(t, table.isCurrent(oldEntry))
 

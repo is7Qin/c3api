@@ -6,13 +6,17 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
 	"github.com/is7qin/c3api/internal/ent/account"
@@ -21,7 +25,7 @@ import (
 )
 
 // ProxyRepo 出口代理条目的持久面（spec-proxy-pool §3.1/§6.1）。表是扁平的：没有
-// edge、没有外键，绑定关系只有 account.proxy_id 一列，删除全是软删——故 DB 级联
+// edge、没有外键，绑定关系在 accounts 的首项和有序尾项，删除全是软删——故 DB 级联
 // 永不触发，解绑由 DeleteProxy 在**同一事务**内显式完成。
 type ProxyRepo struct {
 	client *ent.Client
@@ -232,51 +236,101 @@ func (r *ProxyRepo) UpdateProxy(ctx context.Context, in ProxyUpdate) error {
 	return nil
 }
 
-// DeleteProxy 软删 + **同事务解绑连坐**（spec §6.1）：先把条目置 deleted_at，
-// 再把仍指向它的账号 `proxy_id` 清成 NULL（回落直连）。两件事必须原子——否则
-// 中途失败会留下「指向已删条目」的悬垂绑定（加载期虽按「软删 = 不可用」兜底，
-// 但账号会永远卡在不可用状态）。
-//
-// 作用域与**解绑范围**（§3.6）：
-//   - 作用域：越域（供应商删别人的）⇒ ErrNotFound，与 GetProxy 同一哨兵。
-//   - 解绑连坐**随归属**：`owner_uid IS NULL`（平台代理）⇒ 既有行为（解绑所有引用）；
-//     `owner_uid = X`（私池）⇒ 仅解绑 `supplier_user_id = X` 的账号。否则删一条私池条目会
-//     把别的供应商/平台账号的可用绑定一起抖掉（跨租户副作用）。
-//
-// 归属必须**在软删之前**读：软删后本查询的 `deleted_at IS NULL` 就不再命中它了，
-// 而解绑范围正需要这个事实。连坐不区分账号是否已软删：列级解绑。
+type proxyReferences struct {
+	accounts, templates []int64
+	multi               bool
+}
+
+// 包含软删账号和任一位置的引用。第二次扫描只能读，不能持代理锁补锁账号。
+func readProxyReferences(ctx context.Context, driver dialect.Driver, id int64, lock bool) (proxyReferences, error) {
+	query := `SELECT id, template_id, jsonb_array_length(additional_proxy_ids) > 0
+FROM accounts WHERE proxy_id = $1 OR additional_proxy_ids @> jsonb_build_array($1::bigint) ORDER BY id`
+	if lock {
+		query += ` FOR UPDATE`
+	}
+	var refs proxyReferences
+	rows := &entsql.Rows{}
+	if err := driver.Query(ctx, query, []any{id}, rows); err != nil {
+		return refs, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var aid, tid int64
+		var multi bool
+		if err := rows.Scan(&aid, &tid, &multi); err != nil {
+			return refs, err
+		}
+		refs.accounts = append(refs.accounts, aid)
+		refs.templates = append(refs.templates, tid)
+		refs.multi = refs.multi || multi
+	}
+	return refs, rows.Err()
+}
+
+// DeleteProxy 与改绑同序锁账号、模板、代理。等待期间有新引用则回滚重算；
+// 多出口拒删，单出口仅解绑授权范围内的账号并推进 C/K，纯改线保留 BPS 持久代际。
 func (r *ProxyRepo) DeleteProxy(ctx context.Context, id int64) error {
 	scope := domain.AccountScopeFrom(ctx)
-	return withWriteTx(ctx, r.driver, func(client *ent.Client, _ dialect.Driver) error {
-		row, err := client.Proxy.Query().
-			Where(proxy.IDEQ(id), proxy.DeletedAtIsNil()).
-			Where(proxyOwnerPred(scope)...).
-			Only(ctx)
-		if err != nil {
-			// 已软删/不存在/越域：与 GetProxy 同哨兵（重复删除不再静默成功）。
-			return errMissingID(err, id)
-		}
-		n, err := client.Proxy.Update().
-			Where(proxy.IDEQ(id), proxy.DeletedAtIsNil()).
-			SetDeletedAt(time.Now()).
-			Save(ctx)
-		if err != nil {
+	visible := func(client *ent.Client) *ent.ProxyQuery {
+		return client.Proxy.Query().Where(proxy.IDEQ(id), proxy.DeletedAtIsNil()).Where(proxyOwnerPred(scope)...)
+	}
+	if _, err := visible(r.client).OnlyID(ctx); err != nil {
+		return errMissingID(err, id)
+	}
+	stale := errors.New("proxy references changed")
+	for attempt := 0; ; attempt++ {
+		err := withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
+			locked, err := readProxyReferences(ctx, driver, id, true)
+			if err != nil {
+				return err
+			}
+			if err := lockTemplateWrites(ctx, driver, locked.templates); err != nil {
+				return err
+			}
+			row, err := visible(client).Where(func(s *entsql.Selector) { s.ForUpdate() }).Only(ctx)
+			if err != nil {
+				return errMissingID(err, id)
+			}
+			refs, err := readProxyReferences(ctx, driver, id, false)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(locked.accounts, refs.accounts) {
+				return stale
+			}
+			if refs.multi {
+				return fmt.Errorf("%w: remove this proxy from multi-proxy accounts before deletion", ErrConflict)
+			}
+			now := time.Now()
+			if err := client.Proxy.UpdateOneID(id).SetDeletedAt(now).Exec(ctx); err != nil {
+				return errMissingID(err, id)
+			}
+			if len(refs.accounts) == 0 {
+				return nil
+			}
+			// 私池只解绑其主的账号；平台池解绑全部。用单条更新避免逐账号往返。
+			targets := entsql.Dialect(driver.Dialect()).Select().From(entsql.Table(account.Table))
+			account.ProxyID(id)(targets)
+			if row.OwnerUID != nil {
+				account.SupplierUserID(*row.OwnerUID)(targets)
+			}
+			u := entsql.Update(account.Table).FromSelect(targets).
+				SetNull(account.FieldProxyID).Set(account.FieldUpdatedAt, now).
+				Add(account.FieldLifecycleRevision, 1).Add(account.FieldIdentityRevision, 1).
+				Set(account.FieldBpsAuthEpoch, entsql.ExprFunc(func(b *entsql.Builder) {
+					b.WriteString("CASE WHEN template_id IN (SELECT id FROM templates WHERE credential_type = ").
+						Arg(string(credential.TypeBPS)).WriteString(") THEN COALESCE(bps_auth_epoch, identity_revision) END")
+				}))
+			_, err = execUpdate(ctx, driver, u)
+			return err
+		})
+		if !errors.Is(err, stale) {
 			return err
 		}
-		if n == 0 {
-			// check→exec 竞态窗口（并发删除）：同一哨兵。
-			return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
+		if attempt >= maxOwnershipLockRelocks {
+			return fmt.Errorf("%w: proxy bindings changed repeatedly; retry", ErrConflict)
 		}
-		unbind := client.Account.Update().Where(account.ProxyID(id))
-		if row.OwnerUID != nil {
-			// 私池：只解绑其主的账号（owner 非 NULL ⇒ 这些账号属于该供应商）。
-			unbind = unbind.Where(account.SupplierUserID(*row.OwnerUID))
-		}
-		if _, err := unbind.ClearProxyID().Save(ctx); err != nil {
-			return err
-		}
-		return nil
-	})
+	}
 }
 
 // WriteProxyProbe 写回探测结论四元组（last_probe_at / ok / error / ip）——这四列

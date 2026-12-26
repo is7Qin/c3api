@@ -7,6 +7,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -37,11 +38,13 @@ type AccountFieldValues struct {
 	CacheDomain              *string
 	UpstreamCostMultiplierBp int
 	// SupplierUserID 归属旧值（0 = 平台自有 / NULL；spec §2.5）。
-	SupplierUserID int64
-	// ProxyID 出口代理绑定旧值（0 = NULL = 直连）。三态比较的原料：补丁的 &0 与
-	// 旧值的 0 同码，故列一律 COALESCE 成 0 读出（否则「解绑」在 NULL 旧值上会
-	// 被误判为变更）。
-	ProxyID int64
+	SupplierUserID     int64
+	ProxyID            int64 // 旧调用方以 0 表示直连；锁定行额外保留 SQL NULL 与坏值 0 的区别。
+	proxyIDSet         bool
+	AdditionalProxyIDs []int64
+	LifecycleRevision  int64
+	IdentityRevision   int64
+	BPSAuthEpoch       int64 // NULL = 0，纯改绑时沿用旧 K
 }
 
 // sameNullableString 可空字符串按值相等（nil 与 nil 相等；nil 与 &"" 不等）。
@@ -105,10 +108,8 @@ func ChangedFields(p AccountPatch, old AccountFieldValues) domain.FieldSet {
 	if p.SupplierUserID != nil && *p.SupplierUserID != old.SupplierUserID {
 		s = s.With(domain.FieldSupplierUserID)
 	}
-	// 出口代理（spec-proxy-pool §3.4）：三态按值比较——nil = 不变（不判）；
-	// &0 = 目标 NULL，旧值 0 即 NULL ⇒ 相等不算变更（幂等解绑）；&id>0 = 绑定。
-	// 身份类：换出口即换身份，由声明表决定 K 推进，此处只判值真的变了。
-	if p.ProxyID != nil && *p.ProxyID != old.ProxyID {
+	// 写事务在此之前已将可管理子集合并为实际有序集合。旧标量是零或一项的简写。
+	if ids, _ := domain.RequestedProxyIDs(p.ProxyID, p.ProxyIDs); ids != nil && !slices.Equal(ids, old.proxyIDs()) {
 		s = s.With(domain.FieldProxyID)
 	}
 	return s
@@ -152,7 +153,7 @@ func lockAccountsForUpdate(ctx context.Context, driver dialect.Driver, ids []int
 		args = append(args, s.OwnerUID)
 		ownerFilter = fmt.Sprintf(" AND supplier_user_id = $%d", len(args))
 	}
-	query := `SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), COALESCE(proxy_id, 0) FROM accounts WHERE id IN (` + strings.Join(placeholders, ",") + `)` + ownerFilter + ` ORDER BY id FOR UPDATE`
+	query := `SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), proxy_id, additional_proxy_ids, lifecycle_revision, identity_revision, COALESCE(bps_auth_epoch, 0) FROM accounts WHERE id IN (` + strings.Join(placeholders, ",") + `)` + ownerFilter + ` ORDER BY id FOR UPDATE`
 	rows := &entsql.Rows{}
 	if err := driver.Query(ctx, query, args, rows); err != nil {
 		return nil, err
@@ -162,8 +163,14 @@ func lockAccountsForUpdate(ctx context.Context, driver dialect.Driver, ids []int
 	for rows.Next() {
 		var row AccountFieldValues
 		var baseURL, cacheDomain sql.NullString
-		if err := rows.Scan(&row.ID, &row.TemplateID, &baseURL, &row.UpstreamKey, &row.Name, &row.MaxConcurrency, &row.Enabled, &cacheDomain, &row.UpstreamCostMultiplierBp, &row.SupplierUserID, &row.ProxyID); err != nil {
+		var tail []byte
+		var proxyID sql.NullInt64
+		if err := rows.Scan(&row.ID, &row.TemplateID, &baseURL, &row.UpstreamKey, &row.Name, &row.MaxConcurrency, &row.Enabled, &cacheDomain, &row.UpstreamCostMultiplierBp, &row.SupplierUserID, &proxyID, &tail, &row.LifecycleRevision, &row.IdentityRevision, &row.BPSAuthEpoch); err != nil {
 			return nil, err
+		}
+		row.ProxyID, row.proxyIDSet = proxyID.Int64, proxyID.Valid
+		if err := json.Unmarshal(tail, &row.AdditionalProxyIDs); err != nil {
+			return nil, fmt.Errorf("read account proxy bindings: %w", err)
 		}
 		if baseURL.Valid {
 			row.BaseURL = &baseURL.String

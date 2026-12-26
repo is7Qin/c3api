@@ -213,6 +213,14 @@ func (r *AccountRepo) UpdateAccountsBatch(ctx context.Context, ids []int64, p Ac
 // N1 交错测试在两读之间以独立连接提交一次转属（无 sleep 的确定性屏障）。hook 由调用
 // 方私有持有，不再是包级可变全局；内层公共调用（传入 nil）自然不继承 hook。
 func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p AccountPatch, afterOwnerRead func()) ([]AccountWriteResult, error) {
+	scope := domain.AccountScopeFrom(ctx)
+	if p.SupplierUserID != nil && (scope.Set || *p.SupplierUserID < 0) {
+		return nil, ErrInvalidInput
+	}
+	requested, err := domain.RequestedProxyIDs(p.ProxyID, p.ProxyIDs)
+	if err != nil {
+		return nil, ErrInvalidInput
+	}
 	// 归属锁集合协议（N1，§2.5/§5.7）：users 锁集合必须在锁 accounts **之前**
 	// 确定并锁死（固定锁序 users → accounts，与「禁用/转属」同序）。无锁读得到的
 	// 当前 owner 可能陈旧（并发转属）——若在已持 accounts 后才发现最终 owner 不在
@@ -250,6 +258,9 @@ func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p Ac
 			// 锁内回读的真实 owner 才是权威判据。最终 owner 不在预锁集合 ⇒ 不得在
 			// 持 accounts 后补锁 users；登记该 owner 并整体重启（下轮按统一升序预锁）。
 			for _, row := range locked {
+				if p.ExpectedLifecycleRevision != nil && row.LifecycleRevision != *p.ExpectedLifecycleRevision {
+					return ErrStaleRevision
+				}
 				finalOwner := row.SupplierUserID
 				if p.SupplierUserID != nil {
 					finalOwner = *p.SupplierUserID
@@ -332,23 +343,51 @@ func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p Ac
 					}
 				}
 			}
-			pre := make(map[int64]AccountFieldValues, len(locked))
-			for _, row := range locked {
-				pre[row.ID] = row
+			var proxyIDs []int64
+			if requested != nil || p.SupplierUserID != nil {
+				proxyIDs = append(proxyIDs, requested...)
+				for _, row := range locked {
+					proxyIDs = append(proxyIDs, row.proxyIDs()...)
+				}
 			}
-			for _, id := range sortedUniqueIDs(ids) {
+			proxies, err := lockBindingProxies(ctx, client, proxyIDs)
+			if err != nil {
+				return err
+			}
+			for _, row := range locked {
+				id := row.ID
+				patch := p
+				if requested != nil || p.SupplierUserID != nil {
+					target := row.SupplierUserID
+					if p.SupplierUserID != nil {
+						target = *p.SupplierUserID
+					}
+					actual, err := resolveProxyWrite(scope, target, row.proxyIDs(), requested, p.ProxyID != nil, proxies)
+					if err != nil {
+						return err
+					}
+					if requested != nil {
+						patch.ProxyID, patch.ProxyIDs = nil, &actual
+					}
+				}
 				// C（配置代际）**无条件**推进：一次配置变更就是一个新代际，读-改-写的
 				// 客户端据此必然重读。K（身份代际）**按值**推进：仅当身份类字段真的变了
 				// 才推进——幂等重写不推进。二者分开是因为在途判定（失效判决 / latch /
 				// 健康记录 / continuation）围栏在 (I,K) 上：身份变了旧判定必须作废，而
 				// 普通配置变更不得白白作废它们。用**相对递增**而非先读后写：行已在本
-				// 事务内 lockAccountsForUpdate 锁定，故 pre 里的旧值即为判据且无
-				// lost-update 窗口。Save 回显新行 → 新 C/K 直接作为响应回显。
-				row := pre[id]
-				result := AccountWriteResult{AccountID: id, ChangedFields: ChangedFields(p, row)}
+				// 事务内 lockAccountsForUpdate 锁定，故 row 的旧值即为判据。
+				result := AccountWriteResult{AccountID: id, ChangedFields: ChangedFields(patch, row)}
 				u := client.Account.UpdateOneID(id).AddLifecycleRevision(1)
-				if result.ChangedFields.IdentityChanged() {
-					u = u.AddIdentityRevision(1)
+				if identity := result.ChangedFields & domain.IdentityFields(); identity != 0 {
+					u.AddIdentityRevision(1)
+					// BPS 纯改线：第一次冻结旧 K，以后保持。其它身份变更跟随新 K。
+					if identity == 1<<domain.FieldProxyID && templates[row.TemplateID].CredentialType == credential.TypeBPS {
+						if row.BPSAuthEpoch == 0 {
+							u.SetBpsAuthEpoch(row.IdentityRevision)
+						}
+					} else if row.BPSAuthEpoch != 0 {
+						u.ClearBpsAuthEpoch()
+					}
 				}
 				if p.Name != nil {
 					u = u.SetName(*p.Name)
@@ -393,13 +432,12 @@ func (r *AccountRepo) updateAccountsBatch(ctx context.Context, ids []int64, p Ac
 						u = u.SetSupplierUserID(*p.SupplierUserID)
 					}
 				}
-				// 出口代理（spec-proxy-pool §3.2 三态）：&0 = 解绑（落 NULL = 直连）；
-				// &id>0 = 绑定。存在性/可用性由 service 校验，仓库只落值。
-				if p.ProxyID != nil {
-					if *p.ProxyID == 0 {
-						u = u.ClearProxyID()
+				if result.ChangedFields.Has(domain.FieldProxyID) {
+					ids := *patch.ProxyIDs
+					if len(ids) == 0 {
+						u.ClearProxyID().SetAdditionalProxyIds([]int64{})
 					} else {
-						u = u.SetProxyID(*p.ProxyID)
+						u.SetProxyID(ids[0]).SetAdditionalProxyIds(ids[1:])
 					}
 				}
 				updated, err := u.Save(ctx)

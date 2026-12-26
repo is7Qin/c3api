@@ -33,8 +33,14 @@ type selectSession struct {
 	route       *RouteDecision
 	execution   Execution
 	eligibility Eligibility
-	sampleIdx   int
-	sampleValid bool
+	// 当前租约与不可变出口集合一起替换。定型结果保存在该租约的 Selection，
+	// 即使计划按值交接，重复定型也不重新取号。
+	reserved             *selection
+	egressSet            *egressSet
+	egressSlot           int16 // -1 无持久槽位；identitypool.MaxSlots = 1024
+	egressCodex          bool
+	excludeUnboundStatic bool // an SDK handled the predecessor without a hard binding
+	sampleValid          bool
 	// exploreFirst is the per-request lane decision (charter):
 	// true serves the explore sample before Primary, false Primary first.
 	// primaryServed tracks the primary lane inside the walk so the
@@ -43,32 +49,33 @@ type selectSession struct {
 	exploreFirst  bool
 	primaryServed bool
 	walkSeg       uint8
+	sampleIdx     int
 	walkPos       int
 	affinitySet   bool // usable ring preference only; execution.HasAffinity controls explicit slots
 	affinPhase    uint8
 	prefixSet     bool
 	prefixPick    uint16 // pending Explore.Ordered index + 1 (compiler caps the table at 65535)
+	// hasStaticChange verdict cache — the full-lane scan runs at most
+	// once per view generation per session (single fence-site entry via
+	// cachedStaticVerdict; steady state never scans).
+	staticChecked bool
+	staticVerdict bool
+	staticGen     uint64
 	prefixHash    uint64
 	total         int
 	tried         [MaxAttemptPlanAccounts]int64
 	attempted     [MaxAttemptPlanAccounts]int64
 	attemptIDs    [MaxAttemptPlanAccounts]string
-	triedCnt      uint8
-	attemptedCnt  uint8
-	ordinal       uint8
 	// lastSeg/lastPos locate the last settled candidate inside the immutable
 	// route arrays, so CurrentAttempt derives (never carries) the attempt
 	// instead of storing a full-Attempt copy. lastValid is cleared by
 	// AbandonLastAttempt (abandoned session has no current attempt).
-	lastSeg   uint8
-	lastPos   int
-	lastValid bool
-	// hasStaticChange verdict cache — the full-lane scan runs at most
-	// once per view generation per session (single fence-site entry via
-	// cachedStaticVerdict; steady state never scans).
-	staticChecked bool
-	staticGen     uint64
-	staticVerdict bool
+	lastPos      int
+	triedCnt     uint8
+	attemptedCnt uint8
+	ordinal      uint8
+	lastSeg      uint8
+	lastValid    bool
 	// reservationStarted is monotonic execution state: set once after the
 	// first successful reservation, never cleared (AbandonLastAttempt must
 	// not reset it — attemptedCnt rewinds, execution history does not).
@@ -487,6 +494,7 @@ func (p *selectSession) AbandonLastAttempt() {
 	p.attempted[p.attemptedCnt] = 0
 	p.attemptIDs[p.attemptedCnt] = ""
 	p.lastValid = false
+	p.reserved, p.egressSet, p.egressSlot, p.egressCodex = nil, nil, -1, false
 }
 
 // deriveAttemptID projects attempt identity formulaically at settle/arm time

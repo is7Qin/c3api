@@ -89,8 +89,13 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	if wake.Sub(now) > 10*time.Second || !wake.Before(deadline) {
 		return false, nil
 	}
+	retained := st.retained + cap(st.first)
+	// Materializing a body or first-frame identity adds a string. Headers are borrowed.
+	if rm.convBody != nil {
+		retained += len(rm.convHeader)
+	}
 	m := &rm.meta
-	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, st.retained+cap(st.first), target)
+	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, retained, target)
 	if ticket == nil {
 		return false, p.admissionInterrupted(ctx, nil)
 	}

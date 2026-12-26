@@ -181,7 +181,8 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	}
 
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(body))
-	in.prevID, in.protocol = hints.prevID, contProtocolREST
+	in.prevID, in.prevAmbiguous = hints.prevID, hints.prevAmbiguous
+	in.protocol = contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	var err error
 	in.media, err = inspectMedia(body, format, p.filesEnabled())
@@ -274,17 +275,22 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 			}
 		}
 	}
-	// 续接和派发后的退避都按实际保留容量计。改写后只有 convBody 还会独立持有原体。
+	// 续接与派发后退避按实际容量计。两种标识借用同一原体，改写后最多加计一次。
 	in.size = cap(route.body)
-	if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
+	if (rm.convBody != nil || rm.bpsBody != nil) && len(route.body) > 0 && &route.body[0] != &body[0] {
 		in.size += cap(body)
 	}
-	if in.prevID != "" {
+	if in.prevID != "" || in.prevAmbiguous {
 		p.admitContinuation(&in, &d)
 	}
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(w, &in, &d, start)
 		return
+	}
+	if in.size > cap(route.body) && !rm.hasConv {
+		// 改写后只有 BPS 标识借用原体：续接等待已结束，留摘要供换号，不让长流挂住两份体。
+		rm.bpsReuseKey()
+		in.size = cap(route.body)
 	}
 
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=true（chat/resp/
@@ -361,6 +367,12 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 		// 粘性键与对话标识：头用规范形键直接查 map，体复用已取的原始值切片。
 		// 协议转换车道同样用这里算好的原始头体。零新增分配。
 		rm.setEntryIdentity(r.Header, vals[3:], format)
+		if format == domain.FormatOpenAIResponses {
+			if rm.headerKey == 0 {
+				rm.bpsBody, rm.bpsSource = explicitBodyID(hints.bps[0], hints.bps[1])
+			}
+			hints.bps = [2][]byte{} // Only the selected borrow may survive entry.
+		}
 		switch {
 		case streamRaw == nil || bytes.Equal(streamRaw, falseBytes) || bytes.Equal(streamRaw, nullBytes):
 			stream = false
@@ -429,15 +441,21 @@ func mayRequireBinding(prevID string, plan api.AttemptPlan) bool {
 // 判据读的是计划上的**构造期政策位**（plan.ContinuationIncompatible），不是控制面
 // 谓词：结论在编译期按逐 Type 能力位算好、构造期一次拷进计划，数据面只读一位
 // （spec §9：政策构造期定型，数据面不回调控制面）。
-func (p *Proxy) resolveContinuationBinding(ctx context.Context, userID, groupID int64, protocolTag, prevID string, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
-	if !mayRequireBinding(prevID, plan) {
+func (p *Proxy) resolveContinuationBinding(in *firstRoute, sel *api.Selection, plan *scheduler.AttemptPlan, attempt api.Attempt) (*continuation.Binding, *formatError) {
+	if in.prevAmbiguous {
+		if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+			return nil, nil // let the SDK validate the original body; no static retry
+		}
+		return nil, errContAmbiguous
+	}
+	if !mayRequireBinding(in.prevID, plan) {
 		return nil, nil
 	}
 	codexFirst := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
 	if codexFirst && p.cont == nil {
 		return nil, nil
 	}
-	b, ferr := p.contResolve(ctx, userID, groupID, protocolTag, prevID, attempt)
+	b, ferr := p.contResolve(in.ctx, in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, attempt)
 	if ferr == errContNotFound && codexFirst {
 		return nil, nil
 	}

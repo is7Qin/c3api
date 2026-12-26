@@ -6,17 +6,418 @@ package proxy
 
 import (
 	"context"
+	"fmt"
+	"go/ast"
+	"go/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 )
+
+func newBPSConnections(t *testing.T, n int, transport domain.CodexResponsesTransport, tagged bool) (*egressConnections, *atomic.Int32) {
+	t.Helper()
+	id, token, refresh := "upstream-bps", preDeliveryBPSJWT("upstream-bps"), "rt-bps"
+	f := &egressConnections{}
+	var upgrades atomic.Int32
+	tr, proxies := f.startLines(t, nil, n, func(i int, w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			checkEgressCredentials(t, r.Header, "Bearer "+token)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, `event: response.completed`+"\n"+`data: {"type":"response.completed","response":{"id":"line-%c","status":"completed","output":[]}}`+"\n\n", 'A'+i)
+			return
+		}
+		checkEgressCredentials(t, r.Header, "")
+		if !strings.Contains(r.Header.Get("Sec-WebSocket-Protocol"), "openai-bearer."+token) {
+			t.Error("missing BPS websocket credential")
+		}
+		// A marked response identifies both the actual socket and the turn on it.
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"responses"}, OriginPatterns: []string{"bps.openai.com"}})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		conn := upgrades.Add(1)
+		for turn := 1; ; turn++ {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var tag string
+			if tagged {
+				tag = fmt.Sprintf(`"basispoints_request_id":%q,`, gjson.GetBytes(data, "basispoints_request_id").String())
+			}
+			frame := fmt.Sprintf(`{"type":"response.completed",%s"basispoints_replay_cursor":0,"response":{"id":"socket-%d-turn-%d","status":"completed","output":[]}}`, tag, conn, turn)
+			if c.Write(r.Context(), websocket.MessageText, []byte(frame)) != nil {
+				return
+			}
+		}
+	})
+	tpl, acc := preDeliveryBPSAccount(20, &domain.AccountExt{
+		AccountID: 20, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON),
+		CodexAccountID: &id, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh,
+	})
+	tpl.CodexResponsesTransport = transport
+	bindEgressLines(acc, proxies)
+	accs := map[int64][]*domain.Account{10: {acc}}
+	pool := testEgressPool(tr)
+	table := sdkbridge.NewBPSClientTable(pool)
+	_, rdb := newTestGateRedis(t)
+	bps := sdkbridge.NewBPSWithTable(rdb, table, nil)
+	t.Cleanup(func() { require.NoError(t, bps.Close()) })
+	p := newEgressAccountProxy(t, accs, scheduler.Config{Egress: pool, ClientResources: table}, Deps{BPS: bps})
+	f.observeConnections(t, p, accs)
+	return f, &upgrades
+}
+
+func testBPSConnections(t *testing.T) {
+	const body = `{"model":"gpt-4o","input":"hi"}`
+	const connect = "CONNECT bps.openai.com:443"
+	headers := map[string]string{"X-Api-Key": "ck-1", "X-Goog-Api-Key": "ck-1", "Cookie": "client=only"}
+	t.Run("http", func(t *testing.T) {
+		f, upgrades := newBPSConnections(t, 2, domain.CodexResponsesTransportHTTP, false)
+		var hits []string
+		for range 3 {
+			code, out := postConv(t, f.Proxy, "ck-1", body, headers)
+			require.Equal(t, http.StatusOK, code)
+			hits = append(hits, gjson.Get(out, "id").String())
+		}
+		require.Equal(t, []string{"line-A", "line-B", "line-A"}, hits)
+		require.Zero(t, upgrades.Load())
+		require.Equal(t, []int{1, 1}, f.dials())
+		for _, line := range f.lines {
+			require.Equal(t, []string{connect}, line.requested())
+		}
+	})
+	// Same client key and thread on B; only upstream turn attribution changes.
+	headers["Thread-Id"] = "a"
+	for _, tc := range []struct {
+		name   string
+		tagged bool
+		want   int
+		second string
+	}{
+		{"tagged", true, 1, "socket-1-turn-2"},
+		{"untagged", false, 2, "socket-2-turn-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, upgrades := newBPSConnections(t, 2, domain.CodexResponsesTransportWS, tc.tagged)
+			for _, want := range []string{"socket-1-turn-1", tc.second} {
+				code, out := postConv(t, f.Proxy, "ck-1", body, headers)
+				require.Equal(t, http.StatusOK, code)
+				require.Equal(t, want, gjson.Get(out, "id").String())
+			}
+			require.EqualValues(t, tc.want, upgrades.Load())
+			require.Equal(t, []int{0, tc.want}, f.dials())
+			requests := f.lines[1].requested()
+			require.Len(t, requests, tc.want)
+			for _, req := range requests {
+				require.Equal(t, connect, req)
+			}
+		})
+	}
+}
+
+func TestBPSReuseHTTPToWS(t *testing.T) {
+	f, upgrades := newBPSConnections(t, 1, domain.CodexResponsesTransportWS, true)
+	p := f.Proxy
+	meta := activeKey(1, 1, 10)
+	meta.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
+	p.auth.Upsert("ck-1", meta) // force a wire rewrite after scanning the original IDs
+	meta.KeyID++
+	p.auth.Upsert("ck-2", meta)
+
+	for _, tc := range []struct {
+		key    string
+		stream bool
+		fields string
+		want   string
+	}{
+		{"ck-1", true, "", "socket-1-turn-1"}, // the first borrow is unkeyed
+		{"ck-1", false, "", "socket-2-turn-1"},
+		{"ck-1", true, `,"prompt_cache_key":"public"`, "socket-3-turn-1"},
+		{"ck-1", false, `,"prompt_cache_key":"public"`, "socket-4-turn-1"},
+		{"ck-1", true, `,"prompt_cache_key":"public","conversation_id":"a"`, "socket-5-turn-1"},
+		{"ck-1", false, `,"prompt_cache_key":"other","conversation_id":"a"`, "socket-5-turn-2"},
+		{"ck-1", false, `,"prompt_cache_key":"public","conversation_id":"b"`, "socket-6-turn-1"},
+		{"ck-1", true, `,"conversation_id":"a"`, "socket-5-turn-3"},
+		{"ck-2", false, `,"conversation_id":"a"`, "socket-7-turn-1"},
+		{"ck-1", false, `,"conversation_id":"b"`, "socket-8-turn-1"}, // third idle key evicted b
+		{"ck-1", true, `,"conversation\u005fid":"x","session_id":"shared"`, "socket-9-turn-1"},
+		{"ck-1", false, `,"conversation\u005fid":"y","session_id":"shared"`, "socket-10-turn-1"},
+		{"ck-1", false, `,"conversation_id":"x"`, "socket-9-turn-2"},
+		{"ck-1", true, `,"conversation\u005fid":"x"`, "socket-9-turn-3"},
+		{"ck-1", true, `,"conversation\u005fid":"x","conversation_id":"y"`, "socket-11-turn-1"},
+		{"ck-1", false, `,"conversation\u005fid":"x","conversation_id":"y"`, "socket-12-turn-1"},
+	} {
+		r := contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"input":"hi"%s}`, tc.stream, tc.fields))
+		r.Header.Set("Authorization", "Bearer "+tc.key)
+		w := httptest.NewRecorder()
+		p.HandleResponses(w, r)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), tc.want)
+		if tc.stream {
+			require.Contains(t, w.Body.String(), "event: response.completed")
+		}
+	}
+	require.EqualValues(t, 12, upgrades.Load())
+}
+
+func TestBPSStreamPostOpenReplay(t *testing.T) {
+	for _, tc := range []struct {
+		mode                       string
+		status, upstream, upgrades int
+	}{
+		{"late", 502, 502, 1},
+		{"current", 200, 503, 2},
+		{"incomplete", 502, 0, 1},
+		{"heartbeat", 200, 0, 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			w := &gateWriter{header: http.Header{}, first: make(chan struct{}), release: make(chan struct{})}
+			close(w.release)
+			var upgrades, secondWrites atomic.Int32
+			f := &egressConnections{}
+			tr, proxies := f.startLines(t, nil, 2, func(_ int, rw http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(rw, r, &websocket.AcceptOptions{Subprotocols: []string{"responses"}, OriginPatterns: []string{"bps.openai.com"}})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				socket := upgrades.Add(1)
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					return
+				}
+				first := gjson.GetBytes(data, "basispoints_request_id").String()
+				done := fmt.Sprintf(`{"type":"response.completed","basispoints_request_id":%q,"basispoints_replay_cursor":0,"response":{"id":"socket-%d","status":"completed","output":[]}}`, first, socket)
+				if c.Write(ctx, websocket.MessageText, []byte(done)) != nil {
+					return
+				}
+				_, data, err = c.Read(ctx) // The second turn has actually been dispatched.
+				second := gjson.GetBytes(data, "basispoints_request_id").String()
+				if err != nil || first == "" || second == "" || second == first {
+					return
+				}
+				secondWrites.Add(1)
+				switch tc.mode {
+				case "heartbeat":
+					select {
+					case <-w.first:
+					case <-ctx.Done():
+					}
+					return
+				case "incomplete":
+					return
+				case "late":
+					second = first
+				}
+				_ = c.Write(ctx, websocket.MessageText, fmt.Appendf(nil, `{"type":"basispoints.response.server_draining","basispoints_request_id":%q}`, second))
+			})
+			accs := map[int64][]*domain.Account{}
+			for i := range proxies {
+				id, name, refresh := int64(20+i), fmt.Sprintf("upstream-%d", i), "rt-bps"
+				token := preDeliveryBPSJWT(name)
+				tpl, a := preDeliveryBPSAccount(id, &domain.AccountExt{AccountID: id, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON), CodexAccountID: &name, CodexOAuthToken: &token, CodexOAuthRefreshToken: &refresh})
+				tpl.CodexResponsesTransport = domain.CodexResponsesTransportWS
+				bindEgressLines(a, proxies[i:i+1])
+				accs[10] = append(accs[10], a)
+			}
+			pool := testEgressPool(tr)
+			table := sdkbridge.NewBPSClientTable(pool)
+			_, rdb := newTestGateRedis(t)
+			bps := sdkbridge.NewBPSWithTable(rdb, table, nil)
+			t.Cleanup(func() { require.NoError(t, bps.Close()) })
+			p := newEgressAccountProxy(t, accs, scheduler.Config{Egress: pool, ClientResources: table}, Deps{BPS: bps})
+			f.observeConnections(t, p, accs)
+			code, out := postConv(t, p, "ck-1", `{"model":"gpt-4o","input":"hi"}`, map[string]string{"Thread-Id": "a"})
+			require.Equal(t, 200, code)
+			require.Contains(t, out, "socket-1")
+			if tc.mode == "heartbeat" {
+				p.cfg.StreamKeepaliveInterval = time.Millisecond
+			}
+			sink := &captureAttemptSink{}
+			p.SetAttemptLogs(sink)
+			r := contResponsesReq(`{"model":"gpt-4o","stream":true,"input":"hi"}`).WithContext(ctx)
+			r.Header.Set("Thread-Id", "a")
+			r.Header.Set("Authorization", "Bearer ck-1")
+			p.HandleResponses(w, r)
+			require.NoError(t, ctx.Err())
+			require.EqualValues(t, 1, secondWrites.Load())
+			rows := sink.snapshot()
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.upstream, rows[0].StatusCode)
+			require.EqualValues(t, tc.upgrades, upgrades.Load())
+			require.Equal(t, tc.status, w.status)
+			if tc.mode == "heartbeat" {
+				require.Contains(t, w.body.String(), "event: response.failed")
+			}
+			if tc.mode == "current" {
+				require.Contains(t, w.body.String(), "socket-2")
+			}
+		})
+	}
+}
+
+func TestBPSDeadlineDisposition(t *testing.T) {
+	// A typed pre-write failure is not an unknown deadline, even on WS.
+	transportErr := sdkbridge.BPSFailure{Kind: sdkbridge.BPSFailureTransport, Err: context.DeadlineExceeded}
+	require.Equal(t, sdkbridge.RetryAdvice{}, bpsDeadlineAdvice(transportErr))
+
+	for _, tc := range []struct {
+		phase     string
+		transport sdkbridge.BPSTransport
+		attempts  int
+	}{
+		{"aggregate", sdkbridge.BPSTransportWS, 1},
+		{"aggregate", sdkbridge.BPSTransportHTTP, 2},
+		{"read", sdkbridge.BPSTransportWS, 1},
+		{"read", sdkbridge.BPSTransportHTTP, 2},
+		{"open", sdkbridge.BPSTransportWS, 2},
+		{"refusal", sdkbridge.BPSTransportWS, 2},
+		{"canceled", sdkbridge.BPSTransportWS, 1},
+	} {
+		t.Run(tc.transport.String()+" "+tc.phase, func(t *testing.T) {
+			// The two candidates exercise the real reservation gate without sending anything.
+			sink := &captureAttemptSink{}
+			p, usageStore, errStore := attemptLogProxy(t, "http://127.0.0.1", 2, sink)
+			p.cfg.FailoverAttempts = 2
+			rec, tap := wireObserverHarness(t, p)
+			sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
+				scheduler.AttemptPlanIdentity{RequestID: "bps-deadline", UserID: 1}, scheduler.Execution{})
+			require.NoError(t, err)
+			parent, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			r := httptest.NewRequestWithContext(parent, http.MethodPost, "/v1/responses", nil)
+			w := httptest.NewRecorder()
+			past := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+			child, cancel := context.WithDeadlineCause(parent, past, errGatewayUpstreamTimeout)
+			defer cancel()
+			require.NoError(t, parent.Err())
+			ws := tc.transport == sdkbridge.BPSTransportWS
+			var code int
+			var handled bool
+			wantCode, wantType, wantCommit := 0, domain.ErrTimeout, CommitNotSent
+			switch tc.phase {
+			case "open":
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", child.Err(), nil)
+			case "read":
+				err = withBPSReadVeto(markGatewayBudget(child, child.Err()), ws)
+			default:
+				cause := fmt.Errorf("aggregate: %w", child.Err())
+				if tc.phase == "refusal" {
+					cause = fmt.Errorf("drain: %w: %w", bpsTestStatusError(http.StatusServiceUnavailable), cause)
+					wantCode, wantType, wantCommit = http.StatusServiceUnavailable, domain.Err5xx, CommitUpstreamResponded
+				}
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", cause, nil)
+				err = withBPSReadVeto(err, ws)
+			}
+			require.False(t, handled)
+			require.Equal(t, wantCode, code)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, errGatewayUpstreamTimeout)
+			if tc.phase == "canceled" {
+				disconnect()
+				wantCode, wantType = statusClientClosedRequest, domain.ErrAbort
+			}
+			p.failoverLoopWithPlan(r.Context(), w, r, domain.FormatOpenAIChat, "bps-deadline", 10, time.Now(), "gpt-4o", nil,
+				sel, plan, attempt, attemptState{}, fatalPipelineAttempt{code: code, err: err}, &httpSink{}, false)
+			used, failed := drainSurface(t, p, usageStore, errStore)
+			require.Empty(t, used)
+			require.Len(t, failed, 1)
+			require.Equal(t, wantType, failed[0].ErrorType)
+			require.Equal(t, wantCode, failed[0].StatusCode)
+			attempts, obs, rows := sink.snapshot(), tap.snapshot(), collectFlowRows(rec)
+			require.Equal(t, tc.attempts, len(attempts), "dispatch count")
+			if veto, ok := err.(*attemptRetryFailure); tc.attempts == 1 {
+				require.True(t, ok)
+				require.Equal(t, sdkbridge.RetryAdvice{Forbidden: true}, veto.advice)
+			} else {
+				require.False(t, ok)
+			}
+			require.Len(t, obs, tc.attempts)
+			require.Len(t, rows, tc.attempts)
+			for i, o := range obs {
+				require.Equal(t, string(wantType), attempts[i].ErrorType)
+				require.NoError(t, o.Validate())
+				require.True(t, o.IsDispatched())
+				require.Equal(t, wantCommit, o.Commit)
+				require.EqualValues(t, code, o.HTTPStatus)
+				if tc.phase == "canceled" {
+					require.Equal(t, ResultClientCancel, o.Result)
+				} else {
+					require.False(t, o.Terminal)
+					require.Equal(t, ResultFailed, o.Result)
+				}
+				require.Equal(t, i == tc.attempts-1, rows[i].IsTerminal)
+			}
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+			for _, id := range []int64{1, 2} {
+				ri, ok := p.sched.Runtime(id)
+				require.True(t, ok)
+				require.Zero(t, ri.Concurrency)
+			}
+		})
+	}
+}
+
+// The scheduler test supplies a precomputed error. Guard the caller's actual
+// returns too: the loop unwraps preDeliveryFailure before reading retry advice.
+func TestBPSDeadlineDispositionHandoffs(t *testing.T) {
+	_, file := parseProxyFile(t, "caller_responses.go")
+	const ws = "prepared.Transport() == sdkbridge.BPSTransportWS"
+	const read = "withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)"
+	var got []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "callWithDelivery" {
+			continue
+		}
+		for node := range ast.Preorder(fn.Body) {
+			switch s := node.(type) {
+			case *ast.AssignStmt:
+				if len(s.Lhs) == 1 && isPkgIdent(s.Lhs[0], "bpsWSRead") {
+					got = append(got, "bpsWSRead = "+types.ExprString(s.Rhs[0]))
+				}
+			case *ast.ReturnStmt:
+				if len(s.Results) != 4 || countFuncCalls(s.Results[3], "withBPSReadVeto") == 0 {
+					continue
+				}
+				site, cause := types.ExprString(s.Results[0]), s.Results[3]
+				if wrap, ok := cause.(*ast.CompositeLit); ok && isPkgIdent(wrap.Type, "preDeliveryFailure") {
+					for _, field := range wrap.Elts {
+						if kv, ok := field.(*ast.KeyValueExpr); ok && isPkgIdent(kv.Key, "err") {
+							site, cause = "preDeliveryFailure.err", kv.Value
+						}
+					}
+				}
+				got = append(got, site+": "+types.ExprString(cause))
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"bpsWSRead = " + ws,
+		"upstreamStatusOf(err): " + read,
+		"preDeliveryFailure.err: " + read,
+		"code: withBPSReadVeto(callErr, " + ws + ")",
+	}, got)
+}
 
 type bpsTestStatusError int
 

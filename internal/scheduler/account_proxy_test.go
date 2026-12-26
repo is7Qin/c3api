@@ -7,6 +7,8 @@ package scheduler
 import (
 	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -18,9 +20,17 @@ import (
 // 用途（Direct）——每个调度器另有自己的池，见 newFakeEgressPool。
 var testEgressPool = newFakeEgressPool()
 
-// directEgress 返回直连出口 client——测试 fixture 的默认出口。生产路径一律由
-// buildSnapshots 从 Config.Egress 解析，不存在这个入口。
-func directEgress() *egressapi.Client { return testEgressPool.Direct() }
+// directEgress 是不关心代理的测试 fixture 的默认出口。
+func directEgress() accountEgress {
+	return accountEgress{client: testEgressPool.Direct(), primaryOK: true}
+}
+
+func fixtureEgress(t *testing.T, pool EgressPool, a *domain.Account) accountEgress {
+	t.Helper()
+	eg, err := resolveAccountEgress(pool, a)
+	require.NoError(t, err)
+	return eg
+}
 
 // proxySched 构造注入了出口池的调度器（组 10，已武装编译道）。形参是端口而不是
 // 具体实现：用例断言的四件事（Direct/For/Size/Detach 的语义）就是契约本身。
@@ -39,6 +49,365 @@ func proxyAcc(t *testing.T, id int64, tpl *domain.Template, px *domain.Proxy) *d
 	a.ProxyID = &proxyID
 	a.Proxy = px
 	return a
+}
+
+func multiEgressAccount(t *testing.T) *domain.Account {
+	t.Helper()
+	a := threeEgresses(acc(1, egressTestTpl(), 4))
+	a.AdditionalProxies[0].Enabled = false
+	a.IdentityRevision, a.FailureEpoch, a.BPSAuthEpoch = 13, 12, 11
+	return a
+}
+
+func threeEgresses(a *domain.Account) *domain.Account {
+	a.Proxy = egressTestProxy()
+	a.ProxyID = new(a.Proxy.ID)
+	a.AdditionalProxyIDs = []int64{8, 9}
+	a.AdditionalProxies = []*domain.Proxy{
+		{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "p8.example", Port: 3128, Enabled: true},
+		{ID: 9, Scheme: domain.ProxySchemeHTTP, Host: "p9.example", Port: 3128, Enabled: true},
+	}
+	return a
+}
+
+func TestMultiEgressFirstHopDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chat = domain.FormatOpenAIChat
+		a := threeEgresses(acc(1, egressTestTpl(), 4))
+		*a.AdditionalProxies[0] = *a.Proxy
+		a.AdditionalProxies[0].ID = 8 // same spec as 7
+		b := *a
+		b.ID = 2
+		cfg := testCfg()
+		cfg.Egress = newFakeEgressPool()
+		s := newSchedWithCfg(t, cfg, newMemLoader(map[int64][]*domain.Account{10: {a}, 20: {a}, 30: {&b}}))
+		reserve := func(gid int64) (AttemptPlan, *Selection) {
+			t.Helper()
+			p, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(gid, string(chat), "gpt-4o"), Execution{HasAffinity: true}, Eligibility{})
+			require.NoError(t, err)
+			sel, _, err := s.ReserveAttempt(&p)
+			require.NoError(t, err)
+			require.NoError(t, FinalizeEgress(&p, sel, EgressHint{}))
+			return p, sel
+		}
+		pa, first := reserve(10)
+		require.EqualValues(t, 7, *first.ProxyID)
+		errA := &egressapi.ProxyFailure{Key: a.Proxy.EgressSpec().Key()}
+		now := time.Now()
+		require.True(t, NoteProxyFailure(&pa, errA, now))
+		require.True(t, NoteProxyFailure(&pa, errA, now.Add(-time.Second)), "late report cannot shorten avoidance")
+		rt := pa.reserved.lease.acc.runtime
+		require.Zero(t, testing.AllocsPerRun(1000, func() {
+			if !pa.egressSet.usable(rt, nil) || pa.egressSet.pick(rt, EgressHint{}, nil).id != 9 {
+				t.Fatal("only the distinct healthy line may be selected")
+			}
+		}))
+		first.Handle.Release()
+		_, other := reserve(30)
+		require.EqualValues(t, 7, *other.ProxyID, "another account may share the same transport")
+		other.Handle.Release()
+		<-time.After(5*time.Second - time.Nanosecond)
+		pb, last := reserve(20)
+		require.EqualValues(t, 9, *last.ProxyID, "all aliases and groups share avoidance")
+		require.True(t, NoteProxyFailure(&pb, &egressapi.ProxyFailure{Key: a.AdditionalProxies[1].EgressSpec().Key()}, time.Now()))
+		last.Handle.Release()
+		p, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(chat), "gpt-4o"), Execution{}, Eligibility{})
+		require.NoError(t, err)
+		var scan FirstReservation
+		_, _, err = s.ReserveFirst(&p, &scan)
+		require.ErrorIs(t, err, RejectEgress)
+		require.False(t, scan.Busy)
+		require.Zero(t, p.ordinal)
+		<-time.After(time.Nanosecond)
+		_, recovered := reserve(10)
+		require.EqualValues(t, 7, *recovered.ProxyID)
+		recovered.Handle.Release()
+		<-time.After(5*time.Second - time.Nanosecond)
+		recovered = reserveEgress(t, s, chat, "gpt-4o", Execution{HasAffinity: true, AffinityHash: 2})
+		require.EqualValues(t, 9, *recovered.ProxyID)
+		recovered.Handle.Release()
+	})
+}
+
+func TestRetryPreviousEgressIdentity(t *testing.T) {
+	for _, mode := range []string{"direct", "single", "multi"} {
+		t.Run(mode, func(t *testing.T) {
+			a := acc(1, egressTestTpl(), 1)
+			if mode == "single" {
+				a = proxyAcc(t, 1, egressTestTpl(), egressTestProxy())
+			} else if mode == "multi" {
+				a = threeEgresses(a)
+			}
+			s := proxySched(t, newFakeEgressPool(), a)
+			p, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), Execution{}, Eligibility{})
+			require.NoError(t, err)
+			first, _, err := s.ReserveAttempt(&p)
+			require.NoError(t, err)
+			require.NoError(t, FinalizeEgress(&p, first, EgressHint{}))
+			prev := DispatchedEgress(&p)
+			if mode == "direct" {
+				require.Zero(t, prev)
+			} else {
+				require.EqualValues(t, 7, prev.ProxyID)
+				require.EqualValues(t, a.Proxy.EgressSpec().Key(), prev.Key)
+			}
+			first.Handle.Release()
+			next, _, err := s.ReservePrevious(&p)
+			require.NoError(t, err)
+			defer next.Handle.Release()
+			if mode == "multi" {
+				require.False(t, SamePreviousEgress(&p, prev, EgressHint{}), "RR would choose 8")
+				require.EqualValues(t, 1, p.reserved.lease.acc.runtime.egressCursor.Load(), "no turn for an abandoned retry")
+				return
+			}
+			require.True(t, SamePreviousEgress(&p, prev, EgressHint{}))
+			require.Zero(t, testing.AllocsPerRun(1000, func() {
+				if !SamePreviousEgress(&p, prev, EgressHint{}) {
+					t.Fatal("changed line")
+				}
+			}))
+			prev.Key[0] ^= 1
+			require.False(t, SamePreviousEgress(&p, prev, EgressHint{}), "same ID, different spec")
+		})
+	}
+}
+
+func TestMultiEgressRR(t *testing.T) {
+	a := threeEgresses(acc(1, egressTestTpl(), 1))
+	cfg := testCfg()
+	cfg.Egress = newFakeEgressPool()
+	loader := newMemLoader(map[int64][]*domain.Account{10: {a}, 20: {a}})
+	s := newSchedWithCfg(t, cfg, loader)
+	reload := func(next *domain.Account) {
+		loader.set(10, []*domain.Account{next})
+		loader.set(20, []*domain.Account{next})
+		require.NoError(t, s.reload(t.Context()))
+		s.compileOnce()
+	}
+	const format = domain.FormatOpenAIChat
+	pick := func(gid int64) int64 {
+		t.Helper()
+		sel, err := s.Select(gid, format, "gpt-4o")
+		require.NoError(t, err)
+		defer sel.Handle.Release()
+		require.NotNil(t, sel.ProxyID)
+		return *sel.ProxyID
+	}
+	ids := []int64{pick(10)}
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(20, string(format), "gpt-4o"), Execution{}, Eligibility{})
+	require.NoError(t, err)
+	tmp, _, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	require.True(t, NeedsEgressChoice(&plan))
+	require.Nil(t, tmp.Egress)
+	require.Nil(t, tmp.ProxyID)
+	tmp.Handle.Release()
+	plan.AbandonLastAttempt()
+	require.False(t, NeedsEgressChoice(&plan))
+	require.Error(t, FinalizeEgress(&plan, tmp, EgressHint{}))
+
+	plan, err = s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(20, string(format), "gpt-4o"), Execution{}, Eligibility{})
+	require.NoError(t, err)
+	sel, _, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	require.Error(t, FinalizeEgress(&plan, tmp, EgressHint{}), "a different lease cannot spend this turn")
+	require.NoError(t, FinalizeEgress(&plan, sel, EgressHint{}))
+	require.False(t, NeedsEgressChoice(&plan))
+	require.NoError(t, FinalizeEgress(&plan, sel, EgressHint{Hash: 2, Set: true}))
+	require.Same(t, cfg.Egress.For(a.AdditionalProxies[0].EgressSpec()), sel.Egress)
+	ids = append(ids, *sel.ProxyID)
+	sel.Handle.Release()
+	tmp, _, err = s.ReservePrevious(&plan)
+	require.NoError(t, err)
+	require.Nil(t, tmp.Egress)
+	tmp.Handle.Release()
+	plan.AbandonLastAttempt()
+	reload(a)
+	ids = append(ids, pick(10), pick(20))
+	require.Equal(t, []int64{7, 8, 9, 7}, ids)
+
+	alias := threeEgresses(acc(1, egressTestTpl(), 1))
+	*alias.AdditionalProxies[0] = *alias.Proxy
+	alias.AdditionalProxies[0].ID = 8
+	reload(alias)
+	require.Equal(t, []int64{7, 9, 7, 9}, []int64{pick(20), pick(10), pick(20), pick(10)})
+	soft := func(hash uint64) int64 {
+		t.Helper()
+		sel := reserveEgress(t, s, format, "gpt-4o", Execution{HasAffinity: true, AffinityHash: hash})
+		defer sel.Handle.Release()
+		return *sel.ProxyID
+	}
+	require.EqualValues(t, 7, soft(1), "a live alias resolves to the first live representative")
+	disabled := *alias
+	disabled.Proxy = egressTestProxy()
+	disabled.Proxy.Enabled = false
+	reload(&disabled)
+	require.EqualValues(t, 8, soft(0))
+	require.EqualValues(t, 8, soft(1))
+	require.EqualValues(t, 9, soft(2), "disabling the head must not renumber live slots")
+}
+
+func reserveEgress(t *testing.T, s *Scheduler, format domain.RequestFormat, model string, exec Execution) *Selection {
+	t.Helper()
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(format), model), exec, Eligibility{})
+	require.NoError(t, err)
+	sel, _, err := s.ReserveAttempt(&plan)
+	require.NoError(t, err)
+	require.NoError(t, FinalizeEgress(&plan, sel, EgressHint{}))
+	return sel
+}
+
+func TestMultiEgressGroupMoveKeepsLease(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		from, to int64
+		format   domain.RequestFormat
+	}{
+		{"remove-first", 1, 2, domain.FormatOpenAIChat},
+		{"add-first", 2, 1, domain.FormatOpenAIChat},
+		{"slot-remove-first", 1, 2, domain.FormatOpenAIResponses},
+		{"slot-add-first", 2, 1, domain.FormatOpenAIResponses},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := acc(1, egressTestTpl(), 1)
+			model := "gpt-4o"
+			if tc.format == domain.FormatOpenAIResponses {
+				a, model = oauthAcc(1, 1), "m"
+			}
+			loader := newMemLoader(map[int64][]*domain.Account{tc.from: {threeEgresses(a)}})
+			cfg := testCfg()
+			cfg.Egress = newFakeEgressPool()
+			s := newSchedWithCfg(t, cfg, loader)
+			first, err := s.Select(tc.from, tc.format, model)
+			require.NoError(t, err)
+			require.EqualValues(t, 7, *first.ProxyID)
+			old := s.View().static
+			loader.set(tc.from, nil)
+			loader.set(tc.to, []*domain.Account{a})
+			s.InvalidateGroups([]int64{tc.from, tc.to})
+			s.compileOnce()
+			cur := s.View().static
+			require.Equal(t, []int64{tc.to}, cur.byID[a.ID].static.Load().groupIDs)
+			require.Equal(t, []int64{tc.from}, old.byID[a.ID].static.Load().groupIDs)
+			if tc.format == domain.FormatOpenAIResponses {
+				pool := cur.identityPools.Lookup(a.ID)
+				require.Same(t, old.identityPools.Lookup(a.ID), pool)
+				require.True(t, pool.Slot(0).Busy())
+			}
+			_, err = s.Select(tc.to, tc.format, model)
+			require.ErrorIs(t, err, RejectBusy)
+			first.Handle.Release()
+			next, err := s.Select(tc.to, tc.format, model)
+			require.NoError(t, err)
+			defer next.Handle.Release()
+			if tc.format == domain.FormatOpenAIResponses {
+				require.Same(t, old.identityPools.Lookup(a.ID).Slot(0), handleOf(t, next).session)
+			} else {
+				require.EqualValues(t, 8, *next.ProxyID)
+			}
+		})
+	}
+}
+
+func TestMultiEgressRRLeaseSnapshot(t *testing.T) {
+	const chat = domain.FormatOpenAIChat
+	a := threeEgresses(acc(1, egressTestTpl(), 1))
+	cfg := testCfg()
+	cfg.Egress = newFakeEgressPool()
+	m := newMemLoader(map[int64][]*domain.Account{10: {a}})
+	s := newSchedWithCfg(t, cfg, m)
+	mid := cfg.Egress.For(a.AdditionalProxies[0].EgressSpec())
+	exec := Execution{HasAffinity: true, AffinityHash: 1}
+	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{}, RouteRefFor(10, string(chat), "gpt-4o"), exec, Eligibility{})
+	require.NoError(t, err)
+	sel, _, err := s.ReserveFirst(&plan, &FirstReservation{})
+	require.NoError(t, err)
+	updated := threeEgresses(acc(1, egressTestTpl(), 1))
+	updated.AdditionalProxies[0].Enabled = false
+	m.set(10, []*domain.Account{updated})
+	require.NoError(t, s.reload(t.Context()))
+	s.compileOnce()
+	require.NoError(t, FinalizeEgress(&plan, sel, EgressHint{}))
+	require.Same(t, mid, sel.Egress)
+	require.EqualValues(t, 8, *sel.ProxyID)
+	sel.Handle.Release()
+	next := reserveEgress(t, s, chat, "gpt-4o", exec)
+	defer next.Handle.Release()
+	require.EqualValues(t, 9, *next.ProxyID)
+}
+
+func TestMultiEgressRRExplicitAffinity(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, a := range []*domain.Account{acc(1, tpl(1, resp, []string{"m"}), 2), bpsAcc(1, 2)} {
+		s := proxySched(t, newFakeEgressPool(), threeEgresses(a))
+		for _, tc := range []struct {
+			exec Execution
+			want int64
+		}{
+			{Execution{}, 7},
+			{Execution{HasAffinity: true}, 7},
+			{Execution{HasAffinity: true, AffinityHash: 5, Conversation: true}, 9},
+			{Execution{}, 8},
+		} {
+			sel := reserveEgress(t, s, resp, "m", tc.exec)
+			require.Equal(t, tc.want, *sel.ProxyID)
+			sel.Handle.Release()
+		}
+	}
+}
+
+func TestMultiEgressReconcileSelection(t *testing.T) {
+	for _, mutate := range []func(*domain.Account){
+		func(a *domain.Account) { a.Proxy.Enabled = false },
+		func(a *domain.Account) { a.Proxy = nil },
+		func(a *domain.Account) { a.Proxy = &domain.Proxy{ID: 7, Enabled: true} },
+	} {
+		a := multiEgressAccount(t)
+		mutate(a)
+		pool := newFakeEgressPool()
+		s := proxySched(t, pool, a)
+		sel, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+		require.NoError(t, err)
+		require.Same(t, pool.For(proxySpec("http", "p9.example", 3128, "", "")), sel.Egress)
+		require.Equal(t, new(int64(9)), sel.ProxyID, "审计 ID 必须来自实际可用的同一成员")
+		sel.Handle.Release()
+		probe, ok := s.ProbeAccount(1)
+		require.True(t, ok)
+		require.Equal(t, []int64{7, 8, 9}, probe.ProxyIDs(), "不能为投影实际出口而覆盖绑定顺序")
+		first, ok := probe.FirstEnabledProxy()
+		require.True(t, ok)
+		require.Same(t, probe.AdditionalProxies[1], first, "唯一可用项必须与选号一致")
+		allocs := testing.AllocsPerRun(100, func() {
+			sel, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sel.Handle.Release()
+		})
+		require.Equal(t, 2.0, allocs, "与单出口 TestSelectAllocationBudget 相同")
+	}
+}
+
+func TestMultiEgressReconcileInvalidBinding(t *testing.T) {
+	for _, mutate := range []func(*domain.Account){
+		func(a *domain.Account) { a.ProxyID, a.Proxy = nil, nil },
+		func(a *domain.Account) { a.AdditionalProxyIDs[1] = 7 },
+		func(a *domain.Account) { a.Proxy.Enabled = false; a.AdditionalProxies[1] = nil },
+		func(a *domain.Account) { a.Proxy.Enabled = false; a.AdditionalProxies[1].ID = 10 },
+		func(a *domain.Account) { a.Proxy = &domain.Proxy{ID: 7, Enabled: true}; a.AdditionalProxies[1] = nil },
+		func(a *domain.Account) {
+			a.Proxy = &domain.Proxy{ID: 7, Enabled: true}
+			a.AdditionalProxyIDs, a.AdditionalProxies = nil, nil
+		},
+	} {
+		a := multiEgressAccount(t)
+		mutate(a)
+		s := proxySched(t, newFakeEgressPool(), a)
+		_, err := s.Select(10, domain.FormatOpenAIChat, "gpt-4o")
+		require.Error(t, err, "全部不可用或绑定损坏不得直连")
+		_, _, err = buildSnapshots(map[int64][]*domain.Account{10: {a}}, nil, nil, nil)
+		require.ErrorIs(t, err, ErrEgressNotWired)
+	}
 }
 
 // TestSelectEgressAlwaysResolved 钉住装配面（spec §9.2「装配」行）：
@@ -144,7 +513,7 @@ func TestProxyPlanKeySensitivity(t *testing.T) {
 	pxB := &domain.Proxy{ID: 2, Scheme: domain.ProxySchemeSOCKS5, Host: "10.0.0.2", Port: 1080, Enabled: true}
 
 	keyOf := func(a *domain.Account) planKey {
-		return planKeyOf(newSnapshotStatic(*a, tplA, nil, directEgress(), nil))
+		return planKeyOf(newSnapshotStatic(*a, tplA, nil, fixtureEgress(t, newFakeEgressPool(), a), nil))
 	}
 
 	boundA := keyOf(proxyAcc(t, 1, tplA, pxA))

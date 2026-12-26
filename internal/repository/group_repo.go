@@ -200,7 +200,7 @@ func (r *GroupRepo) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 //     与旧 eager-load 语义一致，调度器 Select 区分"组不存在"与"组无账号"）。
 //  3. `SELECT account_id, group_id FROM account_groups`——成员关系全表扫描，
 //     零参数。
-//  4. `SELECT <ext 投影列>, a.identity_revision, a.failure_epoch FROM account_exts e
+//  4. `SELECT <ext 投影列>, <账号的 K、E、BPS 凭据代际和出口> FROM account_exts e
 //     JOIN accounts a`——账号 ext 全表扫描 + 父行 (K, E) 的**同一次**读 + 内存 join
 //     （此后 codex 路由按 Account.Ext 派生 AccountCredential）。(K, E) 与凭据内容必须
 //     同一条语句带出：分两次读会得到"旧内容 + 新 K/E"的错配（那条凭据的事件能通过
@@ -433,7 +433,8 @@ func (r *GroupRepo) LoadAssignmentMultipliers(ctx context.Context) (map[domain.A
 // 不做全表扫描）。两种情形都是零 IN 参数：参数数不随账号规模增长（PG 65,535 上限
 // 约束见 loadGroupsAccounts 顶部）。
 func (r *GroupRepo) accountExtSnapshot(ctx context.Context, groupID int64) (map[int64]accountExtSnapshotRow, error) {
-	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, e.xmin::text::bigint
+	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, a.bps_auth_epoch,
+       a.lifecycle_revision, a.proxy_id, a.additional_proxy_ids, e.xmin::text::bigint
 FROM account_exts e JOIN accounts a ON a.id = e.account_id`
 	args := []any{}
 	if groupID != 0 {
@@ -464,11 +465,15 @@ FROM account_exts e JOIN accounts a ON a.id = e.account_id`
 // 的两个原料：ext 行自己的凭据类型（身份投影分支的兜底输入）与已解码的 identity
 // envelope（投影推迟到合并点，见 mergeExtSnapshotRow）。
 type accountExtSnapshotRow struct {
-	ext               *domain.AccountExt
-	extCredentialType credential.Type
-	env               *domain.IdentityEnvelope
-	identityRevision  int64
-	failureEpoch      int64
+	ext                *domain.AccountExt
+	extCredentialType  credential.Type
+	env                *domain.IdentityEnvelope
+	identityRevision   int64
+	failureEpoch       int64
+	bpsAuthEpoch       int64
+	lifecycleRevision  int64
+	proxyID            *int64
+	additionalProxyIDs []int64
 }
 
 // mergeExtSnapshotRow 把一行 ext 快照合并进 domain 账号——两个合并点
@@ -478,6 +483,10 @@ type accountExtSnapshotRow struct {
 // 不覆盖 IdentityRevision、不放进快照），计数后继续装载。其余投影错误原样上抛
 // （坏 jsonb / BPS profile 结构性损坏仍是装载失败——既有语义不变）。
 func mergeExtSnapshotRow(d *domain.Account, row accountExtSnapshotRow) (mismatched bool, err error) {
+	// 首次读取的归属、模板等配置受 C 保护。跨版本不能把旧归属与新私池拼成快照。
+	if d.LifecycleRevision != row.lifecycleRevision {
+		return false, ErrStaleRevision
+	}
 	if d.Template == nil {
 		return false, fmt.Errorf("account_id=%d: account_ext row without template", row.ext.AccountID)
 	}
@@ -487,11 +496,12 @@ func mergeExtSnapshotRow(d *domain.Account, row accountExtSnapshotRow) (mismatch
 		}
 		return false, err
 	}
-	// 凭据内容与 (K, E) 成对赋值：不得一半用账号扫描的代际、一半用 ext 扫描的内容
-	// （"旧内容 + 新 K/E"）。
+	// 两次扫描之间可能刚发生改绑。出口、凭据、(K, E) 和持久凭据代际必须同源。
 	d.Ext = row.ext
 	d.IdentityRevision = row.identityRevision
 	d.FailureEpoch = row.failureEpoch
+	d.BPSAuthEpoch = row.bpsAuthEpoch
+	d.ProxyID, d.AdditionalProxyIDs = row.proxyID, row.additionalProxyIDs
 	return false, nil
 }
 
@@ -633,7 +643,7 @@ var (
 // 于是 `routable` 恒 false——一次装载错误被放大成**整批出口中断**，而它在运行期与
 // "代理真的被删掉了"完全不可区分。这里 fail-closed 恰好意味着**不能**降级：降级不会
 // 退化成直连（"绑定但查不到"永远不路由），只会把一次错变成一片不可用。
-func (r *GroupRepo) proxyIndexByID(ctx context.Context) (map[int64]*domain.Proxy, error) {
+func (r *GroupRepo) proxyIndexByID(ctx context.Context) (func(int64) *domain.Proxy, error) {
 	rows, err := r.client.Proxy.Query().Where(proxy.DeletedAtIsNil()).All(ctx)
 	if err != nil {
 		return nil, err
@@ -643,19 +653,21 @@ func (r *GroupRepo) proxyIndexByID(ctx context.Context) (map[int64]*domain.Proxy
 		p := toDomainProxy(row)
 		out[p.ID] = &p
 	}
-	return out, nil
+	return func(id int64) *domain.Proxy { return out[id] }, nil
 }
 
-// expandAccountProxy 按 `ProxyID` 回填展开字段。指向已软删/不存在的行 ⇒ `Proxy`
-// 留 nil（"绑定缺失"的可判定形态，与 §4.1 的四状态表同语义）。
-//
-// **不碰可用性位**：`routable` 是快照事实（C2/S7 从领域对象搬走），唯一派生点是
-// scheduler 的 `newSnapshotStatic`——装载器只提供原料（ProxyID + 展开的 Proxy +
-// Enabled）。这不是"怕改坏测试"：一个事实只能有一个派生点，装载器再算一次就是第二份
-// 判据，两者迟早不一致。
-func expandAccountProxy(d *domain.Account, byID map[int64]*domain.Proxy) {
-	if d == nil || d.ProxyID == nil {
+// 按真实绑定顺序展开，缺失或隐藏保留 nil 槽。装载不挑可用项，更不改写损坏的 ID。
+func expandAccountProxy(d *domain.Account, lookup func(int64) *domain.Proxy) {
+	if d == nil {
 		return
 	}
-	d.Proxy = byID[*d.ProxyID]
+	if d.ProxyID != nil {
+		d.Proxy = lookup(*d.ProxyID)
+	}
+	if len(d.AdditionalProxyIDs) > 0 {
+		d.AdditionalProxies = make([]*domain.Proxy, len(d.AdditionalProxyIDs))
+		for i, id := range d.AdditionalProxyIDs {
+			d.AdditionalProxies[i] = lookup(id)
+		}
+	}
 }

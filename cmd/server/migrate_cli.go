@@ -205,7 +205,7 @@ func (m *migrateFlags) options() (migrateOptions, error) {
 // （与 serve 同一份文件），所以迁移子命令的失败面就只有"配置错"与"迁移错"。
 //
 // **不变式破例（0016 起，spec money-unit-scale §4 S2.4）**：`-migrate up` 在**确实**
-// 有待应用的停机迁移（migrate.NeedsZeroInstances，当前只有 0016 金额单位缩放）且未传
+// 有待应用的停机迁移（migrate.NeedsZeroInstances）且未传
 // `-allow-live-members` 时，会连一次 Redis 读 discovery 心跳（exclusiveUpPreflight，
 // 见 migrate_preflight.go）。理由：这是「必须先把实例缩到 0」的唯一可判前置条件——
 // 混合单位窗口不可事后区分（旧实例继续按旧单位写、新实例按新单位读），而 SQL 侧看不见
@@ -226,7 +226,7 @@ func runMigrate(cfg *config.Config, opt migrateOptions) int {
 
 	switch opt.Command {
 	case migrateCmdUp:
-		// preflight 必须在**任何写入之前**：它是 0016 的停机闸门，跟 contract 的
+		// preflight 必须在**任何写入之前**：它是停机闸门，跟 contract 的
 		// -allow-contract 同一位置同一语义（拒绝时账本一行都不动）。
 		if err := exclusiveUpPreflight(ctx, cfg, db, opt); err != nil {
 			return migrateFail(opt.Command, "preflight", err)

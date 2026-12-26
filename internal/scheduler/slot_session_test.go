@@ -158,6 +158,69 @@ func oauthAcc(id int64, maxConc int) *domain.Account {
 	return a
 }
 
+func TestSIWCEgressByClaimedSlot(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for range 2 {
+		s := proxySched(t, newFakeEgressPool(), threeEgresses(siwcAcc(1, 6)))
+		pool := s.View().static.identityPools.Lookup(1)
+		require.Equal(t, 6, pool.Len())
+		var bySlot [6]int64
+		for range bySlot {
+			sel, err := s.Select(10, resp, "m")
+			require.NoError(t, err)
+			i := slotIndexOf(pool, handleOf(t, sel).session)
+			require.GreaterOrEqual(t, i, 0)
+			bySlot[i] = *sel.ProxyID
+			sel.Handle.Release()
+		}
+		require.Equal(t, [6]int64{7, 8, 9, 7, 8, 9}, bySlot)
+		exec := Execution{HasAffinity: true, AffinityHash: 5, Conversation: true}
+		first := reserveEgress(t, s, resp, "m", exec)
+		second := reserveEgress(t, s, resp, "m", exec)
+		require.Same(t, pool.Slot(5), handleOf(t, first).session)
+		require.Same(t, pool.Slot(0), handleOf(t, second).session)
+		require.Equal(t, []int64{9, 7}, []int64{*first.ProxyID, *second.ProxyID})
+		first.Handle.Release()
+		second.Handle.Release()
+	}
+}
+
+func TestSIWCEgressIndependentCalls(t *testing.T) {
+	const resp = domain.FormatOpenAIResponses
+	for _, k := range []int{0, 1} {
+		s := proxySched(t, newFakeEgressPool(), threeEgresses(siwcAcc(1, k)))
+		pool := s.View().static.identityPools.Lookup(1)
+		require.Equal(t, k, pool.Len())
+		exec := Execution{HasAffinity: true, AffinityHash: 2}
+		if k == 1 {
+			for range 2 {
+				sel := reserveEgress(t, s, resp, "m", exec)
+				require.EqualValues(t, 7, *sel.ProxyID)
+				sel.Handle.Release()
+			}
+			// Occupy only the identity slot, without consuming an account permit.
+			defer pool.Claim().Release()
+		}
+		for _, id := range []int64{7, 8, 9} {
+			sel := reserveEgress(t, s, resp, "m", exec)
+			require.Nil(t, handleOf(t, sel).pool)
+			require.Equal(t, k == 1, handleOf(t, sel).session != nil)
+			require.Equal(t, id, *sel.ProxyID)
+			sel.Handle.Release()
+		}
+	}
+	for _, f := range []domain.RequestFormat{domain.FormatOpenAIImages, domain.FormatOpenAISearch} {
+		a := threeEgresses(oauthAcc(1, 1))
+		a.Template.SupportedFormats = []domain.RequestFormat{resp, f}
+		s := proxySched(t, newFakeEgressPool(), a)
+		for _, id := range []int64{7, 8, 9} {
+			sel := reserveEgress(t, s, f, "m", Execution{HasAffinity: true, AffinityHash: 2})
+			require.Equal(t, id, *sel.ProxyID, "%s has no Responses slot affinity", f)
+			sel.Handle.Release()
+		}
+	}
+}
+
 // TestSIWCSelectionNarrowedToSlotPath V2：SIWC + Conversation=true ⇒
 // Selection.Conversation=false **且**认领槽位；codex-oauth 同输入 ⇒ true 且不认领；
 // 非 codex（api_key）保持 true。

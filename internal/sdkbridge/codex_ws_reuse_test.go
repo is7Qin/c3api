@@ -37,7 +37,9 @@ import (
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/egress"
 )
 
 // ---------------------------------------------------------------------------
@@ -90,6 +92,7 @@ type wsReuseUpstream struct {
 	last     wsReuseStep
 	upgrades int
 	posts    int
+	wsAuth   []string // 每次 WS 升级实际收到的授权头（仅本地桩）
 	wsTS     []string // 每次 WS 请求帧的 client_metadata.x-codex-turn-state（按到达序）
 	httpTS   []string // 每次 HTTP 请求的 x-codex-turn-state 头（按到达序）
 	closed   int      // 上游观察到的 WS 连接关闭次数
@@ -139,6 +142,7 @@ func (u *wsReuseUpstream) handle(w http.ResponseWriter, r *http.Request) {
 func (u *wsReuseUpstream) serveWS(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	u.upgrades++
+	u.wsAuth = append(u.wsAuth, r.Header.Get("Authorization"))
 	u.opened++
 	hs := u.handshakeTS
 	u.mu.Unlock()
@@ -392,6 +396,219 @@ func TestCodexWSReuseAcrossTurns(t *testing.T) {
 	require.NotEmpty(t, issued)
 	require.Equal(t, "T2", issued[len(issued)-1], "签名值只经 Sink 交付，最后落的是事件值")
 	require.Equal(t, 1, up.upgradeCount(), "两轮 ts 不同仍复用同一条连接（upgrades == 1）")
+}
+
+func wsRouteTurn(t *testing.T, a *Codex, p Prepared, eg *egress.Client, id codexsdk.Identity) {
+	t.Helper()
+	resp, err := a.StreamBodyPrepared(t.Context(), p, eg, []byte(`{"model":"gpt-5.6","input":[]}`), id, domain.CodexResponsesTransportWS)
+	require.NoError(t, err)
+	require.Contains(t, readAndCloseBody(t, resp.Body), "response.completed")
+}
+
+// Y 一直持有并使用 A。只撤 X 的 A 时，既不能靠底座退役，也不能靠 X 已有 Auth。
+func TestCodexColdSharedWithdrawal(t *testing.T) {
+	for _, mode := range []string{"cold", "warm", "skipped"} {
+		t.Run(mode, func(t *testing.T) {
+			upA := newWSReuseUpstream(t, "", wsReuseStep{id: "a"})
+			upB := newWSReuseUpstream(t, "", wsReuseStep{id: "b"})
+			pool := testEgressPool(wsReuseTransport(t, upA))
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			defer applyUniverse(t, a.clients, 4, nil)
+			line := func(up *wsReuseUpstream) *egress.Client {
+				eg := pool.For(egress.New("http", "127.0.0.1", up.srv.Listener.Addr().(*net.TCPAddr).Port, "", ""))
+				eg.NoCompression().Transport = wsReuseTransport(t, up)
+				return eg
+			}
+			egA, egB := line(upA), line(upB)
+			keyA := clientKey{proxy: egressDigest(egA), transport: domain.CodexResponsesTransportWS.Key()}
+			x := domain.AccountCredential{AccountID: 1, PATKey: "pat-x", ResourceGeneration: 1}
+			y := domain.AccountCredential{AccountID: 2, PATKey: "pat-y", ResourceGeneration: 1}
+			xID, yID := newWSReuseSess("x").identity(), newWSReuseSess("y").identity()
+			apply := func(gen uint64, dx domain.AccountResourceDirective) {
+				a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{dx, retainFrom(y, 1, 1, egA)}})
+			}
+			apply(1, retainFrom(x, 1, 1, egA, egB))
+			py := mustPrepare(t, a, &y)
+			wsRouteTurn(t, a, py, egA, yID)
+			var old Prepared
+			if mode != "cold" {
+				old = mustPrepare(t, a, &x)
+				wsRouteTurn(t, a, old, egA, xID)
+				wsRouteTurn(t, a, old, egB, xID)
+				require.Equal(t, 2, upA.openCount())
+			}
+
+			if mode == "skipped" {
+				apply(3, retainFrom(x, 3, 1, egA, egB)) // 恢复批先到，A 指针不变但区间中断。
+			}
+			apply(2, retainFrom(x, 1, 1, egB))
+			require.False(t, egA.Detached())
+			if mode == "cold" {
+				require.Equal(t, []int64{2}, a.clients.Accounts())
+				old = mustPrepare(t, a, &x)
+			} else {
+				require.True(t, testCachedClient(a, old.entry, keyA) == nil, "X.A survived withdrawal")
+				upA.waitClosed(t, 1, "withdrawn X.A idle")
+			}
+			wsRouteTurn(t, a, old, egA, xID)
+			require.True(t, testCachedClient(a, old.entry, keyA) == nil, "late X.A repopulated the bucket")
+			upA.waitClosed(t, 1, "late X.A must drain")
+			require.Equal(t, 1, upA.openCount())
+			before := upA.upgradeCount()
+			wsRouteTurn(t, a, py, egA, yID)
+			require.Equal(t, before, upA.upgradeCount(), "Y.A must reuse its socket")
+
+			if mode == "skipped" {
+				x.ResourceGeneration = 3
+				current := mustPrepare(t, a, &x)
+				wsRouteTurn(t, a, current, egA, xID)
+				wsRouteTurn(t, a, old, egA, xID)
+				require.Equal(t, before+2, upA.upgradeCount(), "old X must not borrow restored A")
+				upA.waitClosed(t, 1, "old X alongside restored A")
+				wsRouteTurn(t, a, current, egA, xID)
+				require.Equal(t, before+2, upA.upgradeCount(), "restored A must stay warm")
+			}
+			for range 2 {
+				wsRouteTurn(t, a, old, egB, xID)
+			}
+			require.Equal(t, 1, upB.upgradeCount(), "X.B has been continuous since batch 1")
+			require.Zero(t, upA.postCount()+upB.postCount(), "a fallback is not WS reuse")
+		})
+	}
+}
+
+func TestCodexDelayedRouteDoesNotRepopulate(t *testing.T) {
+	for _, mode := range []string{"disabled", "reenabled", "shared", "out-of-order"} {
+		t.Run(mode, func(t *testing.T) {
+			old := newWSReuseUpstream(t, "", wsReuseStep{id: "old-a"})
+			fresh := newWSReuseUpstream(t, "", wsReuseStep{id: "new-a"})
+			pool := testEgressPool(wsReuseTransport(t, old))
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			cred := wsReuseCred()
+			cred.IdentityRevision, cred.FailureEpoch = 1, 1
+			egA := pool.For(egress.New("http", "127.0.0.1", 8000, "", ""))
+			egB := pool.For(egress.New("http", "127.0.0.1", 8001, "", ""))
+			// Only the loopback TLS harness is reachable, even with the original frozen handle.
+			egA.NoCompression().Transport = wsReuseTransport(t, old)
+			apply := func(gen uint64, d domain.AccountResourceDirective) {
+				a.clients.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{d}})
+			}
+			apply(1, retainFrom(*cred, 1, 1, egA, egB))
+			withdrawn := retainFrom(*cred, 1, 1, egB)
+			defer applyUniverse(t, a.clients, 4, nil)
+			const ws = domain.CodexResponsesTransportWS
+			id := newWSReuseSess("inst").identity()
+			_, sibling, err := a.clientFor(cred, egB, ws)
+			require.NoError(t, err)
+			delayed := mustPrepare(t, a, cred)
+			if mode == "out-of-order" {
+				wsRouteTurn(t, a, delayed, egA, id) // A's idle socket predates both batches.
+			}
+			if mode != "shared" {
+				egress.CloseClients(pool.Detach(map[[16]byte]struct{}{egB.Spec.Key(): {}}))
+			}
+			if mode != "out-of-order" {
+				apply(2, withdrawn)
+			}
+			key := clientKey{proxy: egressDigest(egA), transport: ws.Key()}
+			if mode == "disabled" {
+				wsRouteTurn(t, a, delayed, egA, id)
+				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "retired A was cached")
+			}
+			nextA := pool.For(egA.Spec)
+			if mode != "shared" {
+				require.NotSame(t, egA, nextA)
+				nextA.NoCompression().Transport = wsReuseTransport(t, fresh)
+			}
+			// A 从第 3 批起重获资格；即使撤销批晚到，B 与辅助直连也一直保留。
+			apply(3, retainFrom(*cred, 3, 1, nextA, egB))
+			if mode == "out-of-order" {
+				apply(2, withdrawn)
+				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "detached pool survived an overtaken withdrawal")
+			} else if mode != "disabled" {
+				wsRouteTurn(t, a, delayed, egA, id)
+				require.True(t, testCachedClient(a, delayed.entry, key) == nil, "old work re-seeded A after re-enable")
+			}
+			old.waitClosed(t, 1, "late work must not park an idle socket")
+			current := mustPrepare(t, a, cred)
+			require.Same(t, delayed.entry, current.entry, "no credential change")
+			require.Same(t, sibling, testCachedClient(a, current.entry, clientKey{proxy: egressDigest(egB), transport: ws.Key()}))
+			wsRouteTurn(t, a, current, nextA, id)
+			wsRouteTurn(t, a, mustPrepare(t, a, cred), nextA, id)
+			require.NotNil(t, testCachedClient(a, current.entry, key))
+			if mode == "shared" {
+				require.Equal(t, 2, old.upgradeCount())
+			} else {
+				require.Equal(t, 1, old.upgradeCount())
+				require.Equal(t, 1, fresh.upgradeCount(), "both new turns must use the reattached transport")
+			}
+		})
+	}
+}
+
+// 同一线程 A/B/A/B：出口之间不串连接，但共享账号刷新。换代应关掉两边的 idle，
+// 新代即使使用相同线程也必须用新凭据重拨。实际 CONNECT 由 proxy 包的同名用例覆盖。
+func TestMultiEgressConnections(t *testing.T) {
+	for _, typ := range []credential.Type{credential.TypeCodexOAuth, credential.TypeCodexPAT} {
+		t.Run(string(typ), func(t *testing.T) {
+			refresh := newCodexMockRefresh(t, codexUpstreamStep{status: 200, body: `{"access_token":"first","refresh_token":"fresh"}`})
+			cred := &domain.AccountCredential{AccountID: 9, CredentialType: typ, IdentityRevision: 1, PATKey: "first"}
+			if typ == credential.TypeCodexOAuth {
+				cred.PATKey, cred.OAuthRefreshToken = "", "local-refresh"
+			}
+			ups := []*wsReuseUpstream{newWSReuseUpstream(t, "", wsReuseStep{id: "a"}), newWSReuseUpstream(t, "", wsReuseStep{id: "b"})}
+			var lines []*egress.Client
+			for _, up := range ups {
+				// 每条线的 DialContext 都锁死到自己的回环 TLS 端口。
+				line := *testEgressPool(wsReuseTransport(t, up)).Direct()
+				line.Spec = egress.New("http", "127.0.0.1", up.srv.Listener.Addr().(*net.TCPAddr).Port, "", "")
+				lines = append(lines, &line)
+			}
+			a := NewCodex(nil, nil, nil, RotationDeps{})
+			id := newWSReuseSess("inst").identity()
+			call := func(line *egress.Client) {
+				t.Helper()
+				resp, err := a.StreamBodyPrepared(t.Context(), mustPrepare(t, a, cred), line, []byte(`{"model":"gpt-5.6","input":[]}`), id, domain.CodexResponsesTransportWS)
+				require.NoError(t, err)
+				require.Contains(t, readAndCloseBody(t, resp.Body), "response.completed")
+			}
+			for range 2 {
+				for _, line := range lines {
+					call(line)
+				}
+			}
+			for _, up := range ups {
+				require.Len(t, up.wsRequestTS(), 2)
+				require.Equal(t, 1, up.upgradeCount())
+				require.Equal(t, 1, up.openCount())
+			}
+			cred.IdentityRevision++
+			if typ == credential.TypeCodexOAuth {
+				require.Equal(t, 1, refresh.callsN())
+				cred.OAuthToken, cred.OAuthRefreshToken = "second", "new-refresh"
+			} else {
+				require.Zero(t, refresh.callsN())
+				cred.PATKey = "second"
+			}
+			mustPrepare(t, a, cred)
+			for i, up := range ups {
+				up.waitClosed(t, 1, "credential replacement")
+				require.Zero(t, up.openCount())
+				call(lines[i])
+				require.Equal(t, 2, up.upgradeCount())
+			}
+			applyUniverse(t, a.clients, 1, nil)
+			for _, up := range ups {
+				up.waitClosed(t, 1, "account removal")
+				require.Zero(t, up.openCount())
+				require.Equal(t, 2, up.closedCount())
+				up.mu.Lock()
+				ok := up.wsAuth[0] == "Bearer first" && up.wsAuth[1] == "Bearer second"
+				up.mu.Unlock()
+				require.True(t, ok, "new credential must own the next upgrade")
+			}
+		})
+	}
 }
 
 // TestCodexAggregateTurnStateKeepsEventIssuedValue 聚合臂（非流式 `Responses`）在

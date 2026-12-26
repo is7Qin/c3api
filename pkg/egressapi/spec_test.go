@@ -5,10 +5,38 @@
 package egressapi
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+// Independent wire image of the original key: field count and byte lengths,
+// decimal port and both credential fields. No allocation on a retry comparison.
+func TestSpecKeyWireAndAlloc(t *testing.T) {
+	var peak float64
+	for _, s := range []Spec{
+		{}, New("http", "127.0.0.1", 80, "", ""), New("https", "[::1]", 443, "u", "p"),
+		New("socks5h", "proxy.test", 65535, "a:b", "测试\x00value"),
+		{Port: -1}, {Port: int(^uint(0) >> 1)},
+	} {
+		wire := []byte{0, 0, 0, 0, 0, 0, 0, 5}
+		for _, field := range []string{s.Scheme, s.Host, strconv.Itoa(s.Port), s.Username, s.Password} {
+			var n [8]byte
+			binary.BigEndian.PutUint64(n[:], uint64(len(field)))
+			wire = append(wire, n[:]...)
+			wire = append(wire, field...)
+		}
+		sum := sha256.Sum256(wire)
+		var got [16]byte
+		allocs := testing.AllocsPerRun(1000, func() { got = s.Key() })
+		require.Equal(t, [16]byte(sum[:16]), got)
+		peak = max(peak, allocs)
+	}
+	require.Zero(t, peak)
+}
 
 // BenchmarkNew 钉 New 的分配预算：它是热路径上**唯一**的规格构造点（每次调度派生
 // 出口规格都会走它），allocs/op 只允许 0——Spec 是 [5]string + int 的值类型，

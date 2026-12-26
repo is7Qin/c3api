@@ -120,6 +120,10 @@ type AccountMutation struct {
 	updated_at                     *time.Time
 	deleted_at                     *time.Time
 	created_at                     *time.Time
+	additional_proxy_ids           *[]int64
+	appendadditional_proxy_ids     []int64
+	bps_auth_epoch                 *int64
+	addbps_auth_epoch              *int64
 	clearedFields                  map[string]struct{}
 	template                       *int64
 	clearedtemplate                bool
@@ -1217,6 +1221,127 @@ func (m *AccountMutation) ResetCreatedAt() {
 	m.created_at = nil
 }
 
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (m *AccountMutation) SetAdditionalProxyIds(i []int64) {
+	m.additional_proxy_ids = &i
+	m.appendadditional_proxy_ids = nil
+}
+
+// AdditionalProxyIds returns the value of the "additional_proxy_ids" field in the mutation.
+func (m *AccountMutation) AdditionalProxyIds() (r []int64, exists bool) {
+	v := m.additional_proxy_ids
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldAdditionalProxyIds returns the old "additional_proxy_ids" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldAdditionalProxyIds(ctx context.Context) (v []int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldAdditionalProxyIds is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldAdditionalProxyIds requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldAdditionalProxyIds: %w", err)
+	}
+	return oldValue.AdditionalProxyIds, nil
+}
+
+// AppendAdditionalProxyIds adds i to the "additional_proxy_ids" field.
+func (m *AccountMutation) AppendAdditionalProxyIds(i []int64) {
+	m.appendadditional_proxy_ids = append(m.appendadditional_proxy_ids, i...)
+}
+
+// AppendedAdditionalProxyIds returns the list of values that were appended to the "additional_proxy_ids" field in this mutation.
+func (m *AccountMutation) AppendedAdditionalProxyIds() ([]int64, bool) {
+	if len(m.appendadditional_proxy_ids) == 0 {
+		return nil, false
+	}
+	return m.appendadditional_proxy_ids, true
+}
+
+// ResetAdditionalProxyIds resets all changes to the "additional_proxy_ids" field.
+func (m *AccountMutation) ResetAdditionalProxyIds() {
+	m.additional_proxy_ids = nil
+	m.appendadditional_proxy_ids = nil
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (m *AccountMutation) SetBpsAuthEpoch(i int64) {
+	m.bps_auth_epoch = &i
+	m.addbps_auth_epoch = nil
+}
+
+// BpsAuthEpoch returns the value of the "bps_auth_epoch" field in the mutation.
+func (m *AccountMutation) BpsAuthEpoch() (r int64, exists bool) {
+	v := m.bps_auth_epoch
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldBpsAuthEpoch returns the old "bps_auth_epoch" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldBpsAuthEpoch(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldBpsAuthEpoch is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldBpsAuthEpoch requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldBpsAuthEpoch: %w", err)
+	}
+	return oldValue.BpsAuthEpoch, nil
+}
+
+// AddBpsAuthEpoch adds i to the "bps_auth_epoch" field.
+func (m *AccountMutation) AddBpsAuthEpoch(i int64) {
+	if m.addbps_auth_epoch != nil {
+		*m.addbps_auth_epoch += i
+	} else {
+		m.addbps_auth_epoch = &i
+	}
+}
+
+// AddedBpsAuthEpoch returns the value that was added to the "bps_auth_epoch" field in this mutation.
+func (m *AccountMutation) AddedBpsAuthEpoch() (r int64, exists bool) {
+	v := m.addbps_auth_epoch
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (m *AccountMutation) ClearBpsAuthEpoch() {
+	m.bps_auth_epoch = nil
+	m.addbps_auth_epoch = nil
+	m.clearedFields[account.FieldBpsAuthEpoch] = struct{}{}
+}
+
+// BpsAuthEpochCleared returns if the "bps_auth_epoch" field was cleared in this mutation.
+func (m *AccountMutation) BpsAuthEpochCleared() bool {
+	_, ok := m.clearedFields[account.FieldBpsAuthEpoch]
+	return ok
+}
+
+// ResetBpsAuthEpoch resets all changes to the "bps_auth_epoch" field.
+func (m *AccountMutation) ResetBpsAuthEpoch() {
+	m.bps_auth_epoch = nil
+	m.addbps_auth_epoch = nil
+	delete(m.clearedFields, account.FieldBpsAuthEpoch)
+}
+
 // ClearTemplate clears the "template" edge to the Template entity.
 func (m *AccountMutation) ClearTemplate() {
 	m.clearedtemplate = true
@@ -1386,7 +1511,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 20)
+	fields := make([]string, 0, 22)
 	if m.name != nil {
 		fields = append(fields, account.FieldName)
 	}
@@ -1447,6 +1572,12 @@ func (m *AccountMutation) Fields() []string {
 	if m.created_at != nil {
 		fields = append(fields, account.FieldCreatedAt)
 	}
+	if m.additional_proxy_ids != nil {
+		fields = append(fields, account.FieldAdditionalProxyIds)
+	}
+	if m.bps_auth_epoch != nil {
+		fields = append(fields, account.FieldBpsAuthEpoch)
+	}
 	return fields
 }
 
@@ -1495,6 +1626,10 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.DeletedAt()
 	case account.FieldCreatedAt:
 		return m.CreatedAt()
+	case account.FieldAdditionalProxyIds:
+		return m.AdditionalProxyIds()
+	case account.FieldBpsAuthEpoch:
+		return m.BpsAuthEpoch()
 	}
 	return nil, false
 }
@@ -1544,6 +1679,10 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldDeletedAt(ctx)
 	case account.FieldCreatedAt:
 		return m.OldCreatedAt(ctx)
+	case account.FieldAdditionalProxyIds:
+		return m.OldAdditionalProxyIds(ctx)
+	case account.FieldBpsAuthEpoch:
+		return m.OldBpsAuthEpoch(ctx)
 	}
 	return nil, fmt.Errorf("unknown Account field %s", name)
 }
@@ -1693,6 +1832,20 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetCreatedAt(v)
 		return nil
+	case account.FieldAdditionalProxyIds:
+		v, ok := value.([]int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetAdditionalProxyIds(v)
+		return nil
+	case account.FieldBpsAuthEpoch:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetBpsAuthEpoch(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
 }
@@ -1722,6 +1875,9 @@ func (m *AccountMutation) AddedFields() []string {
 	if m.addproxy_id != nil {
 		fields = append(fields, account.FieldProxyID)
 	}
+	if m.addbps_auth_epoch != nil {
+		fields = append(fields, account.FieldBpsAuthEpoch)
+	}
 	return fields
 }
 
@@ -1744,6 +1900,8 @@ func (m *AccountMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedSupplierUserID()
 	case account.FieldProxyID:
 		return m.AddedProxyID()
+	case account.FieldBpsAuthEpoch:
+		return m.AddedBpsAuthEpoch()
 	}
 	return nil, false
 }
@@ -1802,6 +1960,13 @@ func (m *AccountMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddProxyID(v)
 		return nil
+	case account.FieldBpsAuthEpoch:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddBpsAuthEpoch(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Account numeric field %s", name)
 }
@@ -1836,6 +2001,9 @@ func (m *AccountMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(account.FieldDeletedAt) {
 		fields = append(fields, account.FieldDeletedAt)
+	}
+	if m.FieldCleared(account.FieldBpsAuthEpoch) {
+		fields = append(fields, account.FieldBpsAuthEpoch)
 	}
 	return fields
 }
@@ -1877,6 +2045,9 @@ func (m *AccountMutation) ClearField(name string) error {
 		return nil
 	case account.FieldDeletedAt:
 		m.ClearDeletedAt()
+		return nil
+	case account.FieldBpsAuthEpoch:
+		m.ClearBpsAuthEpoch()
 		return nil
 	}
 	return fmt.Errorf("unknown Account nullable field %s", name)
@@ -1945,6 +2116,12 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldCreatedAt:
 		m.ResetCreatedAt()
+		return nil
+	case account.FieldAdditionalProxyIds:
+		m.ResetAdditionalProxyIds()
+		return nil
+	case account.FieldBpsAuthEpoch:
+		m.ResetBpsAuthEpoch()
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)

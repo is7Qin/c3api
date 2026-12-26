@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -186,6 +187,51 @@ func BenchmarkCodexOwnerPrepare(b *testing.B) {
 			b.Fatal("empty owner")
 		}
 	}
+}
+
+func BenchmarkCodexRouteCache(b *testing.B) {
+	pool := testEgressPool(nil)
+	var lines []*egress.Client
+	for i := range 16 {
+		lines = append(lines, pool.For(egress.New("http", "127.0.0.1", 8000+i, "", "")))
+	}
+	for _, n := range []int{1, 3, 16} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			a := NewCodex(nil, pool, nil, RotationDeps{})
+			cred := wsReuseCred()
+			cred.ResourceGeneration = 1
+			d := retainFrom(*cred, 1, 1, lines[:n]...)
+			a.clients.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{d}})
+			p, err := a.Prepare(cred)
+			if err != nil {
+				b.Fatal(err)
+			}
+			last := lines[n-1]
+			const ws = domain.CodexResponsesTransportWS
+			warm := a.clientOnEgress(p, last, ws)
+			b.ReportAllocs()
+			for b.Loop() {
+				if a.clientOnEgress(p, last, ws) != warm {
+					b.Fatal("route cache miss")
+				}
+			}
+		})
+	}
+	// B/op ÷ 1000 = 每个冷账号的表侧成本；不含调度器签发 Keep 的开销。
+	b.Run("ColdApply", func(b *testing.B) {
+		batch := domain.ResourceBatch{Gen: 1, Directives: make([]domain.AccountResourceDirective, 1000)}
+		for i := range batch.Directives {
+			batch.Directives[i] = retainFrom(domain.AccountCredential{AccountID: int64(i + 1)}, 1, 1, lines[0])
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			table := NewClientTable()
+			table.ApplyBatch(batch)
+			if len(table.keep) != 1000 || len(table.entries) != 0 {
+				b.Fatal("incomplete projection or unexpected Auth")
+			}
+		}
+	})
 }
 
 // BenchmarkCodexOwnerHash 旧口径对照：对凭据快照做纯散列（无查表/无锁）。

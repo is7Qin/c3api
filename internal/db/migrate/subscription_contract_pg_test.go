@@ -86,16 +86,15 @@ func TestPGMigration0024ContractUpDown(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ledger.Applied, migrationCountThrough(t, 23),
 		"拒绝必须发生在写入之前：账本仍停在 23")
-	require.Len(t, ledger.Pending, 1)
+	require.Len(t, ledger.Pending, 2)
 	require.Equal(t, int64(24), ledger.Pending[0].Version)
+	require.Equal(t, int64(25), ledger.Pending[1].Version)
 
 	// —— C24-7 正面：显式允许后单步应用 ——
-	res, err := Up(ctx, db, UpOptions{AllowContract: true})
+	res, err := Up(ctx, db, UpOptions{Target: 24, AllowContract: true})
 	require.NoError(t, err)
-	head, _ := Head()
-	require.Equal(t, head, res.To)
 	require.Equal(t, int64(24), res.To)
-	require.Len(t, res.Applied, 1, "0024 是 0023 之后唯一待应用的迁移")
+	require.Len(t, res.Applied, 1, "从 0023 到 0024 只应用一条迁移")
 	require.Equal(t, int64(24), res.Applied[0].Version)
 	require.Equal(t, PhaseContract, res.Applied[0].Phase)
 
@@ -150,7 +149,7 @@ VALUES (1000, 'contract-cascade', now(), $1)`, userID)
 		"0024 的 down 必须把 catalog 逐字节复原到 at0023（DROP 三条索引 + 同名外键换回 NO ACTION）")
 
 	// —— 回滚后还能再升（contract 可重复执行）——
-	_, err = Up(ctx, db, UpOptions{AllowContract: true})
+	_, err = Up(ctx, db, UpOptions{Target: 24, AllowContract: true})
 	require.NoError(t, err)
 	again, err := Inspect(ctx, db)
 	require.NoError(t, err)
@@ -384,7 +383,9 @@ VALUES ($1, $2, 'days', 30, 0, 0, 'canceled', 'purchase', now(), now(),
 	ledger, err := Status(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, ledger.Applied, migrationCountThrough(t, 23), "失败的 up 必须整体回滚：账本仍停在 23")
-	require.Len(t, ledger.Pending, 1)
+	require.Len(t, ledger.Pending, 2)
+	require.Equal(t, int64(24), ledger.Pending[0].Version)
+	require.Equal(t, int64(25), ledger.Pending[1].Version)
 	for _, index := range []string{
 		"orders_one_pending_subscription_per_user",
 		"orders_one_pending_segment",
@@ -430,7 +431,7 @@ VALUES ($1, $2, 'days', 30, 0, 0, 'canceled', 'purchase', now(), now(),
                   AND n.id > o.id)`
 	_, err = db.ExecContext(ctx, cleanupSlots)
 	require.NoError(t, err)
-	res, err := Up(ctx, db, UpOptions{AllowContract: true})
+	res, err := Up(ctx, db, UpOptions{Target: 24, AllowContract: true})
 	require.NoError(t, err, "清理之后 up 必须成功（历史行全在，只关单）")
 	require.Equal(t, int64(24), res.To)
 

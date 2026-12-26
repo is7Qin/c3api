@@ -55,13 +55,12 @@ type snapshotStatic struct {
 	// 字段——可用性依赖装载期展开的 `Proxy`，普通读路径不计算它（C2/S7）。消费面
 	// 只有候选过滤（每次请求都读），故同值落入 planKey.routable（键变了才换叶子）。
 	routable  bool
+	egressOK  bool             // 出口可用性独立于账号启停；资源批次不可从 routable 反推。
 	transport domain.Transport // 由 planKey 已覆盖的凭据类型与上游模板派生，复用对齐空隙。
-	// egress 出口 client（spec-proxy-pool §4.3）：**恒非 nil**——未绑定 =
-	// Pool.Direct()，绑定 = Pool.For(规格)。解析只发生在 buildSnapshots 一次，
-	// 热路径只读这个指针交给 Selection（0 次 map 读、0 次 nil 判断）。
-	// 它不进 staticKey：键里的 planKey.proxyDigest 已承载"走哪条线"，client
-	// 指针只是同一事实的运行期载体（换规格 ⇒ 摘要变 ⇒ 新叶子 ⇒ 新指针）。
-	egress *egressapi.Client
+	// egress 恒非 nil：未绑定为直连，已绑定为首个可用规格，全部不可用时仅占位。
+	// 只有多项保留有序集合，client 指针本身不入键。
+	egress    *egressapi.Client
+	egressSet *egressSet
 	// cacheDomain 账号**生效**缓存域（同 cacheDomainForAccount：未配置 = 私有域
 	// `private:<账号ID>`）；installationID 账号 ext 的 installation（同
 	// installationIDOf，缺列 = ""）。两者都在构造期一次定型，预留时只做字段拷贝进
@@ -73,11 +72,9 @@ type snapshotStatic struct {
 	// bpsProfileDigest is the canonical opaque profile digest used by the
 	// BPS Selection. BPS does not use cache domains or Codex installations.
 	bpsProfileDigest string
-	// key 是 canonical digest 复用位点：由 newSnapshotStatic（唯一构造函数）
-	// 一次派生并随不可变叶持有——planKeyOf(av) 直接返回它，重载路径不再逐叶
-	// 现算五类摘要。key 在首次读取前有效、发布后只读；src 切片/映射只读，
-	// 禁止原地 canonicalization（digest 内部先拷贝/排序）。
-	key planKey
+	// 只缓存必须派生的键字段。planKeyOf 从同一片叶补齐已在 acc 中的值字段，
+	// 不保存两份账号标量，也不重新计算摘要。
+	key cachedPlanKey
 	// payload 是载荷摘要的**构造期缓存位点**（P3a，与 key 同款）：$S.acc.Ext 上的
 	// OAuth 令牌三元组在 newSnapshotStatic 里一次折叠成 payloadKey.payloadDigest，
 	// 此后 payloadKeyOf(av) 只读回它。三条明文读点因此只存在于构造期——消费期
@@ -101,9 +98,11 @@ func (s *snapshotStatic) eventGID() int64 {
 }
 
 type sharedRuntime struct {
-	concurrency atomic.Int64
-	errRate     atomic.Uint64 // 定点
-	state       atomic.Pointer[accState]
+	concurrency    atomic.Int64
+	egressCursor   atomic.Uint64                   // 同账号跨组、跨静态叶共享；仅最终匿名交付取号。
+	egressFailures atomic.Pointer[egressDeadlines] // 仅明确的多出口一跳故障才建表。
+	errRate        atomic.Uint64                   // 定点
+	state          atomic.Pointer[accState]
 	// lastUsedNano 最近一次「被使用/被触碰」的**偏移**观测值（管理端展示面）：
 	// 存的是 UnixNano+1，lastUsedNever（零值）= 从未使用。它独立于 state 的
 	// CAS 链：既让写点零分配（写 accState 字段要走 copy-modify-CAS，`&next`

@@ -38,6 +38,11 @@ func (p *Proxy) checkWSFollowup(ctx context.Context, frame []byte, provider cred
 		if e := p.checkWSFiles(ctx, media); e != nil {
 			return e
 		}
+	} else if credential.ChannelOf(provider) == credential.ChannelStaticKey &&
+		(bytes.Contains(frame, []byte("previous_response_id")) || bytes.Contains(frame, backslashUBytes)) {
+		if e := p.checkWSPrevious(ctx, frame); e != nil {
+			return e
+		}
 	}
 	if !credential.SupportsMedia(provider, media.needs) {
 		return errMediaUnsupported
@@ -70,7 +75,8 @@ func inspectMedia(body []byte, format domain.RequestFormat, managed bool) (media
 	}
 	if len(s.files) > 0 && s.previousRaw != nil {
 		var id string
-		if s.duplicatePrevious || json.Unmarshal(s.previousRaw, &id) != nil {
+		// JSON null decodes into a string without error; WS requires a string when present.
+		if s.duplicatePrevious || format == domain.FormatOpenAIResponsesWS && s.previousRaw[0] != '"' || json.Unmarshal(s.previousRaw, &id) != nil {
 			return mediaInput{}, errInvalidMedia
 		}
 		s.previous = id

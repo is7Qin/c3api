@@ -11,11 +11,13 @@ package main
 
 import (
 	"context"
+	"slices"
 
 	"github.com/redis/go-redis/v9"
 
 	"github.com/is7qin/c3api/internal/config"
 	"github.com/is7qin/c3api/internal/discovery"
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
 	"github.com/is7qin/c3api/internal/latch"
 	"github.com/is7qin/c3api/internal/loadport"
@@ -70,8 +72,28 @@ type healthDeps struct {
 	pub          *notify.Publisher
 	egress       *egress.Pool
 	codexClients *sdkbridge.ClientTable
+	bpsClients   *sdkbridge.BPSClientTable
 	startupCtx   context.Context
 	supplierSnap supplierSnapshotSlot
+}
+
+// 两张表各自按 Gen 拒绝迟到的批次；只有调度器负责账号全集差分。
+type clientResources struct{ codex, bps scheduler.ClientResources }
+
+func (r clientResources) Accounts() []int64 {
+	ids := r.bps.Accounts()
+	codex := r.codex.Accounts()
+	if len(codex) == 0 {
+		return ids
+	}
+	ids = append(ids, codex...)
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func (r clientResources) ApplyBatch(batch domain.ResourceBatch) {
+	r.bps.ApplyBatch(batch)
+	r.codex.ApplyBatch(batch)
 }
 
 // newHealthFace 装配阶段 2（只依赖 healthDeps）。
@@ -135,7 +157,7 @@ func newHealthFace(d healthDeps) *healthFace {
 		// 表不认识账号全集，"账号不在全集即删除""直连必须保留"都在控制器侧
 		// （scheduler.accountRuntime），池注册表差分只回收会话/线程。
 		RetireThread:    codexClients.RetireThread,
-		ClientResources: codexClients,
+		ClientResources: clientResources{codex: codexClients, bps: d.bpsClients},
 	}, repos.Groups, ruleEngine, runtimeHealth, log, latchStore, hub)
 	f.sched = sched
 	// 启动期装配门（spec §4.7）：代理表里有启用条目、而调度器没拿到池 ⇒ 起不来。

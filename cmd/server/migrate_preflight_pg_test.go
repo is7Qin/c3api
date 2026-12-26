@@ -37,8 +37,8 @@ import (
 func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 	ctx := context.Background()
 
-	// 模板库是 head 形状（24）：先把 0024（契约步：orders 三条索引 + temp_balances 外键
-	// 动作，不改形状）、0023（订阅四表 + orders 四列）、0022（钱包部分索引）与组织面五条
+	// 模板库是 head 形状（25）：先把 0025（账号出口）、0024（契约步）、
+	// 0023（订阅四表 + orders 四列）、0022（钱包部分索引）与组织面五条
 	// expand（0021…0017）回滚掉，再回滚 0016，得到「0016 还没应用」的现场（数据为空，
 	// 单位往返的正确性由 internal/db/migrate 的 money_unit_scale_pg_test 证明）。
 	newLegacyHeadDB := func(t *testing.T) (*sql.DB, string) {
@@ -47,7 +47,7 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		db, err := sql.Open("pgx", dsn)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		for _, want := range []int64{24, 23, 22, 21, 20, 19, 18, 17} {
+		for _, want := range []int64{25, 24, 23, 22, 21, 20, 19, 18, 17} {
 			rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 			require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 			require.Len(t, rolled.Rolled, 1)
@@ -98,7 +98,8 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 			Command: migrateCmdUp, AllowLiveMembers: true, AllowContract: true,
 		}), "-allow-live-members 是显式承认，闸门必须放行")
 		require.True(t, ledgerHasVersion(t, db, 16), "放行后 0016 必须真的应用")
-		require.True(t, ledgerHasVersion(t, db, 24), "一路升到 head（0024 也落地）")
+		require.True(t, ledgerHasVersion(t, db, 24), "0024 也落地")
+		require.True(t, ledgerHasVersion(t, db, 25), "一路升到 head（0025 也落地）")
 	})
 
 	t.Run("expired heartbeat does not block", func(t *testing.T) {
@@ -139,6 +140,33 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		require.Error(t, err, "拿不到在线实例清单时必须 fail-closed，而不是赌没人写库")
 		require.Contains(t, err.Error(), "-allow-live-members", "错误文案必须指名唯一的逃生口")
 	})
+}
+
+func TestAccountEgressMigrationPreflightPG(t *testing.T) {
+	ctx := t.Context()
+	db, dsn := openProbeDBWithDSN(t)
+	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 24, AllowContract: true})
+	require.NoError(t, err)
+	mr, client := newPreflightRedis(t)
+	// discovery 只取活跃下界；固定远期 score 让这条心跳不会在用例中途失效。
+	require.NoError(t, client.ZAdd(ctx, discovery.MembersKey, redis.Z{Score: 1 << 52, Member: "old-pod"}).Err())
+	cfg := &config.Config{
+		DB:    config.DBConfig{DSN: dsn, MaxConns: 4},
+		Redis: config.RedisConfig{Addr: mr.Addr()},
+	}
+	require.NoError(t, exclusiveUpPreflight(ctx, cfg, db, migrateOptions{Command: migrateCmdUp, Target: 24}))
+	require.NotZero(t, runMigrate(cfg, migrateOptions{Command: migrateCmdUp}))
+	require.False(t, ledgerHasVersion(t, db, 25), "有旧实例时不得应用 0025")
+	require.NoError(t, client.ZRem(ctx, discovery.MembersKey, "old-pod").Err())
+	_, err = db.ExecContext(ctx, `INSERT INTO public.settings (key, type, value, updated_at)
+		VALUES ('default_user_balance', 'number', 'invalid', '2026-08-01')`)
+	require.NoError(t, err)
+	out := captureStdout(t, func() {
+		require.Zero(t, runMigrate(cfg, migrateOptions{Command: migrateCmdUp}))
+	})
+	require.NotContains(t, out, "default_user_balance", "只有 0016 待应用时才检查金额设置")
+	require.NotContains(t, out, "money-unit")
+	require.True(t, ledgerHasVersion(t, db, 25))
 }
 
 // TestPreflightFlagGates 钉住新 flag 的闸门位置：只有 up 认 `-allow-live-members`。

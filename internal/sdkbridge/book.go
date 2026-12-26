@@ -34,6 +34,10 @@ func NewBook(rdb redis.Scripter) *Book {
 	return &Book{b: codexsdk.NewConversationBook(redisstore.New(rdb))}
 }
 
+// BookKey 仅供同一次尝试的选路与 Book.Call 共享 SDK 派生结果。换号时必须重置。
+// 不暴露写入口，宿主不能把其它哈希当作 SDK 的会话键。
+type BookKey struct{ digest [32]byte }
+
 // BookRequest 是宿主能提供的**全部**原始输入。
 //
 // 刻意只放原料：三元组 → ConversationKey 的派生（含分隔与转义规则）、payload 的
@@ -45,12 +49,25 @@ type BookRequest struct {
 	ConversationID string // 客户端对话标识（只进 ConversationKey 的散列）
 	InstallationID string // 账号级安装号
 	Owner          [16]byte
+	Memo           *BookKey // 可选，生命周期限于本次尝试，SDK 不持有。
+}
+
+// Key 只派生 SDK 对话键，不打开会话或访问存储。
+func (r BookRequest) Key() [32]byte {
+	if r.Memo != nil && r.Memo.digest != [32]byte{} {
+		return r.Memo.digest
+	}
+	key := codexsdk.NewConversationKey(r.CacheDomain, r.APIKeyID, r.ConversationID)
+	if r.Memo != nil {
+		r.Memo.digest = key
+	}
+	return key
 }
 
 // request 把宿主输入归一成 SDK 请求。唯一调用点在本包内。
 func (r BookRequest) request(payload []byte) codexsdk.ConversationRequest {
 	return codexsdk.ConversationRequest{
-		Key:            codexsdk.NewConversationKey(r.CacheDomain, r.APIKeyID, r.ConversationID),
+		Key:            r.Key(),
 		InstallationID: r.InstallationID,
 		Owner:          r.Owner,
 		Input:          codexsdk.AnalyzeConversationInput(payload),

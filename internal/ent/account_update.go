@@ -10,6 +10,7 @@ import (
 
 	"entgo.io/ent/dialect/sql"
 	"entgo.io/ent/dialect/sql/sqlgraph"
+	"entgo.io/ent/dialect/sql/sqljson"
 	"entgo.io/ent/schema/field"
 	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/accountext"
@@ -406,6 +407,45 @@ func (_u *AccountUpdate) SetNillableCreatedAt(v *time.Time) *AccountUpdate {
 	return _u
 }
 
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (_u *AccountUpdate) SetAdditionalProxyIds(v []int64) *AccountUpdate {
+	_u.mutation.SetAdditionalProxyIds(v)
+	return _u
+}
+
+// AppendAdditionalProxyIds appends value to the "additional_proxy_ids" field.
+func (_u *AccountUpdate) AppendAdditionalProxyIds(v []int64) *AccountUpdate {
+	_u.mutation.AppendAdditionalProxyIds(v)
+	return _u
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (_u *AccountUpdate) SetBpsAuthEpoch(v int64) *AccountUpdate {
+	_u.mutation.ResetBpsAuthEpoch()
+	_u.mutation.SetBpsAuthEpoch(v)
+	return _u
+}
+
+// SetNillableBpsAuthEpoch sets the "bps_auth_epoch" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableBpsAuthEpoch(v *int64) *AccountUpdate {
+	if v != nil {
+		_u.SetBpsAuthEpoch(*v)
+	}
+	return _u
+}
+
+// AddBpsAuthEpoch adds value to the "bps_auth_epoch" field.
+func (_u *AccountUpdate) AddBpsAuthEpoch(v int64) *AccountUpdate {
+	_u.mutation.AddBpsAuthEpoch(v)
+	return _u
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (_u *AccountUpdate) ClearBpsAuthEpoch() *AccountUpdate {
+	_u.mutation.ClearBpsAuthEpoch()
+	return _u
+}
+
 // SetTemplate sets the "template" edge to the Template entity.
 func (_u *AccountUpdate) SetTemplate(v *Template) *AccountUpdate {
 	return _u.SetTemplateID(v.ID)
@@ -654,6 +694,23 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(account.FieldCreatedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.AdditionalProxyIds(); ok {
+		_spec.SetField(account.FieldAdditionalProxyIds, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedAdditionalProxyIds(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, account.FieldAdditionalProxyIds, value)
+		})
+	}
+	if value, ok := _u.mutation.BpsAuthEpoch(); ok {
+		_spec.SetField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedBpsAuthEpoch(); ok {
+		_spec.AddField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
+	}
+	if _u.mutation.BpsAuthEpochCleared() {
+		_spec.ClearField(account.FieldBpsAuthEpoch, field.TypeInt64)
 	}
 	if _u.mutation.TemplateCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1169,6 +1226,45 @@ func (_u *AccountUpdateOne) SetNillableCreatedAt(v *time.Time) *AccountUpdateOne
 	return _u
 }
 
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (_u *AccountUpdateOne) SetAdditionalProxyIds(v []int64) *AccountUpdateOne {
+	_u.mutation.SetAdditionalProxyIds(v)
+	return _u
+}
+
+// AppendAdditionalProxyIds appends value to the "additional_proxy_ids" field.
+func (_u *AccountUpdateOne) AppendAdditionalProxyIds(v []int64) *AccountUpdateOne {
+	_u.mutation.AppendAdditionalProxyIds(v)
+	return _u
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (_u *AccountUpdateOne) SetBpsAuthEpoch(v int64) *AccountUpdateOne {
+	_u.mutation.ResetBpsAuthEpoch()
+	_u.mutation.SetBpsAuthEpoch(v)
+	return _u
+}
+
+// SetNillableBpsAuthEpoch sets the "bps_auth_epoch" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableBpsAuthEpoch(v *int64) *AccountUpdateOne {
+	if v != nil {
+		_u.SetBpsAuthEpoch(*v)
+	}
+	return _u
+}
+
+// AddBpsAuthEpoch adds value to the "bps_auth_epoch" field.
+func (_u *AccountUpdateOne) AddBpsAuthEpoch(v int64) *AccountUpdateOne {
+	_u.mutation.AddBpsAuthEpoch(v)
+	return _u
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (_u *AccountUpdateOne) ClearBpsAuthEpoch() *AccountUpdateOne {
+	_u.mutation.ClearBpsAuthEpoch()
+	return _u
+}
+
 // SetTemplate sets the "template" edge to the Template entity.
 func (_u *AccountUpdateOne) SetTemplate(v *Template) *AccountUpdateOne {
 	return _u.SetTemplateID(v.ID)
@@ -1447,6 +1543,23 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(account.FieldCreatedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.AdditionalProxyIds(); ok {
+		_spec.SetField(account.FieldAdditionalProxyIds, field.TypeJSON, value)
+	}
+	if value, ok := _u.mutation.AppendedAdditionalProxyIds(); ok {
+		_spec.AddModifier(func(u *sql.UpdateBuilder) {
+			sqljson.Append(u, account.FieldAdditionalProxyIds, value)
+		})
+	}
+	if value, ok := _u.mutation.BpsAuthEpoch(); ok {
+		_spec.SetField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedBpsAuthEpoch(); ok {
+		_spec.AddField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
+	}
+	if _u.mutation.BpsAuthEpochCleared() {
+		_spec.ClearField(account.FieldBpsAuthEpoch, field.TypeInt64)
 	}
 	if _u.mutation.TemplateCleared() {
 		edge := &sqlgraph.EdgeSpec{

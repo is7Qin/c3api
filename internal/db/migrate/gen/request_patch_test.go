@@ -235,6 +235,7 @@ var postBaselineUpFiles = []string{
 	probeObserverUpFile,
 	groupPriceOverridesUpFile,
 	priceCacheTTLUpFile,
+	"0025_account_egress.up.sql",
 }
 
 // TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后

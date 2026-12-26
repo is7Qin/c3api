@@ -6,7 +6,9 @@ package egress
 
 import (
 	"bufio"
+	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,9 +18,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/is7qin/c3api/pkg/egressapi"
 	"github.com/is7qin/c3api/pkg/httpx"
 	"github.com/stretchr/testify/require"
 )
@@ -196,6 +200,129 @@ func TestPoolForRoutesThroughProxy(t *testing.T) {
 		require.Equal(t, "Basic "+base64.StdEncoding.EncodeToString([]byte("alice:s3cret")), s.auth)
 	case <-time.After(2 * time.Second):
 		t.Fatal("代理没有收到请求：出口 client 没有走代理")
+	}
+}
+
+// 只认代理 TCP 拒连和 CONNECT 407，不能把普通响应、错误文案或直连故障算给代理。
+func TestProxyFirstHopEvidence(t *testing.T) {
+	const user, pass = "fixture-user", "fixture-pass"
+	auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+		w.WriteHeader(code)
+	}))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			if r.Host == origin.Listener.Addr().String() {
+				w.WriteHeader(http.StatusProxyAuthRequired)
+			} else {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			return
+		}
+		resp, err := origin.Client().Get(origin.URL + r.URL.Path)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		resp.Body.Close()
+		w.WriteHeader(resp.StatusCode)
+	}))
+	defer proxy.Close()
+	host, port := splitHostPort(t, proxy.Listener.Addr().String())
+	spec := egressapi.New("http", host, port, user, pass)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	host, port = splitHostPort(t, ln.Addr().String())
+	require.NoError(t, ln.Close())
+	dead := egressapi.New("http", host, port, user, pass)
+	connect := "https://" + origin.Listener.Addr().String()
+
+	check := func(t *testing.T, err error, want Spec) {
+		t.Helper()
+		var failure *egressapi.ProxyFailure
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, want.Key(), failure.Key)
+		require.Error(t, failure.Err)
+		require.ErrorIs(t, err, failure.Err)
+		for _, msg := range []string{err.Error(), failure.Error()} {
+			require.NotContains(t, msg, user)
+			require.NotContains(t, msg, pass)
+			require.NotContains(t, msg, auth)
+		}
+	}
+	for _, shards := range []int{1, 2} {
+		t.Run("shards="+strconv.Itoa(shards), func(t *testing.T) {
+			newPool := func(tr *http.Transport) *Pool {
+				base := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+				if shards > 1 {
+					base.Transport = httpx.NewShardedTransport(tr, shards)
+				}
+				p := NewPool(base)
+				t.Cleanup(func() { CloseClients(p.Detach(nil)) })
+				return p
+			}
+			pool := newPool(&http.Transport{})
+			client := pool.For(spec).HTTP()
+			t.Run("refused", func(t *testing.T) {
+				_, err := pool.For(dead).HTTP().Get(origin.URL + "/200")
+				check(t, err, dead)
+				require.ErrorContains(t, err, dead.Addr())
+				var errno syscall.Errno
+				require.ErrorAs(t, err, &errno)
+			})
+			t.Run("CONNECT-407", func(t *testing.T) {
+				_, err := client.Get(connect)
+				check(t, err, spec)
+				require.ErrorContains(t, err, "Proxy Authentication Required")
+			})
+			t.Run("CONNECT-callback", func(t *testing.T) {
+				cause := errors.New(user + ":" + pass + " Basic " + auth)
+				p := newPool(&http.Transport{OnProxyConnectResponse: func(context.Context, *url.URL, *http.Request, *http.Response) error {
+					return cause
+				}})
+				_, err := p.For(spec).NoCompression().Get(connect)
+				check(t, err, spec)
+				require.ErrorIs(t, err, cause)
+
+				// CONNECT 502 preserves the same callback error, without first-hop evidence.
+				_, err = p.For(spec).NoCompression().Get("https://" + dead.Addr())
+				require.ErrorIs(t, err, cause)
+				var failure *egressapi.ProxyFailure
+				require.False(t, errors.As(err, &failure))
+			})
+			t.Run("legacy-dial", func(t *testing.T) {
+				cause := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+				p := newPool(&http.Transport{Dial: func(string, string) (net.Conn, error) { return nil, cause }})
+				_, err := p.For(spec).HTTP().Get(connect)
+				check(t, err, spec)
+				require.ErrorIs(t, err, cause)
+			})
+
+			var failure *egressapi.ProxyFailure
+			_, err := pool.Direct().HTTP().Get("http://" + dead.Addr())
+			require.Error(t, err)
+			require.False(t, errors.As(err, &failure))
+			_, err = client.Get("https://" + dead.Addr())
+			require.ErrorContains(t, err, "Bad Gateway")
+			require.False(t, errors.As(err, &failure))
+			for _, code := range []int{407, 401, 429, 500, 503} {
+				resp, err := client.Get(origin.URL + "/" + strconv.Itoa(code))
+				require.NoError(t, err)
+				resp.Body.Close()
+				require.Equal(t, code, resp.StatusCode)
+			}
+			for _, cause := range []error{
+				context.Canceled, context.DeadlineExceeded,
+				errors.New(syscall.ECONNREFUSED.Error()), errors.New("Proxy Authentication Required"),
+			} {
+				p := newPool(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, cause }})
+				_, err := p.For(spec).HTTP().Get(connect)
+				require.ErrorIs(t, err, cause)
+				require.False(t, errors.As(err, &failure))
+			}
+		})
 	}
 }
 

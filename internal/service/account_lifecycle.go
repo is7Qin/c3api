@@ -63,14 +63,13 @@ func (s *Service) RecoverAccount(ctx context.Context, id, expectedRevision int64
 	return s.accountOrErr(ctx, id)
 }
 
-// invalidateAccountLifecycle 生命周期端点统一失效面：组级定向重载 + NOTIFY
-// （旧组查询失败 → 空集 + Warn，30s 同步兜底——与账号写面同纪律）。
+// invalidateAccountLifecycle 生命周期端点统一失效面：有组定向重载，否则重载全集。
 func (s *Service) invalidateAccountLifecycle(ctx context.Context, id int64) {
 	gids, err := s.store.GetAccountGroups(ctx, id)
 	if err != nil {
 		s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
 	}
-	s.publishAccountChange(ctx, notify.Change{Groups: gids}, false)
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, Templates: len(gids) == 0}, false)
 }
 
 // accountOrErr 生命周期端点统一回显：CAS 后重读（revision 已 +1，响应携带

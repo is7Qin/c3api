@@ -12,7 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -71,45 +71,23 @@ func BPSFormatTransport(format domain.RequestFormat) (BPSTransport, error) {
 	}
 }
 
-// BPS is the independent BPS adapter. Redis persistence is implemented by
-// bps-sdk/redisstore; c3api supplies its existing Redis connection and only
-// freezes the c3 owner/K scope when constructing the SDK TokenAuth.
-type bpsClientEntry struct {
-	key       string
-	client    *bpssdk.Client
-	accountID int64
-	transport BPSTransport
-	authKey   string
-}
-
+// BPS shares the scheduler's resource table. Token persistence and refresh
+// coordination remain SDK-owned, independent of the runtime K/E fence.
 type BPS struct {
 	redisStore *bpsredis.Store
 	storeErr   error
 	failure    FailureHandler
-	mu         sync.Mutex
-	clients    map[string]*bpsClientEntry
-	auths      map[string]*bpssdk.TokenAuth
-	fatalMu    sync.Mutex
-	fatal      map[string]bool
+	table      *BPSClientTable
 }
 
-// NewBPS receives the application's Redis connection; the SDK-owned redisstore
-// retains token ownership. The optional failure callback is the c3api K-fenced
-// account-failure seam shared with the Codex adapter.
-func NewBPS(rdb redis.Scripter, failure ...FailureHandler) *BPS {
+func NewBPSWithTable(rdb redis.Scripter, table *BPSClientTable, failure FailureHandler) *BPS {
 	store, err := bpsredis.New(rdb)
-	var fh FailureHandler
-	if len(failure) > 0 {
-		fh = failure[0]
-	}
-	return &BPS{redisStore: store, storeErr: err, failure: fh, clients: make(map[string]*bpsClientEntry), auths: make(map[string]*bpssdk.TokenAuth), fatal: make(map[string]bool)}
+	return &BPS{redisStore: store, storeErr: err, failure: failure, table: table}
 }
 
 // BPSRequestSource is the one frozen input bundle for a BPS attempt. Keeping
 // credential, format, and egress together prevents callers from mixing a
-// current AccountExt with a stale selection or a different egress. The
-// optional fingerprint is an adapter-owned escape hatch for future profile
-// generation; a validated persisted profile remains authoritative today.
+// current AccountExt with a stale selection or a different egress.
 type BPSRequestSource struct {
 	Credential domain.AccountCredential
 	Format     domain.RequestFormat
@@ -119,7 +97,9 @@ type BPSRequestSource struct {
 	// lane already speaks WebSocket to the upstream. "ws" here means "dial BPS
 	// over WebSocket but keep streaming SSE to an HTTP client.
 	Transport domain.CodexResponsesTransport
-	// Probe marks an admin test call: it must not mutate account health, so
+	// ReuseKey opts an HTTP→WS attempt into tenant/session-scoped reuse. Zero bypasses the idle cache.
+	ReuseKey [32]byte
+	// Probe marks an admin or catalog test call: it must not mutate account health, so
 	// neither Prepare nor the returned value reports fatal failures, and the
 	// transport is taken from Transport ("" = HTTP) instead of Format.
 	Probe bool
@@ -133,13 +113,17 @@ type BPSPrepared struct {
 	identityRevision int64
 	format           domain.RequestFormat
 	transport        BPSTransport
+	reuseKey         [32]byte
 	upstreamAccount  string
 	profile          json.RawMessage
-	profileHash      string
 	egress           *egress.Client
 	client           *bpssdk.Client
-	fatalOnce        sync.Once
-	reportFatal      func(error)
+	adapter          *BPS
+	entry            *bpsEntry
+	bucket           *bpsBucket
+	failureEpoch     int64
+	probe            bool
+	closed           atomic.Bool
 }
 
 func (p *BPSPrepared) AccountID() int64             { return p.accountID }
@@ -150,13 +134,10 @@ func (p *BPSPrepared) UpstreamAccountID() string    { return p.upstreamAccount }
 func (p *BPSPrepared) Egress() *egress.Client       { return p.egress }
 func (p *BPSPrepared) ProfileJSON() []byte          { return append([]byte(nil), p.profile...) }
 
-// Prepare validates BPS-only credential/profile invariants, derives the upstream
-// transport (format for the WS client lane, template override for the HTTP lane),
-// and creates a client using the fixed SDK endpoint. The c3
-// account/K owner is passed only to the SDK-owned redisstore TokenStore; NewTokenAuth receives the
-// verified upstream CodexAccountID exactly as required by the SDK.
+// Prepare validates the frozen credentials and borrows a configured data client.
+// The caller must Close the handle after draining the response or WS session.
 func (a *BPS) Prepare(ctx context.Context, source BPSRequestSource) (*BPSPrepared, error) {
-	if a == nil || a.redisStore == nil || a.storeErr != nil {
+	if a == nil || a.redisStore == nil || a.storeErr != nil || a.table == nil {
 		if a != nil && a.storeErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrBPSStoreUnavailable, a.storeErr)
 		}
@@ -172,7 +153,7 @@ func (a *BPS) Prepare(ctx context.Context, source BPSRequestSource) (*BPSPrepare
 	if cred.CredentialType != credential.TypeBPS {
 		return nil, fmt.Errorf("%w: credential type %q", credential.ErrUnsupported, cred.CredentialType)
 	}
-	if source.Egress == nil || source.Egress.HTTP() == nil {
+	if source.Egress == nil || source.Egress.HTTP() == nil || source.Egress.HTTP().Transport == nil {
 		return nil, ErrBPSEgressRequired
 	}
 	var transport BPSTransport
@@ -195,147 +176,27 @@ func (a *BPS) Prepare(ctx context.Context, source BPSRequestSource) (*BPSPrepare
 			transport = BPSTransportWS
 		}
 	}
-	if cred.AccountID <= 0 || cred.IdentityRevision <= 0 || cred.CodexAccountID == "" || cred.OAuthToken == "" || cred.OAuthRefreshToken == "" {
+	if cred.AccountID <= 0 || cred.IdentityRevision <= 0 || cred.BPSAuthEpoch < 0 || cred.BPSAuthEpoch > cred.IdentityRevision ||
+		cred.CodexAccountID == "" || cred.OAuthToken == "" || cred.OAuthRefreshToken == "" {
 		return nil, ErrBPSIdentityMismatch
 	}
 	if err := domain.ValidateBPSProfileJSON(cred.BPSProfile); err != nil {
 		return nil, ErrBPSProfileRequired
 	}
-	profile := append(json.RawMessage(nil), cred.BPSProfile...)
-	client := source.Egress.HTTP()
-	rt := client.Transport
-	if rt == nil {
-		return nil, ErrBPSEgressRequired
-	}
-	profileHash := domain.BPSProfileHash(profile)
-	cacheKey := fmt.Sprintf("%d:%d:%s:%s:%x:%s", cred.AccountID, cred.IdentityRevision, cred.CodexAccountID, profileHash, source.Egress.Spec.Key(), transport.String())
-	authKey := fmt.Sprintf("%d:%d", cred.AccountID, cred.IdentityRevision)
-	a.mu.Lock()
-	entry := a.clients[cacheKey]
-	if entry == nil {
-		store, storeErr := a.redisStore.ForOwner(bpsredis.Owner{
-			ID: fmt.Sprint(cred.AccountID), Revision: cred.IdentityRevision,
-		})
-		if storeErr != nil {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: %w", ErrBPSStoreUnavailable, storeErr)
-		}
-		auth := a.auths[authKey]
-		if auth == nil {
-			newAuth, authErr := bpssdk.NewTokenAuth(
-				cred.OAuthToken, cred.OAuthRefreshToken, cred.CodexAccountID, "",
-				store, bpssdk.WithAuthHTTPTransport(rt),
-			)
-			if authErr != nil {
-				a.mu.Unlock()
-				if !source.Probe {
-					a.reportFatal(cacheKey, cred, authErr)
-				}
-				return nil, authErr
-			}
-			auth = newAuth
-			a.auths[authKey] = auth
-		}
-		options := []bpssdk.Option{
-			bpssdk.WithEndpoint(domain.BPSDefaultEndpoint),
-			bpssdk.WithDeviceProfileJSON(profile),
-			bpssdk.WithHTTPTransport(rt),
-			bpssdk.WithUnboundedConcurrency(),
-			bpssdk.WithRequestBudget(bpssdk.Budget{MaxRequests: -1}),
-			bpssdk.WithRawResponse(true),
-		}
-		if transport == BPSTransportWS {
-			options = append(options, bpssdk.WithResponsesTransport(bpssdk.TransportWS))
-		} else {
-			options = append(options, bpssdk.WithResponsesTransport(bpssdk.TransportHTTP))
-		}
-		sdkClient, clientErr := bpssdk.NewClient(auth, options...)
-		if clientErr != nil {
-			a.mu.Unlock()
-			if !source.Probe {
-				a.reportFatal(cacheKey, cred, clientErr)
-			}
-			return nil, clientErr
-		}
-		entry = &bpsClientEntry{key: cacheKey, client: sdkClient, accountID: cred.AccountID, transport: transport, authKey: authKey}
-		// Register the new entry first: reaping an old client that shares this
-		// authKey must see the live reference, or dropAuthIfUnused would delete
-		// the auth the new client is about to use.
-		a.clients[cacheKey] = entry
-		for key, old := range a.clients {
-			if key != cacheKey && old.accountID == cred.AccountID && old.transport == transport {
-				delete(a.clients, key)
-				_ = old.client.Close()
-				a.dropAuthIfUnused(old.authKey)
-			}
-		}
-		a.fatalMu.Lock()
-		delete(a.fatal, fmt.Sprintf("%d:%d", cred.AccountID, cred.IdentityRevision))
-		a.fatalMu.Unlock()
-	}
-	a.mu.Unlock()
-	prepared := &BPSPrepared{
-		accountID: cred.AccountID, identityRevision: cred.IdentityRevision,
+	p := &BPSPrepared{
+		accountID: cred.AccountID, identityRevision: cred.IdentityRevision, failureEpoch: cred.FailureEpoch,
 		format: source.Format, transport: transport, upstreamAccount: cred.CodexAccountID,
-		profile: append(json.RawMessage(nil), profile...), egress: source.Egress, client: entry.client,
-		profileHash: profileHash,
+		profile: append(json.RawMessage(nil), cred.BPSProfile...), egress: source.Egress,
+		adapter: a, probe: source.Probe,
 	}
-	if !source.Probe {
-		prepared.reportFatal = func(err error) { a.reportFatal(cacheKey, cred, err) }
+	if !source.Probe && source.Format == domain.FormatOpenAIResponses && transport == BPSTransportWS {
+		p.reuseKey = source.ReuseKey
 	}
-	return prepared, nil
-}
-
-// dropAuthIfUnused removes the shared auth once no cached client references it.
-// Caller holds a.mu.
-func (a *BPS) dropAuthIfUnused(authKey string) {
-	for _, entry := range a.clients {
-		if entry.authKey == authKey {
-			return
-		}
+	if err := a.borrow(p, cred, domain.BPSProfileHash(p.profile)); err != nil {
+		p.report(err)
+		return nil, err
 	}
-	delete(a.auths, authKey)
-}
-
-func (a *BPS) reportFatal(cacheKey string, cred domain.AccountCredential, err error) {
-	if a == nil || ClassifyBPSFailure(err).Kind != BPSFailureAccountFatal {
-		return
-	}
-	authKey := fmt.Sprintf("%d:%d", cred.AccountID, cred.IdentityRevision)
-	a.mu.Lock()
-	if entry := a.clients[cacheKey]; entry != nil {
-		delete(a.clients, cacheKey)
-		_ = entry.client.Close()
-	}
-	// A fatal is credential-level: every client sharing this authKey (including
-	// the other transport) must go, and the auth itself is dropped so the next
-	// Prepare at the same K rebuilds a fresh TokenAuth instead of staying dead.
-	delete(a.auths, authKey)
-	for key, entry := range a.clients {
-		if entry.authKey == authKey {
-			delete(a.clients, key)
-			_ = entry.client.Close()
-		}
-	}
-	a.mu.Unlock()
-	key := fmt.Sprintf("%d:%d", cred.AccountID, cred.IdentityRevision)
-	a.fatalMu.Lock()
-	if a.fatal[key] {
-		a.fatalMu.Unlock()
-		return
-	}
-	a.fatal[key] = true
-	a.fatalMu.Unlock()
-	if a.failure != nil {
-		a.failure(CredentialFailure{AccountID: cred.AccountID, SourceRevision: cred.IdentityRevision, SourceFailureEpoch: cred.FailureEpoch, Cause: err})
-	}
-}
-
-func (p *BPSPrepared) report(err error) {
-	if p == nil || err == nil || p.reportFatal == nil {
-		return
-	}
-	p.fatalOnce.Do(func() { p.reportFatal(err) })
+	return p, nil
 }
 
 // BPSProbeRequest is one admin test call. Egress is the account's resolved
@@ -362,6 +223,7 @@ func (a *BPS) ProbeAccount(ctx context.Context, req BPSProbeRequest) (domain.Pro
 	if err != nil {
 		return domain.ProbeResult{}, err
 	}
+	defer prepared.Close()
 	payload, err := json.Marshal(map[string]string{"model": req.UpstreamModel, "input": req.Input})
 	if err != nil {
 		return domain.ProbeResult{}, err
@@ -506,7 +368,7 @@ func bpsErrorCode(err error) string {
 // Probe performs one authenticated catalog/access request on the selected
 // egress. It does not synthesize quota windows or alter account health itself.
 func (a *BPS) Probe(ctx context.Context, cred domain.AccountCredential, eg *egress.Client) error {
-	prepared, err := a.Prepare(ctx, BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
+	prepared, err := a.Prepare(ctx, BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg, Probe: true})
 	if err != nil {
 		return err
 	}
@@ -530,7 +392,7 @@ func (p *BPSPrepared) Responses(ctx context.Context, payload []byte) (BPSResult,
 	if p == nil || p.client == nil {
 		return BPSResult{}, ErrBPSStoreUnavailable
 	}
-	response, err := p.client.Responses(ctx, payload)
+	response, err := p.client.ResponsesWithKey(ctx, payload, p.reuseKey)
 	if err != nil {
 		p.report(err)
 		return BPSResult{}, err
@@ -560,7 +422,7 @@ func (p *BPSPrepared) StreamBody(ctx context.Context, payload []byte) (*http.Res
 	if p == nil || p.client == nil {
 		return nil, ErrBPSStoreUnavailable
 	}
-	resp, err := p.client.StreamBody(ctx, payload)
+	resp, err := p.client.StreamBodyWithKey(ctx, payload, p.reuseKey)
 	if err != nil {
 		p.report(err)
 	}
@@ -627,30 +489,6 @@ func (p *BPSPrepared) DialFrame(ctx context.Context, frame []byte) (*BPSStream, 
 		return nil, err
 	}
 	return &BPSStream{session: session}, nil
-}
-
-func (p *BPSPrepared) Close() error { return nil }
-
-// Close releases all cached SDK clients after the request/worker drain.
-func (a *BPS) Close() error {
-	if a == nil {
-		return nil
-	}
-	a.mu.Lock()
-	entries := make([]*bpsClientEntry, 0, len(a.clients))
-	for key, entry := range a.clients {
-		delete(a.clients, key)
-		entries = append(entries, entry)
-	}
-	clear(a.auths)
-	a.mu.Unlock()
-	var first error
-	for _, entry := range entries {
-		if err := entry.client.Close(); err != nil && first == nil {
-			first = err
-		}
-	}
-	return first
 }
 
 // BPSFailureKind is the provider-neutral BPS classifier contract. Policy is a

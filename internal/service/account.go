@@ -6,6 +6,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,12 +16,13 @@ import (
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/storeerr"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // resolveCreationOwner 代理绑定与落库共用这个归属；不改变调用者的权限作用域。
 // 供应商面只能用 JWT 本人，管理面缺席为平台自有。目标资格由创建事务锁定 users 行复核。
-func (s *Service) resolveCreationOwner(ctx context.Context, requested, proxyID *int64) (int64, error) {
+func (s *Service) resolveCreationOwner(ctx context.Context, requested, proxyID *int64, proxyIDs *[]int64) (int64, error) {
 	var owner int64
 	if scope := domain.AccountScopeFrom(ctx); scope.Set {
 		if requested != nil || scope.OwnerUID <= 0 {
@@ -33,7 +35,15 @@ func (s *Service) resolveCreationOwner(ctx context.Context, requested, proxyID *
 		}
 		owner = *requested
 	}
-	return owner, s.resolveBindableProxy(ctx, proxyID, owner)
+	return owner, s.resolveBindableProxies(ctx, proxyID, proxyIDs, owner)
+}
+
+func setCreationProxies(a *domain.Account, id *int64, ids *[]int64) error {
+	requested, err := domain.RequestedProxyIDs(id, ids)
+	if err != nil || a.SetProxyIDs(requested) != nil {
+		return ErrInvalidInput
+	}
+	return nil
 }
 
 // CreateAccount 账号创建：与 PATCH 共用同一三态字段模型（inputmodel.AccountPatch），
@@ -91,7 +101,7 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 			return nil, err // 组缺 id → 404
 		}
 	}
-	targetSupplier, err := s.resolveCreationOwner(ctx, p.SupplierUserID, p.ProxyID)
+	targetSupplier, err := s.resolveCreationOwner(ctx, p.SupplierUserID, p.ProxyID, p.ProxyIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -124,10 +134,8 @@ func (s *Service) CreateAccount(ctx context.Context, p inputmodel.AccountPatch) 
 	if p.Enabled != nil {
 		a.Enabled = *p.Enabled
 	}
-	// 出口代理绑定落列（>0 已在上方校验存在；0/未提供 = 直连，不落列）。
-	if p.ProxyID != nil && *p.ProxyID > 0 {
-		v := *p.ProxyID
-		a.ProxyID = &v
+	if err := setCreationProxies(a, p.ProxyID, p.ProxyIDs); err != nil {
+		return nil, err
 	}
 	// 与代理校验共用归属值。仓储在写事务内锁定 users 行并校验 owner 资格。
 	a.SupplierUserID = targetSupplier
@@ -180,7 +188,7 @@ func validateAccountGroupFilter(q inputmodel.ListQuery) error {
 }
 
 // PatchAccount 账号配置的**唯一写点**：三态补丁一次落库，无条件推进配置代际 C
-// （客户端 CAS 令牌）。身份字段（模板/base_url/upstream_key）按值变更时另推进
+// （客户端 CAS 令牌）。身份字段（模板/base_url/upstream_key/有序出口）按值变更时另推进
 // 身份代际 K（由 repository 层判定并落库）。事务提交后统一失效：组级定向重载
 // + clients 失效（身份字段变更）+ NOTIFY——失效只在提交后执行，回滚路径不留
 // 半套失效。
@@ -254,30 +262,17 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 			return nil, err // 组缺 id → 404
 		}
 	}
-	// 出口代理绑定三态（spec-proxy-pool §3.6 唯一绑定谓词）：nil = 不变（不校验）；
-	// &0 = 解绑（无需存在）；&id>0 = 必须存活 ∧ 命中谓词，否则 404。
-	//
-	// 目标归属取**落库后**的值：同一补丁可以一起转属 + 换出口，谓词要判的是写完之后
-	// 那一行的状态（用旧归属会拒绝一个最终状态完全合法的写入）。当前行已在上面读过
-	// （cur），不新开一次查询。
-	targetSupplier := cur.SupplierUserID
-	if p.SupplierUserID != nil {
-		targetSupplier = *p.SupplierUserID
-	}
-	if err := s.resolveBindableProxy(ctx, p.ProxyID, targetSupplier); err != nil {
+	if err := s.checkAccountProxies(ctx, cur, p); err != nil {
 		return nil, err
-	}
-	// 只转属、不显式给 proxy_id 时，既存绑定可能落在谓词之外（spec §3.6）——
-	// 要求调用方显式解绑/改绑，而不是让一个隐式副作用改掉出栈路径。
-	if p.ProxyID == nil {
-		if err := s.checkTransferKeepsBinding(ctx, cur.ProxyID, cur.SupplierUserID, targetSupplier); err != nil {
-			return nil, err
-		}
 	}
 	// 失效判据来自 repository 回显的**真实变更集**（身份类字段按值变更），
 	// 不在本层重写字段清单。
 	oldGroups, gErr := s.store.GetAccountGroups(ctx, id)
+	p.ExpectedLifecycleRevision = ifMatch // 预检之后仍可能有并发写入，仓储在账号锁下再次比较 C。
 	results, err := s.store.UpdateAccountsBatch(ctx, []int64{id}, p)
+	if ifMatch != nil && errors.Is(err, storeerr.ErrStaleRevision) {
+		return nil, ErrPreconditionFailed
+	}
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
@@ -288,17 +283,18 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 	if gErr != nil {
 		s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(gErr))
 	}
-	s.publishAccountChange(ctx, accountPatchChange(gids, results), p.Enabled != nil)
+	s.publishAccountChange(ctx, accountPatchChange(gids, results, len(gids) == 0), p.Enabled != nil)
 	return s.accountOrErr(ctx, id)
 }
 
 // accountPatchChange 只用事务回显的实际变更，幂等重写不失效客户端或归属视图。
-func accountPatchChange(gids []int64, results []repository.AccountWriteResult) notify.Change {
+func accountPatchChange(gids []int64, results []repository.AccountWriteResult, ungrouped bool) notify.Change {
 	var fields domain.FieldSet
 	for _, res := range results {
 		fields |= res.ChangedFields
 	}
-	return notify.Change{Groups: gids, Clients: fields.IdentityChanged(), SupplierView: fields.Has(domain.FieldSupplierUserID)}
+	identity := fields.IdentityChanged()
+	return notify.Change{Groups: gids, Clients: identity, Templates: ungrouped && identity, SupplierView: fields.Has(domain.FieldSupplierUserID)}
 }
 
 // GetAccountGroups 账号的分组 id 列表（编辑回显）。账号缺 id → 404。
@@ -328,28 +324,32 @@ func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
 	if err := mapRepoErr(s.store.DeleteAccount(ctx, id)); err != nil {
 		return err // 404 缺 id（与批量语义对齐）
 	}
-	s.publishAccountChange(ctx, notify.Change{Groups: gids, SupplierView: true}, false)
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, Templates: len(gids) == 0, SupplierView: true}, false)
 	return nil
+}
+
+// 旧组并集非空也可能夹有未编组账号，不能让它的资源失效被其它行吞掉。
+func (s *Service) accountBatchGroups(ctx context.Context, ids []int64) (gids []int64, ungrouped bool) {
+	for _, id := range ids {
+		gs, err := s.store.GetAccountGroups(ctx, id)
+		if err != nil {
+			s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
+		}
+		ungrouped = ungrouped || len(gs) == 0
+		gids = append(gids, gs...)
+	}
+	return gids, ungrouped
 }
 
 func (s *Service) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
 	if err := validateIDs(ids); err != nil {
 		return err
 	}
-	// 删除前逐个查旧组（组级定向并集）。
-	var gids []int64
-	for _, id := range ids {
-		gs, err := s.store.GetAccountGroups(ctx, id)
-		if err != nil {
-			s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
-			continue
-		}
-		gids = append(gids, gs...)
-	}
+	gids, ungrouped := s.accountBatchGroups(ctx, ids)
 	if err := mapRepoErr(s.store.DeleteAccountsBatch(ctx, ids)); err != nil {
 		return err
 	}
-	s.publishAccountChange(ctx, notify.Change{Groups: gids, SupplierView: true}, false)
+	s.publishAccountChange(ctx, notify.Change{Groups: gids, Templates: ungrouped, SupplierView: true}, false)
 	return nil
 }
 
@@ -362,57 +362,33 @@ func (s *Service) UpdateAccountsBatch(ctx context.Context, ids []int64, p inputm
 	if err := validateAccountPatch(p); err != nil {
 		return nil, err
 	}
-	// 出口代理绑定三态（spec-proxy-pool §3.6 唯一绑定谓词）：批量面**逐账号**判定
-	// ——不同账号可能归属不同供应商，故不能用一次全局校验代替（那会把「第一个账号
-	// 合法」误当成整批合法）。任一账号不命中谓词 ⇒ 整批 404，原绑定不变（写事务
-	// 尚未开始，仓库层单事务全成或全败）。
-	//
-	// 逐账号读（GetAccount）同时带来两件事：① 取到该行的 supplier_user_id；② 越域
-	// /缺失一律 404（作用域已 AND 进那条 SQL，与 supplier 面同纪律）。目标归属同样
-	// 取落库后的值（补丁可在同一批里转属）。
-	// 需要逐账号判定归属的两种形状：① 显式绑定（谓词）；② 只转属（既存绑定守卫）。
-	// 两者都要读每一行的当前归属，故合成一次扫描。
-	if (p.ProxyID != nil && *p.ProxyID > 0) || p.SupplierUserID != nil {
+	// 同一补丁对各账号的实际出口、目标归属可能不同；逐行预检，写事务内以锁定行复核。
+	if p.ProxyID != nil || p.ProxyIDs != nil || p.SupplierUserID != nil {
 		for _, id := range ids {
 			cur, err := s.store.GetAccount(ctx, id)
 			if err != nil {
 				return nil, mapRepoErr(err) // 缺 id/越域 → 404（整批不落）
 			}
-			targetSupplier := cur.SupplierUserID
-			if p.SupplierUserID != nil {
-				targetSupplier = *p.SupplierUserID
-			}
-			if err := s.resolveBindableProxy(ctx, p.ProxyID, targetSupplier); err != nil {
+			if err := s.checkAccountProxies(ctx, cur, p); err != nil {
 				return nil, err
-			}
-			if p.ProxyID == nil {
-				if err := s.checkTransferKeepsBinding(ctx, cur.ProxyID, cur.SupplierUserID, targetSupplier); err != nil {
-					return nil, err
-				}
 			}
 		}
 	}
 	// 变更前逐个查旧组 + 替换目标组并集（upstream_key 批量变更 →
 	// clients 失效）。
-	var gids []int64
-	for _, id := range ids {
-		gs, err := s.store.GetAccountGroups(ctx, id)
-		if err != nil {
-			s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
-			continue
-		}
-		gids = append(gids, gs...)
-	}
+	gids, ungrouped := s.accountBatchGroups(ctx, ids)
 	if p.GroupIDs != nil {
 		gids = append(gids, (*p.GroupIDs)...)
+		ungrouped = ungrouped && len(*p.GroupIDs) == 0
 	}
+	p.ExpectedLifecycleRevision = nil // 批量没有单账号 If-Match 语义。
 	results, err := s.store.UpdateAccountsBatch(ctx, ids, p)
 	if err != nil {
 		return nil, mapRepoErr(err)
 	}
 	// clients 失效判据来自 repository 回显的**真实变更集**：只有身份类字段真的
 	// 变了才失效（幂等重写不再白白断连）。
-	s.publishAccountChange(ctx, accountPatchChange(gids, results), p.Enabled != nil)
+	s.publishAccountChange(ctx, accountPatchChange(gids, results, ungrouped), p.Enabled != nil)
 	return results, nil
 }
 

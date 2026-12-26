@@ -110,6 +110,31 @@ func TestUpstreamModelsEndpoint(t *testing.T) {
 	}
 }
 
+func TestProbeFirstEnabledEgressTemplateModels(t *testing.T) {
+	store := newFakeStore()
+	seedTemplateModelsTemplate(store, 7, "tpl", credential.TypeAPIKey, "https://upstream.example")
+	a := seedTemplateModelsAccount(store, 1, 7, "sk-models", true)
+	require.NoError(t, a.SetProxyIDs([]int64{7, 8, 9}))
+	tail := domain.Proxy{ID: 9, Scheme: domain.ProxySchemeHTTP, Host: "p9.example", Port: 3128, Enabled: true}
+	store.proxies[9] = &fakeProxyRow{p: tail}
+	a.AdditionalProxies = []*domain.Proxy{nil, &tail}
+	lister := &fakeUpstreamModelLister{}
+	svc := newTemplateModelsService(t, store, lister, nil)
+	_, err := svc.FetchTemplateUpstreamModels(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, "p9.example", lister.last.Egress.Host)
+	store.proxies[7] = &fakeProxyRow{p: domain.Proxy{ID: 7, Enabled: true}}
+	_, err = svc.FetchTemplateUpstreamModels(context.Background(), 7)
+	require.NoError(t, err)
+	require.Equal(t, "p9.example", lister.last.Egress.Host)
+	delete(store.proxies, 7)
+	delete(store.proxies, 9)
+	a.AdditionalProxies[1] = nil
+	_, err = svc.FetchTemplateUpstreamModels(context.Background(), 7)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Equal(t, 2, lister.calls, "缺失或不可见的绑定不得退直连")
+}
+
 // TestFetchTemplateUpstreamModelsStored 钉住已存模板路径的判定顺序与全部失败面：
 // 类型资格 → 选账号 → 生效 base_url → 出口 fail-closed → 执行面。
 func TestFetchTemplateUpstreamModelsStored(t *testing.T) {

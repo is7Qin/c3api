@@ -25,6 +25,9 @@ helm install c3api ./deploy/helm \
 
 ## Upgrading
 
+**Crossing schema 0025 requires downtime.** Follow the [account egress steps](#account-egress-0025)
+before running the upgrade. Do not use automatic rollback for this release.
+
 ```bash
 helm upgrade c3api ./deploy/helm -f my-values.yaml
 ```
@@ -49,12 +52,42 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
-This image requires schema **0023**. `-migrate up -target N` stops at N (0 =
+This image requires schema **0025**. `-migrate up -target N` stops at N (0 =
 image head); it never downgrades a newer database. Even when nothing is applied,
 the CLI provisions daily partitions for the version **actually reached**: six
 parents from 0001, `attempt_logs` from 0003 and `usage_org_group_hourly` from
 0021. A missing required parent is an error. Check `-migrate status` before
 retrying: completed migrations have already committed.
+
+### Account egress (0025)
+
+`0025_account_egress` adds columns but keeps the contract at 0024. An older
+image can appear ready while ignoring all but the first proxy and looking up
+BPS credentials by identity revision instead of the independent auth epoch.
+**Never mix versions or roll back the image against a 0025 database.**
+
+1. Verify a restorable backup. Drain traffic, scale **all** gateway deployments
+   sharing the database to zero (`kubectl scale deploy/<name> --replicas=0`)
+   and confirm the old pods have stopped. Keep them stopped.
+2. Wait at least **20 seconds** for Redis discovery heartbeats to expire. If
+   `-migrate up` reports live members or cannot reach Redis, resolve that
+   before retrying. An empty heartbeat set alone does not prove pods stopped.
+3. Migrate with the **new image**. From 0024, the `helm upgrade` pre-upgrade
+   Job runs `-migrate up`. If an earlier contract is pending, complete its
+   prerequisites below and run `-migrate up -allow-contract` manually first.
+4. After migration succeeds, restore the desired replica count with **only the
+   new image**. If the Job fails, keep replicas at zero, check `-migrate status`
+   and fix the failure before retrying.
+
+**Downgrading to 0024:** Prefer a forward fix or restore a verified pre-upgrade
+backup. The down migration refuses to drop either column if any account has
+nonempty `additional_proxy_ids` or a non-null `bps_auth_epoch` different from
+`identity_revision`. A refusal leaves the data and migration ledger intact.
+Use the **0025** application to reduce each account to one proxy or direct
+access, then reauthorize affected BPS accounts. Do not overwrite epochs by
+hand. Drain and stop all replicas again, run `-migrate down -allow-destructive`
+with the 0025 image and confirm head **0024** with `-migrate status`. Run
+`-migrate verify` with the intended image before starting it.
 
 ### One-time contract step (probe facts-only release)
 
@@ -118,9 +151,9 @@ A later release carries `0024_subscription_contract` — the tree's **third**
   (subscription, cycle, segment) (`orders_one_pending_segment`);
 - one partial index `orders_subscription_slot` used by the subscription sweep.
 
-**`migrate.RequiredVersion` stays 23** (the binary does not depend on the new
-constraints: it serves a head-23 database normally), while **`DBContract` moves
-13 → 24**. The asymmetry therefore points one way only:
+For the **0024 binary only**, `migrate.RequiredVersion` stayed 23 while
+`DBContract` moved from 13 to 24. The following comparison describes that
+release, not the current image, which requires 0025:
 
 | binary \ database | head 23, contract 13 | head 24, contract 24 |
 |---|---|---|
@@ -245,9 +278,9 @@ rather than assuming silence means a stuck lock.
 
 **Prefer a forward fix or restore a verified backup**, especially after money,
 organization or subscription writes. `-migrate down -allow-destructive` removes
-**one** applied version. There is no `down -target`. From 0024 it reaches only
-0023, from 0023 only 0022, and from 0021 only 0020. **None of them permits
-starting a head-15 image.**
+**one** applied version. There is no `down -target`. From 0025 it reaches only
+[0024](#account-egress-0025), from 0024 only 0023, from 0023 only 0022, and
+from 0021 only 0020. **None of them permits starting a head-15 image.**
 
 Before considering a step, check `-migrate status` with the current image, read
 that version's `ROLLBACK DROPS` and prerequisites, drain work, stop all replicas
@@ -260,9 +293,9 @@ exit is not proof that the intended image can serve. In particular:
   or column changes, so no data is lost — but the database stops enforcing
   "one pending subscription order per user" (the application-side cleanup still
   closes the previous one) and deleting a user can fail again with `23503`
-  while credit rows exist. The current image keeps serving (head 23 is still at
-  `RequiredVersion`), and a later re-run of the contract meets the same
-  duplicate-row preconditions.
+  while credit rows exist. The 0024 image can still serve at head 23; the 0025
+  image cannot. A later re-run of the contract meets the same duplicate-row
+  preconditions.
 - **0023 → 0022** drops subscription history and the subscription fields on
   orders. Export active subscriptions, plans, cycles and events first. The
   current image will start read-only on 0022.

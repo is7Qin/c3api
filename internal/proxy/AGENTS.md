@@ -405,15 +405,19 @@
   新增/删除站点必须同步该表）。
 - **入口字段投影**：REST JSON 与 WS 首帧都在 `json.Valid` 后由 `scanRequestFields` 单遍按解码键名拒绝重复
   `model` / `stream`。REST 六个入口字段只读裸键首值，WS 首帧用解码键名；两种 Responses 的
-  `previous_response_id` 同取解码键名的首值（即使为 null 或空串），不新增重复拒绝键；受管文件另按
-  `inspectMedia` 校验歧义。仅 Chat 借用原始 `messages`，续接 ID 独立持有，不改变等待字节预算。
+  `previous_response_id` 按解码键名取值，重复（含首值为 null 或空串）时不取 ID，只标记歧义。
+  不在扫描层一律拒绝：静态车道 400，SDK 车道保留原文、禁止换到未绑定的静态账号；受管文件仍由
+  `inspectMedia` 独立校验歧义。仅 Chat 借用原始 `messages`，续接 ID 独立持有。
   直连文本 HTTP 的非空无转义模型可经 `directRequestModel` 复用本跳 `RequestedModel`，目标仍是
   `sel.Model`；独立调用、非规范模型和转换体按各自 wire 取值，不在改写后复用原始偏移。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（REST 复用 `scanRequestFields` 的裸键首值，WS 取首帧）。
-  入口只记原始切片，会话簿只在 Codex 尝试里构造 `ConversationKey` 时物化；转换车道用入口
-  原始头与原始体。提取的标识用于 `ConversationKey`（SHA-256）与粘性哈希，不额外写入报文或日志。
+  入口只记原始切片，首次构造 Codex 会话键时才物化；出口定型和 SDK 共用本跳 `bookKey`，
+  重试时只清此键，不清计费所需的 `convBody`。转换车道也用入口原始头体，不额外写入报文或日志。
+  **BPS 的 REST → WS 复用键独立**：头同样优先取线程；体只认解码键名 `conversation_id` 再
+  `session_id`，任一逻辑键重复就放弃体来源。`bpsKey` 按请求复用，不替代粘性哈希或计费身份。
+  等待时两种借用共享的原体只计一次；改写后若仅 BPS 借用，首派前留摘要释放原体。
   **唯一有界例外**：`risk.go` 的可选计费策略只取显式粘性来源（Session-Id 优先；体键按完整 JSON 解码，
   非空、无控制字符、最多 256 UTF-8 字节，排除凭据）。仅 Codex（含 SIWC）Responses 明确声明
   `cyber_policy` 输入拒绝时，每请求或已确认 WS 轮最多一次，由 `risk.Engine` 在入队前独立复制，

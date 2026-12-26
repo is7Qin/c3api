@@ -71,11 +71,16 @@ func TestIngressProjectionWSIdentity(t *testing.T) {
 
 func TestIngressProjectionPrevious(t *testing.T) {
 	for _, tc := range []struct{ raw, want string }{
-		{`null`, ""}, {`[]`, ""}, {`{"input":[{"previous_response_id":"nested"}]}`, ""},
-		{`{"previous_response_id":"first","previous_response_id":"second"}`, "first"},
+		{`null`, ""}, {`[]`, ""}, {`[{"previous_response_id":"nested"}]`, ""},
+		{`{"input":[{"previous_response_id":"nested"}]}`, ""}, {`{"previous_response_id":null}`, ""},
+		{`{"previous_\\u0072esponse_id":"other"}`, ""},
+		{`{"previous_response_id":"first","previous_response_id":"second"}`, ""},
 		{`{"previous_response_id":null,"previous_response_id":"second"}`, ""},
 		{`{"previous_response_id":"","previous_response_id":"second"}`, ""},
-		{`{"previous_\u0072esponse_id":"ab\/c\u0031","previous_response_id":"second"}`, "ab/c1"},
+		{`{"previous_response_id":false,"previous_response_id":null}`, ""},
+		{`{"previous_\u0072esponse_id":"ab\/c\u0031","previous_response_id":"second"}`, ""},
+		{`{"previous_\u0072esponse_id":"ab\/c\u0031"}`, "ab/c1"},
+		{`{"previous_\u0072esponse_id":null,"previous_response_\u0069d":"second"}`, ""},
 		{`{"previous_response_id":false}`, "false"}, {`{"previous_response_id":true}`, "true"},
 		{`{"previous_response_id":1.20e+3}`, "1200"}, {`{"previous_response_id":9007199254740993}`, "9007199254740993"},
 		{`{"previous_response_id": { "a":true } ,"model":"late"}`, `{ "a":true }`},
@@ -87,8 +92,16 @@ func TestIngressProjectionPrevious(t *testing.T) {
 			var vals [6][]byte
 			dup, hints := scanRequestFields(body, format, &vals)
 			require.Empty(t, dup)
-			require.Equal(t, gjson.GetBytes(body, "previous_response_id").String(), hints.prevID, tc.raw)
-			require.Equal(t, tc.want, hints.prevID, tc.raw)
+			prev := gjson.GetBytes(body, "previous_response_id")
+			id, ambiguous := hints.prevID, hints.prevAmbiguous
+			if prev.Exists() && duplicateTopLevelKey(body, []string{"previous_response_id"}) != "" {
+				require.True(t, ambiguous, tc.raw)
+				require.Empty(t, id, tc.raw)
+			} else {
+				require.False(t, ambiguous, tc.raw)
+				require.Equal(t, prev.String(), id, tc.raw)
+			}
+			require.Equal(t, tc.want, id, tc.raw)
 			require.Nil(t, hints.messages)
 		}
 	}
@@ -102,6 +115,12 @@ func TestIngressProjectionBinding(t *testing.T) {
 	hold.Handle.Release()
 	w := httptest.NewRecorder()
 	f.HandleResponses(w, contResponsesReq(`{"previous_\u0072esponse_id":"resp_\u0070rev","previous_response_id":"missing","model":"gpt-4o","input":"next"}`))
+	require.Equal(t, 400, w.Code, w.Body.String())
+	require.Empty(t, f.calls)
+	require.Zero(t, hook.n.Load())
+
+	w = httptest.NewRecorder()
+	f.HandleResponses(w, contResponsesReq(`{"previous_\u0072esponse_id":"resp_\u0070rev","model":"gpt-4o","input":"next"}`))
 	require.Equal(t, 200, w.Code, w.Body.String())
 	require.Len(t, f.calls, 1)
 	require.Equal(t, attempt.AccountID, f.calls[0].AccountID)

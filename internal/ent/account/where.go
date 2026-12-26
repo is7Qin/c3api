@@ -155,6 +155,11 @@ func CreatedAt(v time.Time) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldCreatedAt, v))
 }
 
+// BpsAuthEpoch applies equality check predicate on the "bps_auth_epoch" field. It's identical to BpsAuthEpochEQ.
+func BpsAuthEpoch(v int64) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldBpsAuthEpoch, v))
+}
+
 // NameEQ applies the EQ predicate on the "name" field.
 func NameEQ(v string) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldName, v))
@@ -1143,6 +1148,56 @@ func CreatedAtLT(v time.Time) predicate.Account {
 // CreatedAtLTE applies the LTE predicate on the "created_at" field.
 func CreatedAtLTE(v time.Time) predicate.Account {
 	return predicate.Account(sql.FieldLTE(FieldCreatedAt, v))
+}
+
+// BpsAuthEpochEQ applies the EQ predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochEQ(v int64) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochNEQ applies the NEQ predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochNEQ(v int64) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochIn applies the In predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochIn(vs ...int64) predicate.Account {
+	return predicate.Account(sql.FieldIn(FieldBpsAuthEpoch, vs...))
+}
+
+// BpsAuthEpochNotIn applies the NotIn predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochNotIn(vs ...int64) predicate.Account {
+	return predicate.Account(sql.FieldNotIn(FieldBpsAuthEpoch, vs...))
+}
+
+// BpsAuthEpochGT applies the GT predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochGT(v int64) predicate.Account {
+	return predicate.Account(sql.FieldGT(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochGTE applies the GTE predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochGTE(v int64) predicate.Account {
+	return predicate.Account(sql.FieldGTE(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochLT applies the LT predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochLT(v int64) predicate.Account {
+	return predicate.Account(sql.FieldLT(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochLTE applies the LTE predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochLTE(v int64) predicate.Account {
+	return predicate.Account(sql.FieldLTE(FieldBpsAuthEpoch, v))
+}
+
+// BpsAuthEpochIsNil applies the IsNil predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochIsNil() predicate.Account {
+	return predicate.Account(sql.FieldIsNull(FieldBpsAuthEpoch))
+}
+
+// BpsAuthEpochNotNil applies the NotNil predicate on the "bps_auth_epoch" field.
+func BpsAuthEpochNotNil() predicate.Account {
+	return predicate.Account(sql.FieldNotNull(FieldBpsAuthEpoch))
 }
 
 // HasTemplate applies the HasEdge predicate on the "template" edge.

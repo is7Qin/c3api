@@ -430,12 +430,14 @@ func toDomainAccountWithTemplateScope(a *ent.Account, scope *TemplateLoadScope) 
 	if a.SupplierUserID != nil {
 		d.SupplierUserID = *a.SupplierUserID
 	}
-	// 出口代理绑定（spec-proxy-pool §3.2）：列 NULL = 直连（nil）。本函数**只**投影
-	// ProxyID 这一列，`d.Proxy` 恒留 nil：展开是读路径的事，且只有两处——
+	if a.BpsAuthEpoch != nil {
+		d.BPSAuthEpoch = *a.BpsAuthEpoch
+	}
+	// 原序保留所有绑定（包括损坏、缺失或不可见的成员）。展开是读路径的事，且只有两处——
 	// `account_repo.expandProxies`（账号读面：创建/单读/列表，scope-aware，「看不见的代理
 	// 就不展开」）与 `group_repo.expandAccountProxy`（快照装载，全量）。本函数属于
 	// "ent 行 → 领域对象"的最底层，把展开塞进来会让上面两处的口径混成一处。
-	d.ProxyID = a.ProxyID
+	d.ProxyID, d.AdditionalProxyIDs = a.ProxyID, a.AdditionalProxyIds
 	// d.Ext 不在这里投影：账号侧 ext 边的唯一 eager-load 调用点是
 	// account_repo.GetAccountWithTemplate（projectAccountExtEdge），快照路径则由
 	// group_repo 的合并点写入（mergeExtSnapshotRow）——两处都需要**模板类型**才能

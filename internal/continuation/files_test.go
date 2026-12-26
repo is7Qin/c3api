@@ -4,6 +4,7 @@ package continuation
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/redisx"
 )
 
@@ -25,6 +27,98 @@ func fileFixture(t *testing.T) (*miniredis.Miniredis, *Store, FileOwner, FileRec
 	return mr, s, FileOwner{9007199254740993, 9007199254740995, 9007199254740997}, FileRecord{
 		ID: "file-test", Filename: "录音.wav", Bytes: 42, CreatedAt: now.Unix(), ExpiresAt: now.Unix() + 3600,
 		TemplateID: 9007199254740999, Binding: Binding{AccountID: 9007199254741001, Fingerprint: fp(t), IdentityRevision: 9007199254741003},
+	}
+}
+
+func TestFileEgressLegacyRevoke(t *testing.T) {
+	mr, s, owner, rec := fileFixture(t)
+	ctx := t.Context()
+	// Independent pre-pin encoding: a changed Binding shape must not break bytewise revoke.
+	fingerprint, err := json.Marshal(rec.Binding.Fingerprint)
+	require.NoError(t, err)
+	body := fmt.Sprintf(`{"ID":"file-test","Filename":"录音.wav","Bytes":42,"CreatedAt":%d,"ExpiresAt":%d,"TemplateID":9007199254740999,"Binding":{"AccountID":9007199254741001,"Fingerprint":%s,"IdentityRevision":9007199254741003,"RedisAcked":true}}`, rec.CreatedAt, rec.ExpiresAt, fingerprint)
+	index := owner.index()
+	wire := append(s.fileTag(index, body), body...)
+	ttl, err := s.fileEval(ctx, publishFileLua, index, rec.ID, wire, rec.CreatedAt, rec.ExpiresAt)
+	require.NoError(t, err)
+	require.Equal(t, time.Hour.Milliseconds(), ttl)
+	got, err := s.LookupFiles(ctx, owner, []string{rec.ID})
+	require.NoError(t, err)
+	rec.Binding.RedisAcked = true
+	require.Equal(t, []FileRecord{rec}, got)
+	require.NoError(t, s.RevokeFile(ctx, owner, got[0]))
+	fence, err := mr.Get(filePrefix + rec.ID)
+	require.NoError(t, err)
+	require.Empty(t, fence)
+}
+
+func TestFileEgressPin(t *testing.T) {
+	_, s, owner, rec := fileFixture(t)
+	ctx := t.Context()
+	key := domain.EgressResourceKey{1, 15: 2}
+	for _, pin := range []domain.EgressPin{{ProxyID: 7}, {Key: key}, {ProxyID: -1, Key: key}} {
+		rec.Binding.Egress = pin
+		require.ErrorIs(t, s.PublishFile(ctx, owner, rec), errFileData)
+		require.ErrorIs(t, s.RevokeFile(ctx, owner, rec), errFileData)
+	}
+	rec.Binding.Egress = domain.EgressPin{ProxyID: 9007199254740993, Key: key}
+	require.NoError(t, s.PublishFile(ctx, owner, rec))
+	got, err := s.LookupFiles(ctx, owner, []string{rec.ID})
+	require.NoError(t, err)
+	rec.Binding.RedisAcked = true
+	require.Equal(t, []FileRecord{rec}, got)
+	otherID, otherKey, legacy := rec, rec, rec
+	otherID.Binding.Egress.ProxyID++
+	otherKey.Binding.Egress.Key[0]++
+	legacy.Binding.Egress = domain.EgressPin{}
+	for _, stale := range []FileRecord{otherID, otherKey, legacy} {
+		require.ErrorIs(t, s.RevokeFile(ctx, owner, stale), ErrFileConflict)
+	}
+	listed, err := s.ListFiles(ctx, owner)
+	require.NoError(t, err)
+	require.Equal(t, got, listed)
+	require.NoError(t, s.RevokeFile(ctx, owner, listed[0]))
+}
+
+func TestFileEgressExpiredPinBeforeLegacy(t *testing.T) {
+	_, s, owner, legacy := fileFixture(t)
+	ctx := t.Context()
+	short := legacy
+	short.ID, short.ExpiresAt = "file-short", short.CreatedAt+1
+	short.Binding.Egress = domain.EgressPin{ProxyID: 7, Key: domain.EgressResourceKey{1}}
+	require.NoError(t, s.PublishFile(ctx, owner, short))
+	require.NoError(t, s.PublishFile(ctx, owner, legacy))
+	// A pin in a row expiring during the command must not survive into the next row.
+	now := time.Unix(legacy.CreatedAt, 0)
+	s.now = func() time.Time { now = now.Add(time.Second); return now }
+	got, err := s.ListFiles(ctx, owner)
+	require.NoError(t, err)
+	legacy.Binding.RedisAcked = true
+	require.Equal(t, []FileRecord{legacy}, got)
+}
+
+func TestFileEgressMalformedWire(t *testing.T) {
+	mr, s, owner, rec := fileFixture(t)
+	ctx := t.Context()
+	require.NoError(t, s.PublishFile(ctx, owner, rec))
+	key := filePrefix + rec.ID
+	wire, err := mr.Get(key)
+	require.NoError(t, err)
+	for _, extra := range []string{
+		`"Egress":null`, `"Egress":{}`, `"Egress":{"ProxyID":3}`, `"Egress":{"Key":[1]}`,
+		`"Egress":{"ProxyID":3,"Key":[1]}`, `"Egress":{"ProxyID":3},"Egress":null`,
+		`"Egress":{"ProxyID":3,"Key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}`,
+		`"Egress":{"ProxyID":0,"Key":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}`,
+		`"Egress":{"ProxyID":3,"ProxyID":3,"Key":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}`,
+		`"proxy_id":"3"`, `"egress_key":"ab0000000000000000000000000000cd"`, `"RedisAcked":true`,
+	} {
+		// Re-sign so the decoder, not the MAC, must reject a malformed or mixed shape.
+		body := strings.TrimSuffix(wire[16:], `}}`) + `,` + extra + `}}`
+		bad := append(s.fileTag(owner.index(), body), body...)
+		require.NoError(t, s.client.Set(ctx, key, bad, time.Hour).Err())
+		got, err := s.LookupFiles(ctx, owner, []string{rec.ID})
+		require.ErrorIs(t, err, errFileData, "extension: %s", extra)
+		require.Nil(t, got)
 	}
 }
 

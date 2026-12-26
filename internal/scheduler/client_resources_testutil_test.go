@@ -48,14 +48,30 @@ func (r *recordingResources) batch(i int) domain.ResourceBatch {
 	return r.batches[i]
 }
 
-// retained 第 i 批里账号 id 的保留键（action != Retain ⇒ false）。
-func (r *recordingResources) retained(i int, id int64) ([]domain.EgressResourceKey, bool) {
-	for _, d := range r.batch(i).Directives {
+func keepKeys(d domain.AccountResourceDirective) []domain.EgressResourceKey {
+	keys := make([]domain.EgressResourceKey, len(d.Keep))
+	for i, r := range d.Keep {
+		keys[i] = r.Key
+	}
+	return keys
+}
+
+func retainedDirective(batch domain.ResourceBatch, id int64) (domain.AccountResourceDirective, bool) {
+	for _, d := range batch.Directives {
 		if d.AccountID == id && d.Action == domain.ResourceRetain {
-			return d.Keep, true
+			return d, true
 		}
 	}
-	return nil, false
+	return domain.AccountResourceDirective{}, false
+}
+
+// retained 第 i 批里账号 id 的保留键（action != Retain ⇒ false）。
+func (r *recordingResources) retained(i int, id int64) ([]domain.EgressResourceKey, bool) {
+	d, ok := retainedDirective(r.batch(i), id)
+	if !ok {
+		return nil, false
+	}
+	return keepKeys(d), true
 }
 
 // deleted 第 i 批里被点名删除的账号集合。

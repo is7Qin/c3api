@@ -563,6 +563,52 @@ func TestProbeCredentialMissing(t *testing.T) {
 	}
 }
 
+func TestProbeFirstEnabledEgress(t *testing.T) {
+	bind := func(a *domain.Account) {
+		require.NoError(t, a.SetProxyIDs([]int64{7, 8, 9}))
+		a.Proxy = &domain.Proxy{ID: 7, Scheme: domain.ProxySchemeHTTP, Host: "p7.example", Port: 3128}
+		a.AdditionalProxies = []*domain.Proxy{
+			{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "p8.example", Port: 3128, Enabled: true},
+			{ID: 9, Scheme: domain.ProxySchemeHTTP, Host: "p9.example", Port: 3128, Enabled: true},
+		}
+	}
+	t.Run("static", func(t *testing.T) {
+		a := probeAccountFor(staticProbeTemplate())
+		bind(a)
+		prober := &fakeAccountProber{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+		svc := newProbeSvc(&probeReadOnlyStore{acc: a}, prober, nil)
+		req := AccountProbeRequest{Model: "m1", Format: domain.FormatOpenAIChat}
+		for range 3 {
+			_, err := svc.ProbeAccount(context.Background(), a.ID, req)
+			require.NoError(t, err)
+			require.Equal(t, "p8.example", prober.spec.Egress.Host, "探测不轮询、不依赖业务调度器")
+		}
+		a.Proxy = &domain.Proxy{ID: 7, Enabled: true}
+		_, err := svc.ProbeAccount(context.Background(), a.ID, req)
+		require.NoError(t, err)
+		require.Equal(t, "p8.example", prober.spec.Egress.Host, "零规格首项不得遮住可用尾项")
+		a.AdditionalProxies = []*domain.Proxy{nil, nil}
+		_, err = svc.ProbeAccount(context.Background(), a.ID, req)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.Equal(t, 4, prober.calls, "没有可见且可用的成员时不得直连")
+	})
+	t.Run("BPS", func(t *testing.T) {
+		store := bpsProbeStore(t, bpsProbeTemplate())
+		bind(store.acc)
+		store.acc.Proxy = nil
+		bps := &fakeBPSProbe{result: domain.ProbeResult{Success: true, StatusCode: 200}}
+		svc := newBPSProbeSvc(store, bps, nil)
+		req := AccountProbeRequest{Model: "gpt-5.6-sol", Format: domain.FormatOpenAIResponses}
+		_, err := svc.ProbeAccount(context.Background(), store.acc.ID, req)
+		require.NoError(t, err)
+		require.Equal(t, "p8.example", bps.req.Egress.Host)
+		store.acc.AdditionalProxies[0] = &domain.Proxy{ID: 8, Enabled: true}
+		_, err = svc.ProbeAccount(context.Background(), store.acc.ID, req)
+		require.NoError(t, err)
+		require.Equal(t, "p9.example", bps.req.Egress.Host, "零规格中间项不得遮住可用尾项")
+	})
+}
+
 // TestProbeEgressFailClosed A12：绑定存在但不可用 ⇒ 400 且不调用 Prober
 // （绝不回落直连）；绑定可用 ⇒ spec 携带该出口规格。
 func TestProbeEgressFailClosed(t *testing.T) {
@@ -573,6 +619,7 @@ func TestProbeEgressFailClosed(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "missing-row", proxy: nil, wantErr: true},
+		{name: "zero-spec-is-direct", proxy: &domain.Proxy{ID: proxyID, Enabled: true}, wantErr: true},
 		{name: "disabled", proxy: &domain.Proxy{ID: proxyID, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 3128, Enabled: false}, wantErr: true},
 		{name: "enabled", proxy: &domain.Proxy{ID: proxyID, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 3128, Enabled: true}, wantErr: false},
 	}

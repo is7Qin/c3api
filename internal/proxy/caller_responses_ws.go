@@ -189,7 +189,8 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(first))
-	in.prevID, in.protocol, in.client = hints.prevID, contProtocolWS, client
+	in.prevID, in.prevAmbiguous = hints.prevID, hints.prevAmbiguous
+	in.protocol, in.client = contProtocolWS, client
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
 		_ = writeCodexInvalidBodyFrameMessage(ctx, client, err.Error())
@@ -207,7 +208,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		if d.local == errAdmissionCancelled {
 			return
 		}
-		if d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
+		if d.local == errContAmbiguous || d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
 			_ = writeWSLocalError(ctx, client, d.local.status, d.local.msg)
 			wsCloseAfterError(client, queued)
 			return

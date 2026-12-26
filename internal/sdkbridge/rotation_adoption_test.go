@@ -136,7 +136,7 @@ func TestOAuthLeaseOrder(t *testing.T) {
 			c.OAuthToken, c.CredentialDigest, c.CredentialGeneration = "c", digestRotateNew, 3
 			current := prepareSnapshot(t, a, c)
 			require.True(t, prior.entry != current.entry && prior.Owner() == current.Owner())
-			bucket := a.clientOnEgress(current.entry, a.DirectEgress(), domain.CodexResponsesTransportDefault)
+			bucket := a.clientOnEgress(current, a.DirectEgress(), domain.CodexResponsesTransportDefault)
 
 			// A hit is also an ordering observation. A late B at 4 must not undo C at 5.
 			c.CredentialGeneration, c.FailureEpoch = 5, 3
@@ -158,7 +158,7 @@ func TestOAuthLeaseOrder(t *testing.T) {
 			p := prepareSnapshot(t, a, late)
 			if late.IdentityRevision < c.IdentityRevision {
 				require.True(t, p.entry != current.entry && p.entry.auth != current.entry.auth && p.Owner() == CredOwner(&late))
-				require.True(t, a.clientOnEgress(p.entry, a.DirectEgress(), domain.CodexResponsesTransportDefault) != bucket)
+				require.True(t, a.clientOnEgress(p, a.DirectEgress(), domain.CodexResponsesTransportDefault) != bucket)
 				a.rotateWriteback(p.entry, "late", "late-rt")
 				require.Zero(t, len(store.snapshot()))
 			} else {
@@ -168,7 +168,7 @@ func TestOAuthLeaseOrder(t *testing.T) {
 			require.EqualValues(t, 3, current.entry.failureEpoch.Load())
 			b.CredentialGeneration = 4
 			require.True(t, prepareSnapshot(t, a, b).entry == current.entry)
-			require.True(t, a.clientOnEgress(current.entry, a.DirectEgress(), domain.CodexResponsesTransportDefault) == bucket)
+			require.True(t, a.clientOnEgress(current, a.DirectEgress(), domain.CodexResponsesTransportDefault) == bucket)
 			// Even a compatible lower K can't move the ordering fence forward.
 			older := c
 			older.IdentityRevision, older.CredentialGeneration, older.FailureEpoch = 1, 99, 10
@@ -177,7 +177,7 @@ func TestOAuthLeaseOrder(t *testing.T) {
 			c.CredentialGeneration, c.OAuthRefreshToken, c.CredentialDigest = 6, "newer", [32]byte{3}
 			next := prepareSnapshot(t, a, c)
 			require.True(t, next.entry != current.entry && a.clients.isCurrent(next.entry))
-			require.True(t, a.clientOnEgress(next.entry, a.DirectEgress(), domain.CodexResponsesTransportDefault) != bucket)
+			require.True(t, a.clientOnEgress(next, a.DirectEgress(), domain.CodexResponsesTransportDefault) != bucket)
 		})
 	}
 }

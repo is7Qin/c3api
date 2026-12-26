@@ -227,11 +227,11 @@ type attemptState struct {
 // 致）：
 //   - code：0=连接级/凭据错、4xx、429、5xx（WS 拨号 5xx 归原样——修复性声明）
 //   - handled=true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
-//     已写出无记录），仅流内 4xx 可用 code + callErr 回传观测证据，不再分类、写出
-//     或释放；false → respBody/callErr 供骨架分类
-//   - respBody：上游拒绝内容（HTTP 原体、WS 拨号仅上游 message）或明确的协议拒绝。
+//     已写出无记录），流内 4xx 可用 code + callErr 回传观测证据，countTokens 传输失败
+//     以 code=0 + callErr 回传出口证据。不再分类、写出或释放；false → 供骨架分类。
+//   - respBody：可公开的上游拒绝内容（HTTP 原体、WS 拨号仅上游 message）或明确的协议拒绝。
 //   - callErr：内部原因链，供分类和诊断，不能冒充拒绝体；Warn 由 attempt 内部代发。
-//     **code==0 必须带 callErr**：typed retry matrix 的网络判据就是
+//     **handled=false 且 code==0 必须带 callErr**：typed retry matrix 的网络判据就是
 //     `code==0 && callErr != nil`（retryOutcomeForAttempt），缺它 = 不迁移。
 type upstreamAttempt interface {
 	call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, body []byte, st attemptState) (code int, respBody []byte, hdr http.Header, handled bool, callErr error)
@@ -416,7 +416,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 		}
 		lastSel = sel
-		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow)
+		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow, scheduler.SelectedPin(&plan))
 		openDispatch = dispatch
 		// 上游耗时（attempt_logs.latency_ms）：只量真实 dispatch 的两端。成功路径
 		// 只多一次 clock gettime（time.Since 留在 handled 判定之后——成功那跳连
@@ -429,6 +429,10 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			if callErr == nil {
 				return // 普通终态：成功、断开、本地拒绝或无直接证据的读错。
+			}
+			if code == 0 { // countTokens writes its own terminal transport response.
+				noteProxyFailure(ctx, &plan, callErr)
+				return
 			}
 			respBody = nil // 已收尾只认本跳原始读错，不从响应体推断来源。
 		} else {
@@ -471,7 +475,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			lastBody = nil
 		}
 		var terminate bool
-		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(ctx, w, format, reqID, groupID, start, reqModel, mapped, sel, failure, respBody, hdr, callErr, st, sink)
+		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(ctx, w, format, reqID, groupID, start, reqModel, mapped, sel, &plan, failure, respBody, hdr, callErr, st, sink)
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
@@ -482,6 +486,9 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			return
+		}
+		if advice.Unsent && limit.classified && !limit.punish && !st.turnRetryUsed {
+			limit.previous = scheduler.DispatchedEgress(&plan)
 		}
 		// plan-aware retry gating: committed/ambiguous/client-cancel/hard-continuation
 		// do not migrate. The typed retry matrix consumes the canonical attempt
@@ -538,6 +545,7 @@ func (p *Proxy) failoverPrecheckPrice(ctx context.Context, w http.ResponseWriter
 // The 429 health action, replay eligibility and response use one rule decision,
 // even if the rule table changes during the delay.
 type limitDecision struct {
+	previous           domain.EgressPin // retry-only value, captured before release; not a continuation pin
 	then               domain.RuleThen
 	classified, punish bool
 }
@@ -552,7 +560,7 @@ type limitDecision struct {
 // （S3 的 (request_id, attempt_ordinal) 去重锚）。**只有本函数里的三处产出点与
 // writeFailoverExhausted 填值**，其余（recordRejected / record / codex 本地拒绝 /
 // caller 侧 handled=true 终态）一律 NULL——它们没有 attempt 语义。
-func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool, limit limitDecision) {
+func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, plan *scheduler.AttemptPlan, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool, limit limitDecision) {
 	code := int(failure.HTTPStatus)
 	// 首字节前客户端断连（分类正确性，用户实证：模型思考期取消常见）：
 	// 入口 ctx 已取消 → SDK 返回 context.Canceled（statusOf=0）。这是
@@ -659,7 +667,10 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWrit
 			AccountID: sel.AccountID, Kind: kind, HTTPStatus: hp,
 			Model: sel.Model, ErrorMessage: lastErrMsg,
 		})
-		if punish {
+		// The 499 gate above already decided cancellation. Checking the client
+		// again here could turn a confirmed proxy failure into an account penalty.
+		isolated := kind == rule.KindNetwork && scheduler.NoteProxyFailure(plan, callErr, time.Now())
+		if punish && !isolated {
 			p.sched.MarkResult(sel.AccountID, kind, nil, code, lastErrMsg, sel.Model)
 		}
 	} else {

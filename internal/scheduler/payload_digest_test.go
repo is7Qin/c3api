@@ -362,14 +362,14 @@ func measureBenchCost(f func(b *testing.B)) benchCost {
 }
 
 // TestStaticDigestBuildCodexOAuthShapeCost 是 H7 的构造期半边：**真实形状夹具**
-// （token 2048B / refresh 256B）上 allocs/op == 10、B/op == 920。
+// （token 2048B / refresh 256B）上 allocs/op == 9、B/op == 888。
 //
 // 为什么必须用真实形状：旧夹具 OAuth 全空，`payloadDigestOf` 只对 24B 前像取摘要，
 // 测不到 2KB 令牌的成本；而"4096 够不够"正是这次要钉的事——所以在真实形状上断言
 // 分配数与空载荷形状**逐项相同**（摘要零堆分配 + 缓存位点不抬分配类）。
 //
-// 920 B/op 的构成（改前改后逐项不变）：snapshotStatic 760B → 768 分配类 + groupIDs
-// 拷贝 16B + 其余构造期小对象；10 allocs 与改前相同。
+// snapshotStatic 仍在 768 分配类；直连规格的 Spec.Key 将 SHA-256 结果写入栈上缓冲，
+// 不再为 Sum(nil) 分配 32B（920 → 888 B/op）。
 func TestStaticDigestBuildCodexOAuthShapeCost(t *testing.T) {
 	build := func(a domain.Account, tp *domain.Template, gids []int64) func(b *testing.B) {
 		return func(b *testing.B) {
@@ -386,24 +386,15 @@ func TestStaticDigestBuildCodexOAuthShapeCost(t *testing.T) {
 		payloadDigestPreimageLen(*a.Ext.CodexOAuthToken, *a.Ext.CodexOAuthRefreshToken),
 		got.allocsPerOp, got.bytesPerOp)
 	// 分配**次数**与 -race 无关，两种模式都断言。
-	require.Equal(t, int64(10), got.allocsPerOp,
+	require.Equal(t, int64(9), got.allocsPerOp,
 		"真实载荷形状不得增加分配：摘要必须留在 4096 的栈上缓冲内")
 	if racetest.Enabled {
-		// P3a 遗留：这里的两个判据是**精确字节数**，而 race 插桩会给部分分配加影子
-		// 元数据（本用例基线 -race 下 920 → 944 B/op）。精确字节数只在非 race 模式成立；
-		// race 模式保留分配次数断言（上面那条）与下面的日志，功能面不受影响。
-		t.Logf("race 模式：跳过精确 B/op 判据（插桩改变分配字节数，实测 920→944）")
+		// race 插桩会改变分配字节数；保留上面的精确分配次数断言。
+		t.Logf("race 模式：跳过精确 B/op 判据（实测 %d B/op）", got.bytesPerOp)
 		return
 	}
-	// 920 → 920：snapshotStatic 始终在 768 分配类里（实测 760B，见 payload_key_test.go
-	// 的两条尺寸门禁），故这一列对本单的改动不敏感。
-	//
-	// 这里**没有**「E 进键 +8B 而 bool 仍散开 ⇒ 776B ⇒ 896 档 ⇒ 1048」这回事：776 在
-	// E 进键之前并不存在。冻结基线 75380e98 实测 snapshotStatic = 760B / planKey = 392B
-	// （三枚布尔在那里本来就散开），加 E 是 400，叶子仍在 768 档内。三枚布尔收进一个
-	// 一字节的 planKeyFlags 是**顺路捡到的 16B 余量**，不是 E 的必需项。
-	require.Equal(t, int64(920), got.bytesPerOp,
-		"B/op 必须仍是 920：这是可观测的性能本体；它一涨就说明叶子越过 768 分配类或另加了字段")
+	require.Equal(t, int64(888), got.bytesPerOp,
+		"B/op 必须仍是 888：叶子不得越过 768 分配类，出口规格摘要不得另行分配")
 
 	// 对照：空载荷夹具与真实形状**逐项相同** ⇒ "真实形状补测"不是空谈，它证明的是
 	// 摘要成本与令牌长度无关（只与是否跨过 inlineCap 有关）。
@@ -412,9 +403,8 @@ func TestStaticDigestBuildCodexOAuthShapeCost(t *testing.T) {
 	require.Equal(t, empty, got, "空载荷与真实载荷的构造期成本必须逐项相同")
 }
 
-// TestStaticKeyOfCost 是 H7 的比较期半边：staticKeyOf ⇒ allocs/op == 1、B/op == 32
-// （叶子复用判据的唯一路径；改前 261–267 ns/op，改后载荷侧从"逐次读三枚明文字段"
-// 退化成"读回一枚 [32]byte"）。
+// TestStaticKeyOfCost 是 H7 的比较期半边：叶子复用只读冻结载荷摘要，
+// 直连规格的 Spec.Key 也零分配 ⇒ staticKeyOf 为 0 allocs/op、0 B/op。
 func TestStaticKeyOfCost(t *testing.T) {
 	a, tp, gids := digestCodexOAuthFixture()
 	av := newSnapshotStatic(a, tp, gids, directEgress(), nil)
@@ -425,13 +415,13 @@ func TestStaticKeyOfCost(t *testing.T) {
 		}
 	})
 	t.Logf("staticKeyOf：%d allocs/op，%d B/op（race=%v）", got.allocsPerOp, got.bytesPerOp, racetest.Enabled)
-	require.Equal(t, int64(1), got.allocsPerOp, "staticKeyOf 只允许 1 次分配（返回值的堆槽）")
+	require.Equal(t, int64(0), got.allocsPerOp, "staticKeyOf 必须零分配")
 	if racetest.Enabled {
 		// 同 P3a 遗留：精确字节数在 race 插桩下不成立（本用例本机恰好没漂，但同类
 		// 断言没有契约保证，按 racetest 的同一规则处理）：分配次数仍断言，字节数只 log。
 		return
 	}
-	require.Equal(t, int64(32), got.bytesPerOp, "staticKeyOf 的 B/op 是 32（现状值，与改前逐项相同）")
+	require.Equal(t, int64(0), got.bytesPerOp, "staticKeyOf 必须保持 0 B/op")
 }
 
 // TestConstructorPayloadEquivalenceClasses 钉住折叠**没有**拆分改前相同的载荷键：

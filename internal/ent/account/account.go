@@ -54,6 +54,10 @@ const (
 	FieldDeletedAt = "deleted_at"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
+	// FieldAdditionalProxyIds holds the string denoting the additional_proxy_ids field in the database.
+	FieldAdditionalProxyIds = "additional_proxy_ids"
+	// FieldBpsAuthEpoch holds the string denoting the bps_auth_epoch field in the database.
+	FieldBpsAuthEpoch = "bps_auth_epoch"
 	// EdgeTemplate holds the string denoting the template edge name in mutations.
 	EdgeTemplate = "template"
 	// EdgeGroups holds the string denoting the groups edge name in mutations.
@@ -106,6 +110,8 @@ var Columns = []string{
 	FieldUpdatedAt,
 	FieldDeletedAt,
 	FieldCreatedAt,
+	FieldAdditionalProxyIds,
+	FieldBpsAuthEpoch,
 }
 
 var (
@@ -143,6 +149,8 @@ var (
 	UpdateDefaultUpdatedAt func() time.Time
 	// DefaultCreatedAt holds the default value on creation for the "created_at" field.
 	DefaultCreatedAt func() time.Time
+	// DefaultAdditionalProxyIds holds the default value on creation for the "additional_proxy_ids" field.
+	DefaultAdditionalProxyIds []int64
 )
 
 // OrderOption defines the ordering options for the Account queries.
@@ -251,6 +259,11 @@ func ByDeletedAt(opts ...sql.OrderTermOption) OrderOption {
 // ByCreatedAt orders the results by the created_at field.
 func ByCreatedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCreatedAt, opts...).ToFunc()
+}
+
+// ByBpsAuthEpoch orders the results by the bps_auth_epoch field.
+func ByBpsAuthEpoch(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBpsAuthEpoch, opts...).ToFunc()
 }
 
 // ByTemplateField orders the results by template field.

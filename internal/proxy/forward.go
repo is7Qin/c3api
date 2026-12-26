@@ -934,10 +934,15 @@ type reqMeta struct {
 	// 对话标识（设计 §2，spec §5.1）：入口按六个来源取第一个非空并只记录来源——
 	// convHeader 是头值（本身是 string，零复制），convBody 是体/首帧中原始字符串值
 	// 的切片（含引号；引用请求体或 WS 首帧，二者在请求期间存活且不是池化缓冲）。
-	// 不在入口物化；Codex 尝试里经 conversation() 物化后只用于 ConversationKey。
+	// 首次构造 Codex 对话键时才把体值解码到 convHeader；计费仍需从 convBody 完整解码 JSON。
 	hasConv    bool
 	convHeader string
 	convBody   []byte
+	bookKey    sdkbridge.BookKey // 仅本跳复用；换号时缓存域可能改变。
+	// BPS 只认显式会话。头与 convHeader 同源；体另借用同一原体，不能被 prompt_cache_key 遮蔽。
+	bpsSource byte
+	bpsBody   []byte
+	bpsKey    [32]byte // 仅请求作用域；定型出口和准备 SDK 共用，不含账号或缓存域。
 	// Borrowed only until completion. Header selection is Session-Id first,
 	// unlike convHeader. Body aliases reuse convBody, not the whole JSON.
 	ingressHeaders http.Header
@@ -1389,33 +1394,42 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 	return dup
 }
 
-// Only Chat borrows messages. Responses owns its continuation string before
-// any body rewrite, so an admission wait does not pin an extra input buffer.
+// Only Chat borrows messages. Responses REST selects the BPS identity from
+// decoded aliases separately from the literal fields used for affinity.
 type ingressHints struct {
-	messages []byte
-	prevID   string
+	messages      []byte
+	bps           [2][]byte
+	prevID        string
+	prevAmbiguous bool
 }
 
 type ingressProjection struct {
-	vals          *[6][]byte
-	previous      []byte
-	ws, responses bool
+	vals                         *[6][]byte
+	bps                          *[2][]byte
+	previous                     []byte
+	ws, responses, prevAmbiguous bool
 }
 
 func scanRequestFields(body []byte, format domain.RequestFormat, vals *[6][]byte) (dup string, hints ingressHints) {
 	*vals = [6][]byte{}
 	ws := format == domain.FormatOpenAIResponsesWS
 	fields := ingressProjection{vals: vals, ws: ws, responses: ws || format == domain.FormatOpenAIResponses}
+	if format == domain.FormatOpenAIResponses {
+		fields.bps = &hints.bps
+	}
 	dup, hints.messages = scanTopLevelFields(body, sensitiveBodyKeys, nil, &fields, format == domain.FormatOpenAIChat)
 	if dup == "" && fields.previous != nil {
-		hints.prevID = gjson.ParseBytes(fields.previous).String()
+		hints.prevAmbiguous = fields.prevAmbiguous
+		if !hints.prevAmbiguous {
+			hints.prevID = gjson.ParseBytes(fields.previous).String()
+		}
 	}
 	return dup, hints
 }
 
 // Unique keys use decoded names. The six REST fields keep their first literal
-// spelling; WS and previous_response_id use the first decoded name. Never stop
-// early: a duplicate model or stream anywhere at the top level rejects entry.
+// spelling; WS uses decoded names. A repeated predecessor is a routing fact,
+// not an entry rejection. Keep scanning for duplicate model and stream.
 func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ingressProjection, chat bool) (dup string, messages []byte) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
@@ -1455,12 +1469,13 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ing
 			if valEnd < 0 {
 				return "", nil
 			}
+			rawName := body[i:next]
 			name := body[i+1 : next-1]
 			escaped := bytes.IndexByte(name, '\\') >= 0
 			for ki, k := range keys {
 				// 普通键按原字节匹配；转义拼写仍按解码后的键比较。
 				if escaped {
-					if !modelStringEquals(body[i:next], k) {
+					if !modelStringEquals(rawName, k) {
 						continue
 					}
 				} else if string(name) != k {
@@ -1475,13 +1490,13 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ing
 					values[ki] = body[j:valEnd]
 				}
 			}
-			keyStart := i
 			i = valEnd
 			if fields == nil {
 				continue
 			}
-			if fields.responses && fields.previous == nil && (string(name) == "previous_response_id" || escaped && modelStringEquals(body[keyStart:next], "previous_response_id")) {
-				fields.previous = body[j:valEnd] // null and empty still win; duplicates are allowed.
+			if fields.responses && (string(name) == "previous_response_id" || escaped && modelStringEquals(rawName, "previous_response_id")) {
+				fields.prevAmbiguous = fields.previous != nil // null and empty count as present
+				fields.previous = body[j:valEnd]
 				continue
 			}
 			if chat && escaped {
@@ -1496,8 +1511,25 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ing
 				continue
 			}
 			for ki, k := range requestAffinityKeys {
-				if !bytes.Equal(name, k) && !(fields.ws && escaped && modelStringEquals(body[keyStart:next], string(k))) {
+				if escaped {
+					decoded := fields.ws || fields.bps != nil && ki >= 4
+					if !decoded || !modelStringEquals(rawName, string(k)) {
+						continue
+					}
+				} else if !bytes.Equal(name, k) {
 					continue
+				}
+				if bps := fields.bps; bps != nil && ki >= 4 { // conversation_id / session_id
+					if bps[ki-4] != nil {
+						// Either logical duplicate invalidates the entire BPS body source.
+						*bps = [2][]byte{}
+						fields.bps = nil
+					} else {
+						bps[ki-4] = body[j:valEnd]
+					}
+					if escaped {
+						break // REST affinity and Codex use literal keys only.
+					}
 				}
 				if fields.vals[ki] == nil {
 					fields.vals[ki] = body[j:valEnd]

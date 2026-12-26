@@ -281,6 +281,26 @@ func (_c *AccountCreate) SetNillableCreatedAt(v *time.Time) *AccountCreate {
 	return _c
 }
 
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (_c *AccountCreate) SetAdditionalProxyIds(v []int64) *AccountCreate {
+	_c.mutation.SetAdditionalProxyIds(v)
+	return _c
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (_c *AccountCreate) SetBpsAuthEpoch(v int64) *AccountCreate {
+	_c.mutation.SetBpsAuthEpoch(v)
+	return _c
+}
+
+// SetNillableBpsAuthEpoch sets the "bps_auth_epoch" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableBpsAuthEpoch(v *int64) *AccountCreate {
+	if v != nil {
+		_c.SetBpsAuthEpoch(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *AccountCreate) SetID(v int64) *AccountCreate {
 	_c.mutation.SetID(v)
@@ -389,6 +409,10 @@ func (_c *AccountCreate) defaults() {
 		v := account.DefaultCreatedAt()
 		_c.mutation.SetCreatedAt(v)
 	}
+	if _, ok := _c.mutation.AdditionalProxyIds(); !ok {
+		v := account.DefaultAdditionalProxyIds
+		_c.mutation.SetAdditionalProxyIds(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -425,6 +449,9 @@ func (_c *AccountCreate) check() error {
 	}
 	if _, ok := _c.mutation.CreatedAt(); !ok {
 		return &ValidationError{Name: "created_at", err: errors.New(`ent: missing required field "Account.created_at"`)}
+	}
+	if _, ok := _c.mutation.AdditionalProxyIds(); !ok {
+		return &ValidationError{Name: "additional_proxy_ids", err: errors.New(`ent: missing required field "Account.additional_proxy_ids"`)}
 	}
 	if len(_c.mutation.TemplateIDs()) == 0 {
 		return &ValidationError{Name: "template", err: errors.New(`ent: missing required edge "Account.template"`)}
@@ -537,6 +564,14 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(account.FieldCreatedAt, field.TypeTime, value)
 		_node.CreatedAt = value
+	}
+	if value, ok := _c.mutation.AdditionalProxyIds(); ok {
+		_spec.SetField(account.FieldAdditionalProxyIds, field.TypeJSON, value)
+		_node.AdditionalProxyIds = value
+	}
+	if value, ok := _c.mutation.BpsAuthEpoch(); ok {
+		_spec.SetField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
+		_node.BpsAuthEpoch = &value
 	}
 	if nodes := _c.mutation.TemplateIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -972,6 +1007,42 @@ func (u *AccountUpsert) SetCreatedAt(v time.Time) *AccountUpsert {
 // UpdateCreatedAt sets the "created_at" field to the value that was provided on create.
 func (u *AccountUpsert) UpdateCreatedAt() *AccountUpsert {
 	u.SetExcluded(account.FieldCreatedAt)
+	return u
+}
+
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (u *AccountUpsert) SetAdditionalProxyIds(v []int64) *AccountUpsert {
+	u.Set(account.FieldAdditionalProxyIds, v)
+	return u
+}
+
+// UpdateAdditionalProxyIds sets the "additional_proxy_ids" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateAdditionalProxyIds() *AccountUpsert {
+	u.SetExcluded(account.FieldAdditionalProxyIds)
+	return u
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (u *AccountUpsert) SetBpsAuthEpoch(v int64) *AccountUpsert {
+	u.Set(account.FieldBpsAuthEpoch, v)
+	return u
+}
+
+// UpdateBpsAuthEpoch sets the "bps_auth_epoch" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateBpsAuthEpoch() *AccountUpsert {
+	u.SetExcluded(account.FieldBpsAuthEpoch)
+	return u
+}
+
+// AddBpsAuthEpoch adds v to the "bps_auth_epoch" field.
+func (u *AccountUpsert) AddBpsAuthEpoch(v int64) *AccountUpsert {
+	u.Add(account.FieldBpsAuthEpoch, v)
+	return u
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (u *AccountUpsert) ClearBpsAuthEpoch() *AccountUpsert {
+	u.SetNull(account.FieldBpsAuthEpoch)
 	return u
 }
 
@@ -1412,6 +1483,48 @@ func (u *AccountUpsertOne) SetCreatedAt(v time.Time) *AccountUpsertOne {
 func (u *AccountUpsertOne) UpdateCreatedAt() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateCreatedAt()
+	})
+}
+
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (u *AccountUpsertOne) SetAdditionalProxyIds(v []int64) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetAdditionalProxyIds(v)
+	})
+}
+
+// UpdateAdditionalProxyIds sets the "additional_proxy_ids" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateAdditionalProxyIds() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateAdditionalProxyIds()
+	})
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (u *AccountUpsertOne) SetBpsAuthEpoch(v int64) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetBpsAuthEpoch(v)
+	})
+}
+
+// AddBpsAuthEpoch adds v to the "bps_auth_epoch" field.
+func (u *AccountUpsertOne) AddBpsAuthEpoch(v int64) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddBpsAuthEpoch(v)
+	})
+}
+
+// UpdateBpsAuthEpoch sets the "bps_auth_epoch" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateBpsAuthEpoch() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateBpsAuthEpoch()
+	})
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (u *AccountUpsertOne) ClearBpsAuthEpoch() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearBpsAuthEpoch()
 	})
 }
 
@@ -2018,6 +2131,48 @@ func (u *AccountUpsertBulk) SetCreatedAt(v time.Time) *AccountUpsertBulk {
 func (u *AccountUpsertBulk) UpdateCreatedAt() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.UpdateCreatedAt()
+	})
+}
+
+// SetAdditionalProxyIds sets the "additional_proxy_ids" field.
+func (u *AccountUpsertBulk) SetAdditionalProxyIds(v []int64) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetAdditionalProxyIds(v)
+	})
+}
+
+// UpdateAdditionalProxyIds sets the "additional_proxy_ids" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateAdditionalProxyIds() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateAdditionalProxyIds()
+	})
+}
+
+// SetBpsAuthEpoch sets the "bps_auth_epoch" field.
+func (u *AccountUpsertBulk) SetBpsAuthEpoch(v int64) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetBpsAuthEpoch(v)
+	})
+}
+
+// AddBpsAuthEpoch adds v to the "bps_auth_epoch" field.
+func (u *AccountUpsertBulk) AddBpsAuthEpoch(v int64) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.AddBpsAuthEpoch(v)
+	})
+}
+
+// UpdateBpsAuthEpoch sets the "bps_auth_epoch" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateBpsAuthEpoch() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateBpsAuthEpoch()
+	})
+}
+
+// ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
+func (u *AccountUpsertBulk) ClearBpsAuthEpoch() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.ClearBpsAuthEpoch()
 	})
 }
 

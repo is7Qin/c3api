@@ -57,6 +57,104 @@ func seedPGProxyNamed(t *testing.T, repos *repository.Repository, name string) i
 	return id
 }
 
+// 只在本用例私库观察实际锁等待，独立连接避免同一事务缓存 pg_stat_activity。
+func waitProxyLock(t *testing.T) {
+	t.Helper()
+	monitor := pgSharedConn(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	for {
+		var blocked bool
+		require.NoError(t, monitor.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND cardinality(pg_blocking_pids(pid))>0)`).Scan(&blocked))
+		if blocked {
+			return
+		}
+	}
+}
+
+func TestPGProxyDeleteRace(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	tpl := seedPGTemplateNamed(t, r, "tpl")
+	a := seedPGProxyNamed(t, r, "first")
+	b, err := r.Proxies.CreateProxy(ctx, createOf(domain.Proxy{Name: "second", Scheme: domain.ProxySchemeHTTP, Host: "second.example", Port: 3128, Enabled: true}))
+	require.NoError(t, err)
+	single := seedPGAccount(t, r, tpl.ID, "single")
+	bindProxy(t, r, single.ID, a)
+	var multi int64
+	done := make(chan error, 1)
+	// 新账号尚未提交：删除的首次扫描看不到尾项引用。代理锁释放后必须重新读引用。
+	err = r.WithTx(ctx, func(tx repository.TxStore) error {
+		acc, err := tx.CreateAccount(ctx, &domain.Account{Name: "multi", TemplateID: tpl.ID, MaxConcurrency: 8, Enabled: true, ProxyID: &a, AdditionalProxyIDs: []int64{b}})
+		if err != nil {
+			return err
+		}
+		multi = acc.ID
+		go func() { done <- r.DeleteProxy(ctx, b) }()
+		waitProxyLock(t)
+		return nil
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, <-done, repository.ErrConflict)
+	require.ErrorIs(t, r.DeleteProxy(ctx, a), repository.ErrConflict)
+	for _, pid := range []int64{a, b} {
+		_, err := r.GetProxy(ctx, pid)
+		require.NoError(t, err)
+	}
+	got, err := r.GetAccount(ctx, multi)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a, b}, got.ProxyIDs())
+	got, err = r.GetAccount(ctx, single.ID)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a}, got.ProxyIDs())
+	require.Equal(t, int64(2), got.IdentityRevision)
+	// 反向交错：删除已持锁，绑定必须等其提交再判 404，不能把被删条目写回尾部。
+	c := seedPGProxyNamed(t, r, "deleted")
+	tx, err := pgSharedConn(t).Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `UPDATE proxies SET deleted_at=now() WHERE id=$1`, c)
+	require.NoError(t, err)
+	go func() {
+		_, err := r.UpdateAccountsBatch(ctx, []int64{multi}, repository.AccountPatch{ProxyIDs: &[]int64{b, c}})
+		done <- err
+	}()
+	waitProxyLock(t)
+	require.NoError(t, tx.Commit(ctx))
+	require.ErrorIs(t, <-done, repository.ErrNotFound)
+	got, err = r.GetAccount(ctx, multi)
+	require.NoError(t, err)
+	require.Equal(t, []int64{a, b}, got.ProxyIDs())
+	_, err = r.UpdateAccountsBatch(ctx, []int64{multi}, repository.AccountPatch{ProxyIDs: &[]int64{b}})
+	require.NoError(t, err)
+	require.NoError(t, r.DeleteProxy(ctx, a))
+	got, err = r.GetAccount(ctx, single.ID)
+	require.NoError(t, err)
+	require.Nil(t, got.ProxyID)
+	require.Equal(t, int64(3), got.IdentityRevision)
+	require.Equal(t, int64(3), got.LifecycleRevision)
+
+	// 引用集合增长且仍为单出口：删除应重试，不能把锁集合变化直接当成多出口冲突。
+	d := seedPGProxyNamed(t, r, "new-single")
+	var added int64
+	err = r.WithTx(ctx, func(tx repository.TxStore) error {
+		acc, err := tx.CreateAccount(ctx, &domain.Account{Name: "new-single", TemplateID: tpl.ID, MaxConcurrency: 8, Enabled: true, ProxyID: &d})
+		if err != nil {
+			return err
+		}
+		added = acc.ID
+		go func() { done <- r.DeleteProxy(ctx, d) }()
+		waitProxyLock(t)
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, <-done)
+	got, err = r.GetAccount(ctx, added)
+	require.NoError(t, err)
+	require.Nil(t, got.ProxyID)
+	require.Equal(t, int64(2), got.IdentityRevision)
+}
+
 // TestPGProxyCRUD 覆盖代理条目的基本读写语义：创建落全字段、列表按 id 稳定序、
 // GET 回读、全量更新（含可空列清空）、软删后列表不含且 GET 视同不存在（重复删除
 // 也返回 NotFound，不静默成功）。
@@ -565,8 +663,12 @@ func TestPGDeletePrivateProxyUnbindScope(t *testing.T) {
 
 	privateProxyA := seedPGProxyOwned(t, repos, a.ID, "unbind-private-a")
 	bind(ownedByA, privateProxyA)
-	bind(ownedByB, privateProxyA)
-	bind(platformAcc, privateProxyA)
+	// 新绑定由事务内谓词拒绝。直接造历史脏行验证删除仍不跨租户解绑。
+	for _, id := range []int64{ownedByB, platformAcc} {
+		_, err := repos.Accounts.UpdateAccountsBatch(ctx, []int64{id}, repository.AccountPatch{ProxyID: &privateProxyA})
+		require.ErrorIs(t, err, repository.ErrNotFound)
+		require.NoError(t, repos.Client.Account.UpdateOneID(id).SetProxyID(privateProxyA).Exec(ctx))
+	}
 
 	require.NoError(t, repos.Proxies.DeleteProxy(ctxA, privateProxyA), "供应商删自己的私池")
 	require.Nil(t, proxyIDOf(ownedByA), "其主的账号解绑")

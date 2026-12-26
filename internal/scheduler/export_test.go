@@ -19,7 +19,6 @@ import "github.com/is7qin/c3api/internal/domain"
 var DigestTemplateUpstreamForTest = digestTemplateUpstream
 
 // SnapshotUpstreamKeyForTest 暴露唯一构造函数产出的 upstreamPathsKey 槽位。
-// egress 传 nil：静态键派生不读出口 client，叶只持有该指针（测试不需要出口池）。
 func SnapshotUpstreamKeyForTest(acc domain.Account, tpl *domain.Template, gids []int64) [32]byte {
-	return newSnapshotStatic(acc, tpl, gids, nil, nil).key.upstreamPathsKey
+	return newSnapshotStatic(acc, tpl, gids, directEgress(), nil).key.upstreamPathsKey
 }

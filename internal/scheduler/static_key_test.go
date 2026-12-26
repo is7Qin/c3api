@@ -290,7 +290,7 @@ func TestPlanKeyFlagsOpsAreSemanticNotPositional(t *testing.T) {
 		bound := a
 		bound.ProxyID = new(int64(1))
 		bound.Proxy = &domain.Proxy{ID: 1, Scheme: domain.ProxySchemeSOCKS5, Host: "127.0.0.1", Port: 1080, Enabled: false}
-		got := planKeyOf(newSnapshotStatic(bound, tp, nil, directEgress(), nil))
+		got := planKeyOf(newSnapshotStatic(bound, tp, nil, fixtureEgress(t, newFakeEgressPool(), &bound), nil))
 		require.True(t, got.flags.has(planKeyEnabled), "依据前提：enabled 仍然置位")
 		require.False(t, got.flags.has(planKeyRoutable), "绑定不可用代理 ⇒ routable 位必须清")
 		require.NotEqual(t, base, got, "只有 routable 位变化也必须换键")

@@ -3,14 +3,21 @@ package proxy
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/api"
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
 var requestAffinityKeys = [][]byte{
@@ -39,8 +46,13 @@ func firstHeaderValue(h http.Header, canonicalKey string) string {
 
 // Affinity and risk prefer a session; the SDK uses the narrower thread.
 // Only a selected source index and the existing borrowed input survive entry.
-var sessionHeaders = [...]struct{ key, source string }{
-	{hdrSessionID, "session-id"}, {hdrXSessionID, "x-session-id"}, {hdrThreadID, "thread-id"},
+var sessionHeaders = [...]struct {
+	key, source string
+	bps         byte
+}{
+	{hdrSessionID, "session-id", bpsSessionHeader},
+	{hdrXSessionID, "x-session-id", bpsXSessionHeader},
+	{hdrThreadID, "thread-id", bpsThreadHeader},
 }
 
 var frameAffinityKeys = [...]string{"prompt_cache_key", "conversation_id", "session_id"}
@@ -58,10 +70,14 @@ func (rm *reqMeta) setEntryIdentity(h http.Header, aliases [][]byte, format doma
 		rm.headerKey = uint8(i + 1)
 		if format != domain.FormatGemini {
 			rm.hasConv, rm.convHeader = true, value
+			source := header.bps
 			if header.key != hdrThreadID {
 				if thread := firstHeaderValue(h, hdrThreadID); thread != "" {
-					rm.convHeader = thread
+					rm.convHeader, source = thread, bpsThreadHeader
 				}
+			}
+			if format == domain.FormatOpenAIResponses {
+				rm.bpsSource = source
 			}
 		}
 		return
@@ -88,14 +104,138 @@ func nonEmptyJSONString(raw []byte) bool {
 	return len(raw) > 2 && raw[0] == '"'
 }
 
-// conversation 物化对话标识（只在 Codex 尝试构造 ConversationKey 时调用）：头值
-// 直接用；体值经 parseStringValue 解码。
-func (rm *reqMeta) conversation() string {
-	if rm.convHeader != "" {
-		return rm.convHeader
+const (
+	bpsThreadHeader byte = iota + 1
+	bpsSessionHeader
+	bpsXSessionHeader
+	bpsConversationBody
+	bpsSessionBody
+)
+
+func explicitBodyID(conversation, session []byte) ([]byte, byte) {
+	if nonEmptyJSONString(conversation) {
+		return conversation, bpsConversationBody
 	}
-	v, _ := parseStringValue(rm.convBody)
-	return string(v)
+	if nonEmptyJSONString(session) {
+		return session, bpsSessionBody
+	}
+	return nil, 0
+}
+
+// bpsReuseKey 隔离来源、租户和完整标识。按需派生并释放原体引用；不用 64 位粘性键授权复用。
+func (rm *reqMeta) bpsReuseKey() [32]byte {
+	if rm.bpsSource == 0 {
+		return rm.bpsKey
+	}
+	var buf [256]byte
+	buf[0] = rm.bpsSource
+	raw := rm.bpsBody
+	rm.bpsSource, rm.bpsBody = 0, nil
+	binary.BigEndian.PutUint64(buf[1:], uint64(rm.meta.UserID))
+	binary.BigEndian.PutUint64(buf[9:], uint64(rm.meta.GroupID))
+	binary.BigEndian.PutUint64(buf[17:], uint64(rm.meta.KeyID))
+	h := sha256.New()
+	h.Write(buf[:25])
+	n := 0
+	if raw != nil {
+		for id := raw[1 : len(raw)-1]; len(id) != 0; {
+			part, rest := bpsIDPart(id, buf[:0])
+			if part == nil || !utf8.Valid(part) {
+				return [32]byte{} // json.Valid 允许无效 UTF-8 或孤立代理项，不能用替换字符合并身份。
+			}
+			h.Write(part)
+			n += len(part)
+			id = rest
+		}
+	} else {
+		// []byte(header) 会复制长字符串到堆，改为分段写栈缓冲。
+		for s := rm.convHeader; s != ""; {
+			k := copy(buf[:], s)
+			h.Write(buf[:k])
+			s = s[k:]
+		}
+		n = len(rm.convHeader)
+	}
+	// 长度放末尾，转义标识无需为预计算长度再解码一遍。
+	binary.BigEndian.PutUint64(buf[:], uint64(n))
+	h.Write(buf[:8])
+	h.Sum(rm.bpsKey[:0])
+	return rm.bpsKey
+}
+
+// bpsIDPart 原串直接借用；只解码单个 JSON 转义（包括代理对），避免复制整条长 ID。
+// 入参已通过入口 json.Valid，反斜线后必有转义字符，\u 后必有四个十六进制位。
+func bpsIDPart(id, scratch []byte) ([]byte, []byte) {
+	if i := bytes.IndexByte(id, '\\'); i < 0 {
+		return id, nil
+	} else if i > 0 {
+		return id[:i], id[i:]
+	}
+	n := 2
+	if id[1] == 'u' {
+		n = 6
+		if r := decodeHex4(id[2:6]); r >= 0xd800 && r <= 0xdbff && len(id) >= 12 {
+			n = 12
+		}
+	}
+	var quoted [14]byte
+	quoted[0], quoted[n+1] = '"', '"'
+	copy(quoted[1:], id[:n])
+	v, err := jsontext.AppendUnquote(scratch, quoted[:n+2])
+	if err != nil {
+		return nil, nil
+	}
+	return v, id[n:]
+}
+
+func bpsHTTPReuseKey(ctx context.Context, transport domain.CodexResponsesTransport) [32]byte {
+	if transport == domain.CodexResponsesTransportWS {
+		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
+			return rm.bpsReuseKey()
+		}
+	}
+	return [32]byte{}
+}
+
+// conversation 只在 Codex 尝试构造对话键时物化。体值至多解码一次；
+// 出口定型、SDK 调用及跨域重试复用标识，不复用上一域的键。
+func (rm *reqMeta) conversation() string {
+	if rm.convHeader == "" && rm.convBody != nil {
+		v, _ := parseStringValue(rm.convBody)
+		rm.convHeader = string(v)
+	}
+	return rm.convHeader
+}
+
+func (rm *reqMeta) bookIdentity(cacheDomain string) sdkbridge.BookRequest {
+	return sdkbridge.BookRequest{CacheDomain: cacheDomain, APIKeyID: rm.meta.KeyID, ConversationID: rm.conversation(), Memo: &rm.bookKey}
+}
+
+// requestEgressHint 只补齐调度器不可见的会话簿和 BPS 复用提示。此时尚未准备凭据或打开会话。
+func requestEgressHint(ctx context.Context, plan *scheduler.AttemptPlan, sel *api.Selection) scheduler.EgressHint {
+	var hint scheduler.EgressHint
+	if scheduler.NeedsEgressChoice(plan) {
+		channel := credential.ChannelOf(sel.CredentialType)
+		switch {
+		case channel == credential.ChannelCodex && sel.Conversation && (sel.Format == domain.FormatOpenAIResponses || sel.Format == domain.FormatOpenAIResponsesWS):
+			if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasConv {
+				key := rm.bookIdentity(sel.CacheDomain).Key()
+				hint = scheduler.EgressHint{Hash: binary.BigEndian.Uint64(key[:8]), Set: true}
+			}
+		case channel == credential.ChannelBPS && sel.Format == domain.FormatOpenAIResponses:
+			if key := bpsHTTPReuseKey(ctx, sel.CodexResponsesTransport); key != [32]byte{} {
+				hint = scheduler.EgressHint{Hash: binary.BigEndian.Uint64(key[:8]), Set: true}
+			}
+		}
+	}
+	return hint
+}
+
+func (p *Proxy) finalizeEgress(ctx context.Context, plan *scheduler.AttemptPlan, sel *api.Selection) *formatError {
+	if err := scheduler.FinalizeEgress(plan, sel, requestEgressHint(ctx, plan, sel)); err != nil {
+		return errTooMany
+	}
+	return nil
 }
 
 // chatPrefixHash 仅读已校验数组的开头至首条 user。先截窗口，连跳过未知字段也不能越界。

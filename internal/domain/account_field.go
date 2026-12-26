@@ -23,7 +23,7 @@ const (
 	// FieldSupplierUserID 归属（供应商 user id；spec §2.5 行层作用域锚点）。非身份
 	// 类（Identity=false）：归属是账务属性，变更不推进 K（不作废在途工件/缓存）。
 	FieldSupplierUserID
-	// FieldProxyID 出口代理（spec-proxy-pool §3.4）。**身份类**：本仓对身份的定义
+	// FieldProxyID 出口代理（含有序尾项，两种 API 写法共用一个变更位）。**身份类**：本仓对身份的定义
 	// 是「按值变更即更换路由目标身份」（见下方 IdentityChanged 注释）——端点
 	// （base_url）与凭据（upstream_key）之外，**出口 IP 是上游看到的身份第三维**
 	// （风控按 IP 绑会话是常态）。判非身份会得出「换代理只是改配置」的错误结论，

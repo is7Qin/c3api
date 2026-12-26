@@ -4,6 +4,7 @@ package scheduler
 import (
 	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // RejectionSet wraps a failed reservation with the distinct gate reasons seen
@@ -17,6 +18,7 @@ const (
 	RejectSupplier
 	RejectBusy
 	rejectUnknown
+	RejectEgress // temporarily avoided, not a stale binding or a capacity miss
 )
 
 func (r RejectionSet) Error() string { return r.Unwrap().Error() }
@@ -33,6 +35,7 @@ type AdmissionPin struct {
 	AccountID        int64
 	Fingerprint      string
 	IdentityRevision int64
+	Egress           domain.EgressPin
 }
 
 // FirstReservation is scoped to one nonblocking scan. Pin overrides Prefer.
@@ -55,7 +58,8 @@ type FirstReservation struct {
 }
 
 // ReserveFirst uses the ordinary reservation gates. A blocked caller must build
-// a fresh plan to retry; after success, use ReserveAttempt for real failover.
+// a fresh plan to retry. FinalizeEgress only after the provisional winner survives
+// all admission checks; after dispatch, use ReserveAttempt for real failover.
 func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*Selection, Attempt, error) {
 	if first != nil {
 		first.Reserved = nil
@@ -104,9 +108,16 @@ func (p *selectSession) BindingOnly() bool {
 		return false
 	}
 	r := p.route
-	return allCandidateTypes(r.Primary, r.Explore.Ordered, r.Degraded, func(t credential.Type) bool {
-		return !t.SupportsContinuation() && !skipContinuationFor(t)
-	})
+	return allCandidateTypes(r.Primary, r.Explore.Ordered, r.Degraded, needsStaticBinding)
+}
+
+func needsStaticBinding(t credential.Type) bool {
+	return !t.SupportsContinuation() && !skipContinuationFor(t)
+}
+
+// ExcludeUnboundStatic keeps an SDK-owned predecessor out of the static lane.
+func ExcludeUnboundStatic(plan *AttemptPlan) {
+	plan.excludeUnboundStatic = true
 }
 
 // Only a positive cap denial after all the other gates can arm a watch.

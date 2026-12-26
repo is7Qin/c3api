@@ -67,10 +67,9 @@ func doImportScoped(t *testing.T, h *AdminAPI, uid int64, path, body string) *ht
 	return rec
 }
 
-// One owner contract for ordinary creation, both imports and all login requests.
-func TestCodexCreationOwner(t *testing.T) {
+func codexCreationEndpoints() []struct{ name, path, fields string } {
 	const device = `"device_auth_id":"auth","user_code":"user"`
-	for _, ep := range []struct{ name, path, fields string }{
+	return []struct{ name, path, fields string }{
 		{"create", "", `"template_id":1,"name":"new"`},
 		{"oauth", "/batch-import-codex-oauth", `"template_id":1,"items":[{"codex_email":"a@example.com","codex_account_id":"a","codex_oauth_token":"at","codex_oauth_refresh_token":"rt"}]`},
 		{"pat", "/batch-import-codex-pat", `"template_id":2,"items":[{"codex_email":"a@example.com","codex_account_id":"a","codex_pat_key":"key"}]`},
@@ -78,7 +77,30 @@ func TestCodexCreationOwner(t *testing.T) {
 		{"bps", "/codex-device-login/complete", `"template_id":3,"provider":"bps",` + device},
 		{"siwc-start", "/codex-siwc-login", `"template_id":4`},
 		{"siwc-complete", "/codex-siwc-login/complete", `"template_id":4,"pending":{"state":"s","verifier":"v"},"callback_url":"http://localhost/callback"`},
-	} {
+	}
+}
+
+func codexCreationAPI(t *testing.T) (*AdminAPI, *fakeStore, *handlerCodexLoginProvider, *handlerSIWCProvider) {
+	t.Helper()
+	_, store, _, _ := codexImportTestAPI(t)
+	store.tpls[3] = &domain.Template{ID: 3, CredentialType: credential.TypeBPS}
+	store.tpls[4] = &domain.Template{ID: 4, CredentialType: credential.TypeSIWC}
+	store.users[77] = &domain.User{ID: 77, Role: domain.RoleSupplier, Status: domain.UserStatusActive}
+	store.users[88] = &domain.User{ID: 88, Role: domain.RolePlatformAdmin, Status: domain.UserStatusActive}
+	store.proxies[5] = &fakeProxyRow{p: domain.Proxy{OwnerUID: new(int64(77))}}
+	store.proxies[6] = &fakeProxyRow{}
+	dev := &handlerCodexLoginProvider{status: domain.CodexLoginAuthorized, tokens: &domain.CodexLoginTokens{
+		Email: "device@example.com", AccountID: "acct", AccessToken: "at", RefreshToken: "rt"}}
+	siwc := &handlerSIWCProvider{pending: domain.SIWCPending{State: "s", Verifier: "v"}, status: domain.SIWCLoginAuthorized,
+		cred: &domain.SIWCCredential{ClientID: "app", DeviceID: "device", AccessToken: "at", RefreshToken: "rt", Subject: "sub", Email: "siwc@example.com"}}
+	h := New(service.New(service.Deps{Store: store, EmailCodeStore: store, Invalidate: service.NopInvalidator{},
+		CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc}))
+	return h, store, dev, siwc
+}
+
+// One owner contract for ordinary creation, both imports and all login requests.
+func TestCodexCreationOwner(t *testing.T) {
+	for _, ep := range codexCreationEndpoints() {
 		for _, tc := range []struct {
 			name, extra string
 			scoped      bool
@@ -100,19 +122,7 @@ func TestCodexCreationOwner(t *testing.T) {
 			{"supplier-platform-proxy", `,"proxy_id":6`, true, 404, 0},
 		} {
 			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
-				_, store, _, _ := codexImportTestAPI(t)
-				store.tpls[3] = &domain.Template{ID: 3, CredentialType: credential.TypeBPS}
-				store.tpls[4] = &domain.Template{ID: 4, CredentialType: credential.TypeSIWC}
-				store.users[77] = &domain.User{ID: 77, Role: domain.RoleSupplier, Status: domain.UserStatusActive}
-				store.users[88] = &domain.User{ID: 88, Role: domain.RolePlatformAdmin, Status: domain.UserStatusActive}
-				store.proxies[5] = &fakeProxyRow{p: domain.Proxy{OwnerUID: new(int64(77))}}
-				store.proxies[6] = &fakeProxyRow{}
-				dev := &handlerCodexLoginProvider{status: domain.CodexLoginAuthorized, tokens: &domain.CodexLoginTokens{
-					Email: "device@example.com", AccountID: "acct", AccessToken: "at", RefreshToken: "rt"}}
-				siwc := &handlerSIWCProvider{pending: domain.SIWCPending{State: "s", Verifier: "v"}, status: domain.SIWCLoginAuthorized,
-					cred: &domain.SIWCCredential{ClientID: "app", DeviceID: "device", AccessToken: "at", RefreshToken: "rt", Subject: "sub", Email: "siwc@example.com"}}
-				h := New(service.New(service.Deps{Store: store, EmailCodeStore: store, Invalidate: service.NopInvalidator{},
-					CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc}))
+				h, store, dev, siwc := codexCreationAPI(t)
 				path, body := "/api/admin/accounts"+ep.path, "{"+ep.fields+tc.extra+"}"
 				var rec *httptest.ResponseRecorder
 				if tc.scoped {
@@ -132,6 +142,109 @@ func TestCodexCreationOwner(t *testing.T) {
 					require.Len(t, store.accs, 1)
 					for _, acc := range store.accs {
 						require.Equal(t, tc.owner, acc.SupplierUserID)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPATImportChecksProxyShapeBeforeResolver(t *testing.T) {
+	const path = "/api/admin/accounts/batch-import-codex-pat"
+	const item = `{"codex_email":"local@example.com","codex_pat_key":"synthetic"}`
+	for _, tc := range []struct {
+		name, binding string
+		status, calls int
+	}{
+		{"duplicate", `"proxy_ids":[7,7]`, 400, 0},
+		{"zero", `"proxy_ids":[0]`, 400, 0},
+		{"negative", `"proxy_ids":[-1]`, 400, 0},
+		{"too-many", `"proxy_ids":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]`, 400, 0},
+		{"valid", `"proxy_ids":[7]`, 200, 1},
+		{"legacy-direct", `"proxy_id":0`, 200, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := &fakeAccountIDResolver{id: "local-account"}
+			h, store, _, _ := codexImportTestAPIOpts(t, OpsOptions{AccountIDResolver: resolver})
+			store.proxies[7] = &fakeProxyRow{p: domain.Proxy{ID: 7}}
+			items := item
+			if tc.status == 400 {
+				items += strings.Repeat(","+item, 99)
+			}
+			rec := doImport(t, h, http.MethodPost, path, `{"template_id":2,`+tc.binding+`,"items":[`+items+`]}`)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.calls, resolver.callCount())
+			require.Len(t, store.accs, tc.calls)
+		})
+	}
+}
+
+func TestAccountProxyIDsWireImportLogin(t *testing.T) {
+	for _, ep := range codexCreationEndpoints() {
+		for _, surface := range []string{"admin", "supplier"} {
+			t.Run(surface+"/"+ep.name, func(t *testing.T) {
+				api, store, dev, siwc := codexCreationAPI(t)
+				sup := proxyWireSupplier(api)
+				for _, id := range []int64{7, 8} {
+					p := domain.Proxy{ID: id, Scheme: domain.ProxySchemeHTTP, Host: "p.example", Port: 9000 + int(id)}
+					if surface == "supplier" {
+						p.OwnerUID = new(int64(77))
+					}
+					store.proxies[id] = &fakeProxyRow{p: p}
+				}
+				call := func(fields, binding string) *httptest.ResponseRecorder {
+					body := `{` + fields + `,` + binding + `}`
+					if surface == "supplier" {
+						return sup.call(t, 77, http.MethodPost, "/accounts"+ep.path, body)
+					}
+					return doImport(t, api, http.MethodPost, "/api/admin/accounts"+ep.path, body)
+				}
+				if surface == "admin" {
+					rec := call(ep.fields, `"proxy_ids":[]`+strings.Repeat(" ", 1<<20))
+					require.Equal(t, 400, rec.Code, "request must stay within 1 MiB")
+				}
+				for _, bad := range []string{`"proxy_ids":null`, `"proxy_ids":[0]`, `"proxy_ids":[7,7]`,
+					`"proxy_id":null,"proxy_ids":[8,7]`, `"PROXY_ID":null,"proxy_ids":[]`, `"proxy_id":7,"proxy_ids":[]`} {
+					rec := call(ep.fields, bad)
+					require.Equal(t, 400, rec.Code, bad)
+				}
+				rec := call(ep.fields, `"proxy_ids":[8,999]`)
+				require.Equal(t, 404, rec.Code)
+				require.Zero(t, dev.pollHits+siwc.startHits+siwc.completeHits)
+				require.Empty(t, store.accs)
+				rec = call(ep.fields, `"proxy_ids":[8,7]`)
+				require.Equal(t, 200, rec.Code)
+				if ep.name == "siwc-start" {
+					require.Equal(t, 1, siwc.startHits)
+					require.Contains(t, rec.Body.String(), `"pending":{`)
+					require.NotContains(t, rec.Body.String(), "proxy_id")
+					require.Empty(t, store.accs)
+					return
+				}
+				require.Len(t, store.accs, 1)
+				for id, acc := range store.accs {
+					require.Equal(t, []int64{8, 7}, acc.ProxyIDs())
+					if ep.name == "create" {
+						return
+					}
+					// 导入/登录的旧标量不同于 PATCH：0 和 null 都可接受。
+					for _, legacy := range []string{`"proxy_id":0`, `"proxy_id":null`} {
+						rec = call(ep.fields, legacy)
+						require.Equal(t, 200, rec.Code, legacy)
+					}
+					// 重导/重登只替换凭据；显式清空不能改动已有绑定。
+					dev.tokens.AccessToken, siwc.cred.AccessToken = "updated", "updated"
+					fields := strings.NewReplacer(`"at"`, `"updated"`, `"key"`, `"updated"`).Replace(ep.fields)
+					rec = call(fields, `"proxy_ids":[]`)
+					require.Equal(t, 200, rec.Code)
+					require.Len(t, store.accs, 1)
+					require.Equal(t, []int64{8, 7}, store.accs[id].ProxyIDs())
+					ext := store.accExts[id]
+					require.NotNil(t, ext)
+					if ep.name == "pat" {
+						require.Equal(t, new("updated"), ext.CodexPATKey)
+					} else {
+						require.Equal(t, new("updated"), ext.CodexOAuthToken)
 					}
 				}
 			})

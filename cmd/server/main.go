@@ -149,7 +149,7 @@ func main() {
 		hl := newHealthFace(healthDeps{
 			cfg: cfg, log: log,
 			rdb: in.rdb, repos: in.repos, src: in.src, disco: in.disco, pub: in.pub,
-			egress: in.egress, codexClients: in.codexClients, startupCtx: in.startupCtx,
+			egress: in.egress, codexClients: in.codexClients, bpsClients: in.bpsClients, startupCtx: in.startupCtx,
 			// 前向槽保存字段地址：写入发生在后面的 billing 阶段。
 			supplierSnap: supplierSnapshotSlot{p: &in.supplierSnap},
 		})
@@ -157,7 +157,7 @@ func main() {
 		bl := newBillingFace(billingDeps{
 			cfg: cfg, log: log,
 			rdb: in.rdb, repos: in.repos, src: in.src, pub: in.pub, hc: in.hc,
-			egress: in.egress, settingsSnap: in.settingsSnap, svcLoc: in.svcLoc,
+			egress: in.egress, bpsClients: in.bpsClients, settingsSnap: in.settingsSnap, svcLoc: in.svcLoc,
 			sched: hl.sched, ruleEngine: hl.ruleEngine, runtimeHealth: hl.runtimeHealth,
 			latchStore: hl.latchStore, cooldown: nf.cooldown, mailW: nf.mailW,
 			supplierSnap: supplierSnapshotSlot{p: &in.supplierSnap},

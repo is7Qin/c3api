@@ -73,6 +73,7 @@ type infraFace struct {
 	hc           *http.Client
 	egress       *egress.Pool
 	codexClients *sdkbridge.ClientTable
+	bpsClients   *sdkbridge.BPSClientTable
 
 	settingsSnap *settingssnap.Snapshot
 
@@ -292,12 +293,9 @@ func newInfra(cfg *config.Config, log *logx.Logger) *infraFace {
 	}
 	egressPool := egress.NewPool(hc)
 	f.egress = egressPool
-	// codex 传输资源表（账号 → 条目 + 出口×传输 的 client）：**先于调度器构造**
-	// 的独立组件，同一个实例分别交给 scheduler（线程退役 / 账号移除）与适配层。
-	// 这样两侧是单向依赖，不存在"晚绑定闭包回填一个后构造的指针"（AGENTS.md
-	// 「禁止新增事后回填」）。
-	codexClients := sdkbridge.NewClientTable()
-	f.codexClients = codexClients
+	// 两张资源表都在调度器之前构造，同一个实例分别交给配置发布与适配层。
+	f.codexClients = sdkbridge.NewClientTable()
+	f.bpsClients = sdkbridge.NewBPSClientTable(egressPool)
 
 	return f
 }

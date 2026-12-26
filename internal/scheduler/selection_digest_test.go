@@ -5,6 +5,7 @@
 package scheduler
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -79,6 +80,56 @@ func TestSelectionCredentialUsesFrozenPayloadDigest(t *testing.T) {
 		"分离句柄（nil Selection）⇒ 零值摘要")
 	require.Equal(t, [32]byte{}, (&api.Selection{}).HandleOrDetached().Credential().CredentialDigest,
 		"零值 Selection 的分离句柄 ⇒ 零值摘要")
+}
+
+func TestSelectionResourceGeneration(t *testing.T) {
+	standalone, loader, route := oauthRotationFixture(t, "at-old", "rt")
+	reserve := func(s *Scheduler) *Selection {
+		t.Helper()
+		sel, err := s.Select(route.GroupID, domain.FormatOpenAIResponses, route.Model)
+		require.NoError(t, err)
+		t.Cleanup(sel.Handle.Release)
+		return sel
+	}
+	unmanaged := reserve(standalone)
+	require.NotZero(t, unmanaged.Handle.Credential().CredentialGeneration)
+	require.Zero(t, unmanaged.Handle.Credential().ResourceGeneration)
+	require.Zero(t, (&api.Selection{}).HandleOrDetached().Credential().ResourceGeneration)
+
+	cfg := testCfg()
+	table := newRecordingResources(99)
+	cfg.ClientResources = table
+	s := newSchedWithCfg(t, cfg, loader)
+	first := table.batch(0)
+	old := reserve(s)
+	initial := s.View().StaticView().Generation()
+	require.NotEqual(t, first.Gen, initial, "初次静态发布换壳时只推进静态代际")
+	pending := bindStalePlan(t, s, route, "before-resource-reload")
+
+	// 组更新已签发、路由未发布：旧视图仍旧。静默回收再取号，不得覆盖待发布的版本。
+	c := loader.probeCounts()
+	s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
+	rotateTokenKNeutral(loader, "at-new", "rt")
+	s.InvalidateAccount(1)
+	restored := table.batch(1)
+	require.Equal(t, first.Gen, reserve(s).Handle.Credential().ResourceGeneration)
+	s.backstopTick(t.Context())
+	require.Greater(t, table.batch(2).Gen, restored.Gen)
+	s.compileOnce()
+	published := s.View().StaticView().Generation()
+	s.PublishDecisionForTest(route, &RouteDecision{Primary: ccPrimary(1)})
+	require.Greater(t, s.View().Generation(), published)
+	current, _, err := s.ReserveAttempt(&pending)
+	require.NoError(t, err)
+	t.Cleanup(current.Handle.Release)
+
+	require.NoError(t, s.InvalidateAllSync())
+	s.compileOnce()
+	require.Equal(t, table.batch(3).Gen, reserve(s).Handle.Credential().ResourceGeneration)
+	require.Equal(t, first.Gen, old.Handle.Credential().ResourceGeneration)
+	require.Equal(t, restored.Gen, current.Handle.Credential().ResourceGeneration)
+	require.Equal(t, initial, old.Handle.Credential().CredentialGeneration)
+	require.Equal(t, published, current.Handle.Credential().CredentialGeneration)
 }
 
 // TestCredentialDigestChangesOnATOnlyRotation V2：**同 RT**、只换 AT 的两次重载

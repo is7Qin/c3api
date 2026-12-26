@@ -84,11 +84,11 @@ func TestPGAccountReadExpandsProxy(t *testing.T) {
 	deletedBound := newAccount("expand-deleted-bound", 0)
 	bindProxy(t, repos, deletedBound, deletedProxy)
 	require.NoError(t, repos.Proxies.DeleteProxy(adminCtx, deletedProxy), "软删（同事务解绑所有引用）")
-	// 解绑连坐会把 proxy_id 清空 ⇒ 重新造一条「绑定指向已软删行」的历史状态：直接
-	// 通过写面落值（仓库只落值，不校验存在性——校验在 service 谓词）。
+	// 事务写入已拒绝软删目标；用 ent 直接造出历史悬垂绑定。
 	_, err := repos.Accounts.UpdateAccountsBatch(adminCtx, []int64{deletedBound},
 		repository.AccountPatch{ProxyID: &deletedProxy})
-	require.NoError(t, err)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+	require.NoError(t, repos.Client.Account.UpdateOneID(deletedBound).SetProxyID(deletedProxy).Exec(adminCtx))
 
 	t.Run("admin expands the bound row", func(t *testing.T) {
 		got, err := repos.Accounts.GetAccount(adminCtx, platformBound)

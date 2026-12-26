@@ -227,7 +227,7 @@ type ProxyStore interface {
 	// GetProxy 已软删视同不存在（repository.ErrNotFound → service.ErrNotFound）。
 	GetProxy(ctx context.Context, id int64) (domain.Proxy, error)
 	UpdateProxy(ctx context.Context, in repository.ProxyUpdate) error
-	// DeleteProxy 软删 + **同事务**解绑（account.proxy_id → NULL，回落直连）。
+	// DeleteProxy 多出口引用返回冲突；单出口同事务解绑。
 	DeleteProxy(ctx context.Context, id int64) error
 	// WriteProxyProbe 探测四列（at/ok/error/ip）的唯一写者：全量更新不碰它们。
 	//
@@ -1077,7 +1077,12 @@ func (s *Service) publishAccountChange(ctx context.Context, ch notify.Change, en
 	if (ch.SupplierView || enabledWrite) && s.supplierViewReload != nil {
 		s.supplierViewReload.Reload(context.WithoutCancel(ctx)) // 主动期限由装载器统一执行。
 	}
-	s.inv.Accounts(ch.Groups, ch.Clients)
+	if ch.Templates {
+		// 未编组账号也有探测身份和出口资源；仅清客户端不能重载账号全集。
+		s.inv.Templates()
+	} else {
+		s.inv.Accounts(ch.Groups, ch.Clients)
+	}
 	s.publishWithBudget(ctx, ch, time.Second)
 }
 
@@ -1297,7 +1302,7 @@ func validateAccountPatch(p inputmodel.AccountPatch) error {
 	if p.Name == nil && p.TemplateID == nil && p.UpstreamKey == nil &&
 		p.BaseURL == nil && p.MaxConcurrency == nil && p.GroupIDs == nil &&
 		p.Enabled == nil && p.UpstreamCostMultiplierBp == nil && p.CacheDomain == nil &&
-		p.SupplierUserID == nil && p.ProxyID == nil {
+		p.SupplierUserID == nil && p.ProxyID == nil && p.ProxyIDs == nil {
 		return ErrInvalidInput
 	}
 	if p.Name != nil && *p.Name == "" {
@@ -1350,11 +1355,7 @@ func validateAccountPatch(p inputmodel.AccountPatch) error {
 	if p.SupplierUserID != nil && *p.SupplierUserID < 0 {
 		return ErrInvalidInput
 	}
-	// 出口代理（spec-proxy-pool §3.5 第 6 条）：nil = 不变；&0 = 解绑（合法）；
-	// &id>0 = 绑定——存在性（存活/未软删）校验在写面各处，不在本函数（本函数是
-	// 纯值域校验，与 supplier_user_id 同分工：值域在此，存在性在 repository 或
-	// 写面的前置读）。&id<0 两个层面都无意义 ⇒ 400。
-	if p.ProxyID != nil && *p.ProxyID < 0 {
+	if _, err := domain.RequestedProxyIDs(p.ProxyID, p.ProxyIDs); err != nil {
 		return ErrInvalidInput
 	}
 	return nil

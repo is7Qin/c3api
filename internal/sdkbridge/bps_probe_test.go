@@ -21,10 +21,7 @@ func bpsProbeFixture(t *testing.T, resp func(*http.Request) *http.Response) (*BP
 	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return resp(req), nil
 	})}
-	eg := egress.NewPool(hc).Direct()
-	adapter := NewBPS(bpsRedisClient(t))
-	t.Cleanup(func() { _ = adapter.Close() })
-	return adapter, eg
+	return directBPS(t, bpsCredential(t), hc.Transport, nil)
 }
 
 func bpsProbeSSE(output string) *http.Response {
@@ -101,14 +98,43 @@ func TestBPSProbeAccountMapsFailures(t *testing.T) {
 	})
 }
 
+func TestBPSHealthProbeDoesNotReportFatal(t *testing.T) {
+	for _, stage := range []string{"prepare", "catalog"} {
+		t.Run(stage, func(t *testing.T) {
+			var failures int
+			var firstMethod string
+			rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if firstMethod == "" {
+					firstMethod = req.Method // 401 后 SDK 还可能刷新；所有请求均由本地替身响应。
+				}
+				return bpsProbeError(http.StatusUnauthorized, "invalid_api_key"), nil
+			})
+			cred := bpsCredential(t)
+			cred.FailureEpoch, cred.BPSAuthEpoch = 5, 2
+			if stage == "prepare" {
+				cred.OAuthToken = "not-a-jwt"
+			}
+			adapter, eg := directBPS(t, cred, rt, func(CredentialFailure) { failures++ })
+			err := adapter.Probe(context.Background(), cred, eg)
+			require.Error(t, err)
+			require.Equal(t, BPSFailureAccountFatal, ClassifyBPSFailure(err).Kind)
+			if stage == "catalog" {
+				require.Equal(t, http.MethodGet, firstMethod)
+			} else {
+				require.Empty(t, firstMethod)
+			}
+			require.Zero(t, failures, "携带真实 K/E 的访问探测不得上报账号判死")
+		})
+	}
+}
+
 func TestBPSProbeDoesNotMutateAccount(t *testing.T) {
 	t.Run("probe_401", func(t *testing.T) {
 		var failures int
-		adapter := NewBPS(bpsRedisClient(t), func(CredentialFailure) { failures++ })
-		t.Cleanup(func() { _ = adapter.Close() })
-		eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return bpsProbeError(http.StatusUnauthorized, "invalid_api_key"), nil
-		})}).Direct()
+		})
+		adapter, eg := directBPS(t, bpsCredential(t), rt, func(CredentialFailure) { failures++ })
 		_, err := adapter.ProbeAccount(context.Background(), BPSProbeRequest{
 			Credential: bpsCredential(t), Egress: eg, Format: domain.FormatOpenAIResponses, UpstreamModel: "m", Input: "x",
 		})
@@ -118,13 +144,12 @@ func TestBPSProbeDoesNotMutateAccount(t *testing.T) {
 
 	t.Run("prepare_claim_mismatch", func(t *testing.T) {
 		var failures int
-		adapter := NewBPS(bpsRedisClient(t), func(CredentialFailure) { failures++ })
-		t.Cleanup(func() { _ = adapter.Close() })
 		bad := bpsCredential(t)
 		bad.OAuthToken = "not-a-jwt"
-		eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
 			return bpsHTTPResponse(), nil
-		})}).Direct()
+		})
+		adapter, eg := directBPS(t, bpsCredential(t), rt, func(CredentialFailure) { failures++ })
 		_, err := adapter.ProbeAccount(context.Background(), BPSProbeRequest{
 			Credential: bad, Egress: eg, Format: domain.FormatOpenAIResponses, UpstreamModel: "m", Input: "x",
 		})
@@ -133,17 +158,12 @@ func TestBPSProbeDoesNotMutateAccount(t *testing.T) {
 	})
 
 	t.Run("shared_auth_across_transports", func(t *testing.T) {
-		adapter := NewBPS(bpsRedisClient(t))
-		t.Cleanup(func() { _ = adapter.Close() })
 		cred := bpsCredential(t)
-		httpEG := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return bpsHTTPResponse(), nil })}).Direct()
-		wsEG := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { return bpsHTTPResponse(), nil })}).Direct()
-		p1, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: httpEG})
-		require.NoError(t, err)
-		p2, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponsesWS, Egress: wsEG})
-		require.NoError(t, err)
+		adapter, eg := directBPS(t, cred, http.DefaultTransport, nil)
+		p1 := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
+		p2 := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponsesWS)
 		require.NotSame(t, p1.client, p2.client)
-		require.Len(t, adapter.auths, 1, "HTTP+WS clients of one account share one TokenAuth")
+		require.Same(t, p1.entry.auth, p2.entry.auth)
 	})
 }
 
@@ -175,35 +195,47 @@ func TestBPSProbeFailure(t *testing.T) {
 }
 
 func TestBPSProbeTransportUsesTemplate(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
-	t.Cleanup(func() { _ = adapter.Close() })
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	rt := roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return bpsHTTPResponse(), nil
-	})}).Direct()
+	})
+	adapter, eg := directBPS(t, bpsCredential(t), rt, nil)
 	// Probe ignores Format for transport: a ws-format probe on a default ("") template
 	// must build the HTTP client, not a second WS one.
 	p, err := adapter.Prepare(context.Background(), BPSRequestSource{
 		Credential: bpsCredential(t), Format: domain.FormatOpenAIResponsesWS, Egress: eg, Probe: true,
 	})
 	require.NoError(t, err)
+	defer p.Close()
 	require.Equal(t, BPSTransportHTTP, p.transport)
 }
 
-func TestBPSProbeAuthReapKeepsSharedAuth(t *testing.T) {
-	adapter := NewBPS(bpsRedisClient(t))
-	t.Cleanup(func() { _ = adapter.Close() })
-	eg := egress.NewPool(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return bpsHTTPResponse(), nil
-	})}).Direct()
+func TestBPSProfileBucketsKeepSharedAuth(t *testing.T) {
 	cred := bpsCredential(t)
-	_, err := adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponses, Egress: eg})
+	adapter, eg := directBPS(t, cred, http.DefaultTransport, nil)
+	p := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
+	other := cred
+	other.BPSProfile = validBPSProfile(t)
+	q := prepareBPS(t, adapter, other, eg, domain.FormatOpenAIResponses)
+	require.NotSame(t, p.client, q.client)
+	require.Same(t, p.entry.auth, q.entry.auth)
+	require.Same(t, p.client, prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses).client)
+}
+
+func TestBPSProbeReturnsBorrow(t *testing.T) {
+	cred := bpsCredential(t)
+	adapter, eg := directBPS(t, cred, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet {
+			return catalogHTTPResponse(), nil
+		}
+		return bpsProbeSSE(`[]`), nil
+	}), nil)
+	p := prepareBPS(t, adapter, cred, eg, domain.FormatOpenAIResponses)
+	require.NoError(t, p.Close())
+	require.NoError(t, adapter.Probe(t.Context(), cred, eg))
+	_, err := adapter.ProbeAccount(t.Context(), BPSProbeRequest{Credential: cred, Egress: eg, UpstreamModel: "m", Input: "hi"})
 	require.NoError(t, err)
-	// Same account/K/transport, different profile => different cacheKey and eviction;
-	// the new entry shares the authKey, so the auth must survive.
-	cred2 := cred
-	cred2.BPSProfile = validBPSProfile(t)
-	_, err = adapter.Prepare(context.Background(), BPSRequestSource{Credential: cred2, Format: domain.FormatOpenAIResponses, Egress: eg})
-	require.NoError(t, err)
-	require.Len(t, adapter.clients, 1)
-	require.Len(t, adapter.auths, 1, "evicting a same-auth client must not delete the live auth")
+	require.NoError(t, adapter.Close())
+	require.Empty(t, adapter.table.owners, "both probes must have returned their borrows")
+	_, err = p.client.Responses(t.Context(), []byte(`{"model":"m","input":"hi"}`))
+	require.ErrorIs(t, err, bpssdk.ErrClientClosed)
 }

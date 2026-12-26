@@ -22,9 +22,7 @@ type PostBaselineColumn struct {
 	Column string
 }
 
-// PostBaselineColumns 是 baseline 生成器的**显式**删列清单（spec §4.2 的唯一清单，
-// 当前：template_exts.request_patch、accounts.failure_epoch、
-// groups.service_tier_force、price_entries.cache_write_1h_per_m）。规则：
+// PostBaselineColumns 是 baseline 生成器的**显式**删列清单（spec §4.2 的唯一清单）。规则：
 //
 //   - 0001_baseline 一旦发布即不可变（checksum 漂移 ⇒ 启动门 ModeReadonly）。ent schema
 //     继续加列时，不能让 gen 重写 0001；把「baseline 之后的列」显式登记在这里，
@@ -53,6 +51,9 @@ func PostBaselineColumns() []PostBaselineColumn {
 		// 分区父表，它的 1h 两列走 0015 + bootstrap-only ALTER，不进本清单
 		// （0003/err_logs 先例：列事实源是冻结的 usageLogColumnDefs）。
 		{Table: priceentry.Table, Column: "cache_write_1h_per_m"},
+		// 0025_account_egress：单出口列 proxy_id 仍在 0001，只裁掉新增两列。
+		{Table: account.Table, Column: "additional_proxy_ids"},
+		{Table: account.Table, Column: "bps_auth_epoch"},
 	}
 }
 

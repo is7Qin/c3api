@@ -33,6 +33,8 @@ type AccountCredential struct {
 	// Codex installation identity semantics. Its canonical digest remains an
 	// internal routing/cache discriminator rather than a public credential field.
 	BPSProfile json.RawMessage
+	// BPSAuthEpoch 只用于 BPS 持久凭据的 Owner 版本（0 沿用 K），不替代 K/E 围栏。
+	BPSAuthEpoch int64 `json:"-"`
 	// SIWC 是 SIWC 登录材料（`codex_identity.siwc` 子树的解码结果）。
 	//
 	// **分区（不许两边都当真值）**：at / rt / expires_at 的运行时真值在
@@ -64,6 +66,9 @@ type AccountCredential struct {
 	// CredentialGeneration 是预留时与摘要同源的静态视图代际，非缓存键。
 	// 仅在同实例、同一正 K 内有序；代际或摘要为零均无序。二者都不得落库或写日志。
 	CredentialGeneration uint64 `json:"-"`
+	// ResourceGeneration 是预留所用静态根对应的资源批次，仅用于传输缓存。
+	// 无租约或未装配资源表时为零；不参与凭据版本比较，不落库、不写日志。
+	ResourceGeneration uint64 `json:"-"`
 }
 
 // RotationWrite 是一次 OAuth 轮转回写（SDK 自刷新成功后落库）的**值对象**。
@@ -143,6 +148,7 @@ func CredentialFromExt(e *AccountExt) AccountCredential {
 		c.OAuthExpiresAt = e.CodexOAuthExpiresAt
 		if e.CredentialType.IsBPS() {
 			c.BPSProfile = append(json.RawMessage(nil), e.BPSProfile...)
+			c.BPSAuthEpoch = e.BPSAuthEpoch
 		}
 	case credential.TypeCodexPAT:
 		if e.CodexPATKey != nil {

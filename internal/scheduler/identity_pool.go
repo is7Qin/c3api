@@ -147,8 +147,11 @@ func (b *poolReclaim) run() {
 	}
 	// 配置面回收放最后：账号删除与出口可见性必须在**同一个** gen 准入之后应用——
 	// 旧批次删掉的可能是新配置刚建出来的条目。
-	if b.config != nil && b.apply != nil {
-		b.apply(b.config.batch)
+	if b.config != nil {
+		if b.apply != nil {
+			b.apply(b.config.batch)
+		}
+		b.config.markApplied()
 	}
 }
 
@@ -231,30 +234,31 @@ func (s *Scheduler) prevIdentityPoolsLocked() *identitypool.Registry {
 // （不落池、无代际/退役面，计一条 warn）——installation/policy 取自池的**不可变
 // 字段**，不在租借之外读任何会话状态。
 // 显式亲和从 hash 起环扫，前缀提示只试一个槽位，避免并发请求从同一热点重复扫描。
-func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, hash uint64, mode slotPreference) (*identitypool.Session, *identitypool.Pool) {
-	if ch != credential.ChannelCodex || pools == nil {
-		return nil, nil
+// 最后一个返回值是实际槽位；没有持久槽位（含临时身份）时为 -1。
+func (s *Scheduler) claimCodexSession(pools *identitypool.Registry, accountID int64, ch credential.Channel, hash uint64, mode slotPreference) (*identitypool.Session, *identitypool.Pool, int) {
+	if ch != credential.ChannelCodex {
+		return nil, nil, -1
 	}
 	pool := pools.Lookup(accountID)
 	if pool == nil {
-		return nil, nil
+		return nil, nil, -1
 	}
 	switch mode {
 	case slotExplicit:
-		if session := pool.ClaimAffine(hash); session != nil {
-			return session, pool
+		if session, slot := pool.ClaimAffineIndexed(hash); session != nil {
+			return session, pool, slot
 		}
 	case slotPrefix:
 		if session := pool.TryClaimSlot(hash); session != nil {
-			return session, pool
+			return session, pool, int(hash % uint64(pool.Len()))
 		}
 	}
 	// 没有偏好或首选失手都走旋转游标。显式亲和全忙时仍可接住刚归还的会话。
-	if session := pool.Claim(); session != nil {
-		return session, pool
+	if session, slot := pool.ClaimIndexed(); session != nil {
+		return session, pool, slot
 	}
 	s.log.Warn("codex session pool exhausted; using ephemeral identity", logx.Int64("account_id", accountID))
-	return identitypool.NewSession(pool.InstallationID(), "", pool.RotatePolicy()), nil
+	return identitypool.NewSession(pool.InstallationID(), "", pool.RotatePolicy()), nil, -1
 }
 
 // installationIDOf 取账号 ext 的安装 ID（账号级稳定项；缺列 → 空串）。

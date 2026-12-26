@@ -259,7 +259,7 @@ func TestAdmissionPin(t *testing.T) {
 	})
 	t.Run("CAS losses with headroom are neither stale nor full", func(t *testing.T) {
 		// Exercise the terminal decision directly, without racing the two CASes.
-		first := FirstReservation{Pin: &AdmissionPin{3, "fp", 1}, Watch: admissionTicket(t)}
+		first := FirstReservation{Pin: &AdmissionPin{AccountID: 3, Fingerprint: "fp", IdentityRevision: 1}, Watch: admissionTicket(t)}
 		first.noteMiss(&AttemptPlan{}, &sharedRuntime{}, 3, 4, false)
 		require.True(t, first.Contended)
 		require.False(t, first.Busy || first.PreferredBusy || first.Watch.Armed())
@@ -277,7 +277,11 @@ func TestAdmissionPin(t *testing.T) {
 		holder, _, err := s.ReserveFirst(&plan, &first)
 		require.NoError(t, err)
 		require.Equal(t, int64(3), holder.AccountID)
-		for _, bad := range []AdmissionPin{{99, fp, 1}, {3, "wrong", 1}, {3, fp, 2}} {
+		for _, bad := range []AdmissionPin{
+			{AccountID: 99, Fingerprint: fp, IdentityRevision: 1},
+			{AccountID: 3, Fingerprint: "wrong", IdentityRevision: 1},
+			{AccountID: 3, Fingerprint: fp, IdentityRevision: 2},
+		} {
 			miss := base
 			f := FirstReservation{Pin: &bad, Watch: admissionTicket(t), Contended: true}
 			_, _, err = s.ReserveFirst(&miss, &f)

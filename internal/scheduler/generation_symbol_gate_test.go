@@ -77,9 +77,11 @@ var inFlightDirs = []string{
 // 哨兵名（`ErrStaleRevision` 等）与类型名（`AccountRevision`）不在此列：它们不是
 // 字段读取，出现在在途包里不构成"以 C 作判据"。
 var cFieldSpellings = []string{
-	"LifecycleRevision",    // 账号行与域模型的 C
-	"ExpectedRevision",     // recover body 的客户端前置条件字段
-	"MaxLifecycleRevision", // 编译水位（DB 变更检测）
+	"LifecycleRevision",         // 账号行与域模型的 C
+	"lifecycleRevision",         // ext 快照同读的父行 C
+	"ExpectedLifecycleRevision", // 单账号 PATCH 的 If-Match
+	"ExpectedRevision",          // recover body 的客户端前置条件字段
+	"MaxLifecycleRevision",      // 编译水位（DB 变更检测）
 }
 
 // cReadsAllowedInFlight 是在途包内**唯一**允许出现 C 字段读取的站点。编译水位不是
@@ -89,7 +91,7 @@ var cReadsAllowedInFlight = []string{
 	"internal/scheduler/compile_backstop.go#snapshotToProbeCounts",
 }
 
-// cReadWhitelist 是"允许以 C 作客户端前置条件 / 响应回显 / 重编译水位"的站点全集
+// cReadWhitelist 是 C 的客户端前置条件、回显、配置装载一致性与重编译水位站点全集
 // （`dir/file#func`），值是该站点保留 C 的理由。断言是**相等**（双向）：新增一处
 // C 读取 ⇒ 失败；把某处 C 读取修掉 ⇒ 该条目变陈旧 ⇒ 同样失败，强制显式收缩。
 var cReadWhitelist = map[string]string{
@@ -98,11 +100,14 @@ var cReadWhitelist = map[string]string{
 	"internal/handler/convert.go#toAPIAccount":                        "回显：账号响应携带 C",
 	"internal/handler/convert.go#toAPIAccountView":                    "回显：账号视图携带 C",
 	"internal/repository/account_repo.go#CreateAccount":               "写入：创建时把入参 C 投影到行",
-	"internal/repository/batch.go#updateAccountsBatch":                "回显：批量写把行锁内重取的新 C 回传",
+	"internal/repository/batch.go#updateAccountsBatch":                "前置条件与回显：锁内复核单账号 If-Match，写后回传新 C",
+	"internal/repository/codex_write.go#lockAccountsForUpdate":        "前置条件：FOR UPDATE 同读账号 C，供写入前复核 If-Match",
 	"internal/repository/group_repo.go#CompileStalenessSnapshot":      "水位：MAX(lifecycle_revision) 是重编译触发量",
+	"internal/repository/group_repo.go#mergeExtSnapshotRow":           "装载一致性：比对账号与 ext 两次读取的父行 C，拒绝拼接旧归属与新出口",
 	"internal/repository/mapping.go#toDomainAccountWithTemplateScope": "回显：行 → 域映射携带 C",
 	"internal/scheduler/compile_backstop.go#snapshotToProbeCounts":    "水位：编译兜底探针的 C 上界",
-	"internal/service/account.go#PatchAccount":                        "前置条件：If-Match 对 C（陈旧 → 412）",
+	"internal/service/account.go#PatchAccount":                        "前置条件：预检 If-Match 并传入仓储锁内复核（陈旧 → 412）",
+	"internal/service/account.go#UpdateAccountsBatch":                 "前置条件：批量写清空单账号 If-Match，不跨账号复用 C",
 	"internal/service/ext_codex.go#UpsertAccountExt":                  "前置条件：凭据写乐观重试环以 C 作活性守卫（幂等 PUT 不推进 K，故守卫不能用 K）",
 	"internal/service/ext_codex_import.go#updateCodexCredentials":     "前置条件：重导凭据及清软删共用首次读取的 C",
 }
@@ -163,8 +168,8 @@ var structFieldSpecs = []structFieldSpec{
 	// "结构体必须存在"当场失败（策略的所有权不能用一个别名假装搬完）。
 	{"internal/identitypool", "Policy",
 		[]string{"Lo", "Hi"},
-		[]string{"LifecycleRevision", "ExpectedRevision", "MaxLifecycleRevision",
-			"IdentityRevision", "Revision"},
+		[]string{"LifecycleRevision", "lifecycleRevision", "ExpectedLifecycleRevision",
+			"ExpectedRevision", "MaxLifecycleRevision", "IdentityRevision", "Revision"},
 		nil, nil},
 }
 
@@ -195,7 +200,10 @@ var revisionVocabulary = map[string]string{
 	"ErrStaleRevision":           "C：客户端前置条件陈旧",
 	"ExpectedConfigRevision":     "配置代际：PUT 账户的乐观并发闸门（客户端读到的 config_revision；spec 支付网关 v2 §19-1；非账号代际 C/K）",
 	"ExpectedIdentityRevision":   "K：规则事件携带的身份纪元",
+	"ExpectedLifecycleRevision":  "C：单账号 PATCH 传给仓储的 If-Match 前置条件",
 	"ExpectedRevision":           "C：recover body 的客户端前置条件字段",
+	"FieldIdentityRevision":      "K：解绑代理时自增的 ent 列名常量，非行值",
+	"FieldLifecycleRevision":     "C：解绑代理时自增的 ent 列名常量，非行值",
 	"IdentityRevision":           "K：身份纪元（域模型、键结构、尝试身份、观测面）",
 	"IdentityRevisionEQ":         "K：ent 相等谓词",
 	"LifecycleRevision":          "C：客户端 CAS 令牌（域模型、回显、前置条件）",
@@ -207,7 +215,7 @@ var revisionVocabulary = map[string]string{
 	"PersistErrStaleRevision":        "K：persist 失败分类——落库 CAS 发现 K 已推进（repository.ErrStaleIdentityRevision 的分类投影，非 C）",
 	"PersistFailuresMissingRevision": "K：观测字段 persist_failures_missing_revision（缺 K 的失败计数）",
 	"PersistFailuresStaleRevision":   "K：观测字段 persist_failures_stale_revision（K 已陈旧的失败计数）",
-	"Revision":                       "泛化名：healthEntry 的 Redis 记录槽位（值 = K）",
+	"Revision":                       "泛化名：healthEntry 存 K，BPS Redis Owner 存 ownerRevision；探测规则与结算单各有独立版本",
 	// probe_rules.revision 是**第三类代际**（spec-probe-rules §1.1）：既不是 C（账号
 	// 生命周期）也不是 K（账号身份），而是「探测规则的内容版本」——prompt/model/
 	// expect_regex/interval 任一变更即 +1，用于作废绑定旧规则内容的状态格结论。
@@ -226,9 +234,11 @@ var revisionVocabulary = map[string]string{
 	"expectedRevision":         "可重载：管理面前置条件指 C，运行时失效动词指 K",
 	"identityRevision":         "K：参数/字段名（latch、continuation、失效重试）",
 	"identityRevisions":        "K：数组名（AdvanceDueBulk 的逐行 K 数组；与 ruleRevisions 同批等长）",
+	"lifecycleRevision":        "C：ext 快照扫描并携带的父行版本，供装载合并校验",
+	"ownerRevision":            "BPS 凭据归属代际：优先用独立 auth epoch，未设置时沿用 K，不读 C",
 	"persistMissingRevision":   "K：RuleEngine 原子计数（缺乏期望 K 的 persist 失败）",
 	"persistStaleRevision":     "K：RuleEngine 原子计数（K 已陈旧的 persist 失败）",
-	"revision":                 "泛化名：编译器事实的候选内容代际（值 = K）、健康键的 K 参数",
+	"revision":                 "泛化名：候选事实、健康键、Codex 轮转与 bpsVersion 的 K；支付配置缓存的版本独立于账号",
 	"scanAccountExtRevision":   "K：仓库层扫描器名（一条 SQL 读出凭据投影 + 父行 K；名字里的 Revision 指它读出的那个 K）",
 }
 
@@ -310,7 +320,7 @@ type cRead struct {
 
 func (r cRead) site() string { return r.dir + "/" + r.file + "#" + r.fn }
 
-// gateCReads 枚举 srcs 中所有 C 字段拼写的选择器读取。
+// gateCReads 枚举 srcs 中所有 C 字段选择器，包含赋值左侧与扫描取址。
 func gateCReads(t *testing.T, srcs []gateFile, spellings []string) []cRead {
 	t.Helper()
 	want := make(map[string]bool, len(spellings))
@@ -380,7 +390,7 @@ func TestInFlightPathsNeverReadTheClientToken(t *testing.T) {
 }
 
 // TestClientTokenReadsStayInsideTheDeclaredWhitelist 全枚举面上每一处 C 读取都
-// 必须落在显式声明的白名单站点内（前置条件 / 回显 / 水位）。白名单条目必须**活着**
+// 必须落在显式声明的白名单站点内（前置条件 / 回显 / 装载一致性 / 水位）。白名单条目必须**活着**
 // ——没有对应读取的条目意味着白名单在腐烂，也失败。
 func TestClientTokenReadsStayInsideTheDeclaredWhitelist(t *testing.T) {
 	root := gateRoot(t)

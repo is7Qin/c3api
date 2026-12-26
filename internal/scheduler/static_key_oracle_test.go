@@ -10,6 +10,56 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
+func TestMultiEgressReconcilePlanKey(t *testing.T) {
+	pool := newFakeEgressPool()
+	build := func(a *domain.Account, old map[int64]*accountSnapshot) map[int64]*accountSnapshot {
+		t.Helper()
+		_, byID, err := buildSnapshots(map[int64][]*domain.Account{10: {a}}, old, pool, nil)
+		require.NoError(t, err)
+		return byID
+	}
+	base := build(multiEgressAccount(t), nil)
+	for name, mutate := range map[string]func(*domain.Account){
+		"enabled":       func(a *domain.Account) { a.AdditionalProxies[0].Enabled = true },
+		"id":            func(a *domain.Account) { a.AdditionalProxyIDs[1], a.AdditionalProxies[1].ID = 10, 10 },
+		"spec":          func(a *domain.Account) { a.AdditionalProxies[1].Port++ },
+		"disabled spec": func(a *domain.Account) { a.AdditionalProxies[0].Port++ },
+		"missing":       func(a *domain.Account) { a.AdditionalProxies[1] = nil },
+		"order": func(a *domain.Account) {
+			a.AdditionalProxyIDs = []int64{9, 8}
+			a.AdditionalProxies[0], a.AdditionalProxies[1] = a.AdditionalProxies[1], a.AdditionalProxies[0]
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := multiEgressAccount(t)
+			mutate(a)
+			next := build(a, base)
+			require.True(t, next[1].static.Load().routable)
+			require.False(t, planKeyOf(base[1].static.Load()) == planKeyOf(next[1].static.Load()), "独立成员变化必须换键")
+		})
+	}
+	a := multiEgressAccount(t)
+	a.AdditionalProxies[1].LastProbeIP = "192.0.2.1"
+	a.AdditionalProxies[0].LastProbeOK = true
+	require.Same(t, base[1], build(a, base)[1], "管理面探测结果不参与静态键")
+
+	a.BPSAuthEpoch = 12
+	require.Equal(t, int64(12), build(a, base)[1].static.Load().acc.BPSAuthEpoch, "只换凭据代际也不能复用旧叶")
+}
+
+func TestMultiEgressReconcileSingleAliasID(t *testing.T) {
+	pool := newFakeEgressPool()
+	key := func(id int64) planKey {
+		p := egressTestProxy()
+		p.ID = id
+		a := proxyAcc(t, 1, egressTestTpl(), p)
+		_, byID, err := buildSnapshots(map[int64][]*domain.Account{10: {a}}, nil, pool, nil)
+		require.NoError(t, err)
+		return planKeyOf(byID[1].static.Load())
+	}
+	require.False(t, key(7) == key(9), "单项同规格的原始 ID 也须被计划围栏覆盖")
+}
+
 // frozenCredentialPair 是 acc58144（本单元之前）**真正进 planKey** 的那对凭据原文。
 // 口径逐行取自改前的构造函数：上游鉴权键无条件入键；PAT 只在「ext 存在 ∧ 模板非
 // BPS」分支入键（BPS 分支从来不写该字段），因此 BPS / 无 ext 时 pat 恒为 ""。
@@ -65,8 +115,8 @@ func frozenPlanKey(acc domain.Account, tpl *domain.Template, gids []int64) (plan
 	// 出口规格摘要：编码由 pkg/egress 的 TestEgressSpecOf 单独冻结；这里只断言
 	// 构造函数与冻结推导同源。
 	k.proxyDigest = specOfDomain(acc.Proxy).Key()
-	// 可用性决策位：独立重述（不调用 routableFor——oracle 必须是**另一份**推导，
-	// 否则构造函数与 oracle 同源，比对就退化成自证）。
+	// 原直连夹具的可用性独立重述；多出口的有序键和成员敏感性由
+	// TestMultiEgressReconcilePlanKey 以等价关系断言，不复刻摘要实现。
 	if acc.Enabled && (acc.ProxyID == nil || (acc.Proxy != nil && acc.Proxy.Enabled)) {
 		k.flags = k.flags.with(planKeyRoutable)
 	}

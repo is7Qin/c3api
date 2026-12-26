@@ -25,6 +25,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/risk"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -100,6 +101,42 @@ func TestRiskSessionSource(t *testing.T) {
 		e.Observe(risk.Event{KeyID: 1, Session: value, Source: source})
 	}
 	require.Empty(t, riskMarks(t, e))
+}
+
+func TestRiskSessionAfterBookMaterialization(t *testing.T) {
+	const body = `{"model":"m","conversation_id":"a\/b","session_id":"other"}`
+	for _, tc := range []struct {
+		headers                   map[string]string
+		body, book, value, source string
+	}{
+		{nil, body, `a\/b`, "a/b", "conversation_id"},
+		{nil, `{"model":"m","session_id":"sid"}`, "sid", "sid", "session_id"},
+		{nil, `{"model":"m","prompt_cache_key":"hint","conversation_id":"other"}`, "hint", "hint", "prompt_cache_key"},
+		{map[string]string{"Thread-Id": "thread", "Session-Id": "session"}, body, "thread", "session", "session-id"},
+	} {
+		for _, rm := range []*reqMeta{parseEntry(t, tc.body, tc.headers), wsEntry(tc.body, tc.headers)} {
+			t.Run(string(rm.format)+"/"+tc.source, func(t *testing.T) {
+				rm.meta = activeKey(1, 1, 10)
+				check := func() {
+					t.Helper()
+					var scratch [riskSessionWireMax]byte
+					value, source := rm.riskSession(scratch[:0])
+					require.Equal(t, tc.source, source)
+					require.Equal(t, tc.value, value)
+				}
+				check()
+				first := rm.bookIdentity("alpha")
+				require.Equal(t, tc.book, first.ConversationID)
+				key := first.Key()
+				check()
+				rm.bookKey = sdkbridge.BookKey{} // reserveRetry resets only the per-attempt key.
+				retry := rm.bookIdentity("beta")
+				require.Equal(t, tc.book, retry.ConversationID)
+				require.NotEqual(t, key, retry.Key())
+				check()
+			})
+		}
+	}
 }
 
 const (

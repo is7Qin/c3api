@@ -935,7 +935,9 @@ func newFenceFixture(t *testing.T) *fenceFixture {
 	f.platformProxy = seedPGProxyNamed(t, f.repos, "fence-proxy-platform")
 
 	f.mine = f.account(t, f.owner.ID, &f.mineProxy, "mine")
-	f.mineOnTheirProxy = f.account(t, f.owner.ID, &f.theirProxy, "mine-on-theirs")
+	f.mineOnTheirProxy = f.account(t, f.owner.ID, nil, "mine-on-theirs")
+	// 新写面禁止跨租户绑定，直接造历史脏行以验证读侧仍然隔离。
+	require.NoError(t, f.repos.Client.Account.UpdateOneID(f.mineOnTheirProxy.ID).SetProxyID(f.theirProxy).Exec(t.Context()))
 	f.theirs = f.account(t, f.other.ID, &f.theirProxy, "theirs")
 
 	seedCodexKeyExtPG(t, f.repos, f.mine.ID, "fence-mine@example.com", "fence-codex-mine", "fence-pat-mine")
@@ -2004,7 +2006,8 @@ func fenceRows() []fenceRow {
 			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
 				pid := f.proxy(t, f.owner.ID, "unbind-owner")
 				own := f.account(t, f.owner.ID, &pid, "unbind-own")
-				foreignBound := f.account(t, f.other.ID, &pid, "unbind-foreign")
+				foreignBound := f.account(t, f.other.ID, nil, "unbind-foreign")
+				require.NoError(t, f.repos.Client.Account.UpdateOneID(foreignBound.ID).SetProxyID(pid).Exec(t.Context()))
 				err := f.repos.Proxies.DeleteProxy(ctx, pid)
 				ownAfter := f.accountState(t, own.ID).proxyID
 				foreignAfter := f.accountState(t, foreignBound.ID).proxyID

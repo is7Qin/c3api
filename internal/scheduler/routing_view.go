@@ -19,14 +19,19 @@ func cloneSnapMap[K comparable, V any](in map[K]V) map[K]V {
 	return out
 }
 
+// staticVersion 单独分配，租约冻结两个时钟时不必持有整个静态根。发布后只读。
+type staticVersion struct {
+	generation, resourceGen uint64
+}
+
 // StaticView holds immutable DB-derived state: groups and byID leaves.
 // Published leaves never mutate; changed account gets new immutable leaf
 // sharing separate runtime/concurrency state, old root stable.
 type StaticView struct {
-	generation uint64
-	groups     map[int64]*groupSnapshot
-	byID       map[int64]*accountSnapshot
-	facts      map[int64]compilerAccountFacts
+	version *staticVersion
+	groups  map[int64]*groupSnapshot
+	byID    map[int64]*accountSnapshot
+	facts   map[int64]compilerAccountFacts
 	// identityPools 账号级 codex 槽位池注册表，与静态叶**同发布点**：门禁读
 	// 的 MaxConcurrency（byID 叶）与 request 认领的池 K 由同一 StaticView
 	// 给出，杜绝「门禁上限已变、池仍旧」的双发布路径（P0-3）。nil = 无 codex
@@ -37,7 +42,21 @@ type StaticView struct {
 	routeIndex *compileRouteIndex
 }
 
-func (s *StaticView) Generation() uint64 { return s.generation }
+func (s *StaticView) Generation() uint64 {
+	if s.version == nil {
+		return 0
+	}
+	return s.version.generation
+}
+
+// 仅在首次发布此根时赋值；未接资源表的根没有签发批次。
+func (s *StaticView) setGeneration(gen uint64) {
+	if s.version == nil {
+		s.version = &staticVersion{}
+	}
+	s.version.generation = gen
+}
+
 func (s *StaticView) Groups() map[int64]*groupSnapshot {
 	if s == nil {
 		return nil
@@ -334,7 +353,11 @@ func newRoutingPublisher(s *Scheduler) *routingPublisher { return &routingPublis
 // published pair is left untouched when complete; otherwise the static root
 // is published alone (nil decision, fail-closed) so static faces stay warm
 // until the first paired publish. Caller must hold p.mu.
-func (p *routingPublisher) stageLocked(sv *StaticView) {
+func (p *routingPublisher) stageLocked(sv *StaticView, resourceGen uint64) {
+	// 静默回收可在编译前另取号，资源批次必须取本次 stage 的值。
+	if p.sched.cfg.ClientResources != nil {
+		sv.version = &staticVersion{resourceGen: resourceGen}
+	}
 	p.pending = sv
 	cur := p.sched.view.Load()
 	if cur == nil || cur.static == nil || cur.decision == nil {
@@ -353,7 +376,7 @@ func (p *routingPublisher) publishInitialStaticLocked(sv *StaticView) {
 	} else {
 		gen = 1
 	}
-	sv.generation = gen
+	sv.setGeneration(gen)
 	nv := &RoutingView{generation: gen, static: sv, decision: nil}
 	p.sched.view.Store(nv)
 	p.sched.gen.Store(gen)
@@ -376,10 +399,11 @@ func (p *routingPublisher) publishPairLocked(staticView *StaticView, decisionVie
 		gen = 1
 	}
 	if cur != nil && cur.static == staticView {
-		staticView = &StaticView{generation: gen, groups: staticView.groups, byID: staticView.byID, facts: staticView.facts, identityPools: staticView.identityPools, routeIndex: staticView.routeIndex}
-	} else {
-		staticView.generation = gen
+		next := *staticView
+		next.version = &staticVersion{resourceGen: staticView.version.resourceGen}
+		staticView = &next
 	}
+	staticView.setGeneration(gen)
 	if decisionView != nil {
 		decisionView.generation = gen
 	}

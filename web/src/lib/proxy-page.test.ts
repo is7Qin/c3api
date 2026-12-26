@@ -7,26 +7,14 @@
 // 断言——它们不是行为测试，只守最容易静默回归的四处：
 //   ① 两个导航项与两条路由存在；
 //   ② 代理页调的相对路径与 schema.d.ts 的操作 id 对应得上（两套 path 互不重叠）；
-//   ③ 账号编辑的 payload 投影（模块 draftToPatch）对「未触碰」不产生 proxy_id（防线：整表单覆盖会静默
-//      解绑管理员绑的、而读面不可见的平台代理）；
+//   ③ 账号编辑的 payload 投影（模块 draftToPatch）对「未触碰」不产生 proxy_ids；
 //   ④ codex 类型账号不再置灰（v7 已覆盖 codex 面）；
 //   ⑤ 批量探测：并发上限只有一个来源、批量路径只在全部结束后刷一次列表（M10/M11）。
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import * as proxyFormFns from './proxy-form.ts'
-import { retainOffPage } from './account-choices.ts'
-import {
-  PROXY_DIRECT_VALUE,
-  PROXY_UNCHANGED_VALUE,
-  buildAccountPatch,
-  buildBatchProxyFields,
-  echoMayHideBinding,
-  parseBatchProxyValue,
-  proxySelectItems,
-  proxySelectValue,
-  proxySelectionOf,
-} from './account-proxy.ts'
+import { buildAccountPatch, buildBatchProxyFields, proxySelectItems } from './account-proxy.ts'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 const shell = read('../components/app-shell.tsx')
@@ -112,101 +100,65 @@ describe('请求路径 ↔ schema 操作 id', () => {
 })
 
 describe('账号出口代理的三态投影（安全防线）', () => {
-  it('★ 回显为 null 且用户未触碰 ⇒ payload 不含 proxy_id 键', () => {
-    // 这是「整表单覆盖会静默解绑管理员配置」的钉子：供应商面账号可能被管理员绑了
-    // 平台代理，而读面回显 null（不可见）。把回显当成「要解绑」= 静默破坏管理配置。
-    for (const initial of [null, undefined]) {
-      const patch = buildAccountPatch(initial, { kind: 'direct' })
-      assert.deepEqual(patch, {})
-      assert.ok(!('proxy_id' in patch), '回显 null 时绝不能出现 proxy_id 键')
+  it('改序也是变更；同序、空回显不发键；显式清空写 []', () => {
+    assert.deepEqual(buildAccountPatch([7, 8], [8, 7]), { proxy_ids: [8, 7] })
+    assert.deepEqual(buildAccountPatch([7, 8], [7, 8]), {})
+    assert.deepEqual(buildAccountPatch([], []), {})
+    assert.deepEqual(buildAccountPatch([7], []), { proxy_ids: [] })
+    assert.deepEqual(buildAccountPatch([], [7]), { proxy_ids: [7] })
+  })
+
+  it('批量只有 null 是不变；投影不与可变草稿共享数组', () => {
+    assert.deepEqual(buildBatchProxyFields(null), {})
+    assert.deepEqual(buildBatchProxyFields([]), { proxy_ids: [] })
+    const ids = [9, 4]
+    const fields = buildBatchProxyFields(ids)
+    ids.reverse()
+    assert.deepEqual(fields, { proxy_ids: [9, 4] })
+  })
+
+  it('16 条可提交；超限、重复和非法 ID 不能变成部分替换或清空', () => {
+    const ids = Array.from({ length: 16 }, (_, i) => i + 1)
+    assert.deepEqual(buildAccountPatch([], ids), { proxy_ids: ids })
+    for (const invalid of [[...ids, 17], [7, 7], [0], [-1], [2.5], [NaN], [Number.MAX_SAFE_INTEGER + 1]]) {
+      assert.throws(() => buildAccountPatch([3], invalid), /proxy_ids/)
+      assert.throws(() => buildBatchProxyFields(invalid), /proxy_ids/)
     }
   })
 
-  it('回显为 null 时选直连也不发 null（无法区分「真未绑定」与「看不见的绑定」）', () => {
-    // 用户只是重新点了一下「直连」（闭合态本来就是直连）不构成解绑意图。
-    assert.ok(!('proxy_id' in buildAccountPatch(null, proxySelectionOf(null))))
-  })
-
-  it('绑定：变了才发 id；没变不发', () => {
-    assert.deepEqual(buildAccountPatch(null, { kind: 'bind', id: 7 }), { proxy_id: 7 })
-    assert.deepEqual(buildAccountPatch(3, { kind: 'bind', id: 7 }), { proxy_id: 7 })
-    assert.deepEqual(buildAccountPatch(7, { kind: 'bind', id: 7 }), {})
-    // 非法 id 当作未触碰（fail-closed，不发明绑定）
-    assert.deepEqual(buildAccountPatch(null, { kind: 'bind', id: 0 }), {})
-  })
-
-  it('解绑：只有回显非 null（代理对调用方可见）才发 null', () => {
-    assert.deepEqual(buildAccountPatch(7, { kind: 'direct' }), { proxy_id: null })
-  })
-
-  it('批量三态：不变 ⇒ 不发键；直连 ⇒ null；具体代理 ⇒ id', () => {
-    assert.deepEqual(buildBatchProxyFields(null), {})
-    assert.deepEqual(buildBatchProxyFields({ kind: 'direct' }), { proxy_id: null })
-    assert.deepEqual(buildBatchProxyFields({ kind: 'bind', id: 9 }), { proxy_id: 9 })
-
-    assert.equal(parseBatchProxyValue(PROXY_UNCHANGED_VALUE), null)
-    assert.deepEqual(parseBatchProxyValue(PROXY_DIRECT_VALUE), { kind: 'direct' })
-    assert.deepEqual(parseBatchProxyValue('9'), { kind: 'bind', id: 9 })
-  })
-
-  it('Select 哨兵与 label 同源（闭合态与弹出列表显示一致）', () => {
-    const { items } = proxySelectItems(
-      [{ id: 4, name: 'hk', scheme: 'socks5', host: 'p.example.com', port: 1080 }],
-      { directLabel: 'Direct', unchangedLabel: 'Unchanged' },
-    )
-    assert.equal(items[PROXY_DIRECT_VALUE], 'Direct')
-    assert.equal(items[PROXY_UNCHANGED_VALUE], 'Unchanged')
-    assert.equal(items['4'], '#4 hk (socks5://p.example.com:1080)')
-    assert.equal(proxySelectValue(proxySelectionOf(4)), '4')
-    assert.equal(proxySelectValue(proxySelectionOf(null)), PROXY_DIRECT_VALUE)
-  })
-
-  it('停用代理在选项上可见（绑定停用代理 ⇒ 账号不被调度，不能只靠后端报错解释）', () => {
-    const { items } = proxySelectItems(
-      [
-        { id: 4, name: 'on', scheme: 'socks5', host: 'p1.example.com', port: 1080, enabled: true },
-        { id: 5, name: 'off', scheme: 'socks5', host: 'p2.example.com', port: 1080, enabled: false },
-      ],
-      { disabledSuffix: ' · disabled' },
-    )
-    assert.equal(items['4'], '#4 on (socks5://p1.example.com:1080)')
-    assert.equal(items['5'], '#5 off (socks5://p2.example.com:1080) · disabled')
-  })
-
-  it('代理窗口：同名同址按服务器顺序区分，离页或查询失败保留选择但不冒充候选', () => {
-    const picked = { id: 31, name: 'edge', scheme: 'http', host: 'same', port: 80, enabled: false }
-    const opts = { value: '31', disabledSuffix: ' · off', unchangedLabel: 'Keep', picked }
-    const first = proxySelectItems([picked, { ...picked, id: 30 }], opts)
-    assert.deepEqual(first.values, ['__unchanged', '__direct', '31', '30'])
-    assert.equal(first.offPage, undefined)
+  const edge = { id: 31, name: 'edge', scheme: 'http', host: 'same', port: 80, enabled: false }
+  const opts = { kind: 'admin', ownerId: null, value: [], disabledSuffix: ' · off', picked: [] }
+  it('候选按服务器顺序区分同名同址，允许预绑停用项；已选项不能重复加入，满 16 条停止添加', () => {
+    const rows = [edge, { ...edge, id: 30 }]
+    const first = proxySelectItems(rows, opts)
+    assert.deepEqual(first.values, ['31', '30'])
+    assert.equal(first.items['31'], '#31 edge (http://same:80) · off')
     assert.notEqual(first.items['30'], first.items['31'])
-    const second = proxySelectItems([{ ...picked, id: 1 }], opts)
-    assert.deepEqual(second.values, ['__unchanged', '__direct', '1'])
-    assert.equal(second.offPage, '31')
-    assert.equal(second.items[second.offPage], '#31 edge (http://same:80) · off')
-    const empty = proxySelectItems([], opts)
-    assert.deepEqual(empty.values, ['__unchanged', '__direct'])
-    assert.equal(empty.offPage, '31')
-    assert.equal(empty.items[empty.offPage], second.items['31'])
-    const echo = { proxy_id: 8, proxy_name: 'visible' }
-    const edit = proxySelectItems([], { value: '8', picked, echo })
-    assert.equal(edit.offPage, '8')
-    assert.equal(edit.items[edit.offPage], 'visible')
-    assert.equal(proxySelectItems([], { value: '9', picked, echo }).items['9'], '#9')
-    assert.deepEqual(proxySelectItems([], { value: '__direct', picked, echo }).values, ['__direct'])
+    assert.deepEqual(proxySelectItems(rows, { ...opts, value: [31] }).values, ['30'])
+    assert.deepEqual(proxySelectItems(rows, { ...opts, value: Array.from({ length: 16 }, (_, i) => i + 1) }).values, [])
   })
 
-  it('代理窗口：跨页改绑保留旧注册直到新值提交，不把旧代理加入可选项', () => {
-    const proxy = { id: 27, name: 'new', scheme: 'http', host: 'same', port: 80 }
-    const previous = proxySelectItems([proxy], { value: '3', echo: { proxy_id: 3, proxy_name: 'old' } })
-    const current = proxySelectItems([proxy], { value: '27', unchangedLabel: 'Keep' })
-    const registered = retainOffPage(current, previous.offPage, previous.items['3'])
-    assert.equal(registered.offPage, '3')
-    assert.equal(registered.items['3'], 'old')
-    assert.equal(registered.items['27'], current.items['27'])
-    assert.deepEqual(current.values, ['__unchanged', '__direct', '27'])
-    assert.equal(retainOffPage(current).offPage, undefined)
-    assert.match(read('../components/proxy-picker.tsx'), /const \{ items, offPage \} = useRegisteredChoice\(choices\)/)
+  it('翻页、刷新失败和改序不丢名称与停用状态；重取成功更新名称和状态', () => {
+    const echo = { proxy_ids: [8, 9], proxy_names: ['eight', 'nine'] }
+    const first = proxySelectItems([edge], { ...opts, value: [31, 8, 9], echo })
+    const next = proxySelectItems([{ ...edge, id: 9, name: 'updated', enabled: true }], {
+      ...opts, value: [9, 31, 8], echo, picked: first.picked,
+    })
+    const failed = proxySelectItems([], { ...opts, value: [31, 8, 9], echo, picked: next.picked })
+    assert.deepEqual(failed.labels, ['#31 edge · off', '#8 eight', '#9 updated'])
+    assert.deepEqual(failed.values, [])
+    const refreshed = proxySelectItems([{ ...edge, enabled: true }], { ...opts, value: [31], picked: failed.picked })
+    assert.deepEqual(refreshed.labels, ['#31 edge'])
+    assert.equal(refreshed.picked.length, 1)
+    assert.deepEqual(proxySelectItems([], { ...opts, value: [4, 5], echo: { proxy_id: 4, proxy_name: 'old' } }).labels, ['#4 old', '#5'])
+  })
+
+  it('转属后仅允许重新选择新属主的私池和平台代理；供应商只使用作用域内私池', () => {
+    const rows = [edge, { ...edge, id: 2, owner_uid: 42 }, { ...edge, id: 3, owner_uid: 33 }]
+    assert.deepEqual(proxySelectItems(rows, opts).values, ['31'])
+    assert.deepEqual(proxySelectItems(rows, { ...opts, ownerId: 42 }).values, ['31', '2'])
+    assert.deepEqual(proxySelectItems(rows, { ...opts, ownerId: 33 }).values, ['31', '3'])
+    assert.deepEqual(proxySelectItems(rows.slice(0, 2), { ...opts, kind: 'supplier' }).values, ['2'])
   })
 
   it('代理窗口：删除末页后回到有效偏移，当前页选择不改变在途快照', () => {
@@ -235,17 +187,20 @@ describe('账号出口代理的三态投影（安全防线）', () => {
     assert.ok(/else if \(q\.isSuccess && !pending && selectedIds\.length !== selected\.length\) \{\s*setSelected\(selectedIds\)/.test(proxyPage))
   })
 
-  it('回显可能藏绑定的提示只在供应商面 + 回显 null 时出现', () => {
-    assert.equal(echoMayHideBinding('supplier', null), true)
-    assert.equal(echoMayHideBinding('supplier', 4), false)
-    assert.equal(echoMayHideBinding('admin', null), false)
+  it('删除遇 409 显式提示先改绑，停用与删除的后果分开说明', () => {
+    assert.ok(/remove\.error\.status === 409[\s\S]{0,80}proxies\.deleteConflict/.test(proxyPage))
+    assert.ok(proxyPage.includes("t('proxies.disableHint')"))
+    for (const locale of [enLocale, zhLocale]) {
+      assert.ok(locale.includes('"deleteConflict"'))
+      assert.ok(locale.includes('"disableHint"'))
+    }
   })
 })
 
 describe('accounts 页面接线（源码形状）', () => {
   it('proxy 投影在 draftToPatch 内，且与归属作用域守卫平级（供应商面也要能绑自己的代理）', () => {
     // 投影已收敛到模块：页面只交草稿 + 上下文（回显 id / 作用域），不再自己组合补丁。
-    assert.match(accounts, /draftToPatch\(draft, \{[\s\S]{0,200}?echoProxyId: editing\?\.proxy_id \?\? null,[\s\S]{0,80}?isSupplierScope,/)
+    assert.ok(/draftToPatch\(draft, \{[\s\S]{0,200}?echoProxyIds: baseline\.proxy,[\s\S]{0,80}?isSupplierScope,/.test(accounts))
     // proxy 赋值必须与 supplier_user_id 的守卫**平级**（同为函数体顶层语句）：
     // 写进那个分支就会让供应商永远绑不上自己的代理。缩进是最廉价的结构判据。
     const at = draftModule.indexOf('export function draftToPatch(')
@@ -253,17 +208,17 @@ describe('accounts 页面接线（源码形状）', () => {
     assert.ok(at !== -1 && end > at, '找不到 draftToPatch')
     const body = draftModule.slice(at, end)
     assert.match(body, /^ {2}if \(d\.supplier_user_id !== undefined && !ctx\.isSupplierScope\)/m)
-    // 批量注入的 proxyFields 优先（批量「直连」必须发 null，不能用单条的 echo 规则），
+    // 批量注入的 proxyFields 优先（批量清空必须发 []，不能用单条的 echo 规则），
     // 未注入时才走单条的 buildAccountPatch；两者都必须是函数体顶层语句。
     assert.match(body, /^ {2}if \(ctx\.proxyFields !== undefined\) Object\.assign\(p, ctx\.proxyFields\)/m)
-    assert.match(body, /^ {2}else if \(d\.proxy !== undefined\) Object\.assign\(p, buildAccountPatch\(ctx\.echoProxyId, d\.proxy\)\)/m)
+    assert.ok(/^ {2}else if \(d\.proxy !== undefined\) Object\.assign\(p, buildAccountPatch\(ctx\.echoProxyIds, d\.proxy\)\)/m.test(body))
     // 先后关系：归属守卫在前、proxy 在后（不是嵌套）
     assert.ok(body.indexOf('d.supplier_user_id') < body.indexOf('buildAccountPatch('), 'proxy 投影必须在归属守卫之后执行')
   })
 
-  it('批量编辑默认「不变」（草稿缺键 ⇒ 哨兵），投影走 buildBatchProxyFields', () => {
-    // 三态收敛到稀疏草稿：proxy 缺席 = 不变（Select 显示哨兵），显式选择才落键。
-    assert.match(accounts, /batchDraft\.proxy === undefined \? PROXY_UNCHANGED_VALUE : proxySelectValue\(batchDraft\.proxy\)/)
+  it('批量编辑默认「不变」（草稿缺键 ⇒ null），投影走 buildBatchProxyFields', () => {
+    assert.ok(accounts.includes('value={batchDraft.proxy ?? null}'))
+    assert.ok(accounts.includes("v === null ? clearBatch('proxy') : updateBatch('proxy', v)"))
     assert.match(accounts, /buildBatchProxyFields\(batchDraft\.proxy \?\? null\)/)
     // 旧快照表单已删：任何 batchForm 引用都说明又长回了第二份真值。
     assert.equal(/\bbatchForm\b/.test(accounts), false)
@@ -274,7 +229,7 @@ describe('accounts 页面接线（源码形状）', () => {
     assert.notEqual(anchor, -1, '找不到出口代理的 Label')
     const block = accounts.slice(anchor, accounts.indexOf('</div>', anchor))
     assert.match(block, /dialogOpen && \([\s\S]*?<ProxyPicker[\s\S]*?echo=\{editing\}/)
-    assert.ok(!/disabled=/.test(block), '出口代理选择器不得有 disabled（含 codex 置灰）')
+    assert.match(block, /disabled=\{save\.isPending\}/, '只在保存中置灰')
     assert.ok(!/isCodex/.test(block), '出口代理选择器不得按 codex 类型分流')
   })
 
@@ -588,7 +543,6 @@ describe('批量探测接线（spec batch-probe §1）', () => {
 })
 
 // 三条**创建**路径（新建 / 导入 / 设备码登录）都能在创建时选出口代理。
-// 新建是纯前端缺口（proxy_id 本来就是 AccountCreate 的字段），导入与登录是 wire 缺口。
 describe('账号创建三条路径的代理接线（源码形状）', () => {
   it('新建对话框不再把代理选择器藏在编辑态后面', () => {
     // 判据取**正向**：在代理块窗口里必须能改草稿的 proxy，且标签之前不得有
@@ -601,11 +555,17 @@ describe('账号创建三条路径的代理接线（源码形状）', () => {
     assert.ok(!/\{editing && \(/.test(before), '代理块不得再被 editing 包裹（创建态也要能选）')
     assert.ok(!/hidden=\{!editing\}/.test(before), '代理块不得用 hidden 藏起来')
     const block = code.slice(at, code.indexOf('</div>', at))
-    assert.match(block, /update\('proxy', parseProxySelectValue\(v\)\)/, '创建态必须能写进草稿')
-    // 创建态用自己的提示文案（「不动这一项就保持原绑定」在建号时无对象）。
+    assert.match(block, /update\('proxy', v\)/, '创建态必须能写进草稿')
+    assert.match(block, /ownerId=\{view\.supplier_user_id\}/)
     assert.match(code, /editing \? t\('accounts\.proxy\.hint'\) : t\('accounts\.proxy\.createHint'\)/)
-    // 不可见绑定提示仍只在编辑态出现（创建态回显恒为 null）。
-    assert.match(code, /\{editing && echoMayHideBinding\(kind, editing\.proxy_id\) && \(/)
+  })
+
+  it('转属后丢弃旧草稿，有原绑定时必须重选或主动确认直连，提交与按钮都守卫', () => {
+    assert.ok(accounts.includes("clear('proxy')"))
+    assert.ok(accounts.includes('if (proxyReselect) return'))
+    assert.ok(accounts.includes('proxyReselect ||'))
+    assert.ok(accounts.includes('reselect={proxyReselect}'))
+    for (const dialog of [importDialog, loginDialog]) assert.ok(dialog.includes('ownerId={ownerFields?.supplier_user_id}'))
   })
 
   it('代理窗口：四处只挂载当前对话框的同一选择器，全部可翻页搜索，忙时不改值', () => {
@@ -614,8 +574,8 @@ describe('账号创建三条路径的代理接线（源码形状）', () => {
       assert.ok(!/listProxies\(|proxiesQ|proxySelectItems\(/.test(src))
     }
     assert.ok(/batchUpdateOpen && \(\s*<ProxyPicker\s+batch\b/.test(accounts))
-    assert.ok(/open && <ProxyPicker value=\{cfgProxy\} onValueChange=\{setCfgProxy\}/.test(importDialog))
-    assert.ok(/open && <ProxyPicker value=\{proxyId\} onValueChange=\{setProxyId\} disabled=\{pickersBusy\}/.test(loginDialog))
+    assert.ok(/open && <ProxyPicker value=\{cfgProxy\} disabled=\{isPending\}/.test(importDialog))
+    assert.ok(/open && <ProxyPicker value=\{proxyIds\} disabled=\{pickersBusy\}/.test(loginDialog))
     const picker = read('../components/proxy-picker.tsx')
     assert.match(picker, /useProxyWindow\(\)/)
     assert.match(picker, /changeSearch\(e\.target\.value\)/)
@@ -631,21 +591,30 @@ describe('账号创建三条路径的代理接线（源码形状）', () => {
     assert.equal(/useQuery/.test(loginDialog), false, '登录对话框不自建 query')
   })
 
-  it('代理窗口：离页值仍须注册为禁选的 SelectItem，否则 Base UI 会回退到直连或不变', () => {
+  it('添加控件与有序选中列表分离，失败时不选旧数据；供应商空态不承诺直连', () => {
     const picker = read('../components/proxy-picker.tsx')
-    assert.match(picker, /<SelectContent>\s*\{offPage && \(\s*<SelectItem value=\{offPage\} label=\{items\[offPage\]\} disabled>/)
-    assert.match(picker, /proxySelectItems\(q\.isError \? \[\] : rows,/, '刷新失败时不得把旧数据当作可选候选')
+    assert.ok(picker.includes('value={null}'))
+    assert.ok(picker.includes('proxySelectItems(q.isError ? [] : rows,'))
+    assert.ok(picker.includes("kind === 'supplier'"))
+    for (const key of ['clearOwned', 'noOwned', 'invisibleHint', 'moveUp', 'moveDown', 'remove']) {
+      assert.ok(picker.includes(`accounts.proxy.${key}`), key)
+    }
   })
 
-  it('导入的 proxy_id 进的是 body 级配置（直连 = 不发键）', () => {
-    assert.match(importDialog, /proxy_id\?: number/)
-    assert.match(importDialog, /if \(proxy\.kind === 'bind'\) cfg\.proxy_id = proxy\.id/)
-    assert.match(importDialog, /setCfgProxy\(PROXY_DIRECT_VALUE\)/, '重开对话框必须回到直连')
-  })
-
-  it('登录完成体带 proxy_id（直连 = 不发键）', () => {
-    assert.match(loginDialog, /proxy_id: proxy\.kind === 'bind' \? proxy\.id : undefined/)
-    assert.match(loginDialog, /setProxyId\(PROXY_DIRECT_VALUE\)/, 'reset 必须回到直连')
+  it('导入与登录同用创建投影，设备码发起不带代理，SIWC 两步都带；重开清空', () => {
+    assert.ok(importDialog.includes('...buildAccountPatch([], cfgProxy)'))
+    // 归属切换也会清空代理；这里只检查开窗实际走到的复位路径。
+    const onOpen = (src: string) => src.match(/useEffect\(\(\) => \{\n((?:    .*\n)+)  \}, \[open\]\)/)?.[1] ?? ''
+    assert.match(onOpen(importDialog), /if \(!open\) return\s+.*setCfgProxy\(\[\]\)/)
+    assert.match(onOpen(loginDialog), /^\s*reset\(\)/)
+    const reset = loginDialog.split('const reset = () => {')[1]?.split('\n  }')[0] ?? ''
+    assert.match(reset, /^\s*setProxyIds\(\[\]\)/m)
+    assert.doesNotMatch(importDialog + loginDialog, /\bproxy_id\b/)
+    for (const call of ['completeCodexDeviceLogin', 'startCodexSIWCLogin', 'completeCodexSIWCLogin']) {
+      const request = loginDialog.split(`await api.${call}({`)[1]?.split('})')[0]
+      assert.ok(request?.includes('...buildAccountPatch([], proxyIds)'), call)
+    }
+    assert.doesNotMatch(loginDialog.split('await api.startCodexDeviceLogin(')[1].split('\n')[0], /proxyIds/)
   })
 
   it('创建态提示文案两侧都有', () => {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -301,6 +302,90 @@ func TestContinuationCanonicalExactRefresh(t *testing.T) {
 	wsSpaced := ws[:1] + " " + ws[1:]
 	_, ok := parseBinding([]byte(wsSpaced))
 	require.False(t, ok, "whitespace variant must be noncanonical")
+}
+
+func TestMultiEgressBindingWire(t *testing.T) {
+	legacy := Binding{AccountID: 10, Fingerprint: domain.CandidateFingerprintVal{1}, IdentityRevision: 5, RedisAcked: true}
+	const base = `{"account_id":"10","fingerprint":"0100000000000000000000000000000000000000000000000000000000000000","identity_revision":"5","redis_acked":true`
+	oldBytes := []byte(base + `}`)
+	require.Equal(t, oldBytes, encodeWire(legacy))
+	got, ok := parseBinding(oldBytes)
+	require.True(t, ok)
+	require.Equal(t, legacy, got)
+
+	const id = `,"proxy_id":"9007199254740993"`
+	const key = `,"egress_key":"ab0000000000000000000000000000cd"`
+	wire := []byte(base + id + key + `}`)
+	got, ok = parseBinding(wire)
+	require.True(t, ok, "a complete pin must round-trip without losing int64 precision")
+	pinned := legacy
+	pinned.Egress = domain.EgressPin{ProxyID: 9007199254740993, Key: domain.EgressResourceKey{0xab, 15: 0xcd}}
+	require.Equal(t, pinned, got)
+	require.Equal(t, wire, encodeWire(pinned))
+	for _, suffix := range []string{
+		id, key, id + id + key, id + key + key, id + key + `,"extra":true`, key + id,
+		`,"extra":true`, `,"Egress":{}`, id + key + `,"Egress":null`, id + key + `,"redis_acked":true`,
+		`,"proxy_id":null` + key, `,"proxy_id":7` + key, `,"proxy_id":"0"` + key,
+		`,"proxy_id":"-1"` + key, `,"proxy_id":"07"` + key, `,"proxy_id":"9223372036854775808"` + key,
+		id + `,"egress_key":null`, id + `,"egress_key":""`, id + `,"egress_key":"ab"`,
+		id + `,"egress_key":"00000000000000000000000000000000"`,
+		id + strings.Replace(key, "ab", "AB", 1), id + strings.Replace(key, "ab", "zz", 1),
+		`,"proxy_id":"0","egress_key":"00000000000000000000000000000000"`,
+		`,"proxy_id":"","egress_key":""`, `,"proxy_id":null,"egress_key":null`,
+	} {
+		_, ok := parseBinding([]byte(base + suffix + `}`))
+		require.False(t, ok, "invalid extension: %s", suffix)
+	}
+	_, ok = parseBinding([]byte(strings.Replace(string(wire), `"redis_acked":true`, `"redis_acked":false`, 1)))
+	require.False(t, ok)
+}
+
+func TestMultiEgressBindingCAS(t *testing.T) {
+	mr, s := newMiniredisStore(t, "synthetic-egress")
+	ctx := t.Context()
+	req := BindRequest{UserID: 1, GroupID: 2, RouteClassID: routeID(t), ProtocolTag: "responses", ContinuationID: "resp_pin",
+		AccountID: 10, Fingerprint: fp(t), IdentityRevision: 5, Egress: domain.EgressPin{ProxyID: 7, Key: domain.EgressResourceKey{1}}}
+	status, err := s.Bind(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, "created", status)
+	key, err := s.RedisKey(1, 2, req.RouteClassID, "responses", "resp_pin")
+	require.NoError(t, err)
+	mr.FastForward(time.Minute)
+	otherID, otherKey := req, req
+	otherID.Egress.ProxyID++
+	otherKey.Egress.Key[0]++
+	for _, other := range []BindRequest{otherID, otherKey} {
+		status, err = s.Bind(ctx, other)
+		require.NoError(t, err)
+		require.Equal(t, "conflict", status)
+	}
+	status, err = s.CreateOrRefresh(ctx, 1, 2, req.RouteClassID, "responses", "resp_pin", 10, req.Fingerprint, 5)
+	require.NoError(t, err)
+	require.Equal(t, "conflict", status)
+	require.Equal(t, TTL-time.Minute, mr.TTL(key))
+
+	batch := []BindRequest{req, otherID, otherKey}
+	for _, pin := range []domain.EgressPin{{ProxyID: 7}, {Key: req.Egress.Key}, {ProxyID: -1, Key: req.Egress.Key}} {
+		bad := req
+		bad.Egress = pin
+		_, err = s.Bind(ctx, bad)
+		require.Error(t, err)
+		batch = append(batch, bad)
+	}
+	results, err := s.CreateOrRefreshBatch(ctx, batch)
+	require.NoError(t, err)
+	require.Len(t, results, len(batch))
+	require.Equal(t, []BindResult{{Status: "refreshed"}, {Status: "conflict"}, {Status: "conflict"}}, results[:3])
+	for _, result := range results[3:] {
+		require.Error(t, result.Err)
+		require.Empty(t, result.Status)
+	}
+	require.Equal(t, TTL, mr.TTL(key))
+	got, ok, err := s.Lookup(ctx, 1, 2, req.RouteClassID, "responses", "resp_pin")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, req.Egress, got.Egress)
+	require.True(t, got.RedisAcked)
 }
 
 func TestContinuationRTTStaleLookup(t *testing.T) {

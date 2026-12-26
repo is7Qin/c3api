@@ -16,18 +16,13 @@ import { GROUP_FILTER_ALL, groupFilterOptions, groupFilterValue } from '@/lib/ac
 import { accountGroupEcho, isBpsCt, isCodexExtCt, matchesTemplateFace, nameChoice, readyGroupEcho } from '@/lib/account-choices'
 import { CatalogPager, CatalogSelect } from '@/components/account-choices'
 import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
-import {
-  PROXY_UNCHANGED_VALUE,
-  buildBatchProxyFields,
-  echoMayHideBinding,
-  parseBatchProxyValue,
-  parseProxySelectValue,
-  proxySelectValue,
-} from '@/lib/account-proxy'
+import { buildBatchProxyFields } from '@/lib/account-proxy'
 import { isCooling } from '@/lib/account-health'
 import { isSIWCCredentialType } from '@/lib/siwc-login'
 import {
   assertCreate,
+  codexExtForSave,
+  codexFieldsOf,
   defaults,
   draftToPatch,
   fromAccountView,
@@ -268,13 +263,6 @@ function LifecycleBadges({ a }: { a: AccountView }) {
   )
 }
 
-// RFC3339（API）→ datetime-local 'YYYY-MM-DDTHH:mm'（本地时区；DateTimePicker 值格式，'' = 未设置）
-function toLocalDT(iso: string): string {
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
 // Codex 平台面类型：凭据不在 upstream_key、BaseURL 由 SDK 拥有（oauth/pat/siwc）。
 // SIWC 在这里必须为真——否则编辑一个 siwc 账号会渲染出 Upstream Key 输入框。
 function isCodexCt(ct?: string | null) { return isCodexExtCt(ct) || isSIWCCredentialType(ct) }
@@ -647,7 +635,11 @@ export default function Accounts() {
     [templateFilter.rows],
   )
   const batchWindow = useTemplateWindow(batchUpdateOpen, batchDraft.template_id)
-  const batchTypes = useMemo(() => selected.map(id => sourceCtOf(rows.find(r => r.ID === id))), [selected, rows, sourceCtOf])
+  const batchAccounts = useMemo(() => selected.map(id => rows.find(r => r.ID === id)), [selected, rows])
+  const batchTypes = useMemo(() => batchAccounts.map(sourceCtOf), [batchAccounts, sourceCtOf])
+  // 管理面只有整批归属相同时才可选择该私池。取不到归属时仅可分配平台代理。
+  const firstOwner = batchAccounts[0]?.supplier_user_id
+  const batchOwner = batchAccounts.every(a => a?.supplier_user_id === firstOwner) ? firstOwner : null
   const batchTplCtx: TplCtx = useMemo(() => {
     if (batchDraft.template_id !== undefined) {
       const ct = batchWindow.picked?.CredentialType
@@ -709,7 +701,7 @@ export default function Accounts() {
     try {
       fields = draftToPatch(batchDraft, {
         tpl: batchTplCtx,
-        echoProxyId: 0, // 批量不用 echo 规则（proxyFields 覆盖）
+        echoProxyIds: [], // 批量不用 echo 规则（proxyFields 覆盖）
         isSupplierScope,
         proxyFields: buildBatchProxyFields(batchDraft.proxy ?? null),
       })
@@ -732,14 +724,7 @@ export default function Accounts() {
   // 全文件仅这三处 setDraft：没有 effect 回填，也没有第二份真值。
   const [draft, setDraft] = useState<AccountDraft>({})
   // codex 凭据子状态（本对话框专用；「扩展配置」弹窗的 extForm 是另一份，不共享）。
-  const [codexFields, setCodexFields] = useState({
-    codex_oauth_token: '',
-    codex_oauth_refresh_token: '',
-    codex_oauth_expires_at: '',
-    codex_pat_key: '',
-    codex_email: '',
-    codex_account_id: '',
-  })
+  const [codexFields, setCodexFields] = useState(() => codexFieldsOf())
   const update = <K extends keyof BatchDraft>(k: K, v: Exclude<BatchDraft[K], undefined>) => setDraft(d => withField(d, k, v))
   const clear = (k: keyof BatchDraft) => setDraft(d => withoutField(d, k))
   const reset = () => setDraft({})
@@ -788,6 +773,14 @@ export default function Accounts() {
     [editing, groupsEcho.data],
   )
   const view = mergeView(baseline, draft)
+  // 切换归属时丢弃旧选择，不代用户解绑。已有绑定必须重新选择或明确选择直连。
+  const changeOwner = (next: number | null | undefined) => {
+    const owner = next === undefined ? baseline.supplier_user_id : next
+    if (owner !== view.supplier_user_id) clear('proxy')
+    if (next === undefined) clear('supplier_user_id')
+    else update('supplier_user_id', next)
+  }
+  const proxyReselect = baseline.proxy.length > 0 && view.supplier_user_id !== baseline.supplier_user_id && draft.proxy === undefined
   // 最大并发：缺席合法（创建取服务端缺省）；有值必须是 ≥1 的整数
   // （契约不接受 null/0，service.go:917）。空串/0/小数 = 非法瞬时值。
   const maxConcurrencyInvalid =
@@ -812,14 +805,7 @@ export default function Accounts() {
     // dialogOpen 必须进条件与依赖：二次打开时 editing / data 的引用都可能被复用，
     // 只靠 [editing, data] 会让回显 effect 一次都不跑（同一类 structural sharing 事故）。
     if (dialogOpen && editing && !extEcho.isLoading && d) {
-      setCodexFields({
-        codex_oauth_token: d.codex_oauth_token ?? '',
-        codex_oauth_refresh_token: d.codex_oauth_refresh_token ?? '',
-        codex_oauth_expires_at: d.codex_oauth_expires_at ? toLocalDT(d.codex_oauth_expires_at) : '',
-        codex_pat_key: d.codex_pat_key ?? '',
-        codex_email: d.codex_email ?? '',
-        codex_account_id: d.codex_account_id ?? '',
-      })
+      setCodexFields(codexFieldsOf(d))
     }
   }, [dialogOpen, editing, extEcho.isLoading, extEcho.data])
 
@@ -828,13 +814,13 @@ export default function Accounts() {
   const openCreate = () => {
     setEditing(null)
     reset()
-    setCodexFields({ codex_oauth_token: '', codex_oauth_refresh_token: '', codex_oauth_expires_at: '', codex_pat_key: '', codex_email: '', codex_account_id: '' })
+    setCodexFields(codexFieldsOf())
     setDialogOpen(true)
   }
   const openEdit = (a: AccountView) => {
     setEditing(a)
     reset()
-    setCodexFields({ codex_oauth_token: '', codex_oauth_refresh_token: '', codex_oauth_expires_at: '', codex_pat_key: '', codex_email: '', codex_account_id: '' })
+    setCodexFields(codexFieldsOf())
     setDialogOpen(true)
   }
 
@@ -880,13 +866,14 @@ export default function Accounts() {
           // 身份四元组只读：回显原对象防清空（首次写入由 service 自动生成）
           ...(cur?.codex_identity ? { codex_identity: cur.codex_identity } : {}),
         }
-        await api.putAccountExt(id, extBody)
+        const write = codexExtForSave(editing ? cur : null, extBody)
+        if (write) await api.putAccountExt(id, write)
       }
       // 唯一投影（创建与编辑共用）：缺席 = 不变，null/[] = 清空。codex 的 base_url
       // 约束、归属的作用域约束都只在这里施加——控件层没有第二套规则。
       const patch = draftToPatch(draft, {
         tpl: tplCtxOf(effectiveSelCt, isSelUnresolved),
-        echoProxyId: editing?.proxy_id ?? null,
+        echoProxyIds: baseline.proxy,
         isSupplierScope,
       })
       if (!editing) {
@@ -983,6 +970,7 @@ export default function Accounts() {
     // Use effectiveSelCt (fail-closed) so delayed template query does not bypass validation
     if (!view.name.trim() || !view.template_id) return
     if (templateWriteBlocked || groupWriteBlocked) return // 未解析时仅允许无关的稀疏改动
+    if (proxyReselect) return
     // 判据读草稿不读视图：缺席合法（创建取服务端缺省）；有值必须是 ≥1 的整数
     // （契约不接受 null/0，service.go:917）。空串/0/非法小数一律禁用保存。
     if (maxConcurrencyInvalid) return
@@ -1002,7 +990,7 @@ export default function Accounts() {
 
   // —— 扩展配置（codex-oauth/codex-pat 模板；GET 404 = 无 ext 行 → 空表单，credential_type 预填模板类型） ——
   const [extTarget, setExtTarget] = useState<AccountView | null>(null)
-  const [extForm, setExtForm] = useState({ codex_oauth_token: '', codex_oauth_refresh_token: '', codex_oauth_expires_at: '', codex_pat_key: '', codex_email: '', codex_account_id: '' })
+  const [extForm, setExtForm] = useState(() => codexFieldsOf())
   const extQ = useQuery({
     queryKey: ['account-ext', extTarget?.ID],
     queryFn: async () => {
@@ -1017,20 +1005,13 @@ export default function Accounts() {
   })
   const openExt = (a: AccountView) => {
     setExtTarget(a)
-    setExtForm({ codex_oauth_token: '', codex_oauth_refresh_token: '', codex_oauth_expires_at: '', codex_pat_key: '', codex_email: '', codex_account_id: '' })
+    setExtForm(codexFieldsOf())
   }
   // 读回显填充（404/无数据 = 保持空表单）
   useEffect(() => {
     const d = extQ.data
     if (extTarget && !extQ.isLoading && d) {
-      setExtForm({
-        codex_oauth_token: d.codex_oauth_token ?? '',
-        codex_oauth_refresh_token: d.codex_oauth_refresh_token ?? '',
-        codex_oauth_expires_at: d.codex_oauth_expires_at ? toLocalDT(d.codex_oauth_expires_at) : '',
-        codex_pat_key: d.codex_pat_key ?? '',
-        codex_email: d.codex_email ?? '',
-        codex_account_id: d.codex_account_id ?? '',
-      })
+      setExtForm(codexFieldsOf(d))
     }
   }, [extTarget, extQ.isLoading, extQ.data])
   const extCredentialType: AccountExt['credential_type'] = extTarget?.Template?.CredentialType === 'codex-pat' ? 'codex-pat' : 'codex-oauth'
@@ -1376,9 +1357,9 @@ export default function Accounts() {
                 <SupplierPicker
                   id="acc-owner"
                   value={view.supplier_user_id == null ? '' : String(view.supplier_user_id)}
-                  onChange={v => (v === '' ? clear('supplier_user_id') : update('supplier_user_id', Number(v)))}
+                  onChange={v => changeOwner(v === '' ? undefined : Number(v))}
                   placeholder={t('accounts.owner.placeholder')}
-                  disabled={draft.supplier_user_id === null}
+                  disabled={draft.supplier_user_id === null || save.isPending}
                   disableInactive
                 />
                 <p className="text-xs text-muted-foreground">{t('accounts.owner.hint')}</p>
@@ -1386,7 +1367,8 @@ export default function Accounts() {
                   <label className="flex items-center gap-2">
                     <Checkbox
                       checked={draft.supplier_user_id === null}
-                      onCheckedChange={c => (c === true ? update('supplier_user_id', null) : clear('supplier_user_id'))}
+                      disabled={save.isPending}
+                      onCheckedChange={c => changeOwner(c === true ? null : undefined)}
                     />
                     <span className="text-sm">{t('accounts.owner.clear')}</span>
                   </label>
@@ -1528,24 +1510,19 @@ export default function Accounts() {
                 <p className="text-xs text-muted-foreground">{t('accounts.baseUrlHint')}</p>
               </div>
             )}
-            {/* 出口代理（spec proxy-pool §7）：选项 = 直连 + 当前调用方可见的代理列表。
-                **创建态也必须可选**（proxy_id 是 AccountCreate 的字段，创建面本来就能落）；
-                编辑态额外提示回显可能掩盖的绑定。
-                **codex 账号同样可选**（v7 已覆盖 codex 面）——此处刻意不按凭据类型置灰。
-                未改动（草稿里没有该键）⇒ 请求体不含 proxy_id（buildAccountPatch 是唯一投影）。 */}
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>
               {dialogOpen && (
                 <ProxyPicker
-                  value={proxySelectValue(view.proxy)}
+                  value={proxyReselect ? [] : view.proxy}
                   echo={editing}
-                  onValueChange={v => update('proxy', parseProxySelectValue(v))}
+                  ownerId={view.supplier_user_id}
+                  reselect={proxyReselect}
+                  disabled={save.isPending}
+                  onValueChange={v => { if (v !== null) update('proxy', v) }}
                 />
               )}
               <p className="text-xs text-muted-foreground">{editing ? t('accounts.proxy.hint') : t('accounts.proxy.createHint')}</p>
-              {editing && echoMayHideBinding(kind, editing.proxy_id) && (
-                <p className="text-xs text-muted-foreground">{t('accounts.proxy.invisibleHint')}</p>
-              )}
             </div>
             {/* 生命周期直配（创建/编辑表单）：倍率默认 ×1，缓存域留空 =
                 账号私有域。随创建/PATCH 请求体一次落库（编辑态仅变化项才带）；
@@ -1617,7 +1594,7 @@ export default function Accounts() {
                 save.isPending ||
                 !view.name.trim() ||
                 !view.template_id ||
-                templateWriteBlocked || groupWriteBlocked ||
+                templateWriteBlocked || groupWriteBlocked || proxyReselect ||
                 // 判据读草稿：非法最大并发（空串/0/小数）；缺席合法
                 maxConcurrencyInvalid ||
                 parseMultiplier(view.cost_multiplier) === null ||
@@ -1755,13 +1732,13 @@ export default function Accounts() {
             </div>
             <div className="space-y-1.5">
               <Label>{t('accounts.proxy.label')}</Label>
-              {/* 批量三态：默认「不变」（不发键）；直连 ⇒ proxy_id: null；具体代理 ⇒ 该 id。
-                  不把「读面回显 null」当成要解绑（那是逐账号的语义，批量面拿不到回显）。 */}
               {batchUpdateOpen && (
                 <ProxyPicker
                   batch
-                  value={batchDraft.proxy === undefined ? PROXY_UNCHANGED_VALUE : proxySelectValue(batchDraft.proxy)}
-                  onValueChange={v => { const sel = parseBatchProxyValue(v); if (sel === null) clearBatch('proxy'); else updateBatch('proxy', sel) }}
+                  value={batchDraft.proxy ?? null}
+                  ownerId={batchOwner}
+                  disabled={batchUpdate.isPending}
+                  onValueChange={v => v === null ? clearBatch('proxy') : updateBatch('proxy', v)}
                 />
               )}
               <p className="text-xs text-muted-foreground">{t('accounts.proxy.batchHint')}</p>

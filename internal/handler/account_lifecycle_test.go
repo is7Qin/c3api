@@ -233,6 +233,7 @@ func TestAccountFreshSchemaColumns(t *testing.T) {
 		"failure_source", "failure_epoch", "enabled", "lifecycle_revision", "identity_revision",
 		"upstream_cost_multiplier_bp", "cache_domain", "supplier_user_id",
 		"proxy_id", // 出口代理绑定（spec proxy-pool §3.2）：NULL = 直连
+		"additional_proxy_ids", "bps_auth_epoch",
 		"updated_at", "deleted_at", "created_at",
 	}, got, "账号列集必须与 fresh 契约允许全集一致")
 }

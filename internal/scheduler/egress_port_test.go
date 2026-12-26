@@ -104,9 +104,9 @@ func TestEgressUnwiredBoundAccountFailsClosed(t *testing.T) {
 	})
 
 	t.Run("解析器本身", func(t *testing.T) {
-		eg, err := egressClientFor(nil, bound())
+		eg, err := resolveAccountEgress(nil, bound())
 		require.ErrorIs(t, err, ErrEgressNotWired)
-		require.Nil(t, eg, "fail closed 不返回 client——nil 会让数据面裸调 panic")
+		require.Zero(t, eg, "fail closed 不返回任何出口资源")
 	})
 
 	t.Run("坏装配：池在但给不出 client", func(t *testing.T) {
@@ -176,7 +176,7 @@ func TestInvalidateGroupsFailClosedDropsCollectedRetirements(t *testing.T) {
 // 把既有判据吃掉。
 //
 // 形状的真实来源：repository 的 expandAccountProxy 在代理被软删/缺失时保留 ProxyID、
-// 把 Proxy 留成 nil。它不可路由（routableFor 恒 false），永远不会成为请求出口。
+// 把 Proxy 留成 nil。没有尾项时不可路由，永远不会成为请求出口。
 func TestFullLockedBoundButUnexpandedAccount(t *testing.T) {
 	tp := egressTestTpl()
 	stale := func() *domain.Account {
@@ -189,7 +189,8 @@ func TestFullLockedBoundButUnexpandedAccount(t *testing.T) {
 		pool := newFakeEgressPool()
 		// routable 已有独立覆盖（TestSelectSkipsUnroutableProxy/绑定但代理缺失），
 		// 这里就地再钉一次，让"跳过"的**前提**与结论在同一个用例里可读。
-		leaf := newSnapshotStatic(*stale(), tp, nil, pool.Direct(), nil)
+		a := stale()
+		leaf := newSnapshotStatic(*a, tp, nil, fixtureEgress(t, pool, a), nil)
 		require.False(t, leaf.routable, "L8 ⇒ 不可路由")
 
 		var r accountRuntime
@@ -211,13 +212,14 @@ func TestFullLockedBoundButUnexpandedAccount(t *testing.T) {
 		var r accountRuntime
 		cfg, err := r.fullLocked(nil, []*domain.Account{proxyAcc(t, 1, tp, px)}, pool, nil)
 		require.NoError(t, err)
-		require.Same(t, pool.For(specOfDomain(px)), cfg.egress[1],
+		require.Same(t, pool.For(specOfDomain(px)), cfg.egress[1].client,
 			"正常绑定必须命中池里同一 client（跳过逻辑不得误伤它）")
 	})
 
 	t.Run("无全集能力时（all==nil 回退分支）同一条规则", func(t *testing.T) {
 		pool := newFakeEgressPool()
-		leaf := newSnapshotStatic(*stale(), tp, nil, pool.Direct(), nil)
+		a := stale()
+		leaf := newSnapshotStatic(*a, tp, nil, fixtureEgress(t, pool, a), nil)
 		byID := map[int64]*accountSnapshot{1: newAccountSnapshot(leaf, &accState{status: domain.StatusActive})}
 
 		var r accountRuntime
@@ -249,9 +251,10 @@ func TestEgressClientForAlwaysResolves(t *testing.T) {
 		}()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eg, err := egressClientFor(tc.pool, tc.acc)
+			eg, err := resolveAccountEgress(tc.pool, tc.acc)
 			require.NoError(t, err)
-			require.NotNil(t, eg, "成功路径必须给出 client（热路径不做 nil 判断）")
+			require.NotNil(t, eg.client, "成功路径必须给出 client（热路径不做 nil 判断）")
+			require.Nil(t, eg.set, "直连和单项不分配集合")
 		})
 	}
 }
