@@ -1041,7 +1041,7 @@ func TestAdmissionAffinityDoesNotSerializeSlots(t *testing.T) {
 	f.accounts[0].MaxConcurrency = 2
 	f.reload(t)
 	publishAdmissionAffinity(f.Proxy, domain.FormatOpenAIResponses, 1)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses, HasAffinity: true, AffinityHash: 42}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses, HasAffinity: true, AffinityHash: 42}
 	in := f.firstRoute(t.Context(), contResponsesReq(`{}`), rm, "a", "gpt-4o", 2)
 	a := f.admitFirst(&in)
 	require.NotNil(t, a.sel)
@@ -1062,7 +1062,7 @@ func admissionBench(tb testing.TB, affinity bool) (direct, enabled func()) {
 	p.cfg.AffinityWaitTimeout, p.cfg.ConcurrencyWaitTimeout = 150*time.Millisecond, 2*time.Second
 	p.waiting = admission.New(8)
 	publishAdmissionAffinity(p, domain.FormatOpenAIChat, 1)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat, HasAffinity: affinity, AffinityHash: 42}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat, HasAffinity: affinity, AffinityHash: 42}
 	r := chatReq("ck-1")
 	const id = "0123456789abcdef0123456789abcdef"
 	direct = func() {

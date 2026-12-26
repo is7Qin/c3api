@@ -39,8 +39,7 @@ func (p *Proxy) policyChanged(rm *reqMeta, m *domain.KeyMeta, model string) bool
 	}
 	// Gemini、search 不处理客户端 service_tier，WS 始终直达 Responses。
 	if rm.format == domain.FormatOpenAIResponsesWS || (rm.format != domain.FormatGemini && canReachResponses(rm.format, m.ProtocolConverts)) {
-		_, wire, _ := resolveForcedTier(m.ServiceTierForce, model)
-		if wire != rm.forceWire {
+		if resolveForcedTier(m.ServiceTierForce, model) != rm.forceTier {
 			return true
 		}
 	}
@@ -72,7 +71,7 @@ func (p *Proxy) refreshGate(r *http.Request, rm *reqMeta, model *string) (*gateS
 	if rm.clamped {
 		m.UserMaxConc = capLowBalanceUserConc(m.UserMaxConc, p.cfg.LowBalanceConcCap)
 	}
-	rm.meta = m
+	rm.meta = projectKey(m)
 	return snap, nil
 }
 

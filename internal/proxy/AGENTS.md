@@ -233,7 +233,9 @@
 - `pipeline.go`：`guardPipeline`（鉴权→组资格→quota→可花预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
   REST、WS、search、countTokens、Files 共用 `guardPipeline`：鉴权前一次绑定 `reqMeta`，
-  返回入口 ctx 和同一个元数据指针，不改写或复制原请求。准入、续接、重试检查和失败日志用入口 ctx；
+  返回入口 ctx 和同一个元数据指针，不改写或复制原请求。入口与唤醒重验各用当次完整 `KeyMeta` 校验，
+  `reqMeta.meta` 只保留 `projectKey` 投影（归属、有效并发上限、转换方向和强制档位匹配器）。
+  强制档位只存归一化值；`TierAuto` 表示未命中，不写入上行。准入、续接、重试检查和失败日志用入口 ctx；
   派发观测、SDK 和各层预算从它向下派生。`r.Context()` 仅保留传输状态，不能从中取日志归属；
   唯一例外是 `wsAttempt.call` 按跳用 `r.WithContext(ctx)` 适配 WS 拨号和中继。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
@@ -369,7 +371,7 @@
     1000 尝试覆盖种子，并断言 `UpsertPriceEntriesFromLiteLLM` 只落地 2/4 行
     （`WHERE source != 'manual'` 整行跳过）；删守卫即红，别把这两行当空转数据删掉。
 - **组资格在鉴权后、quota 前硬生效**（spec group-entitlement；`KeyMeta.GroupEntitled`，
-  零值 = 拒绝 fail-closed）：`guardPipeline` 的分支必须夹在 `rm.meta = meta` **之后**
+  零值 = 拒绝 fail-closed）：`guardPipeline` 的分支必须夹在 `rm.meta = projectKey(meta)` **之后**
   （err_logs 的 user_id/key_id 取自 rm.meta，提前则归属 0/0）与 quota 块 **之前**（未授权
   key 无论额度是否耗尽、可花是否为 0 都是 403，不漏成 429/402）。请求期只有一次 bool 读 +
   一个分支（零 DB/零分配/零锁）；判据（公开 || 直接授予 || active 组织授予；组软删 ⇒ false）

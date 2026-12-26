@@ -286,7 +286,7 @@ func TestSelectWithPlan_StampsNormalizedMaxAttempts(t *testing.T) {
 	p := chatProxyWithPlan(t, up.URL, 6, []int64{1, 2, 3, 4, 5, 6})
 	for _, limit := range []int{5, 6} { // the sixth candidate is eligible if the budget permits it
 		p.cfg.FailoverAttempts = limit
-		rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
+		rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat}
 		in := p.firstRoute(t.Context(), chatReq("ck-1"), rm, "req-stamp", "gpt-4o", 0)
 		d := p.admitFirst(&in)
 		require.NoError(t, d.err)

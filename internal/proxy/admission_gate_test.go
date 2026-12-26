@@ -13,6 +13,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -31,6 +32,13 @@ func admissionGateProxy(tb testing.TB, user, key int) *Proxy {
 	require.NoError(tb, a.Reload(tb.Context()))
 	cfg := Config{MaxBodySize: 1 << 20, ConcurrencyWaitTimeout: 2 * time.Second, MaxWaiting: 8, BillingCapture: true}
 	return New(cfg, nil, nil, nil, a, nil, nil, nil, Deps{})
+}
+
+func admissionGateKey(t *testing.T, p *Proxy) domain.KeyMeta {
+	t.Helper()
+	m, ok := p.auth.Authenticate(chatReq("ck-1"))
+	require.True(t, ok)
+	return m
 }
 
 func holdAdmissionGate(t *testing.T, p *Proxy, raw string) (context.Context, *http.Request, *reqMeta) {
@@ -76,6 +84,8 @@ func TestAdmissionOwnerNoRequestCopy(t *testing.T) {
 	require.Zero(t, p.Inflight())
 	require.Zero(t, p.auth.InFlightUsers()[1])
 	require.Zero(t, p.auth.gate.store.Load().keys[1].Load())
+	// On amd64 the 368 B guard budget includes a 48 B context binding.
+	require.LessOrEqual(t, unsafe.Sizeof(reqMeta{}), uintptr(320))
 	if !racetest.Enabled {
 		// One reqMeta and its context binding, no request copy or second binding.
 		require.LessOrEqual(t, allocs, float64(2))
@@ -95,7 +105,7 @@ func TestAdmissionGateWaitBeforeBody(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := admissionGateProxy(t, tc.user, tc.key)
 				_, _, first := holdAdmissionGate(t, p, "ck-1")
-				second := first.meta
+				second := admissionGateKey(t, p)
 				second.KeyID = 2
 				p.auth.Upsert("ck-2", second)
 				p.auth.Upsert("other", activeKey(3, 2, 10))
@@ -340,12 +350,13 @@ func TestAdmissionGatePublicationDuringResume(t *testing.T) {
 	for _, rotate := range []bool{false, true} {
 		p := admissionGateProxy(t, 1, 1)
 		ctx, r, rm := holdAdmissionGate(t, p, "ck-1")
+		m := admissionGateKey(t, p)
 		rm.releaseGate()
 		p.auth.gate.SetInstancesProvider(gateOnN(func() {
 			p.auth.gate.SetInstancesProvider(nil)
 			if rotate {
 				p.auth.Delete("ck-1")
-				p.auth.Upsert("new", rm.meta)
+				p.auth.Upsert("new", m)
 			} else {
 				require.NoError(t, p.auth.Reload(t.Context()))
 			}
@@ -438,14 +449,14 @@ func TestAdmissionGateGraceAtTotal(t *testing.T) {
 
 func TestAdmissionGateRollbackSignal(t *testing.T) {
 	p := admissionGateProxy(t, 2, 1)
-	_, _, first := holdAdmissionGate(t, p, "ck-1")
+	holdAdmissionGate(t, p, "ck-1")
 	s := p.auth.gate.store.Load()
 	user := p.waiting.Begin(2, 2, 1, 1, 0)
 	user.Watch(admission.Target{Signal: &s.users[1].availability})
 	key := p.waiting.Begin(3, 3, 1, 1, 0)
 	defer key.Close()
 	key.Watch(admission.Target{Signal: &s.keys[1].availability})
-	_, ok := p.auth.Acquire(first.meta)
+	_, ok := p.auth.Acquire(admissionGateKey(t, p))
 	require.False(t, ok)
 	select {
 	case <-user.Ready():
@@ -468,7 +479,7 @@ func testAdmissionGateWakeHandoff(t *testing.T, keyLimit int) {
 		p := admissionGateProxy(t, 5, keyLimit)
 		defer p.StopAdmission()
 		_, _, holder := holdAdmissionGate(t, p, "ck-1") // one key slot already taken
-		m := holder.meta
+		m := admissionGateKey(t, p)
 		m.KeyID, m.UserMaxConc = 2, 4
 		p.auth.Upsert("ck-2", m)
 		m.KeyID, m.UserMaxConc = 3, 5
@@ -529,7 +540,7 @@ func TestAdmissionGatePassUnusedWake(t *testing.T) {
 		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		holdAdmissionGate(t, p, "ck-1")
 		holdAdmissionGate(t, p, "ck-1")
-		m := first.meta
+		m := admissionGateKey(t, p)
 		m.KeyID = 2
 		p.auth.Upsert("ck-2", m)
 		w1, w2 := httptest.NewRecorder(), httptest.NewRecorder()
@@ -554,6 +565,7 @@ func TestAdmissionGateClampedWakeHandoff(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			p := admissionGateProxy(t, tc.limit, 0)
 			defer p.StopAdmission()
+			initial := admissionGateKey(t, p)
 			p.cfg.LowBalanceConcCap, p.cfg.LowBalanceConcThresholdMilli = tc.clamp, 10
 			bal := reloadBalances(t, map[int64]int64{1: 100})
 			p.bill = &BillingHooks{Balances: bal}
@@ -566,7 +578,7 @@ func TestAdmissionGateClampedWakeHandoff(t *testing.T) {
 			requireGateDepth(t, p, 1, 0)
 			bal.Set(1, 100)
 			if tc.whileQueued != tc.limit {
-				m := first.meta
+				m := initial
 				m.UserMaxConc = tc.whileQueued
 				p.auth.Upsert("ck-1", m)
 			}
@@ -576,7 +588,7 @@ func TestAdmissionGateClampedWakeHandoff(t *testing.T) {
 			}()
 			requireGateDepth(t, p, 2, 0)
 			if tc.whileQueued != tc.limit {
-				p.auth.Upsert("ck-1", first.meta)
+				p.auth.Upsert("ck-1", initial)
 			}
 			first.releaseGate()
 			synctest.Wait()
@@ -597,7 +609,7 @@ func TestAdmissionGateDifferentLimitWakeHandoff(t *testing.T) {
 		for range 4 {
 			holdAdmissionGate(t, p, "ck-1")
 		}
-		m := first.meta
+		m := admissionGateKey(t, p)
 		m.KeyID, m.UserMaxConc = 2, 4
 		p.auth.Upsert("ck-2", m)
 		go p.HandleChat(httptest.NewRecorder(), chatReq("ck-2"))
@@ -670,8 +682,9 @@ func TestAdmissionGateFreezeAndRefresh(t *testing.T) {
 		loader.m[1] = 100
 		require.NoError(t, bal.Reload(t.Context()))
 		m := activeKey(1, 1, 10)
-		m.UserMaxConc = 4
+		m.UserMaxConc, m.KeyMaxConc = 4, 2
 		m.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}
+		m.ServiceTierForce = domain.ServiceTierForce{"priority": {"m"}}.Compile()
 		p.auth.Upsert("ck-1", m)
 		first.releaseGate()
 		requireGateDepth(t, p, 0, 0)
@@ -680,7 +693,10 @@ func TestAdmissionGateFreezeAndRefresh(t *testing.T) {
 		defer p.inflight.Add(-1)
 		require.True(t, rm.freeOnly, "must not decide payer and multiplier again")
 		require.Equal(t, 1, rm.meta.UserMaxConc, "low-balance decision is frozen")
+		require.Equal(t, 2, rm.meta.KeyMaxConc)
+		require.EqualValues(t, 1, p.auth.gate.store.Load().keys[1].Load(), "wake acquired the newly limited key")
 		require.Equal(t, m.ProtocolConverts, rm.meta.ProtocolConverts, "before body parsing use current policy")
+		require.Same(t, m.ServiceTierForce, rm.meta.ServiceTierForce)
 	})
 }
 
@@ -790,7 +806,7 @@ func TestAdmissionGateRotateOccupied(t *testing.T) {
 	m := activeKey(1, 1, 10)
 	m.KeyMaxConc = 1
 	p.auth.Upsert("ck-1", m)
-	_, first, level, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), domain.FormatOpenAIChat, "r", time.Now(), true)
+	_, _, level, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), domain.FormatOpenAIChat, "r", time.Now(), true)
 	require.True(t, ok)
 	p.auth.Delete("ck-1")
 	require.NoError(t, p.auth.Reload(t.Context()))
@@ -799,7 +815,7 @@ func TestAdmissionGateRotateOccupied(t *testing.T) {
 	_, _, _, ok = p.guardPipeline(w, chatReq("ck-new"), domain.FormatOpenAIChat, "n", time.Now(), true)
 	require.False(t, ok, "rotation bypassed an occupied key counter")
 	require.Equal(t, http.StatusTooManyRequests, w.Code)
-	p.auth.Release(first.meta, level)
+	p.auth.Release(m, level)
 	require.Zero(t, p.auth.InFlightUsers()[1])
 	require.Zero(t, p.auth.gate.store.Load().keys[1].Load())
 	p.auth.Delete("ck-new")

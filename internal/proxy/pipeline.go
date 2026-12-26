@@ -99,12 +99,12 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	}
 	groupID := meta.GroupID
 	// 原地补齐身份，后续 tier、付款决议也写回同一个 rm。
-	rm.meta = meta
+	rm.meta = projectKey(meta)
 
 	// 组资格硬生效（鉴权后、quota 前；一次 bool 读 + 一个分支，零 DB/零分配/
 	// 零锁）：KeyMeta.GroupEntitled 零值 = 拒绝（fail-closed）——未授予私有组 /
 	// 组软删 / 组织授予失效 → 403 group not entitled（不泄露组名/可见性）。
-	// **必须在 rm.meta = meta 之后**（err_logs 的 user_id/key_id 来自 rm.meta，
+	// **必须在写入身份投影之后**（err_logs 的 user_id/key_id 来自 rm.meta，
 	// 提前则归属 0/0）且**在 quota 块之前**（未授权 key 无论额度耗尽与否都是
 	// 403，不漏成 429；可花预检同理不漏成 402）。错误分类 domain.ErrAuth：403
 	// 与 401 同属「凭据/授权」失败，proxy 无 403 先例，不新增 ErrorType 枚举

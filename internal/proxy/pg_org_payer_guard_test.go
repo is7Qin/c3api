@@ -132,10 +132,10 @@ func (f orgGuardFixture) guard(t *testing.T, format domain.RequestFormat) (int, 
 	}
 	req := httptest.NewRequest(http.MethodPost, path, nil)
 	req.Header.Set("Authorization", "Bearer ck-1")
-	ctx, rm, level, ok := f.p.guardPipeline(w, req, format, "r", time.Now(), format != domain.FormatOpenAISearch)
+	ctx, rm, _, ok := f.p.guardPipeline(w, req, format, "r", time.Now(), format != domain.FormatOpenAISearch)
 	if ok {
 		t.Cleanup(func() {
-			f.p.auth.Release(rm.meta, level)
+			rm.releaseGate()
 			f.p.inflight.Add(-1)
 		})
 	}

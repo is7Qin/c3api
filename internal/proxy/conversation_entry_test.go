@@ -158,7 +158,7 @@ func TestBPSReuseKeyScope(t *testing.T) {
 	meta := activeKey(1, 2, 3)
 	key := func(m domain.KeyMeta, body string, headers map[string]string) [32]byte {
 		rm := parseEntry(t, body, headers)
-		rm.meta = m
+		rm.meta = projectKey(m)
 		return rm.bpsReuseKey()
 	}
 	thread := map[string]string{"Thread-Id": "id"}
@@ -200,14 +200,14 @@ func TestBPSReuseKeyScope(t *testing.T) {
 	}
 	// Native WS and converted requests never need to retain an extra BPS body view.
 	require.Zero(t, wsEntry(all, thread).bpsReuseKey())
-	chat := reqMeta{meta: meta, format: domain.FormatOpenAIChat}
+	chat := reqMeta{meta: projectKey(meta), format: domain.FormatOpenAIChat}
 	chat.setEntryIdentity(nil, [][]byte{[]byte(`"shared"`), []byte(`"id"`)}, chat.format)
 	require.Equal(t, "shared", chat.conversation())
 	require.Nil(t, chat.bpsBody)
 
 	// A prior Codex attempt may have already materialized the cache hint.
 	rm := parseEntry(t, all, nil)
-	rm.meta = meta
+	rm.meta = projectKey(meta)
 	require.Equal(t, "shared", rm.conversation())
 	require.Equal(t, scheduler.CacheAffinityHash("shared"), rm.AffinityHash)
 	require.Equal(t, key(meta, `{"model":"m","conversation_id":"id"}`, nil), rm.bpsReuseKey())
@@ -222,7 +222,7 @@ func TestBPSReuseKeyScope(t *testing.T) {
 func TestBPSReuseDecodedFieldNames(t *testing.T) {
 	entry := func(body string) *reqMeta {
 		rm := parseEntry(t, body, nil)
-		rm.meta = activeKey(1, 2, 3)
+		rm.meta = projectKey(activeKey(1, 2, 3))
 		return rm
 	}
 	a := entry(`{"model":"m","conversation\u005fid":"a","session_id":"shared"}`)
@@ -321,7 +321,7 @@ func TestBPSOnlyViewAfterRewrite(t *testing.T) {
 			}
 			// A later BPS hop must get the same tenant- and source-scoped key.
 			want := parseEntry(t, `{"model":"gpt-4o","conversation_id":"ab"}`, nil)
-			want.meta = meta
+			want.meta = projectKey(meta)
 			require.Equal(t, want.bpsReuseKey(), bpsHTTPReuseKey(probe.ctx, domain.CodexResponsesTransportWS))
 		})
 	}
@@ -335,7 +335,7 @@ func TestBPSReuseKeyNoAllocs(t *testing.T) {
 		"escaped": parseEntry(t, `{"model":"m","conversation_id":"`+long+`\/x"}`, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
-			rm.meta = activeKey(1, 2, 3)
+			rm.meta = projectKey(activeKey(1, 2, 3))
 			require.Zero(t, testing.AllocsPerRun(100, func() {
 				entry := *rm
 				key := entry.bpsReuseKey()
@@ -354,7 +354,7 @@ func BenchmarkBPSReuseKey(b *testing.B) {
 			b.Run(fmt.Sprintf("%dB/%d", size, calls), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					rm := reqMeta{meta: activeKey(1, 2, 3), format: domain.FormatOpenAIResponses}
+					rm := reqMeta{meta: projectKey(activeKey(1, 2, 3)), format: domain.FormatOpenAIResponses}
 					rm.bpsBody, rm.bpsSource = explicitBodyID(id, nil)
 					for range calls {
 						if rm.bpsReuseKey() == [32]byte{} {
@@ -380,7 +380,7 @@ func TestBPSReuseEgressHint(t *testing.T) {
 		installTestEgresses(t, p)
 		check := func(format domain.RequestFormat, rm *reqMeta) {
 			t.Helper()
-			rm.meta, rm.format = activeKey(1, 1, 10), format
+			rm.meta, rm.format = projectKey(activeKey(1, 1, 10)), format
 			want := rm.AffinityHash
 			if format == rest && transport == domain.CodexResponsesTransportWS {
 				entry := *rm
@@ -416,7 +416,7 @@ func TestBookEgressKey(t *testing.T) {
 	var got, want []int64
 	for _, key := range []int64{1, 2, 1} {
 		rm := parseEntry(t, `{"model":"gpt-4o"}`, map[string]string{"Session-Id": "session", "Thread-Id": "thread"})
-		rm.meta, rm.format = activeKey(key, 1, 10), resp
+		rm.meta, rm.format = projectKey(activeKey(key, 1, 10)), resp
 		r := contResponsesReq(`{}`)
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
 		in := p.firstRoute(ctx, r, rm, "book", "gpt-4o", 0)
@@ -450,7 +450,7 @@ func TestBookEgressKey(t *testing.T) {
 func TestBookEgressKeyMissingAtHandoff(t *testing.T) {
 	p := newConvTestProxy(t, newEgressFaceUpstream(t).URL, convTestOpts{accs: []convTestAcc{{id: 1}}, book: newMiniredisBook(t, miniredis.RunT(t))})
 	installTestEgresses(t, p)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses, hasConv: true}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses, hasConv: true}
 	in := p.firstRoute(t.Context(), contResponsesReq(`{}`), rm, "missing-book", "gpt-4o", 0)
 	d := p.admitFirst(&in)
 	require.NoError(t, d.err)
@@ -485,7 +485,7 @@ func TestMultiEgressChoiceAllocBook(t *testing.T) {
 	measure := func() testing.BenchmarkResult {
 		return testing.Benchmark(func(b *testing.B) {
 			for range b.N {
-				rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
+				rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
 				rm.setEntryIdentity(nil, [][]byte{nil, body}, rm.format)
 				rm.bpsBody, rm.bpsSource = explicitBodyID(body, nil)
 				ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)

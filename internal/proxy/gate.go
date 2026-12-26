@@ -351,11 +351,11 @@ func (s gateSlot) take(g *concurrencyGate, instances int) bool {
 	}
 }
 
-func (g *concurrencyGate) take(snap *gateSnapshot, m *domain.KeyMeta, strict bool) (gatePermits, gateSlot) {
+func (g *concurrencyGate) take(snap *gateSnapshot, m *admittedKey, strict bool) (gatePermits, gateSlot) {
 	return g.takeWithWait(snap, m, strict, nil)
 }
 
-func (g *concurrencyGate) takeWithWait(snap *gateSnapshot, m *domain.KeyMeta, strict bool, w *admissionWait) (gatePermits, gateSlot) {
+func (g *concurrencyGate) takeWithWait(snap *gateSnapshot, m *admittedKey, strict bool, w *admissionWait) (gatePermits, gateSlot) {
 	u, k := snap.users[m.UserID], snap.keys[m.KeyID]
 	if strict && (u == nil || k == nil) {
 		return gatePermits{}, gateSlot{} // 生产路径必须有 user 持有位，否则拒绝
@@ -387,7 +387,8 @@ func (g *concurrencyGate) takeWithWait(snap *gateSnapshot, m *domain.KeyMeta, st
 // acquire/release 保留独立门禁的位掩码及缺失层跳过语义。转发入口走严格模式。
 func (g *concurrencyGate) acquire(meta domain.KeyMeta) (int, bool) {
 	snap := g.store.Load()
-	h, blocked := g.take(snap, &meta, false)
+	m := projectKey(meta)
+	h, blocked := g.take(snap, &m, false)
 	if snap.quotaRetiring.Load() {
 		// 旧接口只能按 ID 释放，不能让尚未发布成功的迟到抢占逃出旧快照。
 		h.key.release()

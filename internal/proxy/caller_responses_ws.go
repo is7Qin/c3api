@@ -163,7 +163,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	//
 	// 分组级强制覆盖决议在计费块之外（billing 关闭也注入）：命中时跳过全局
 	// strip/reject 并以强制档位记录计费；首帧定档由 prepareWSFirstFrame 执行。
-	rm.forceTier, rm.forceWire, rm.forceHit = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
+	rm.forceTier = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
 	var stripTier bool
 	if p.bill != nil {
 		tier, err := extractTier(vals[2])
@@ -173,7 +173,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		}
 		rm.tier = tier
 		rm.hasTier = true
-		if rm.forceHit {
+		if rm.forceTier != billing.TierAuto {
 			rm.tier = rm.forceTier
 		} else if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 			switch p.appliedTierPolicy(rm) {
@@ -231,7 +231,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// Codex 拨号只有未集成（501）、本地拒绝和非判死、非 429 的 4xx 由
 	// handleCodexDialError 收尾；账号级终止交回循环判定能否换号。
 	p.failoverLoopWithPlan(ctx, w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
-		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
+		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forcedWire(),
 			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
 		p.wsAttempt, p.wsSink, true)
 }

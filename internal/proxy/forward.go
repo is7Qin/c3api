@@ -901,12 +901,27 @@ func (p *Proxy) enqueueErrLog(l *domain.UsageLog) {
 }
 
 // ctxKeyReqMeta 由 guardPipeline 在入口 ctx 绑定一次，不写回传输请求。
-// 同一个 reqMeta 携带鉴权 KeyMeta 与归一化 service_tier；hasTier 保持非计费路径 BillingTier
-// 空语义（计费全关不写入 hasTier → 日志 BillingTier 恒空）。
+// 同一个 reqMeta 携带归属与归一化 service_tier；hasTier 保持非计费路径 BillingTier 空语义。
 type ctxKeyReqMeta struct{}
 
+// admittedKey 只保留鉴权后仍要用的事实。状态、组资格和额度每次用当次完整 KeyMeta 校验。
+type admittedKey struct {
+	KeyID, UserID, GroupID  int64
+	UserMaxConc, KeyMaxConc int
+	ProtocolConverts        []domain.ProtocolConvert
+	ServiceTierForce        *domain.ServiceTierForceMatcher
+}
+
+func projectKey(m domain.KeyMeta) admittedKey {
+	return admittedKey{
+		KeyID: m.KeyID, UserID: m.UserID, GroupID: m.GroupID,
+		UserMaxConc: m.UserMaxConc, KeyMaxConc: m.KeyMaxConc,
+		ProtocolConverts: m.ProtocolConverts, ServiceTierForce: m.ServiceTierForce,
+	}
+}
+
 type reqMeta struct {
-	meta         domain.KeyMeta
+	meta         admittedKey
 	held         gatePermits          // 当前持有的实际计数器；等待期间为空。
 	wait         *admissionWait       // 只在首次受阻时创建；读体期间暂停预算。
 	format       domain.RequestFormat // 重验时只比较本客户端的有效转换方向。
@@ -919,12 +934,10 @@ type reqMeta struct {
 	// （logWithCtx 的 payer_kind/payer_id），结算侧永不重解析。
 	payerID int64
 	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
-	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
+	// forceTier = 命中后的归一化档位，TierAuto 表示未命中，不注入 wire。
 	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
 	// 路由定稿后执行（零值 = 未命中/非延迟，语义与现状一致）。
 	forceTier   billing.Tier
-	forceWire   string
-	forceHit    bool
 	forceDefer  bool
 	hasTier     bool
 	freeOnly    bool // guardPipeline 仅靠免费倍率放行；与 payerID 一起冻结，含 WS 后续轮。

@@ -237,7 +237,8 @@ func TestAdmissionConcGateReceiver(t *testing.T) {
 				if early {
 					apply()
 				}
-				_, blocked := a.gate.take(a.gate.store.Load(), &m, true)
+				keyFacts := projectKey(m)
+				_, blocked := a.gate.take(a.gate.store.Load(), &keyFacts, true)
 				require.NotNil(t, blocked.counter)
 				require.Equal(t, layer == "key", blocked.key)
 				q := admission.New(tc.opened + 1)
@@ -598,8 +599,8 @@ func TestAdmissionConcGateStaleReport(t *testing.T) {
 	w := NewConcSyncWorker(p.auth, c, "a", nil)
 	w.tick(t.Context())
 	fresh := p.auth.gate.cluster.Load()
-	m, _ := p.auth.Authenticate(chatReq("ck-1"))
-	_, blocked := p.auth.gate.take(p.auth.gate.store.Load(), &m, true)
+	keyFacts := projectKey(admissionGateKey(t, p))
+	_, blocked := p.auth.gate.take(p.auth.gate.store.Load(), &keyFacts, true)
 	require.NotNil(t, blocked.counter, "fresh remote zero still denies seat 4")
 	signal := &blocked.counter.availability
 	ticket := p.waiting.Begin(1, 1, 4, 0, 0)

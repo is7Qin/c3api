@@ -250,14 +250,16 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// 分组级强制覆盖：命中请求在路由定稿后单点注入（唯一注入原语），并让计费
 	// 看到同一有效档位；强制优先于全局 policy。延迟到这里的策略（最终可能落在
 	// responses 的命中请求）在最终路由非 responses 时按客户端档位落地三态。
-	if rm.forceHit {
+	if wire := rm.forcedWire(); wire != "" {
 		if route.format == domain.FormatOpenAIResponses {
-			route.body = forceServiceTier(route.body, rm.forceWire)
+			route.body = forceServiceTier(route.body, wire)
 			if p.bill != nil {
 				rm.tier = rm.forceTier
 			}
-			p.log.Debug("service_tier forced",
-				logx.Int64("group_id", groupID), logx.String("model", reqModel), logx.String("tier", rm.forceWire))
+			if p.log.DebugEnabled() {
+				p.log.Debug("service_tier forced",
+					logx.Int64("group_id", groupID), logx.String("model", reqModel), logx.String("tier", wire))
+			}
 		} else if rm.forceDefer {
 			// rm.tier 已是客户端档位（仅四档且 policy 非空才可能延迟到此处）。
 			switch p.appliedTierPolicy(rm) {
@@ -397,7 +399,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 		tier := billing.NormalizeTier(string(tierVal))
 		// 分组级 service_tier 强制覆盖决议（与计费装配无关：billing 关闭也记录
 		// 命中，注入照走）。最终上游格式由路由决定 → 是否强制只在路由定稿后生效。
-		rm.forceTier, rm.forceWire, rm.forceHit = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
+		rm.forceTier = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
 		// service_tier 归一化 + 转发策略（计费启用才处理；auto/空/未知恒透传）：
 		// strip → 转发体删该字段；reject → 直接 400（记 ErrBilling，不转发）。
 		// 命中强制且最终可能落在 responses → 策略延迟到路由定稿后（阶段 B 由强制
@@ -407,7 +409,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 			rm.tier = tier
 			rm.hasTier = true
 			if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
-				if rm.forceHit && canReachResponses(format, rm.meta.ProtocolConverts) {
+				if rm.forceTier != billing.TierAuto && canReachResponses(format, rm.meta.ProtocolConverts) {
 					rm.forceDefer = true
 				} else if p.appliedTierPolicy(rm) == billing.TierPolicyReject {
 					writeErr(w, errServiceTierRejected)

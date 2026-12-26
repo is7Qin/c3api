@@ -101,7 +101,7 @@ func TestProxyRawCostImageMultiplier(t *testing.T) {
 	p := newTestProxyBillingLogs(t, up.URL, nil, nil, store)
 	p.bill = hooks
 	// 鉴权元数据入 ctx（logWithCtx 填 UserID——EffectiveMultiplier 用户覆盖面）。
-	rm := &reqMeta{meta: domain.KeyMeta{UserID: 1, KeyID: 1}}
+	rm := &reqMeta{meta: admittedKey{UserID: 1, KeyID: 1}}
 	ctx := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
 	r, rec := streamImageReq(t, nil)
 	b64a := "aGVsbG8="

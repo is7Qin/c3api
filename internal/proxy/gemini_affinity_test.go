@@ -35,7 +35,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 			t.Run(geminiAction(stream)+"/"+tc.name, func(t *testing.T) {
 				r, _ := entryRequest(body, nil)
 				r.Header = tc.header
-				rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatGemini}
+				rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatGemini}
 				model, gotStream, raw, hints, ok := p.readAndParseFormatBody(r.Context(), domain.FormatGemini, fp, httptest.NewRecorder(), r, rm, "rid", 10, time.Time{})
 				require.True(t, ok)
 				require.Zero(t, hints)

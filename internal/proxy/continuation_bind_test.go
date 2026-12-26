@@ -124,7 +124,7 @@ func TestContEnqueueCountsUnattributed(t *testing.T) {
 	p := contProxyBind(t, domain.FormatOpenAIResponses, []*domain.Account{contAcc(1, tpl, "sk-acc1", "https://cont.invalid")}, s, w)
 
 	// (a) missing dispatch observation (reqMeta present, dispatch absent).
-	rm := &reqMeta{meta: domain.KeyMeta{UserID: 1}}
+	rm := &reqMeta{meta: admittedKey{UserID: 1}}
 	ctxMeta := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
 	p.contEnqueue(ctxMeta, contProtocolREST, "resp_nod", 10)
 	require.Equal(t, int64(1), w.Unattributed(), "missing dispatch must be counted")

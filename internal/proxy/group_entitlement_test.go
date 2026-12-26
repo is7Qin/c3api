@@ -11,7 +11,7 @@ package proxy
 //     gemini google 信封 `{"error":{"code":403,"message","status":
 //     "PERMISSION_DENIED"}}`；
 //   - 403 行落 err_logs（status=403 / error_type=auth / message=group not
-//     entitled / user_id+key_id 来自 rm.meta——分支必须在 rm.meta=meta 之后 /
+//     entitled / user_id+key_id 来自 rm.meta——分支必须在写入身份投影之后 /
 //     group_id 来自 meta.GroupID）；
 //   - `/v1/models` 与 gemini 发现面（`/v1beta/models*`）同判 403（否则泄露私有
 //     组模型清单）；两端的 403 **不**落 err_logs（既有行为：lookupGroupModels
@@ -133,14 +133,14 @@ func TestGuardPipelineGroupEntitlement403(t *testing.T) {
 }
 
 // TestGroupEntitlementForbiddenOpenAIEnvelope 403 OpenAI wire 信封 + err_logs 行
-// 归属（user_id/key_id 非 0 证明分支在 rm.meta=meta 之后；group_id 来自
+// 归属（user_id/key_id 非 0 证明分支在写入身份投影之后；group_id 来自
 // meta.GroupID）+ 上游零命中。
 func TestGroupEntitlementForbiddenOpenAIEnvelope(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()
 	store := &captureLogStore{}
 	p := newTestProxyTimeoutLogs(t, up.URL, 1, store)
-	p.auth.Upsert("ck-1", unauthorisedKey(1, 1, 10))
+	p.auth.Upsert("ck-1", unauthorisedKey(2, 1, 10))
 
 	rec := httptest.NewRecorder()
 	p.HandleChat(rec, chatReq("ck-1"))
@@ -157,8 +157,8 @@ func TestGroupEntitlementForbiddenOpenAIEnvelope(t *testing.T) {
 	l := store.logs[0]
 	require.Equal(t, http.StatusForbidden, l.StatusCode)
 	require.Equal(t, domain.ErrAuth, l.ErrorType, "403 与 401 同桶：凭据/授权失败")
-	require.Equal(t, int64(1), l.UserID, "user_id 来自 rm.meta（403 分支在 rm.meta=meta 之后）")
-	require.Equal(t, int64(1), l.KeyID, "key_id 来自 rm.meta")
+	require.Equal(t, int64(1), l.UserID, "403 分支必须在写入用户与 Key 归属后")
+	require.Equal(t, int64(2), l.KeyID, "key_id 来自 rm.meta")
 	require.Equal(t, int64(10), l.GroupID, "group_id 来自 meta.GroupID")
 	require.NotNil(t, l.ErrorMessage)
 	require.Equal(t, "group not entitled", *l.ErrorMessage)

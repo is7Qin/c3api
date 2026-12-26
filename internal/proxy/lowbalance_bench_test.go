@@ -16,7 +16,7 @@ import (
 
 // BenchmarkGuardPipeline 低余额钳制开关对 guardPipeline 热路径的分配影响：
 // cap_off（baseline，cap=0）与 cap_on（treat，cap=5），同夹具同输入。
-// 每轮成功即 p.auth.Release 复位门禁槽——防有限上限下撞 429 分支使 allocs 失真。
+// 每轮成功即归还门禁槽——防有限上限下撞 429 分支使 allocs 失真。
 // 断言见 TestGuardPipelineLowBalanceAllocsParity（delta==0）。
 func BenchmarkGuardPipeline(b *testing.B) {
 	for _, c := range []struct {
@@ -35,11 +35,12 @@ func BenchmarkGuardPipeline(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, rm, level, ok := p.guardPipeline(w, req, domain.FormatOpenAIChat, "r", time.Now(), true)
+				_, rm, _, ok := p.guardPipeline(w, req, domain.FormatOpenAIChat, "r", time.Now(), true)
 				if !ok {
 					b.Fatalf("guardPipeline 拒绝（夹具须保持可准入）")
 				}
-				p.auth.Release(rm.meta, level) // 复位门禁槽
+				rm.releaseGate()
+				p.inflight.Add(-1)
 			}
 		})
 	}

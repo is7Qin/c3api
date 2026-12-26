@@ -190,38 +190,29 @@ func forceErrLogs(t *testing.T, p *Proxy, store *captureLogStore) []*domain.Usag
 
 // --- 决议函数（纯函数） ---
 
-var (
-	resolveForcedTierSinkTier billing.Tier
-	resolveForcedTierSinkWire string
-	resolveForcedTierSinkHit  bool
-)
-
-// TestResolveForcedTierNilZeroAlloc 钉住热路径零分配：nil matcher 一次判空短路；
-// 未命中（map 查找）与命中（归一化 + wire 值）同样零分配。结果写包级 sink 防
-// 优化掉调用。
+// nil matcher、未命中、命中（归一化 + wire 值）都必须零分配。
 func TestResolveForcedTierNilZeroAlloc(t *testing.T) {
-	var nilMatcher *domain.ServiceTierForceMatcher
-	allocs := testing.AllocsPerRun(100, func() {
-		resolveForcedTierSinkTier, resolveForcedTierSinkWire, resolveForcedTierSinkHit = resolveForcedTier(nilMatcher, "gpt-4o")
-	})
-	require.Zero(t, allocs, "nil matcher 短路必须零分配")
-	require.False(t, resolveForcedTierSinkHit)
-	require.Empty(t, resolveForcedTierSinkWire)
-
-	hit := domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
-	allocs = testing.AllocsPerRun(100, func() {
-		resolveForcedTierSinkTier, resolveForcedTierSinkWire, resolveForcedTierSinkHit = resolveForcedTier(hit, "gpt-6-astra")
-	})
-	require.Zero(t, allocs, "未命中必须零分配")
-	require.False(t, resolveForcedTierSinkHit)
-
-	allocs = testing.AllocsPerRun(100, func() {
-		resolveForcedTierSinkTier, resolveForcedTierSinkWire, resolveForcedTierSinkHit = resolveForcedTier(hit, "gpt-4o")
-	})
-	require.Zero(t, allocs, "命中（map 查找 + 归一化）必须零分配")
-	require.True(t, resolveForcedTierSinkHit)
-	require.Equal(t, billing.TierPriority, resolveForcedTierSinkTier)
-	require.Equal(t, "priority", resolveForcedTierSinkWire)
+	matcher := domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
+	for _, c := range []struct {
+		matcher *domain.ServiceTierForceMatcher
+		model   string
+		tier    billing.Tier
+		wire    string
+	}{
+		{nil, "gpt-4o", billing.TierAuto, ""},
+		{matcher, "gpt-6-astra", billing.TierAuto, ""},
+		{matcher, "gpt-4o", billing.TierPriority, "priority"},
+	} {
+		var rm reqMeta
+		var wire string
+		allocs := testing.AllocsPerRun(100, func() {
+			rm.forceTier = resolveForcedTier(c.matcher, c.model)
+			wire = rm.forcedWire()
+		})
+		require.Zero(t, allocs)
+		require.Equal(t, c.tier, rm.forceTier)
+		require.Equal(t, c.wire, wire)
+	}
 }
 
 // TestResolveForcedTier 决议语义：三档命中、精确匹配（区分大小写）、nil/未命中 false。
@@ -243,17 +234,15 @@ func TestResolveForcedTier(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			tier, wire, hit := resolveForcedTier(c.force.Compile(), c.model)
-			require.Equal(t, c.hit, hit)
-			require.Equal(t, c.tier, tier)
-			require.Equal(t, c.wire, wire)
+			rm := reqMeta{forceTier: resolveForcedTier(c.force.Compile(), c.model)}
+			require.Equal(t, c.hit, rm.forceTier != billing.TierAuto)
+			require.Equal(t, c.tier, rm.forceTier)
+			require.Equal(t, c.wire, rm.forcedWire())
 		})
 	}
-	var nilMatcher *domain.ServiceTierForceMatcher
-	tier, wire, hit := resolveForcedTier(nilMatcher, "gpt-4o")
-	require.False(t, hit)
-	require.Equal(t, billing.TierAuto, tier)
-	require.Empty(t, wire)
+	rm := reqMeta{forceTier: resolveForcedTier(nil, "gpt-4o")}
+	require.Equal(t, billing.TierAuto, rm.forceTier)
+	require.Empty(t, rm.forcedWire())
 }
 
 // TestResolveForcedTierCanReachResponses 延迟判据：responses 恒真；chat/anthropic

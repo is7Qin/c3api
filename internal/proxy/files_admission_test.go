@@ -840,7 +840,7 @@ func TestFileHeaderAffectsOnlyDedicatedTemplate(t *testing.T) {
 func TestFileOrdinaryNoNewAllocs(t *testing.T) {
 	f := fileRoute(t, domain.FormatOpenAIResponses)
 	r := contResponsesReq(`{}`)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	measure := func() float64 {
 		return testing.AllocsPerRun(500, func() {

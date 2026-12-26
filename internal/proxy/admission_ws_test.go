@@ -108,7 +108,7 @@ func TestAdmissionWSNoNewAllocs(t *testing.T) {
 	c := dialPatchWS(t, newPatchWSUpstream(t, &patchWSHooks{}), nil)
 	defer c.CloseNow()
 	r := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: format, HasAffinity: true, AffinityHash: 42}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: format, HasAffinity: true, AffinityHash: 42}
 	base := testing.AllocsPerRun(500, func() {
 		s, _, _, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "req-ws", UserID: 1}, scheduler.Execution{ApplyModelMapping: true, HasAffinity: true, AffinityHash: 42})
 		if err != nil {

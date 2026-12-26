@@ -52,10 +52,10 @@ func TestPayerPersonalPrecheckRepricing(t *testing.T) {
 				domain.CodexSearchModel: {Mode: domain.PriceModeCall, PricePerCall: new(int64(123))},
 			}
 			start := time.Now()
-			ctx, rm, level, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), c.format, "r", start, c.format != domain.FormatOpenAISearch)
+			ctx, rm, _, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), c.format, "r", start, c.format != domain.FormatOpenAISearch)
 			require.True(t, ok)
 			defer p.inflight.Add(-1)
-			defer p.auth.Release(rm.meta, level)
+			defer rm.releaseGate()
 
 			loader.gm = map[int64]int{10: 10000}
 			require.NoError(t, bal.ReloadMultipliers(t.Context()))

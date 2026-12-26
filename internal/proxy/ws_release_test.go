@@ -264,7 +264,7 @@ func TestWSRoundACKProvisionalRelease(t *testing.T) {
 					return
 				}
 				defer client.CloseNow()
-				r = r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, &reqMeta{meta: key}))
+				r = r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, &reqMeta{meta: projectKey(key)}))
 				r = r.WithContext(context.WithValue(r.Context(), ctxKeyDispatch{}, tap))
 				handled, _ := p.relayWS(client, w, nil, nil, r, "ws", 10, time.Now(), sel, "gpt-4o", websocket.MessageText, nil)
 				done <- handled

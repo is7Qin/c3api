@@ -209,7 +209,7 @@ func TestMultiEgressRRDispatch(t *testing.T) {
 	up := newEgressFaceUpstream(t)
 	p := newEgressPathProxy(t, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, "", false)
 	lines := installTestEgresses(t, p)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat}
 	in := p.firstRoute(t.Context(), chatReq("ck-1"), rm, "discard", "gpt-4o", 0)
 	d := p.admitFirst(&in)
 	require.NoError(t, d.err)
@@ -236,7 +236,7 @@ func TestMultiEgressRRPrevious(t *testing.T) {
 		a.ProxyID, a.AdditionalProxyIDs = &a.Proxy.ID, []int64{8}
 		a.AdditionalProxies = []*domain.Proxy{{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7008, Enabled: true}}
 		f.reload(t)
-		rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
+		rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
 		r := contResponsesReq(retryRequest)
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
 		in := f.firstRoute(ctx, r, rm, "retry", "gpt-4o", 0)

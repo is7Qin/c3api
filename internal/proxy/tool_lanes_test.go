@@ -707,7 +707,7 @@ func dialToolWS(t *testing.T, env *toolWSServer, ft wsRelayTransport, first []by
 	reqID := newReqID()
 	start := time.Now()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rm := &reqMeta{meta: env.quotaKey}
+		rm := &reqMeta{meta: projectKey(env.quotaKey)}
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
 		if tap != nil {
 			ctx = context.WithValue(ctx, ctxKeyDispatch{}, dispatchFromContext(tap.ctx))

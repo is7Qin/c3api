@@ -28,7 +28,7 @@ const cacheChatStart = `{"model":"gpt-4o","messages":[{"role":"system","content"
 func chatCacheRoute(t *testing.T, p *Proxy, raw string, headers map[string]string) firstRoute {
 	t.Helper()
 	r, _ := entryRequest(raw, headers)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat}
 	model, _, body, hints, ok := p.readAndParseFormatBody(r.Context(), rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 10, time.Now())
 	require.True(t, ok)
 	in := p.firstRoute(r.Context(), r, rm, "req", model, cap(body))

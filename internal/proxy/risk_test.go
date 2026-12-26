@@ -116,7 +116,7 @@ func TestRiskSessionAfterBookMaterialization(t *testing.T) {
 	} {
 		for _, rm := range []*reqMeta{parseEntry(t, tc.body, tc.headers), wsEntry(tc.body, tc.headers)} {
 			t.Run(string(rm.format)+"/"+tc.source, func(t *testing.T) {
-				rm.meta = activeKey(1, 1, 10)
+				rm.meta = projectKey(activeKey(1, 1, 10))
 				check := func() {
 					t.Helper()
 					var scratch [riskSessionWireMax]byte
@@ -510,7 +510,7 @@ func TestRiskWSTentative(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(sel.HandleOrDetached().Release)
 		rm := wsEntry(wsRoundCreate, map[string]string{"Session-Id": "ws"})
-		rm.meta = activeKey(1, 1, 10)
+		rm.meta = projectKey(activeKey(1, 1, 10))
 		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 		r := newRound("ws", time.Now())
 		require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted("old"))))
@@ -577,7 +577,7 @@ func TestRiskWSOverlappingCreates(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sel.HandleOrDetached().Release)
 	rm := wsEntry(wsRoundCreate, map[string]string{"Session-Id": "ws"})
-	rm.meta = activeKey(1, 1, 10)
+	rm.meta = projectKey(activeKey(1, 1, 10))
 	ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 	r := newRound("ws", time.Now())
 	reply := func(id string) {
@@ -697,7 +697,7 @@ func TestRiskBillingSplit(t *testing.T) {
 func riskBillingCtx(t testing.TB, p *Proxy, body string, start time.Time) (*reqMeta, context.Context) {
 	t.Helper()
 	r, _ := entryRequest(body, nil)
-	rm := &reqMeta{meta: activeKey(1, 1, 10)}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10))}
 	_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "request", 10, start)
 	require.True(t, ok)
 	return rm, context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
@@ -846,7 +846,7 @@ func TestRiskSettlementWSIdentity(t *testing.T) {
 	e := newGatewayRisk(t, "enforce")
 	p := &Proxy{risk: e, bill: riskHooks(t)}
 	rm := wsEntry(`{"model":"gpt-4o","session_id":"a\/b"}`, nil)
-	rm.meta = activeKey(1, 1, 10)
+	rm.meta = projectKey(activeKey(1, 1, 10))
 	ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 	r := newRound("ws", time.Now())
 	settle := func(marked bool) {
@@ -907,7 +907,7 @@ func TestRiskSettlementWSExpiry(t *testing.T) {
 	require.NoError(t, err)
 	defer sel.HandleOrDetached().Release()
 	rm := wsEntry(riskWSCreate, nil)
-	rm.meta = activeKey(1, 1, 10)
+	rm.meta = projectKey(activeKey(1, 1, 10))
 	// Only the settling reader advances in virtual time. The worker stays on
 	// real time, so the mark is still present without a release or purge.
 	synctest.Test(t, func(t *testing.T) {
