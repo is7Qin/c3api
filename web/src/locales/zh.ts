@@ -422,9 +422,9 @@ export default {
     "billing": "计费失败"
   },
   "commitState": {
-    "not_sent": "未发送",
+    "not_sent": "未交付业务内容",
     "sent_ambiguous": "已发送（不确定）",
-    "upstream_responded": "上游已响应（未下发）",
+    "upstream_responded": "已有响应，未交付业务内容",
     "response_started": "已开始下发"
   },
   "error403": {

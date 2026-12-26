@@ -226,10 +226,9 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// failover 循环（共享骨架，见 pipeline.go）：precheck=true（resp-ws 保留
 	// chat 价预检照常执行——纯 image 价模型经 resp 出图会被
 	// 既有预检 402，接受，职责边界清晰；共享 helper 只对 images 格式切换）；
-	// 4xx 透传统一走循环分类（finish + wsSink 错误帧，emOr 语义保持）；耗尽
-	// 固定文案由 wsSink 承载（WS 无 Retry-After/429 语义）。codex 拨号分类
-	//（handleCodexDialError 的 stop 分支——501/fatal/4xx 已收尾）留在
-	// wsAttempt 内（不统一 codex 4xx 收尾差异：分类代码位置 + 错误文本来源）。
+	// 静态车道的 4xx 拒绝与耗尽文案由循环经 wsSink 写出（WS 无 HTTP 状态或 Retry-After）。
+	// Codex 拨号只有未集成（501）、本地拒绝和非判死、非 429 的 4xx 由
+	// handleCodexDialError 收尾；账号级终止交回循环判定能否换号。
 	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
 		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
 			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
@@ -288,8 +287,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			// 读失败（超时/断流）也走同一条出口：零帧未交付，分类归循环（code 0 →
 			// zeroStatusFailureClass 分 timeout/network），与首帧转发失败同档。
 			buf := &bufferedTransport{wsRelayTransport: tr}
-			// 首帧必须先出网：上游只有收到 response.create 才会回第一帧。转发失败
-			// 与 relayWS 内的同一路径等价（not-sent 可重试）。
+			// 首帧必须先出网。Send 失败由 SDK 区分写前和写中；预读失败时写已成功。
 			if fwErr := relayWSFirstFrame(buf, r, st.firstTyp, frame); fwErr != nil {
 				return p.codexFirstFrameFailed(r, reqID, groupID, start, sel, reqModel, st.client, fwErr)
 			}
@@ -301,7 +299,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 				return statusOf(fatalFrame), upstreamBody(fatalFrame), nil, false, fatalFrame
 			}
 			if peekErr != nil {
-				return 0, []byte(domain.TruncateErrMsg(peekErr.Error())), nil, false, peekErr
+				return 0, nil, nil, false, withRetryAdvice(peekErr, sdkbridge.RetryAdvice{Forbidden: true})
 			}
 			// first=nil：首帧已在上方转发（预读需要它先出网）。clientFrameHook 显式
 			// nil：codex 面是 SDK 车道，不消费模板 request_patch（spec §3 矩阵）。
@@ -314,7 +312,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// 拨号前早退均返回空句柄。收尾会释放选号、关闭客户端，先冻结资格和行标记。
 		eligible := prep != (sdkbridge.Prepared{}) && ctx.Err() == nil
 		rowXID := api.SnapshotRowXID(sel)
-		if stop, code, msg, callErr := p.handleCodexDialError(r, reqID, groupID, start, sel, reqModel, st.client, dialErr); stop {
+		if stop, code, callErr := p.handleCodexDialError(r, reqID, groupID, start, sel, reqModel, st.client, dialErr); stop {
 			// 501/本地拒绝/4xx 已收尾（错误帧与记录已落），请求终止不再转移
 			if eligible {
 				p.codex.ObserveResponses403(prep, dialErr, reqID, rowXID, sdkbridge.WSDial, domain.CodexResponsesTransportWS, facts)
@@ -325,7 +323,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			// 统一处理（观测归 observeDispatchFailure）。callErr 必须带上：
 			// 账号级终止的判据就是它（sdkbridge.IsFatal），吞掉会让账号死亡退化成
 			// 一次普通连接失败。
-			return code, []byte(msg), nil, false, withCodexAdvice(callErr, sdkbridge.ResponsesRetryAdvice(callErr))
+			return code, nil, nil, false, withRetryAdvice(callErr, sdkbridge.ResponsesRetryAdvice(callErr))
 		}
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
@@ -369,7 +367,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	cred, err := p.credentialFor(sel)
 	if err != nil {
 		// 凭据获取失败，上游未消费记 not-sent 可重试，未见业务帧（观测归循环）
-		return 0, []byte(domain.TruncateErrMsg(err.Error())), nil, false, err
+		return 0, nil, nil, false, err
 	}
 	// 拨号超时上限（黑洞上游接受 TCP 不回 101 → 无界等待占死并发槽）：wrapped
 	// ctx 取消不向上传播（原 r.Context() 未取消）→ 超时按连接级错误转移
@@ -399,10 +397,8 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		if handled {
 			return 0, nil, nil, true, nil
 		}
-		fwMsg := firstFrameFailMsg(fwErr)
-		// 首帧未写出表示上游尚未消费请求，保留 not-sent/retryable 语义；业务帧写出后不得迁移。
-		// 观测归循环统一（observeDispatchFailure：code 0 → not_sent failed）。
-		return 0, []byte(fwMsg), nil, false, errors.New(fwMsg)
+		// 静态车道直接调用底层 Write。报错不证明上游未收到首帧。
+		return 0, nil, nil, false, withRetryAdvice(fwErr, sdkbridge.RetryAdvice{Forbidden: true})
 	}
 	// 拨号失败分类：按状态码分流，4xx 分通道，5xx 保留原码，非标准码归连接级
 	// （观测归循环统一：pipelineOutcome 按 code 给出 upstream_responded/not_sent
@@ -411,28 +407,14 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	var msg string
 	if resp != nil {
 		code = resp.StatusCode
-		msg = upstreamErrMsg(readUpstreamBody(resp))
+		msg = redactPatchKey(upstreamErrMsg(readUpstreamBody(resp)), upstreamKeyOf(sel))
 		_ = resp.Body.Close()
 	}
-	if code >= 400 && code < 500 {
-		// 4xx 分通道：用户面仅上游 message，dialErr 仅落盘，帧侧回退固定文案
-		return code, []byte(msg), nil, false, dialErr
-	}
-	if msg == "" {
-		msg = dialErr.Error()
-	}
 	if code < 400 || code >= 600 {
-		// 连接级或非标准拒绝：code 归 0（not_sent 语义）——**dialErr 必须交给循环**。
-		// 此前这里 return nil 把拨号错误吞成"无错误"：typed retry matrix 的判据是
-		// `code==0 && callErr != nil`（retryOutcomeForAttempt），吞掉后 terminal 恒
-		// true ⇒ 不迁移（WS 面的代理失败/拒连因此不会 failover，只剩原地重试）。
-		// HTTP 面的同一处置是 caller 直接 `return ..., err`；此处对齐成一致语义
-		// （spec §5.1 最后一行：WS 面不得吞 dialErr）。文案不变（msg 已是 dialErr
-		// 全文），且循环对 code==0 不代发 Warn（既有 gate Minor 2b 保持）。
-		code = 0
-		return code, []byte(msg), nil, false, dialErr
+		return 0, nil, nil, false, dialErr
 	}
-	return code, []byte(msg), nil, false, nil
+	// 仅上游 message 可用于拒绝帧。空体的私有诊断由分类从 dialErr 取得。
+	return code, []byte(msg), nil, false, dialErr
 }
 
 func (p *Proxy) bpsWSError(reqID string, sel *api.Selection, reqModel string, err error) (int, []byte, http.Header, bool, error) {
@@ -587,25 +569,14 @@ func wsCloseAfterError(client *websocket.Conn, queued bool) {
 // codexFirstFrameFailed Codex 首帧转发失败收口（wsAttempt codex 分支）：
 //   - SDK 本地拒绝（§5.4，首帧不能整形）→ 客户端错误：错误帧 + 400 记录，
 //     handled=true，不分类不转移（上游连接已由 relayWSFirstFrame CloseNow）。
-//     Dial 已按同一份首帧字节整形过，当前 SDK 下本分支只作防御。
-//   - 其余 → 首帧未写出表示上游尚未消费请求，保留 not-sent/retryable 语义；观测
-//     归循环统一（observeDispatchFailure：code 0 → not_sent failed）。
+//     包括握手声明的限额在发送前拦下首帧。
+//   - 其余 → 保留原始错误和 SDK 的本次写入建议，交循环统一分类。
 func (p *Proxy) codexFirstFrameFailed(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, fwErr error) (int, []byte, http.Header, bool, error) {
 	if isCodexInvalidBody(fwErr) {
 		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client, fwErr)
 		return 0, nil, nil, true, nil
 	}
-	fwMsg := firstFrameFailMsg(fwErr)
-	return 0, []byte(fwMsg), nil, false, errors.New(fwMsg)
-}
-
-// firstFrameFailMsg 首帧转发失败的截断文本（空错误文本回退固定文案）。
-func firstFrameFailMsg(err error) string {
-	var msg string
-	if err != nil {
-		msg = domain.TruncateErrMsg(err.Error())
-	}
-	return emOr(msg, "upstream first frame write failed")
+	return 0, nil, nil, false, withRetryAdvice(fwErr, sdkbridge.ResponsesRetryAdvice(fwErr))
 }
 
 // emOr 取非空错误文本（4xx 透传：上游 body message 优先，缺省回退网关文案）。

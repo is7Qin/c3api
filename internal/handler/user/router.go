@@ -21,7 +21,7 @@ import (
 // 生成路由的 spec 路径自带 /api/user 前缀，故无独立 BaseURL，
 // HandlerWithOptions 直接使用 spec 路径。
 // rules 为规则判定端口（/api/user/err_logs 行级脱敏用；组合根经此构造注入——
-// 非 New，测试构造零回归；nil = 不脱敏）。它是**独立参数而不是 Features 里的一
+// 非 New；nil 时按错误类别兜底）。它是**独立参数而不是 Features 里的一
 // 个开关**：这是行为依赖（问"命中什么规则"），不是"开不开某功能"的配置项。
 // log 为面日志（/forgot-password 反枚举路径的发送失败可观测出口；nil = 静默）。
 // p 为单一鉴权快照面（users + mgmt 合并；proxy.Auth 实现；支持 mk- 凭证以 owner

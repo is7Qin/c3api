@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
@@ -47,8 +48,11 @@ func withEgressNote(msg string, sel *api.Selection) string {
 	if budget <= 0 {
 		return note // 注解本身撑满上限（真实规格到不了）：保标识在场
 	}
-	if r := []rune(msg); len(r) > budget {
-		msg = string(r[:budget])
+	prefix := truncateRunes(msg, budget)
+	// 仅当切点穿过完整占位符才回退，原文中相似的字面片段照常保留。
+	i := strings.LastIndexByte(prefix, redactedPatchKey[0])
+	if i >= 0 && i+len(redactedPatchKey) > len(prefix) && strings.HasPrefix(msg[i:], redactedPatchKey) {
+		prefix = prefix[:i]
 	}
-	return msg + suffix
+	return prefix + suffix
 }

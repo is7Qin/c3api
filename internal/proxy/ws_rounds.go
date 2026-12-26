@@ -776,7 +776,7 @@ func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, 
 }
 
 // Keep the complete decoded legacy declaration until reportWSOutcome, just
-// like an immediate failure. The generic stream path caps the cause earlier.
+// like an immediate failure.
 func wsCloseFailure(cause error) streamFailure {
 	if pe, ok := cause.(*sserelay.PayloadError); ok {
 		return classifyPayloadFailure(pe, 0, pe.Error())

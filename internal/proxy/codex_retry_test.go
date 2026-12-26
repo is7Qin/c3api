@@ -42,6 +42,14 @@ type retryFixture struct {
 
 func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool, rules ...domain.Rule) *retryFixture {
 	t.Helper()
+	if !seed && len(rules) == 0 {
+		rules = []domain.Rule{{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}}
+	}
+	return newRetryFixtureWithProxy(t, rt, transport, n, nil, rules...)
+}
+
+func newRetryFixtureWithProxy(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, proxy *domain.Proxy, rules ...domain.Rule) *retryFixture {
+	t.Helper()
 	require.NotNil(t, rt)
 	f := &retryFixture{}
 	tpl := &domain.Template{ID: 1, Name: "codex", CredentialType: credential.TypeCodexOAuth, CodexResponsesTransport: transport,
@@ -54,9 +62,6 @@ func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexR
 			Ext: codexWSExt(id, fmt.Sprintf("test-%d", id), fmt.Sprintf("fixture-%d", id))})
 	}
 	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
-	if !seed && len(rules) == 0 {
-		rules = []domain.Rule{{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}}
-	}
 	for _, r := range rules {
 		_, err := store.CreateRule(t.Context(), r)
 		require.NoError(t, err)
@@ -64,7 +69,16 @@ func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexR
 	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
 	require.NoError(t, re.Reload(t.Context()))
 	pool := testEgressPool(rt)
-	s := scheduler.New(scheduler.Config{SyncInterval: time.Hour, Egress: pool}, noopLoader{accs: map[int64][]*domain.Account{10: f.accounts}}, re, nil, nil, nil, nil)
+	scfg := scheduler.Config{SyncInterval: time.Hour, Egress: pool}
+	if proxy != nil {
+		client := *pool.Direct() // preserve the loopback transport for the named egress
+		client.Spec = proxy.EgressSpec()
+		scfg.Egress = staticEgressPool{client: &client}
+		for _, a := range f.accounts {
+			a.ProxyID, a.Proxy = &proxy.ID, proxy
+		}
+	}
+	s := scheduler.New(scfg, noopLoader{accs: map[int64][]*domain.Account{10: f.accounts}}, re, nil, nil, nil, nil)
 	auth := NewAuth(noopKeyLoader{keys: map[string]domain.KeyMeta{"ck-1": activeKey(1, 1, 10)}}, noopUserLoader{}, nil, nil, true)
 	require.NoError(t, auth.Reload(t.Context()))
 	cfg := Config{MaxBodySize: 1 << 20, FailoverAttempts: 3, UpstreamTimeout: 15 * time.Second, UpstreamStreamTimeout: 20 * time.Second, UsageCapture: true, ConcurrencyWaitTimeout: time.Second, MaxWaiting: 4}
@@ -103,10 +117,8 @@ func (f *retryFixture) streamFailure(t *testing.T, transport domain.CodexRespons
 	return resp.Body, err
 }
 
-func (f *retryFixture) drain(t *testing.T, attempts, status int) *domain.UsageLog {
+func (f *retryFixture) requireReleased(t *testing.T) {
 	t.Helper()
-	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
-	require.Len(t, f.attempts.snapshot(), attempts)
 	require.Zero(t, f.Inflight())
 	require.Zero(t, f.auth.InFlightUsers()[1])
 	require.Zero(t, f.auth.gate.store.Load().keys[1].Load())
@@ -121,6 +133,13 @@ func (f *retryFixture) drain(t *testing.T, attempts, status int) *domain.UsageLo
 		require.Zero(t, ri.Concurrency)
 	}
 	requireNoAccount(t, f.Proxy, "")
+}
+
+func (f *retryFixture) drain(t *testing.T, attempts, status int) *domain.UsageLog {
+	t.Helper()
+	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+	require.Len(t, f.attempts.snapshot(), attempts)
+	f.requireReleased(t)
 	if status == 200 {
 		require.Empty(t, es)
 		require.Len(t, us, 1)
@@ -691,7 +710,15 @@ func TestCodexConvertedWSRejectedHandshake(t *testing.T) {
 			require.Zero(t, len(us))
 			if tc.status == 400 {
 				require.Equal(t, 400, w.Code)
-				require.True(t, w.Body.String() == tc.body, "fatal HTTP rejection changed")
+				require.Len(t, es, 2) // fatal hop and exhaustion
+				attempts := f.attempts.snapshot()
+				require.Len(t, attempts, 1)
+				require.NotNil(t, attempts[0].ErrorMessage)
+				require.Contains(t, *attempts[0].ErrorMessage, "deactivated_workspace")
+				for _, row := range es {
+					require.Equal(t, attempts[0].ErrorMessage, row.ErrorMessage)
+				}
+				require.JSONEq(t, `{"error":{"type":"upstream_error","message":"upstream rejected request"}}`, w.Body.String())
 			} else {
 				require.Equal(t, 502, w.Code)
 				require.Equal(t, 1, len(es))

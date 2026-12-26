@@ -4420,6 +4420,7 @@ export interface components {
             BaseURL?: string | null;
             UpstreamKey?: string;
             MaxConcurrency?: number;
+            /** @description 账号失败诊断（可含出口摘要），仅管理面可见。供应商面始终为 null，失效状态及来源见 FailedAt 和 FailureSource */
             LastError?: string | null;
             /** Format: date-time */
             LastUsedAt?: string | null;
@@ -5353,9 +5354,8 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * @description 动作集（指针即意图：键缺省/null = 该维度透传不改）。全空对象 {} 合法 =
-             *     纯透传规则：命中后零惩罚、响应码与文案双透传上游原样返回、
-             *     不计惩罚（不投递状态事件）。可用键：
+             * @description 动作集。全空对象 {} 合法：命中后不惩罚、不覆写状态码或文案；
+             *     只有可公开的拒绝内容才按协议透传，不返回内部诊断。可用键：
              *     - throttle：typed 限流动作（与 fail_account 互斥；
              *       response_code/custom_message 塑形可并存）——
              *       {scope: account|account_route, mode: retry_after|open, duration_ms?, use_reset}；
@@ -5365,8 +5365,8 @@ export interface components {
              *       且 duration_ms > 0（固定摘除窗口）
              *     - fail_account：true = 命中即判死（终态失效：failed_at + failure_source=rule，CAS fenced，
              *       恢复唯一入口 /accounts/{id}/recover）；与 throttle 互斥
-             *     - response_code：缺省/null = 透传上游状态码；设置 = 覆写为指定码（400-599）
-             *     - custom_message：缺省/null = 透传上游错误文案；设置 = 覆写为固定文案（禁止空串）
+             *     - response_code：缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599）
+             *     - custom_message：缺省/null = 按协议使用可公开的拒绝内容，否则返回固定错误文案；设置 = 覆写为固定文案（禁止空串）
              *     错误响应面无任何规则命中时默认归一为 502 "upstream rejected request"
              *     （安全默认，未知错误不透传）；可用本对象的 response_code/custom_message 覆写该默认。
              */
@@ -5399,11 +5399,9 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
-             * @description 动作集（指针即意图：键缺省/null = 该维度透传不改）。PUT 部分更新语义：
-             *     键缺省（null/省略）= 保持原值；显式提供时整体替换该对象（显式 {} = 清空），
-             *     并对合并后的完整 when/then 重新校验。全空对象 {} 合法 = 纯透传规则：
-             *     命中后零惩罚、响应码与文案双透传上游原样返回、不计惩罚
-             *     （不投递状态事件）。可用键：
+             * @description 动作集。PUT 时省略 then 或传 null 保持原值；显式提供时整体替换该对象，
+             *     并对合并后的完整 when/then 重新校验。传 {} 清空动作：命中后不惩罚、
+             *     不覆写状态码或文案；只有可公开的拒绝内容才按协议透传，不返回内部诊断。可用键：
              *     - throttle：typed 限流动作（与 fail_account 互斥；
              *       response_code/custom_message 塑形可并存）——
              *       {scope: account|account_route, mode: retry_after|open, duration_ms?, use_reset}；
@@ -5413,8 +5411,8 @@ export interface components {
              *       且 duration_ms > 0（固定摘除窗口）
              *     - fail_account：true = 命中即判死（终态失效：failed_at + failure_source=rule，CAS fenced，
              *       恢复唯一入口 /accounts/{id}/recover）；与 throttle 互斥
-             *     - response_code：缺省/null = 透传上游状态码；设置 = 覆写为指定码（400-599）
-             *     - custom_message：缺省/null = 透传上游错误文案；设置 = 覆写为固定文案（禁止空串）
+             *     - response_code：缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599）
+             *     - custom_message：缺省/null = 按协议使用可公开的拒绝内容，否则返回固定错误文案；设置 = 覆写为固定文案（禁止空串）
              *     错误响应面无任何规则命中时默认归一为 502 "upstream rejected request"
              *     （安全默认，未知错误不透传）；可用本对象的 response_code/custom_message 覆写该默认。
              */
@@ -5432,7 +5430,7 @@ export interface components {
             When: {
                 [key: string]: unknown;
             };
-            /** @description 动作集（只读回显；字段集与语义同 RuleCreate.then——throttle/fail_account/response_code/custom_message；全空 {} = 纯透传规则：命中后码/文双透、零惩罚） */
+            /** @description 动作集（只读回显；字段集与语义同 RuleCreate.then——throttle/fail_account/response_code/custom_message；全空 {} 不惩罚、不覆写响应，仅按协议透传可公开的拒绝内容） */
             Then: {
                 [key: string]: unknown;
             };
@@ -6092,7 +6090,7 @@ export interface components {
             MappedModel?: string | null;
             Format?: components["schemas"]["RequestFormat"];
             ErrorType?: components["schemas"]["ErrorType"];
-            /** @description 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判 */
+            /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
@@ -6198,7 +6196,7 @@ export interface components {
             MappedModel?: string | null;
             Format?: components["schemas"]["RequestFormat"];
             ErrorType?: components["schemas"]["ErrorType"];
-            /** @description 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判 */
+            /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
@@ -6325,9 +6323,9 @@ export interface components {
             /** @description 错误状态码（完整错误面；0 = 连接级） */
             StatusCode?: number;
             ErrorType?: components["schemas"]["ErrorType"];
-            /** @description 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判 */
+            /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
-            /** @description 错误文本（拒绝文案/上游 body，域内截断 500 字符）；null = 无错误文本 */
+            /** @description 管理员诊断（可含上游拒绝详情或出口摘要，写入时脱敏并截断至 500 字符），不是客户端响应；null = 无错误文本 */
             ErrorMessage?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
@@ -6336,7 +6334,7 @@ export interface components {
             /** Format: date-time */
             CreatedAt?: string;
         };
-        /** @description 用户面错误明细（= ErrLog 删 AccountID/TemplateID——用户无上游账号拓扑概念） */
+        /** @description 用户面错误明细（不含 AccountID/TemplateID，仅展示公开错误信息） */
         UserErrLog: {
             /** Format: int64 */
             ID?: number;
@@ -6360,9 +6358,9 @@ export interface components {
             /** @description 错误状态码（完整错误面；0 = 连接级） */
             StatusCode?: number;
             ErrorType?: components["schemas"]["ErrorType"];
-            /** @description 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判 */
+            /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
-            /** @description 错误文本（拒绝文案/上游 body，域内截断 500 字符）；null = 无错误文本 */
+            /** @description 个人可见的错误信息。上游失败按读取时的规则显示公开文案或安全默认值，不回显历史诊断，也不还原当时透传的拒绝原文；本地准入说明保留。null = 无错误文本 */
             ErrorMessage?: string | null;
             /** Format: int64 */
             LatencyMS?: number;
@@ -6958,9 +6956,9 @@ export interface components {
             outcome: string;
             /** @description domain.Err* 词表；空 = 无 */
             error_type: string;
-            /** @description 交付状态（与日志行同义）；null = 未知 */
+            /** @description 本行的下游业务交付状态，与对应日志同义。not_sent 和 upstream_responded 均未交付业务内容，不能据此判断上游是否收到请求或网关是否写出错误。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
-            /** @description 错误文本（写点已截断 500）；null = 无 */
+            /** @description 管理员查看的本跳诊断（写入时脱敏并截断至 500 字符），不是个人日志的公开文案；null = 无错误文本 */
             error_message?: string | null;
             /** Format: int64 */
             latency_ms: number;

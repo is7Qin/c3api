@@ -19,10 +19,8 @@ import (
 // 参数与返回值**只用 domain 与本包的形状**——签名里不出现 rule.*，本包才能不
 // import 规则引擎而独立演化（改引擎的匹配/惩罚/持久化不会波及用户面）。
 type ErrLogClassifier interface {
-	// ClassifyErrLog 返回该行应改写的文案；ok=false 表示策略不干预（调用方原样
-	// 透传上游正文）。实现方负责把 in 翻译成引擎事件、跑同一套判定，并套用与
-	// 代理响应**同源**的统一公式 msg=CustomMessage!=nil?*CustomMessage:upstream
-	// （见 internal/rule.UnifiedMessage）。
+	// ClassifyErrLog 返回规则的公开文案（含显式空串）或引擎的未匹配默认文案。
+	// ok=false 仅表示未提供文案，调用方按原错误类别兜底，不得回显 in.ErrorMessage。
 	ClassifyErrLog(ctx context.Context, in ErrLogQuery) (msg string, ok bool)
 }
 

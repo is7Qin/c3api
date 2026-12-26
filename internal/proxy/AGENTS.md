@@ -159,7 +159,7 @@
   违反 §5.3.4；② **零 usage**（见下）；③ 传输层中断与 `credentialFor` 失败保持**终态**
   （`geminiTransportStatus` 的 504/502 与专用 502 文案逐字节不变；交给骨架会被归成
   network ⇒ 客户端丢 504、健康账号被误冷却）。**429/5xx 可重试**，耗尽面走
-  `writeUpstreamMessage` / `writeExhaustedBody` / `writeExhaustedGeneric` ⇒ google 信封 +
+  `writeUpstreamMessage` / `writeExhaustedBody` ⇒ google 信封 +
   规则表裁定后的状态码（seed-5xx 归一 502、seed-429 透 429，与 chat 同一套规则）。
   每次交骨架分类的失败落一行 `attempt_logs`（`format=gemini`），终止或耗尽落 `err_logs`。
   **零 usage、零计费、零 `usage_logs`**（响应无 usageMetadata，任何
@@ -313,10 +313,18 @@
   分别记录超时、拒排（含放弃宽限）与取消；`affinity_wait_hit_total`、`affinity_spill_total` 只计实际延迟过
   且最终交接的亲和选择，以最后选中的账号和车道为准，不计被丢弃的临时租约。
 
-## Codex Responses 退避
+## Responses 重放与退避
 
-- 只有 `sdkbridge` 读取 SDK 的 Responses 提交事实和最早重试时间。升级或预热被明确拒绝且 SDK 能证明业务轮尚未发出，才允许考虑同号。打开响应体后的读错和 SSE 载荷只可否决重放，原始 HTTP 流返回的历史错误不能贡献等待提示。已建立的原生 WS 只走既有中继。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
-- `failoverLoopWithPlan` 先记录、归还租约，按 `CanRetry` 和 `failover_attempts` 决定是否继续。已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，沿用原调度策略。只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`。缺省同号等待 5 秒，所有退避加 0 至 1 秒抖动，合计上限 10 秒，每个请求只等一次。默认 `seed-429` 仍会冷却，禁止同号。
+- `CanRetry` 只判候选资格。`failoverLoopWithPlan` 按跳解开 `withRetryAdvice` 的包装，记录并归还租约，
+  检查重试矩阵和 `failover_attempts` 后，`reserveRetry` 在等待和预留前检查 `Forbidden`。
+  否决时既不换号也不等同号。网关只能补否决；只有 `sdkbridge` 能从 SDK 取得未发送证据和最早重试时间。
+- 真实 WS 业务帧进入底层 Write 后报错，或写后因传输、读取、渲染或聚合失败而没有明确结果，
+  **禁止重放**，即使下游只有心跳或完全未交付。静态首帧写错、Codex 首帧写成功后预读失败由调用点否决；
+  Codex 首帧 `Send` 失败保留 SDK 建议。REST 流在截断归一前冻结 `ResponsesReadAdvice`，合并载荷否决；
+  非流式转换的本地输出失败按 `ConvertedWSResponse` 判实际传输。拨号、SDK 自动预热、写前失败、
+  明确业务拒绝（含首帧判死）、尺寸回退和实际 HTTP 请求仍走原策略。已建立的原生 WS 只走既有中继。
+- 升级或预热被明确拒绝且 SDK 能证明业务轮尚未发出，才允许考虑同号。打开响应体后的读错和 SSE 载荷只可否决重放，原始 HTTP 流返回的历史错误不能贡献等待提示。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
+- 已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，沿用原调度策略。只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`。缺省同号等待 5 秒，所有退避加 0 至 1 秒抖动，合计上限 10 秒，每个请求只等一次。默认 `seed-429` 仍会冷却，禁止同号。
 - `BeginDelay` 占等待人数、缓冲容量和用户、Key、账号名额，保留已有用户和 Key 执行许可，不订阅并发释放。唤醒后用 `refreshGate` 重验，重用原计划和每跳价格预检。退避和后续派发共用失败派发开始时的预算，WS 预算只覆盖拨号。WS 停泊期间沿用唯一的 `wsAdmissionRead`，出现后继帧头即放弃重派，观察到断连或停机按 499 或 503 收尾。真实同号派发在 flow 中记 `retry`，跨号记 `failover`，放弃等待或预留不产生 attempt。
 
 ## Codex Responses WS → HTTP 回退观测
@@ -553,11 +561,20 @@
   扁平键：`conv_*` = `ConversationStats` 全部字段 + `conv_local_rejects`，`shape_*` =
   `ShapeStatsSnapshot()` 全部字段，`ws_fallback_*` = `WSFallbackStatsSnapshot()` 全部字段，`cap_*` = 端点能力边界拒绝；改字段须同步 `openapi.yaml` `WorkerStatus.stats` 注释与
   `web/src/locales/{en,zh}.ts` 的 `ops.stats.*`（`TestConversationWorkerStatsKeys` 对齐 SDK 字段）。
-- 客户端断连不进 failover 分类，未交付记 499（WS 已交付后中止沿用 200/abort）。网关本地错误
-  不回显上游原文；原生 WS 的上游事件仍逐帧转发。Codex WS 面不喂任何客户端头（握手头只来自
-  SDK）。**Codex 后端面**不转发客户端会话类头与体中的对话标识、`client_metadata` 原值
+- **下游业务交付不是上游提交证据**。失败行 `not_sent` = 未交付业务内容，`upstream_responded` =
+  已有响应但未交付业务内容（包括只写了心跳）。两者均不可计费，不能证明上游未收到或客户端错误未写出。
+  错误通知、心跳和关闭帧不算业务帧。`commitStateFor` 按实际下行写入判定，不读观察器的类型层占位；
+  `null` 和已退役历史值按未知处理，不回填。入口取消在开流前或原生 WS 拨号/首帧的零状态分支记
+  499/abort；REST 已开流后走 `streamExitClientCancel` 仍记 200/abort，即使零交付。均不罚号、不重发。
+- **私有诊断与公开错误分开**。保留 `callErr` 因果链，不能把它的错误文本或 `lastErrMsg` 当公开兜底。
+  规则出口优先用自定义文案；否则按协议使用原状态非零、非账号级终止的真实拒绝或明确的公开协议拒绝。
+  无可公开内容时零状态用 `Upstream request failed`，非零用 `upstream rejected request`。
+  无匹配或调度视图缺失用 502/`upstream rejected request`。已提交的合成错误帧不从判死错误提取原文或输入码。
+  获准透传的 HTTP 拒绝原体、已建立原生 WS 的逐帧中继及正常映射的业务终态不改写。
+  管理日志、逐跳与管理账号保留脱敏诊断；个人错误日志只给公开文案，供应商面隐藏 `LastError`。
+- Codex WS 面不喂任何客户端头（握手头只来自 SDK）。**Codex 后端面**不转发客户端会话类头与体中的对话标识、`client_metadata` 原值
   （`TestCodexClientIdentityNeverEgress`）；与平台面显式 body key 的区别见 `TestChatCacheExplicitWire`。
-- **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；`{api_key}` 展开值与上游回显 key 在 err_logs/attempt_logs 落库前精确替换 `[redacted]`（客户端 4xx 原文面保持既有契约，不脱敏）。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
+- **request_patch 接线顺序与零成本**（custom 模板出站修饰，spec `custom-request-patch`）：头装饰器在 aiclient 全部网关默认头之后执行，`bodyPatch` 严格在既有 body 变换（setModel / stripTier / 协议转换 / stripImageTools）之后、真正出网之前；WS 握手装饰在 Authorization / Responses-Websockets 之后，静态车道首帧只经 `relayWS` 写出、`clientFrameHook` 只 patch 客户端 `response.create` 帧（cancel 等控制帧字节不变）。头两层判据与 body 执行核心是 `internal/domain/request_patch_headers.go` 的五函数（HTTP/probe 共用 `RequestPatchHeaderDecorator`），本包只留 Selection 投影——**禁止把构造/判据复制回 proxy**。无配置 helper 一律返回 nil/原切片（零闭包、零解析、零分配）；failover 每 attempt 重算（`{api_key}` 换号换值）。**分配口径**：生产路径（闭包交给 aiclient，必然逃逸）有配置 **48 B/1 alloc**、无配置 0，`TestRequestPatchForcedEscapeOneAlloc` 硬断言；`BenchmarkRequestPatchConfiguredHeader` 的 112 B/5 比 BASE +1 alloc 是「闭包构造搬进 domain 跨包函数」的内联边界 artifact，**不作为回归口径**。**日志纪律**：成功零 patch 日志；body sjson 残余失败固定文案限频 WARN 只有一份实现——`emitBodyPatchWarn`（文案 + `template_id`/`format` 两字段，绝不打印 path/value/body）+ `bodyPatchWarnGate`（键 `template_id+format`，1min）+ 导出的 `PatchWarnFunc(log)`；HTTP/WS 走 `warnBodyPatchFailure`，probe 由组合根 `Options.PatchWarn = proxy.PatchWarnFunc(log)` 注入**同一张表**（三面不各自刷屏）；上游回显的本跳静态 key 由 `redactPatchKey` 在**首次使用或截断前**精确替换为 `[redacted]`，覆盖连接 WARN、规则与健康输入、逐跳和最终诊断，以及网关重建的 SSE/WS 错误文案。`redactStreamPayload` 仅命中时复制错误，不改原帧、状态或归因码。出站调用点由 `egress_call_sites_gate_test.go`（aiclient 方法枚举，扫描 proxy+probe：13 出站 + 6 rawJSON + probe 6、nil 白名单空集；gemini 作为上游的两个传输 case 复用 `Factory.RawPost` 的 authHeader 参数面，方法集合不变；gemini 原生直通**加两个接线点**——流式裸 `RawPost`（12 → 13）与唯一非流出栈 `p.rawJSON`（4 → 5）；gemini `:countTokens` 再给 `p.rawJSON` 加一个接线点（5 → 6），方法集合仍不变）与 `relayws_call_sites_gate_test.go`（生产 3 处）机械钉住，新增/删除调用点必须同步。
 - **分组级 service_tier 强制覆盖**（`KeyMeta.ServiceTierForce`，spec `group-service-tier-force`）：三处唯一实现——决议 `resolveForcedTier`/`canReachResponses`（`service_tier_force.go`，REST/WS 共用；热路径 nil matcher 一次判空零分配）、注入原语 `forceServiceTier`（`billing.go`，sjson 单字段 splice、重复键只改首现）、WS 首帧唯一预处理点 `prepareWSFirstFrame`（`ws_relay.go`，先模型改写 → stripTier → 强制档位；三车道调用点由 `prepare_ws_first_frame_call_sites_gate_test.go` AST 门禁钉住 codex=false/BPS=true/typed=true）——**禁止在 caller/converted/codex 复制判定或自拼首帧**。REST 决议在路由定稿后（`handleFormat` 选号/转换回退之后、续接解析之前：`route.format == responses` 才注入 `route.body`，延迟 policy 在最终非 responses 时按 `{passthrough,strip,reject}` 落地）；命中优先于全局 `service_tier_policy_*`，计费 `BillingTier` 与 wire 同源；billing 关闭也注入（注入与计费解耦）。改接线必须同步 `reqMeta`/`attemptState` 字段、门禁与 `datapath_contract_gate_test.go` 锚点。
 - **通用上游拒绝观测**（spec `siwc-platform-input-normalization` §3.2.2 / V7，`upstream_reject_observe.go`）：
   `pipeline.go` 的 `failoverLoopWithPlan` 是唯一落点。只观测 **4xx 上游拒绝**（含 429），
@@ -760,7 +777,7 @@
     **永不**进 error/health message——否则 `error_message_contains: "overload"` 的
     `seed-5xx-503-overload`（p16，5xx 侧全透不惩罚，免 10m）与
     `seed-network-overload`（p17，network 侧 502/归一不惩罚，免 5s）都会把上游文案当
-    策略输入、冷却静默消失，p16 还会把客户端文案退化成原文。要按码加重惩罚请在控制台加规则。
+    策略输入、冷却静默消失。要按码加重惩罚请在控制台加规则。
     `streamTruncated.content/code` 字段名不可改：`statusOf` 有按字段名 `StatusCode`
     的反射兜底，改成 StatusCode 会让关闭码被当成 HTTP 状态。
   - **in-band 错误码 ⇒ 码表状态（两族：输入内容族 4xx / 配额族 429）**（spec
@@ -798,7 +815,7 @@
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
     `error.type`，`error.code` 为空；把 `typ` 扩成全码表会把 `rate_limit_error` 之类
     静默升格成 429）。`PayloadError.RawJSON()` 仍只含 type/message，不带 code。只有直连
-    Responses 流式 HTTP 的客户端重建面可展示输入族码（见下）；不改变规则/日志原文。
+    Responses 流式 HTTP 的客户端重建面可展示输入族码（见下）；归因仍用原码，诊断先脱敏再截断。
     ③ 归因与出口共用同一判据：**SSE** 的 `classifyStreamFailure` 序 1 向 `classifyPayloadFailure`
     传入状态 0（原生 WS 才传顶层状态）。命中 SDK 码表 ⇒ `failureFromStatus(码表状态)`；未命中
     ⇒ SSE 维持 `{0,5xx,5xx}`，**绝不回落 `statusOf`**。序 2–5 也走
@@ -811,9 +828,9 @@
     **body 口径**（F2 修正）：两条 Responses 流式车道（`caller_responses` 与
     `codex_responses_http`）的未提交出口都透传 `PayloadError.RawJSON`
     （`upstreamBody(err)`；原生车道 `streamExitUncommitted` 与 codex 同契约）给规则与日志；
-    其余 6 处未提交出口仍是既有信封/既有 body。4xx 行 `err_logs.error_message` 仍用
-    整段 RawJSON（`pipeline.go` 4xx 分支取 `string(respBody)`；`error_message_contains`
-    是子串匹配）；429 行 `error_message` 含上游 message（pipeline 429 分支无 `callErr` 兜底）。
+    其余 6 处未提交出口仍是既有信封/既有 body。`classifyFailoverAttempt` 的私有诊断在
+    普通 4xx 有体时取原体，429/5xx 优先取上游 message，取不到则用原体；空体时用 `callErr`
+    保留原因（含原生 Codex WS 握手拒绝），经 `diagnosticText` 脱敏截断，不作公开兜底。
     **SDK 事件输入拒绝在进入规则和记录前投影**（`codexResponsesError`）：实际 400 且
     `sdkbridge.UpstreamStatusFrom(code, "")` 确认输入族。调用期经 `ResponsesCallEvent`
     只取直接事件（首帧守卫沿用已选码、聚合器只取选中对象、WS 取同层字段），读期只认
@@ -827,7 +844,8 @@
     `MarkWSReadError` 和 `ResponsesReadAdvice` 都通过 SDK 的 `ResponsesWSBody` 识别本次
     WS 读体与首 text 前 1009 回退。原生 HTTP 读体上的同名方法无法证明来源。
     标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
-    `error.code` 和同层 `error.message`，不从 `type` 猜来源。判死及其他读错不投影，
+    `error.code` 和同层 `error.message`，不从 `type` 猜来源；合成文案在截断前脱敏，
+    静态 `PayloadError` 复用 relay 出口已脱敏的文案。判死及其他读错不投影，
     正常交付的 `response.failed` 不拦截。
     转换、其他协议、其他错误仍用各自既有形状。见 `TestResponsesInputError*`。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
@@ -857,7 +875,7 @@
     probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
     「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**（具体配额码**不进**
     probe `detail`：`probeErrorCodes` 是回显白名单，不是归类表）。
-  - **前置交接（spec `sse-predelivery-failover`）：换号资格 = 是否已交付语义输出，不再是 HTTP 是否已提交。**
+  - **前置交接（spec `sse-predelivery-failover`）：未交付业务内容可以交回骨架，但不等于允许换号。**
     两条 Responses 流式车道（`codex_responses_http.go` 的**直连** plan、
     `caller_responses.go`）在 `sserelay.Config.HoldPrelude` 开前导帧暂存，判据闭包 =
     `!sawContent && !terminalSeen`（复用 `OnEvent` 已维护的两个事实，**禁止**二次解析帧）；
@@ -866,8 +884,8 @@
     （含 codex converted）、其它格式、WS 一律不开。
     - **失败分派**（§5.2，两车道同构）：`classifyStreamExit` 得 `streamExitCommitted`
       **且** `!sawContent && !terminalSeen && !out.BusinessFrameSent()` **且**
-      `upstreamStatusOf(err) == 0` ⇒ 交回 failover 骨架换号：返回
-      `preDeliveryFailure{err, out.Committed()}`（`code=0` / `body=nil` / `handled=false` /
+      `upstreamStatusOf(err) == 0` ⇒ 交回 failover 骨架：Codex 的 `preDeliveryFailure` 保留
+      本跳重放建议（`code=0` / `body=nil` / `handled=false` /
       **不写任何客户端字节**，与 `streamExitUncommitted` 同款 `carryStreamUsage` +
       `markGatewayBudget`）。已交付形态、**已被心跳提交的**已知码、client-cancel /
       writeFailed（含 committed 后的预算到期 = `ctx.Err() != nil`）维持既有终态。
@@ -883,11 +901,9 @@
         `sent_ambiguous` 改 NULL/`upstream_responded`，对应可计费 usage 行消失；
       - 若上游在前导前发过注释帧（网关心跳 ⇒ wire 已提交）⇒ 已知码走 committed 终态：
         200 + 恰一组 SSE 错误帧、**不换号**，err 行 `commit_state=upstream_responded`。
-      `streamExitUncommitted` 分支**逐字保留**（仅 F2：原生车道 body 由 `nil` 改
-      `upstreamBody(err)`，与 codex 同契约），两条不得合并（未提交语义不同）。
-      零语义截断 `created`+`data: [DONE]`+EOF（M5）按 §11 分档：未提交 ⇒ 502 JSON
-      换号（err 行 `5xx/status 0/not_sent`）；心跳已提交 ⇒ 200 + 一组 SSE 错误帧
-      （与 A12 同形）。
+      `streamExitUncommitted` 返回 `upstreamBody(err)`，与已提交的零业务帧交接不能合并。
+      纯 HTTP 截断 `created`+`data: [DONE]`+EOF 可按原策略换号；实际 WS 写后断开则否决。
+      耗尽时未提交 ⇒ 502 JSON（err 行 `5xx/status 0/not_sent`）；心跳已提交 ⇒ 200 + 一组 SSE 错误帧。
     - **解包唯一在 `failoverLoopWithPlan`**（`unwrapPreDelivery`）：把 `committed` 记进
       `attemptState.delivery`（`streamDelivery{committed bool}`，**只**在
       `format == openai-responses && stream` 构造 `attemptState` 时分配——`handleFormatWith`
@@ -901,8 +917,8 @@
       其后 classify/attempt_logs/规则引擎**只看 Unwrap 后的原错误**（包装器不得进日志/分类）。
     - **已提交错误面**（§5.4）：`st.deliveredCommitted()` 为真时 `classifyFailoverAttempt`
       的 4xx 分支与 `writeFailoverExhausted` **跳过** `applyPassthroughHeader`；`httpSink` 的
-      五个写出方法（`writeUpstreamRejection`/`writePrecheckRejected`/`writeUpstreamMessage`/
-      `writeExhaustedBody`/`writeExhaustedGeneric`）**不 WriteHeader、不写 JSON**，改为一组
+      四个写出方法（`writeUpstreamRejection`/`writePrecheckRejected`/`writeUpstreamMessage`/
+      `writeExhaustedBody`）**不 WriteHeader、不写 JSON**，改为一组
       `buildErrorFrame(st.format, e, true)`（`event: error` + `event: response.failed`，
       帧构造仍只有 `buildErrorFrame` 一处）直接 `w.Write(frame)` +
       `sserelay.FlushWriter(w)`（`clientStreamError.writeCommitted` 唯一出口；**不经 `Output`** ——
@@ -927,7 +943,7 @@
     - **落库两列口径（§5.3，别混）**：attempt 行 `error_type` 由
       `zeroStatusFailureClass` 按形态定（in-band 未知码载荷 `network` / 干净 EOF 零内容截断
       `5xx` / 预算 `timeout`）、`outcome` 恒 `network`（status 0）、`commit_state` 恒
-      `not_sent`（语义 = 没收到 HTTP 状态）；err 行 `commit_state` 由
+      `not_sent`（此跳未交付业务内容，不证明上游未收到请求）；err 行 `commit_state` 由
       `writeFailoverExhausted` 的 `lastCode != 0 || st.deliveredCommitted()` 定（已提交零业务帧
       ⇒ `upstream_responded`，**不可计费**；不取 `sent_ambiguous`）。**只有耗尽行**按
       `deliveredCommitted()` 折算 `upstream_responded`；499/fatal 行（`classifyFailoverAttempt`
@@ -963,15 +979,9 @@
         断言对「多写 err 行但尚未落袋」不具确定性（既有夹具形态；原生夹具
         `preDeliveryNativeRows` 同步 Close 排空两条队列）。未改夹具——需确定性排队时
         以同步 Close 的原生夹具或 `attempt_logs` 注入 sink 为准。
-      - **W4（`writeExhaustedGeneric` 防御分支）**：`httpSink.writeExhaustedGeneric` 的
-        已提交分支是防御分支——耗尽默认档的种子规则（network/5xx/timeout/429）都带
-        `CustomMessage`，而该分支要求「无规则文案 + `lastBody` 空 + `lastErrMsg` 空」同时
-        成立（仅规则表被改/清空等异常配置下才可达）。A7 新增子用例
-        （`TestResponsesCommitted4xx` 的「已提交 + 第二跳 HTTP 5xx（body message
-        含 overload）」）覆盖其相邻的 `writeExhaustedBody` 已提交分支：第二跳 5xx + body
-        message 含小写 `overload` ⇒ `seed-5xx-503-overload`（p16，`Then{}` 全透）先于
-        `seed-5xx`（p20）命中 ⇒ `UnifiedMessage` 非 custom ⇒ 文案取第二跳 body message；
-        `writeExhaustedGeneric` 仍登记 backlog。
+      - `TestResponsesCommitted4xx` 覆盖 `writeExhaustedBody` 已提交分支：第二跳 HTTP 5xx
+        拒绝文案含 `overload`，先命中 `seed-5xx-503-overload` 且无自定义文案，SSE 只取
+        第二跳真实拒绝的 message；`TestStaticFailureProjectionAfterHeartbeat` 验证先脱敏再截断。
       - **M4（文案截断面差异，登记不修）**：`writeCommittedStreamError` 经
         `domain.TruncateErrMsg`（500 字），车道错误面 `streamErrMessage` 对
         `*streamTruncated` 不截断 ⇒ 同类失败的客户端文案长度上限取决于走哪个面。

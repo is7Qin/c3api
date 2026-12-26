@@ -91,6 +91,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
 		}
 		if err != nil {
+			err = redactStreamPayload(err, upstreamKeyOf(sel))
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			// 客户端断开/上游中断均经 typed outcome 统一收敛，保证 exactly-one 观测。
 			base := mergeDispatchBase(ctx, chatDispatchedBase(sel, reqID, reqModel, start))
@@ -101,7 +102,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
 			}
 			// 已提交 / 写失败：唯一归因只在这里算一次（§3 序 0a–0c + 1–5）。
-			f := streamFailureOf(ctx, exit, err)
+			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把
 			// WriteFailed 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()

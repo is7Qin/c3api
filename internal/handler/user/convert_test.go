@@ -105,12 +105,9 @@ func newTestUserAPI(t *testing.T, rules ...domain.Rule) *UserAPI {
 	return &UserAPI{rules: ruleEngineClassifier{engine: e}}
 }
 
-// TestUserErrLogSanitize 用户面 err_logs 行级脱敏（gate Major 2 全函数映射）：
-// 401 原文行 → 固定文案（无命中 → 默认归一）；400 行 → 原文
-// （seed-4xx-400 ResponseCode nil + CustomMessage nil 全透）；ErrAuth/ErrBilling 本地拒绝行 → 原样（无
-// kind 不参与策略）；5xx/network/abort 行 → 固定文案（seed 命中 CustomMessage）。
+// TestUserErrLogSanitize 种子规则允许实时透传时，个人日志仍不回显历史诊断。
 func TestUserErrLogSanitize(t *testing.T) {
-	h := newTestUserAPI(t) // 空表 → 种子 5 条
+	h := newTestUserAPI(t) // 空表 → 种子规则
 
 	cases := []struct {
 		name string
@@ -120,7 +117,7 @@ func TestUserErrLogSanitize(t *testing.T) {
 		{"401 原文行 → 固定文案", errRow(domain.Err4xx, 401, "Insufficient balance, workspace ws_1, https://example.com/billing"),
 			upstreamRejectedMsg},
 		{"403 原文行 → 固定文案", errRow(domain.Err4xx, 403, "forbidden upstream detail"), upstreamRejectedMsg},
-		{"400 行 → 原文（seed-4xx-400 透传）", errRow(domain.Err4xx, 400, "bad request"), "bad request"},
+		{"400 透传规则 → 固定文案", errRow(domain.Err4xx, 400, `{"error":{"message":"private detail"}}`), "upstream rejected request"},
 		{"429 行 → 固定文案（seed-429）", errRow(domain.Err429, 429, "upstream 429 detail"), "rate limited"},
 		{"5xx 行 → 固定文案（seed-5xx）", errRow(domain.Err5xx, 500, "upstream internal detail"), "Upstream request failed"},
 		{"network 行 → 固定文案（seed-network）", errRow(domain.ErrNetwork, 0, "dial tcp: refused"), "Upstream request failed"},
@@ -138,17 +135,16 @@ func TestUserErrLogSanitize(t *testing.T) {
 	}
 }
 
-// TestUserErrLogSanitizeTransmitRule 用户全透规则命中 → 原文保留
-// （指针意图：CustomMessage nil = 透传原文，响应与日志同步原文）。
+// TestUserErrLogSanitizeTransmitRule 透传规则不授权读取日志原文。
 func TestUserErrLogSanitizeTransmitRule(t *testing.T) {
 	h := newTestUserAPI(t,
 		domain.Rule{Name: "tx-401", Enabled: true, Priority: 10,
 			When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(401)},
 			Then: domain.RuleThen{}},
 	)
-	e := h.toAPIErrLog(errRow(domain.Err4xx, 401, "balance detail for user debugging"))
-	require.NotNil(t, e.ErrorMessage)
-	require.Equal(t, "balance detail for user debugging", *e.ErrorMessage)
+	view := h.toAPIErrLog(errRow(domain.Err4xx, 401, "balance detail for user debugging"))
+	require.NotNil(t, view.ErrorMessage)
+	require.Equal(t, "upstream rejected request", *view.ErrorMessage)
 }
 
 // TestUserErrLogSanitizeAccountScoped 行级脱敏与响应归一同一策略：账号条件
@@ -156,13 +152,13 @@ func TestUserErrLogSanitizeTransmitRule(t *testing.T) {
 func TestUserErrLogSanitizeAccountScoped(t *testing.T) {
 	aid := int64(1)
 	h := newTestUserAPI(t,
-		domain.Rule{Name: "acc-1-tx", Enabled: true, Priority: 10,
+		domain.Rule{Name: "acc-1", Enabled: true, Priority: 10,
 			When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(401), AccountID: &aid},
-			Then: domain.RuleThen{}},
+			Then: domain.RuleThen{CustomMessage: new("temporarily unavailable")}},
 	)
-	// 账号 1 的 401 行 → 全透规则命中 → 原文
+	// 账号 1 的 401 行 → 命中自定义文案
 	e := h.toAPIErrLog(errRow(domain.Err4xx, 401, "acc1 raw"))
-	require.Equal(t, "acc1 raw", *e.ErrorMessage)
+	require.Equal(t, "temporarily unavailable", *e.ErrorMessage)
 	// 账号 2 的 401 行 → 不命中 → 归一
 	row := errRow(domain.Err4xx, 401, "acc2 raw")
 	row.AccountID = 2
@@ -170,12 +166,55 @@ func TestUserErrLogSanitizeAccountScoped(t *testing.T) {
 	require.Equal(t, upstreamRejectedMsg, *e.ErrorMessage)
 }
 
-// TestUserErrLogNoRulesNil 规则引擎未注入（测试/未装配）→ 恒原文（零回归）。
 func TestUserErrLogNoRulesNil(t *testing.T) {
 	h := &UserAPI{}
 	e := h.toAPIErrLog(errRow(domain.Err4xx, 401, "raw detail"))
 	require.NotNil(t, e.ErrorMessage)
-	require.Equal(t, "raw detail", *e.ErrorMessage)
+	require.Equal(t, "upstream rejected request", *e.ErrorMessage)
+	require.Equal(t, "invalid gateway key", *h.toAPIErrLog(errRow(domain.ErrAuth, 401, "invalid gateway key")).ErrorMessage)
+}
+
+// 同一条历史诊断可用于规则匹配，但改成透传规则或缺失端口都不能恢复原文。
+func TestErrLogAudience(t *testing.T) {
+	const diagnostic = "transport stopped (proxy_id=23 http://proxy.example:3128)"
+	for _, tc := range []struct {
+		et             domain.ErrorType
+		status         int
+		kind, fallback string
+	}{
+		{domain.ErrNetwork, 0, "network", "Upstream request failed"},
+		{domain.ErrTimeout, 0, "5xx", "Upstream request failed"},
+		{domain.ErrAbort, 499, "5xx", "Upstream request failed"},
+		{domain.Err4xx, 400, "4xx", "upstream rejected request"},
+		{domain.Err429, 429, "429", "rate limited"},
+		{domain.Err5xx, 503, "5xx", "Upstream request failed"},
+	} {
+		t.Run(string(tc.et), func(t *testing.T) {
+			row := errRow(tc.et, tc.status, diagnostic)
+			row.TemplateID, row.MappedModel = 2, "mapped"
+			when := domain.RuleWhen{Kind: &tc.kind, Model: new("mapped"), AccountID: new(int64(1)),
+				TemplateID: new(int64(2)), GroupID: new(int64(10)), ErrorMessageContains: new("proxy_id=23")}
+			if tc.status > 0 {
+				when.HTTPStatus = &tc.status
+			}
+			store := &fakeRuleStore{rules: []domain.Rule{{Name: "transport", Enabled: true, Priority: 1,
+				When: when, Then: domain.RuleThen{CustomMessage: new("try again later")}}}}
+			engine := rule.New(rule.Config{}, store, nil, nil, nil)
+			h := &UserAPI{rules: ruleEngineClassifier{engine: engine}}
+			require.NoError(t, engine.Reload(t.Context()))
+			require.Equal(t, new("try again later"), h.toAPIErrLog(row).ErrorMessage)
+
+			store.rules[0].When.ErrorMessageContains = new("missing")
+			require.NoError(t, engine.Reload(t.Context()))
+			require.Equal(t, new("upstream rejected request"), h.toAPIErrLog(row).ErrorMessage)
+
+			store.rules[0].When, store.rules[0].Then = when, domain.RuleThen{}
+			require.NoError(t, engine.Reload(t.Context()))
+			require.Equal(t, new(tc.fallback), h.toAPIErrLog(row).ErrorMessage)
+			require.Equal(t, new(tc.fallback), new(UserAPI).toAPIErrLog(row).ErrorMessage)
+			require.Equal(t, new(diagnostic), row.ErrorMessage)
+		})
+	}
 }
 
 // TestToAPIUserGroupMirrorsGroup UserGroup（openapi allOf: Group + EffectiveMultiplier）

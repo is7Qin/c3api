@@ -476,7 +476,7 @@ func TestStreamRejectSourceBoundary(t *testing.T) {
 		marked := sdkbridge.MarkWSReadError(body, err)
 		raw, _ := sdkbridge.ResponsesReadPayload(marked)
 		require.NotEmpty(t, raw)
-		require.Empty(t, responsesInputError(fmt.Errorf("old: %w", marked), nil, 400, true), "a nested read marker is not this exchange")
+		require.Empty(t, responsesInputError(fmt.Errorf("old: %w", marked), nil, 400, true, ""), "a nested read marker is not this exchange")
 		// A non-input converted envelope is not itself evidence; only the original
 		// read marker may authorize this observation.
 		var converted sdkbridge.ResponsesWSAttempt
@@ -504,8 +504,8 @@ func TestStreamRejectSourceBoundary(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancelCause(t.Context())
 		cancel(errGatewayUpstreamTimeout)
-		for _, failure := range []streamFailure{streamFailureOf(t.Context(), streamExitClientCancel, pe),
-			streamFailureOf(t.Context(), streamExitWriteFailed, pe), streamFailureOf(ctx, streamExitWriteFailed, pe), {Status: 500}} {
+		for _, failure := range []streamFailure{streamFailureOf(t.Context(), streamExitClientCancel, pe, ""),
+			streamFailureOf(t.Context(), streamExitWriteFailed, pe, ""), streamFailureOf(ctx, streamExitWriteFailed, pe, ""), {Status: 500}} {
 			code, resp, handled, result := failure.handled(pe)
 			require.True(t, handled)
 			require.Zero(t, code)

@@ -64,8 +64,8 @@ func toAPIModelMapping(m domain.ModelMapping) *map[string]ModelMappingEntry {
 
 // toAPIAccount 账号领域对象 → 契约类型（Template 字段由仓库预加载）。
 //
-// **只看输入、只做投影**：本函数不再判定任何可见性，也不再需要 ctx（C2/S6 删掉了
-// 这里第二份 owner 判断）。出口代理的两个字段是纯粹的"有没有"投影——
+// LastError 可含历史出口诊断，仅管理面可读，不根据当前代理归属推断可见性。
+// 出口代理本身不在这里重做 owner 判断，两个字段是纯粹的"有没有"投影——
 // `ProxyID != nil && Proxy != nil` ⇒ 两个字段一起出；否则都为 null（解绑、绑定缺失、
 // 以及"调用了看不见的那条代理"在领域对象里是**同一个形状**）。
 //
@@ -73,11 +73,15 @@ func toAPIModelMapping(m domain.ModelMapping) *map[string]ModelMappingEntry {
 // GetAccountWithTemplate / ListAccounts）保证 `Proxy` 已按调用方 scope 展开，看不见
 // 的代理不会出现——规则在 repository/account_repo.go 的 `expandProxies`，门禁在
 // `TestPGAccountReadExpandsProxy`。
-func toAPIAccount(a *domain.Account) Account {
+func toAPIAccount(a *domain.Account, scope domain.AccountScope) Account {
 	var tpl *Template
 	if a.Template != nil {
 		t := toAPITemplate(a.Template)
 		tpl = &t
+	}
+	var lastError *string
+	if !scope.Set {
+		lastError = a.LastError
 	}
 	proxyID, proxyName := proxyEcho(a)
 	return Account{
@@ -88,7 +92,7 @@ func toAPIAccount(a *domain.Account) Account {
 		BaseURL:        a.BaseURL, // 账号级覆盖（nil = 继承模板）
 		UpstreamKey:    &a.UpstreamKey,
 		MaxConcurrency: &a.MaxConcurrency,
-		LastError:      a.LastError,
+		LastError:      lastError,
 		LastUsedAt:     a.LastUsedAt,
 		// intelligent-routing 生命周期契约（只读回显；写面 = PATCH /accounts/{id}）
 		Enabled:                &a.Enabled,
@@ -130,8 +134,8 @@ func supplierUserIDPtr(uid int64) *int64 {
 
 // toAPIAccountView 账号运行时视图 → 契约类型（AccountView 是平铺结构，
 // 非 allOf 嵌入：所有 Account 字段内联 + concurrency/err_rate/err_count）。
-func toAPIAccountView(v *service.AccountView) AccountView {
-	base := toAPIAccount(v.Account)
+func toAPIAccountView(v *service.AccountView, scope domain.AccountScope) AccountView {
+	base := toAPIAccount(v.Account, scope)
 	return AccountView{
 		ID:         base.ID,
 		Name:       base.Name,

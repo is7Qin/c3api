@@ -68,6 +68,8 @@ type codexWSUpstream struct {
 	// 正常关闭（不回声、不发内置 created/delta/completed 事件流）。它把"上游只
 	// 回一帧错误就收尾"变成可编程形态（静默/半闭形态仍用 steps+frameLimit）。
 	frameScript []string
+	// onCreate replaces the reply script when a test needs a barrier after the business frame.
+	onCreate func(*websocket.Conn)
 	// closeCode 非零时用该关闭码代替 StatusNormalClosure（script/frameLimit 两条
 	// 收尾臂）。存在的理由只有一条：V5 的「仅关闭码、无错误帧」夹具（spec
 	// upstream-error-attribution §9 V5 形状 #4/#9）——零内容与有内容两臂都必须能
@@ -255,6 +257,10 @@ func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
 			script := u.frameScript
 			closeCode := u.closeStatus()
 			u.mu.Unlock()
+			if u.onCreate != nil {
+				u.onCreate(c)
+				return
+			}
 			if script != nil {
 				// 脚本模式：按序下发后按 closeStatus 关闭（默认 1000；不回声、
 				// 不发内置事件流）。
@@ -795,6 +801,49 @@ func TestCodexWSRefreshed401Terminal(t *testing.T) {
 	defer store.mu.Unlock()
 	require.Equal(t, domain.Err4xx, store.logs[0].ErrorType)
 	require.Equal(t, http.StatusUnauthorized, store.logs[0].StatusCode)
+}
+
+func TestWSDialVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, body, want string
+		status, attempts       int
+		static                 bool
+	}{
+		{"codex 400", "4xx", `{"error":{"message":"private dial"}}`, "upstream rejected request", 400, 0, false},
+		{"codex 429", "429", "", "upstream rejected request", 429, 1, false},
+		{"codex 503", "5xx", "", "upstream rejected request", 503, 1, false},
+		{"static 400", "4xx", `{"error":{"message":"bad input"}}`, "bad input", 400, 1, true},
+		{"static 403", "4xx", `{"error":{"message":"upstream rejected"}}`, "upstream rejected", 403, 1, true},
+		{"static 429", "429", "", "upstream rejected request", 429, 1, true},
+		{"static 503", "5xx", "", "upstream rejected request", 503, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, _ := newPatchUpstream(t, tc.status, tc.body)
+			rt := newEgressRewriteTransport(t, up.URL)
+			pass := domain.Rule{Name: "pass", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: &tc.kind}}
+			f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, 2, false, pass)
+			f.cfg.FailoverAttempts = 1
+			if tc.static {
+				f.staticOnly(t, rt, up.URL)
+			}
+			frame := f.nativeFailure(t, wsRoundCreate)
+			row := f.drain(t, tc.attempts, tc.status)
+			require.NotNil(t, row.ErrorMessage)
+			if !tc.static {
+				require.Contains(t, *row.ErrorMessage, "codexsdk:")
+			} else if tc.body == "" {
+				require.Contains(t, *row.ErrorMessage, "expected handshake")
+			} else {
+				require.Equal(t, tc.want, *row.ErrorMessage)
+			}
+			for _, attempt := range f.attempts.snapshot() {
+				require.Equal(t, row.ErrorMessage, attempt.ErrorMessage)
+			}
+			require.Equal(t, tc.want, gjsonString(frame, "error.message"))
+			require.NotContains(t, string(frame), "codexsdk:")
+			require.NotContains(t, string(frame), "private dial")
+		})
+	}
 }
 
 // TestCodexWSDial401RuleCustomMessage 拨号 4xx 规则驱动文案与 punish 投递（R-1）：

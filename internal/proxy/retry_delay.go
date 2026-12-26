@@ -11,20 +11,20 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
-// Keep the SDK call boundary explicit. Unrelated providers and failures in
-// preparation, after a WS dial, or during relay cannot supply replay advice.
-type codexRetryFailure struct {
+// Only this attempt's SDK call may grant a delay or prove non-submission.
+// The host can veto replay at a known WS write or post-write failure.
+type attemptRetryFailure struct {
 	error
 	advice sdkbridge.RetryAdvice
 }
 
-func (e *codexRetryFailure) Unwrap() error { return e.error }
+func (e *attemptRetryFailure) Unwrap() error { return e.error }
 
-func withCodexAdvice(err error, a sdkbridge.RetryAdvice) error {
+func withRetryAdvice(err error, a sdkbridge.RetryAdvice) error {
 	if a == (sdkbridge.RetryAdvice{}) {
 		return err
 	}
-	return &codexRetryFailure{err, a}
+	return &attemptRetryFailure{err, a}
 }
 
 // WS keeps the original request context for the first frame and relay.

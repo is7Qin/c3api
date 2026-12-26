@@ -6,7 +6,6 @@ package proxy
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/is7qin/c3api/internal/api"
@@ -154,7 +153,7 @@ func wsOutcomeForNotSentNetwork(base AttemptOutcome, u usageTuple) AttemptOutcom
 	o.Result = ResultFailed
 	o.HTTPStatus = 0
 	o.Commit = CommitNotSent
-	o.BusinessFrameSent = false // 首帧未送达未见业务帧，可重试
+	o.BusinessFrameSent = false // 仅表示未向下游交付业务帧，不授予重放资格。
 	o.Terminal = false
 	o.Usage = wsUsageFromTuple(u)
 	return o
@@ -251,10 +250,7 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 			} else {
 				failure = wsCloseFailure(cause)
 			}
-			// Both health and err_logs see the same bounded, PG-safe text.
-			// Redact first: the rune limit can otherwise split a key echo.
-			msg := redactPatchKey(failure.Message, upstreamKeyOf(sel))
-			failure.Message = domain.TruncateErrMsg(strings.ReplaceAll(msg, "\x00", "�"))
+			failure.Message = diagnosticText(failure.Message, upstreamKeyOf(sel))
 			status, et, health = failure.Status, failure.ET, timeoutHealth(failure, sent)
 		}
 		// 防御：迟到的失败不能冷却已完成轮。

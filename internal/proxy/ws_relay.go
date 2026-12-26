@@ -48,9 +48,8 @@ type wsRelayTransport interface {
 // ModelMapping 语义，与 setModel 同构；非 Codex 另有 stripTier / request_patch
 // bodyPatch）后原样转发 → 转发首帧 → 双向事件帧 1:1 relay（流式中间帧零解析
 // 零拷贝直转）→ 关闭/错误传播 → usage 记录。返回 (handled, fwErr)：handled =
-// 请求已处理完毕（成功/客户端断开/流中止已记录）；false = 首帧转发失败（上游未
-// 消费，记 not-sent 可重试），fwErr 为原始错误（保留链），调用方截断成文本后按
-// 连接级错误转移。业务帧未送达前可重试，送达后不再迁移。
+// 请求已处理完毕（成功/客户端断开/流中止已记录）；false = 静态车道首帧写失败，
+// fwErr 保留原始错误链。此时不确定上游是否收到，调用方否决重放；已建立的中继不迁移。
 //
 // 两个可选 hook（均 nil = 零开销快路径——指针比较，无参数装箱）：
 //   - clientFrameHook：客户端→上游方向，**client.Read 成功后、up.Write 之前**调用；
@@ -611,8 +610,8 @@ func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, a
 
 // relayWSFirstFrame 首帧转发（relayWS 提取）：first 已由调用方预处理（模型改写
 // 见 wsFirstFrameForSel，非 Codex 分支另有 stripTier），这里原样写出；写失败 →
-// CloseNow 并返回原始错误（调用方按连接级错误转移，保留可重试语义；Codex 分支先
-// 识别 SDK 本地拒绝）。
+// CloseNow 并返回原始错误。静态车道已进入底层 Write；Codex 车道由调用方
+// 先识别 SDK 本地拒绝，再按 SDK 的本次写入事实决定是否否决重放。
 //
 // 重复键：首帧的重复 model/stream 在**更上游**就被拒了——caller_responses_ws.go
 // 读帧之后、选号与拨号之前用 duplicateTopLevelKey 校验并回错误帧（与 HTTP 入口
@@ -620,8 +619,6 @@ func prepareWSFirstFrame(st attemptState, sel *api.Selection, reqModel string, a
 //
 // 该守卫只覆盖首帧。后续帧不重新路由；仅 SIWC 的 client-loop 另校验并复用首帧映射。
 func relayWSFirstFrame(up wsRelayTransport, r *http.Request, firstTyp websocket.MessageType, first []byte) error {
-	// 首帧未送达视为上游未消费，不可记业务帧已见，保留可重试语义。错误原样返回
-	// （保留错误链：Codex 分支要按 errors.Is 识别 SDK 本地拒绝）。
 	if err := up.Write(r.Context(), firstTyp, first); err != nil {
 		up.CloseNow()
 		return err

@@ -15,6 +15,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -130,7 +131,7 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 		// 生产路径同源；genErr 未必携带 context.Canceled）。
 		exit := classifyStreamExit(r.Context(), out, genErr, usageObs, ttft)
 		// 归因只算一次（§3 序 0a–0c + 1–5）：各分支只消费结论。
-		f := streamFailureOf(r.Context(), exit, genErr)
+		f := streamFailureOf(r.Context(), exit, genErr, upstreamKeyOf(sel))
 		// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 		// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
@@ -293,6 +294,9 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 
 // streamErrMessage 提取错误帧的 message 文案：
 func streamErrMessage(err error) string {
+	if sdkbridge.IsFatal(err) {
+		return "upstream rejected request"
+	}
 	// 截断（终态前结束）没有上游信封，必须取它自己的文案——否则会退化成通用
 	// "upstream connection error"，客户端永远看不到真原因（截断/无终态），
 	// 而 I10 要求 response.failed 文案不得是那句通用文本。

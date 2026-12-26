@@ -339,10 +339,7 @@ func (p *Proxy) recordAttemptLog(sel *api.Selection, l *domain.UsageLog) {
 		}
 	}
 	if p.cfg.UsageCapture && l != nil {
-		// 日志面脱敏（spec custom-request-patch §8）：上游回显的当次 attempt key
-		// 在落 err_logs/usage_logs 前精确替换为 [redacted]。行与 attempt 一一对应
-		// （行内文本只可能回显该行 attempt 自己注入的 key），故用本行 sel 的 key；
-		// failover 跨号时每一行各带各的 key（详见 request_patch.go 取舍说明）。
+		// 保留未走流失败或 failover 分类的入口的末端防线。
 		l.ErrorMessage = redactLogKey(l.ErrorMessage, upstreamKeyOf(sel))
 		// 供应商收益出生定态（spec 2026-10-09 §4.2）：归属/分成/credited 三列
 		// 在计费完成后按**选中账号时捕获**的财务上下文盖章（关闭态 credited=true
@@ -828,8 +825,8 @@ func logBillable(l *domain.UsageLog) bool {
 // 已实际收到」（TCP 缓冲下写成功不对端消费）。
 //
 // nil（未知）与 not_sent / upstream_responded 一律不可计费：前者是历史行与未接
-// 事实路径的保守判定（spec §5.4 钉死 NULL 语义），后两者是「没发」与「发了没答」
-// ——两者都不计费，但事故复盘含义不同，故落库保留区分而不是压成布尔。
+// 事实路径的保守判定（spec §5.4），后两者均未向下游交付业务内容，不能据此判断
+// 上游是否收到请求或网关是否写出错误。
 func commitStateBillable(s *string) bool {
 	if s == nil {
 		return false
@@ -860,8 +857,8 @@ func commitStateOf(c CommitState) *string {
 //
 //	已写业务帧 + 写失败 / 非客户端结束 ⇒ sent_ambiguous（已交付，去向不确定）
 //	已写业务帧 + 客户端结束（链路未断） ⇒ response_started
-//	零业务帧 + 客户端结束             ⇒ not_sent（没发 ⇒ 不可计费）
-//	零业务帧 + 非客户端结束           ⇒ upstream_responded（发了没答 ⇒ 不可计费）
+//	零业务帧 + 客户端结束             ⇒ not_sent（未交付业务内容，不可计费）
+//	零业务帧 + 非客户端结束           ⇒ upstream_responded（已有响应，未交付业务内容，不可计费）
 func commitStateFor(framesSent, writeFailed, clientCancel bool) CommitState {
 	if !framesSent {
 		if clientCancel {
@@ -1288,17 +1285,21 @@ func upstreamErrMsg(body []byte) string {
 // 匹配，用户面 err_logs 脱敏也走同一策略——口径必须单一，否则同一故障在不同
 // 出口命中不同规则。
 func causeMessage(err error) *string {
+	return optionalMessage(diagnosticText(failureMessage(err), ""))
+}
+
+// failureMessage 只选完整文本，不先裁断可能跨界的本跳 key。
+func failureMessage(err error) string {
 	if err == nil {
-		return nil
+		return ""
 	}
-	msg := domain.TruncateErrMsg(upstreamErrMsg(upstreamBody(err)))
-	if msg == "" {
-		msg = domain.TruncateErrMsg(err.Error())
+	if event, ok := err.(*responsesEventFailure); ok && event.input.code != "" {
+		return event.input.message // 同层输入文案已投影；空值也不回退 SDK 错误文本。
 	}
-	if msg == "" {
-		return nil
+	if msg := upstreamErrMsg(upstreamBody(err)); msg != "" {
+		return msg
 	}
-	return &msg
+	return err.Error()
 }
 
 // rawJSON 非流式原始出栈：按 spec §3.3 状态矩阵归一。

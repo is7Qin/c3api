@@ -30,8 +30,8 @@ func commitOf(c CommitState) *string {
 // TestCommitStateBillable 纯判据：两值可计费、其余（含 nil 未知与非法值）不可计费。
 func TestCommitStateBillable(t *testing.T) {
 	require.False(t, commitStateBillable(nil), "NULL = 未知 ⇒ 不计费（§5.4）")
-	require.False(t, commitStateBillable(commitOf(CommitNotSent)), "没发 ⇒ 不计费")
-	require.False(t, commitStateBillable(commitOf(CommitUpstreamResponded)), "发了没答 ⇒ 不计费")
+	require.False(t, commitStateBillable(commitOf(CommitNotSent)), "未交付业务内容 ⇒ 不计费")
+	require.False(t, commitStateBillable(commitOf(CommitUpstreamResponded)), "已有响应，未交付业务内容 ⇒ 不计费")
 	require.True(t, commitStateBillable(commitOf(CommitSentAmbiguous)), "写了业务帧但去向不确定 ⇒ 计费")
 	require.True(t, commitStateBillable(commitOf(CommitResponseStarted)), "已开始下发 ⇒ 计费")
 	require.False(t, commitStateBillable(strPtrT("garbage")), "未知取值不得计费")
@@ -61,7 +61,7 @@ func TestRouteLogBillableMatrix(t *testing.T) {
 		{"5xx-sent-ambiguous", domain.Err5xx, commitOf(CommitSentAmbiguous)},
 		{"5xx-response-started", domain.Err5xx, commitOf(CommitResponseStarted)},
 		{"5xx-unknown", domain.Err5xx, nil},                      // NULL = 未知
-		{"5xx-not-sent", domain.Err5xx, commitOf(CommitNotSent)}, // 没发
+		{"5xx-not-sent", domain.Err5xx, commitOf(CommitNotSent)}, // 未交付业务内容
 		{"5xx-upstream-responded", domain.Err5xx, commitOf(CommitUpstreamResponded)},
 		{"network-committed", domain.ErrNetwork, commitOf(CommitResponseStarted)},
 	}

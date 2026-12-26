@@ -39,7 +39,7 @@ func (c errLogClassifier) ClassifyErrLog(_ context.Context, in userapi.ErrLogQue
 		HTTPStatus:   in.HTTPStatus,
 		ErrorMessage: in.ErrorMessage,
 	})
-	// 上游正文只作占位：rule.UnifiedMessage 的第二参数不使用（正文由调用方
-	// 透传），这里保持与全仓其余 4 个调用点同形。
+	// 原诊断只用于匹配。UnifiedMessage 返回 false 表示未提供公开文案，
+	// 由个人日志按错误类别兜底，不透传原文。
 	return rule.UnifiedMessage(then, in.ErrorMessage)
 }
