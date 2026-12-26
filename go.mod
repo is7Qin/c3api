@@ -12,7 +12,7 @@ require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
-	github.com/is7Qin/bps-sdk v0.0.0-20261119124833-91c0da6ff1ae
+	github.com/is7Qin/bps-sdk v0.0.0-20261226065103-f059e6496f8e
 	github.com/is7Qin/codex-sdk v0.0.0-20261225213153-851cc23daad3
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/klauspost/compress v1.20.5
