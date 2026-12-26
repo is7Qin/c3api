@@ -36,6 +36,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/logx"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // patchKey* 是 request_patch 消费的八个格式键（typed；值与 upstream_paths.go
@@ -254,24 +255,52 @@ func upstreamKeyOf(sel *api.Selection) string {
 	return sel.UpstreamKey
 }
 
-// redactPatchKey 把日志面文本里出现的账号上游 key 精确替换为 [redacted]
-// （spec §8「上游回显防泄漏」只保日志面）。空 key/空文本/未出现 ⇒ 原串零分配。
+// redactPatchKey 只处理网关诊断和重建的错误文案，不改透传原体。空 key/未出现 ⇒ 原串零分配。
 func redactPatchKey(text, key string) string {
 	if text == "" || key == "" || !strings.Contains(text, key) {
 		return text
 	}
+	if strings.Contains(redactedPatchKey, key) {
+		// 完整占位符优先，避免把已投影的载荷再次展开成 [[redacted]]。
+		return strings.NewReplacer(redactedPatchKey, redactedPatchKey, key, redactedPatchKey).Replace(text)
+	}
 	return strings.ReplaceAll(text, key, redactedPatchKey)
 }
 
-// redactLogKey 对一条日志行的 ErrorMessage 做 key 脱敏（唯一实现；调用点见
-// recordAttemptLog / round.settle / writeFailoverExhausted / recordFailedDispatch）。
-// 上游回显的 key 只可能来自该尝试自己请求头里注入的 key，故行级脱敏用**该行的
-// attempt key**即可（failover 每行一 attempt；耗尽行取最后一次 attempt）。
+// 规则、健康和落库共用同一条诊断。先脱敏再裁长，避免留下跨界 key 的前缀。
+func diagnosticText(text, key string) string {
+	text = redactPatchKey(text, key)
+	return domain.TruncateErrMsg(strings.ReplaceAll(text, "\x00", "�"))
+}
+
+// Relay 直接返回解码后的载荷。仅在命中时拷贝，保留归因用的 Type、Code，不拆其他错误链。
+func redactStreamPayload(err error, key string) error {
+	pe, ok := err.(*sserelay.PayloadError)
+	if !ok {
+		return err
+	}
+	message := redactPatchKey(pe.Message, key)
+	if message == pe.Message {
+		return err
+	}
+	safe := *pe
+	safe.Message = message
+	return &safe
+}
+
+// redactLogKey 是未走统一归因的记录入口的末端防线。只有上限正好切断占位符时，
+// 才先补全它再做整行脱敏、裁长，避免把 500 字尾部的 [redacted 展开成 [[redacted]]。
 func redactLogKey(msg *string, key string) *string {
-	if msg == nil || *msg == "" || key == "" {
+	if msg == nil || key == "" || !strings.Contains(*msg, key) {
 		return msg
 	}
-	redacted := redactPatchKey(*msg, key)
+	text := *msg
+	if strings.Contains(redactedPatchKey, key) && len([]rune(text)) == domain.ErrMsgMaxLen {
+		if i := strings.LastIndexByte(text, '['); i >= 0 && strings.HasPrefix(redactedPatchKey, text[i:]) {
+			text = text[:i] + redactedPatchKey
+		}
+	}
+	redacted := domain.TruncateErrMsg(redactPatchKey(text, key))
 	if redacted == *msg {
 		return msg
 	}

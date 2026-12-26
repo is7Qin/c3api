@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -260,7 +261,7 @@ func codexReadSource(err error) responseErrorSource {
 
 func codexResponsesError(ctx context.Context, err error, source responseErrorSource) error {
 	if source.code != "" {
-		if input := source.inputError(statusOf(err)); input.code != "" {
+		if input := source.inputError(statusOf(err), ""); input.code != "" {
 			body, _ := json.Marshal(input.inputEnvelope())
 			return &responsesEventFailure{sdkbridge.NewEnvelopeError(http.StatusBadRequest, string(body), err), source, input}
 		}
@@ -343,12 +344,13 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTNonstream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, withCodexAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
+		return code, rb, false, withRetryAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
 	if err := out.Body(raw); err != nil {
-		return http.StatusInternalServerError, nil, false, err
+		// Rendering failed after aggregation. An actual WS result cannot be replayed.
+		return http.StatusInternalServerError, nil, false, withRetryAdvice(err, sdkbridge.RetryAdvice{Forbidden: sdkbridge.ConvertedWSResponse(ctx)})
 	}
 	// 合成体顶层 usage：缺失/显式 null → ok=false → 恒 0。
 	var it, ot, cr, cc int64
@@ -376,6 +378,14 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 // 原始 SSE 字节 verbatim 透传；日志口径 openai-responses）。
 func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, delivery *streamDelivery) (int, []byte, bool, error) {
 	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), delivery)
+}
+
+// Relay can stop at its line limit or return ctx.Err() instead of reading the
+// SDK cause. A deadline observed after an explicit rejection is not such a stop.
+func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbridge.RetryAdvice {
+	hostReadFailure := errors.Is(err, sserelay.ErrLineTooLong) ||
+		err == context.DeadlineExceeded && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
+	return sdkbridge.ResponsesReadAdvice(body, err, hostReadFailure)
 }
 
 // streamCodexResponsesCore 流式 codex resp core（渲染经注入 plan——core 体内无
@@ -443,7 +453,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTStream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, withCodexAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
+		return code, rb, false, withRetryAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
 	}
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {
@@ -572,6 +582,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
 		err = plan.gw.closeArrayIfNeeded(out)
 	}
+	// 截断归一会替换 SDK 原因，须先冻结本跳建议。成功路径不查询。
+	var advice sdkbridge.RetryAdvice
+	if err != nil {
+		advice = codexReadAdvice(ctx, resp.Body, err)
+	}
 	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口；上游把这次
 	// 「过载/断流」表达成 WS 关闭（transport=ws）时同样收成截断（关闭码只进文案，
 	// spec ws-close-truth §3 D2/D3）。**必须早于 StepIdentity**：否则截断仍推进
@@ -607,7 +622,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, readErr, nil)
 		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
-		advice := sdkbridge.ResponsesReadAdvice(resp.Body, err)
 		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && backend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
 			advice.Forbidden = true
 		}
@@ -639,11 +653,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				}
 			}
 			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
-			// body 带上游原文（SDK *HTTPError.RawJSON）：否则 429 行的 ErrorMessage
-			// 恒空（pipeline.go:355-358 从 body 取 message），"网关侧看不到为什么"的
-			// 原始症状会以"看到 429 但不知道原因"的形式残留。
+			// body 保留上游拒绝内容；空体时 pipeline 从 cause 取私有诊断，不作为公开文案。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			return upstreamStatusOf(err), upstreamBody(err), false, withCodexAdvice(markGatewayBudget(ctx, err), advice)
+			return upstreamStatusOf(err), upstreamBody(err), false, withRetryAdvice(markGatewayBudget(ctx, err), advice)
 		}
 		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 		// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
@@ -654,10 +666,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
 			exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
 			carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-			return 0, nil, false, preDeliveryFailure{err: withCodexAdvice(markGatewayBudget(ctx, err), advice), committed: out.Committed()}
+			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(markGatewayBudget(ctx, err), advice), committed: out.Committed()}
 		}
 		// 已提交 / 写失败：终态归因只在这里算一次（§3 序 0b–0c + 1–5）。
-		f := streamFailureOf(ctx, exit, err)
+		f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 		// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 		// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()

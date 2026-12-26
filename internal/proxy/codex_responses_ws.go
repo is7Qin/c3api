@@ -99,8 +99,7 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, r
 }
 
 // handleCodexDialError codex WS 拨号失败分类与收尾（返回
-// stop=true 请求已终止，false = 连接级/429 转移——本函数已完成分类，调用方
-// MarkResult 后继续 failover 循环）：
+// stop=true 请求已终止，false = 原码和原因链交回 failover 循环分类）：
 //   - SDK 本地拒绝（ErrInvalidRequestBody）→ 400 错误帧收尾（不分类不转移）
 //   - 适配层未装配 → 501 语义本地拒绝（释放槽 + recordRejected + 错误帧）
 //   - 裸 fatal（Dial 401 轮转路径 refresh 失败 / 账号停用 / 工作区停用）：
@@ -108,62 +107,43 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, r
 //     拒绝**——零业务字节 ⇒ 这条请求换个账号还能成，所以这里不写客户端、
 //     不自行收尾，把分类交回循环（account-fatal 分支落这一跳的账，typed
 //     retry matrix 决定换不换；hard continuation 仍不换）
-//   - 信封 4xx（DialError → EnvelopeError：401/403 升级拒绝）→ 确定性拒绝透
-//     传不转移（与 aiclient 路径 4xx 同构：finish + 错误帧 + 记录）；
+//   - 信封 4xx（升级拒绝）→ 不转移，只写规则或固定文案，拨号原因只作诊断；
 //     Refreshed=true（已轮转重连一次仍失败）→ 4xx 分支天然不再触达同账号，
 //     网关避免双份刷新
 //   - 信封 429 → Kind429 转移；信封 5xx / 裸 RefreshError / 网络（code 0）
 //     → RuleKindOf(code) 转移（正常 failover）
-func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, dialErr error) (stop bool, lastCode int, lastErrMsg string, callErr error) {
+func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, client *websocket.Conn, dialErr error) (stop bool, code int, callErr error) {
 	// SDK 本地拒绝（§5.4）：首帧不能整形，Dial 未拨号即返回；经 translateDialError
 	// 包装后仍按 errors.Is 识别。客户端错误——错误帧 + 400 记录，不分类不转移。
 	if isCodexInvalidBody(dialErr) {
 		p.rejectCodexWSInvalidBody(r, reqID, groupID, start, sel, reqModel, client, dialErr)
-		return true, 0, "", nil
+		return true, 0, nil
 	}
 	if errors.Is(dialErr, errCodexWSNotIntegrated) {
 		sel.HandleOrDetached().Release()
 		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexWSNotIntegrated.Error())
 		wsWriteError(client, errCodexWSNotIntegrated.Error(), pendingWSRead(r.Context()) != nil)
-		return true, 0, "", nil
+		return true, 0, nil
 	}
-	if sdkbridge.IsFatal(dialErr) {
-		// 账号级终止：SDK 已判死并回调摘除该账号。这一跳零业务字节 ⇒ 请求还能
-		// 换号继续，**不写客户端、不在这里收尾**——错误原样交给循环分类
-		// （classifyFailoverAttempt 的 account-fatal 分支落这一跳的账）。
-		return false, statusOf(dialErr), domain.TruncateErrMsg(dialErr.Error()), dialErr
+	code = statusOf(dialErr)
+	if code < 400 || code >= 500 || code == http.StatusTooManyRequests || sdkbridge.IsFatal(dialErr) {
+		return false, code, dialErr
 	}
-	code := statusOf(dialErr)
-	msg := dialErr.Error()
-	switch {
-	case code == http.StatusTooManyRequests:
-		return false, code, domain.TruncateErrMsg(msg), dialErr
-	case code >= 400 && code < 500:
-		// 4xx 确定性拒绝不转移，走规则引擎仅 CustomMessage 生效
-		em := domain.TruncateErrMsg(msg)
-		base := mergeDispatchBase(r.Context(), wsDispatchedBase(sel, reqModel, start))
-		out := wsOutcomeForUpstreamStatus(base, code, usageTuple{}, nil)
-		// 观测归 owner（quality+flow 恰一次）；冷却仍由下方 Classify→MarkResult 单点负责。
-		p.observeDispatchOutcome(r.Context(), out, nil)
-		l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, code, domain.Err4xx, usageTuple{}, start))
-		if em != "" {
-			l.ErrorMessage = &em
-		}
-		p.finish(sel, l)
-		then, punish := p.sched.Classify(rule.Event{AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code, Model: sel.Model, ErrorMessage: em})
-		if punish {
-			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
-		}
-		if customMsg, isCustom := rule.UnifiedMessage(then, em); isCustom {
-			wsWriteError(client, customMsg, pendingWSRead(r.Context()) != nil)
-		} else {
-			wsWriteError(client, emOr(em, "upstream rejected request"), pendingWSRead(r.Context()) != nil)
-		}
-		return true, 0, "", nil
-	default:
-		// 5xx/网络/刷新错误走连接级转移，5xx 保留原码便于规则匹配
-		return false, code, domain.TruncateErrMsg(msg), dialErr
+	// 原生拨号没有可透传的上游文案。观测归 owner，冷却仍由 Classify→MarkResult 负责。
+	em := domain.TruncateErrMsg(dialErr.Error())
+	base := mergeDispatchBase(r.Context(), wsDispatchedBase(sel, reqModel, start))
+	out := wsOutcomeForUpstreamStatus(base, code, usageTuple{}, nil)
+	p.observeDispatchOutcome(r.Context(), out, nil)
+	l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, code, domain.Err4xx, usageTuple{}, start))
+	l.ErrorMessage = optionalMessage(em)
+	p.finish(sel, l)
+	then, punish := p.sched.Classify(rule.Event{AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code, Model: sel.Model, ErrorMessage: em})
+	if punish {
+		p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
 	}
+	msg, _ := rule.UnifiedMessage(then, "")
+	wsWriteError(client, emOr(msg, "upstream rejected request"), pendingWSRead(r.Context()) != nil)
+	return true, 0, nil
 }
 
 // sniffCodexWSDeath 上游帧判死嗅探（每帧一次）。

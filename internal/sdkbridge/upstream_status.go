@@ -12,8 +12,8 @@ import (
 	codexsdk "github.com/is7Qin/codex-sdk"
 )
 
-// RetryAdvice carries only the SDK's frozen submission and delay facts.
-// No observation is the zero value. Only Unsent proves the turn was not sent.
+// RetryAdvice carries this attempt's replay and delay facts. The host can only
+// veto replay. Only the SDK's Unsent proves the turn was not sent.
 type RetryAdvice struct {
 	Unsent, Forbidden, InvalidHint bool
 	NotBefore                      time.Time
@@ -28,10 +28,14 @@ func ResponsesRetryAdvice(err error) RetryAdvice {
 // ResponsesReadAdvice cannot grant replay. Only the SDK's WS view (including
 // its lazy HTTP fallback) isolates foreign read errors from the current hint.
 // Raw HTTP bodies may return a wrapped error from an entirely different call.
-func ResponsesReadAdvice(body io.ReadCloser, err error) RetryAdvice {
+func ResponsesReadAdvice(body io.ReadCloser, err error, hostReadFailure bool) RetryAdvice {
 	a := ResponsesRetryAdvice(err)
-	if _, managed := codexsdk.ResponsesWSBody(body); !managed || a.Unsent {
+	fallback, managed := codexsdk.ResponsesWSBody(body)
+	if !managed || a.Unsent {
 		return RetryAdvice{Forbidden: a.Unsent || a.Forbidden}
+	}
+	if hostReadFailure && !fallback {
+		a.Forbidden = true
 	}
 	return a
 }

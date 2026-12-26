@@ -26,7 +26,7 @@ type UserAPI struct {
 	// 又只看得到管理台侧栏却拿不到 admin 条目（spec 2026-11-16 §19-1）。
 	users auth.SnapshotProvider
 	// rules 规则判定端口（/api/user/err_logs 行级脱敏用：平台问题行 error_message
-	// 按策略判定替换固定文案；组合根经 Router 构造注入——**nil = 不脱敏**）。
+	// 按策略替换；组合根经 Router 构造注入，nil 时按错误类别使用公开默认文案）。
 	// 端口而非 *rule.RuleEngine：本包不 import 执行面引擎（见 rule_port.go）。
 	rules ErrLogClassifier
 	// log 面日志：/forgot-password 反枚举路径仍恒 200，发送失败不再静默吞——

@@ -1329,18 +1329,18 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 | `count_429_ge` / `count_failure_ge` / `count_ok_ge` / `count_total_ge` | int | 窗口内计数阈值（≥0）；`count_failure_ge` 语义 = 失败事件桶（4xx/5xx/network 并入） |
 | `ratio_429_ge` / `ratio_failure_ge` | float | 窗口内比例阈值（[0,1]，**必须配 `count_total_ge`**）；`ratio_failure_ge` 分母为失败事件桶 |
 
-`then` 动作（指针即意图：键缺省/null = 该维度透传不改；全空 `{}` = 纯透传规则）：
+`then` 动作：全空 `{}` 合法，命中后不惩罚、不覆写状态码或文案。只有原状态非零、非账号级终止且有可公开内容的拒绝才按协议透传。网关不把内部诊断当作公开文案。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `throttle` | object | typed 瞬时限流：`{scope: account\|account_route, mode: retry_after\|open, duration_ms?, use_reset}`。`scope=account` 作用该账号全部 RouteClass；`account_route` 只作用命中的单 RouteClass（并**有意传播**到同账号映射同质量类的其它 RouteClass）。`mode=retry_after` 要求 `use_reset=true`（上游 Reset 头优先，`duration_ms` 可选回退）；`mode=open` 要求 `use_reset=false` 且 `duration_ms > 0`（固定摘除窗口）。到期不自动 READY——进入 PROBING 由单 permit 探针接管 |
 | `fail_account` | bool | `true` = 命中即判死（终态失效：`failed_at` + `failure_source=rule`，CAS fenced；恢复唯一入口 `POST /accounts/{id}/recover`） |
-| `response_code` | int | 缺省/null = 透传上游状态码；设置 = 覆写为指定码（400-599） |
-| `custom_message` | string | 缺省/null = 透传上游错误文案；设置 = 覆写为固定文案（禁止空串） |
+| `response_code` | int | 缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599） |
+| `custom_message` | string | 缺省/null = 按协议使用可公开的拒绝内容，否则无状态码时返回 `Upstream request failed`，有状态码时返回 `upstream rejected request`；设置 = 覆写为固定文案（禁止空串） |
 
 `throttle` 与 `fail_account` 互斥（一条规则只出一个健康动作）。原始 429/5xx 事件本身**不直接**改变健康——只有命中规则的 `then` 才产生 `throttle`/`fail_account`（种子规则是无窗口条件的单 kind 匹配，单事件即命中；自定义规则可叠加窗口阈值）；质量统计即时吸收每次 attempt 结果，两者互不重复记账。
 
-种子规则（规则表为空时引擎重载自动写入，共 7 条）：`kind=429` → retry_after 瞬时节流（上游 Reset 头优先，缺失回落 30s；**配额族里的耗尽族**——`QuotaExhaustionCodes()` 的 4 个码——另带 10m 的相对冷却下限，即 `max(30s, 10m)`）+ 文案 "rate limited"（码透传 429，priority 10）、`kind=4xx + http_status=400` → 全透传（priority 15）、`kind=5xx + error_message_contains="overload"` → 全透传不惩罚（priority 16；种子只在规则表为空时写入，**已有部署里的这条规则不会自动更新**——要让它对已提交的流内失败生效，需在规则管理页去掉它的 `http_status=503` 条件）、`kind=network + error_message_contains="overload"` → 502/"Upstream request failed" 不冷却（priority 17；无 `throttle`/`fail_account`，覆盖所有 `kind=network` 且文案含 overload 的未提交 in-band 失败；**已有部署的规则表非空时不会自动写入这条种子**——播种只在规则表为空时发生：需管理员在规则页新增一条 `kind=network + error_message_contains="overload"` 规则，**必须**设 `response_code=502` + `custom_message="Upstream request failed"`、不设 `throttle`/`fail_account`（`then` 全空会把上游原文透给客户端，不允许），且 `priority` 选空闲值并 < 25（如 17；≥ 26 会被 `seed-network`（p25）抢先命中、5s 冷却照旧），或清空规则表待引擎重载重播种子）、`kind=timeout` → 10m 摘除 + 502/"Upstream request failed"（priority 18；`error_type=timeout` = 网关等不到上游产出——SDK WS 读空闲 / 网关 `UpstreamStreamTimeout`；**不带** `http_status` 条件：已提交的流内失败恒无状态码，带条件即永不命中。冷却条件：仅在**本轮零业务帧**时投递该健康事件，已发帧的 timeout 只记日志不冷却）、`kind=5xx` → 10m 摘除 + 502/"Upstream request failed"（priority 20）、`kind=network` → 5s 摘除 + 502/"Upstream request failed"（连接级独立冷却，priority 25）。**无 ok 恢复种子**：健康恢复的唯一自动路径是 RuntimeHealth 探针——OPEN/RETRY_AFTER 窗口内不探测（跑满 TTL，到期按 Sync 保留规则回归：多数直接回 READY 交还真实流量，保留转换才进 PROBING）；探针只服务 PROBING 条目（recover 生命周期 SetProbing + 保留转换），单 permit、两次成功 READY。api_key 族无合成探测面（/v1/models 与流量无关，已删除——PROBING 视为通过，恢复由时间窗+真实流量判定），codex 族走 SDK usage 快照。成功事件不驱动状态机。删除全部规则后，下次引擎重载（任意规则 CRUD 或重启）会自动重新播种；播种仅看规则表**为空**——全部禁用（行仍在）不触发播种，引擎以零规则运行。
+种子规则（规则表为空时引擎重载自动写入，共 7 条）：`kind=429` → retry_after 瞬时节流（上游 Reset 头优先，缺失回落 30s；**配额族里的耗尽族**——`QuotaExhaustionCodes()` 的 4 个码——另带 10m 的相对冷却下限，即 `max(30s, 10m)`）+ 文案 "rate limited"（码透传 429，priority 10）、`kind=4xx + http_status=400` → 不覆写、不惩罚（priority 15）、`kind=5xx + error_message_contains="overload"` → 不覆写、不惩罚（priority 16；种子只在规则表为空时写入，**已有部署里的这条规则不会自动更新**——要让它对已提交的流内失败生效，需在规则管理页去掉它的 `http_status=503` 条件）、`kind=network + error_message_contains="overload"` → 502/"Upstream request failed" 不冷却（priority 17；无 `throttle`/`fail_account`，覆盖所有 `kind=network` 且文案含 overload 的未提交 in-band 失败；**已有部署的规则表非空时不会自动写入这条种子**——播种只在规则表为空时发生：需管理员在规则页新增一条 `kind=network + error_message_contains="overload"` 规则，按种子设 `response_code=502` + `custom_message="Upstream request failed"`、不设 `throttle`/`fail_account`，且 `priority` 选空闲值并 < 25（如 17；≥ 26 会被 `seed-network`（p25）抢先命中、5s 冷却照旧），或清空规则表待引擎重载重播种子）、`kind=timeout` → 10m 摘除 + 502/"Upstream request failed"（priority 18；`error_type=timeout` = 网关等不到上游产出——SDK WS 读空闲 / 网关 `UpstreamStreamTimeout`；**不带** `http_status` 条件：已提交的流内失败恒无状态码，带条件即永不命中。冷却条件：仅在**本轮零业务帧**时投递该健康事件，已发帧的 timeout 只记日志不冷却）、`kind=5xx` → 10m 摘除 + 502/"Upstream request failed"（priority 20）、`kind=network` → 5s 摘除 + 502/"Upstream request failed"（连接级独立冷却，priority 25）。**无 ok 恢复种子**：健康恢复的唯一自动路径是 RuntimeHealth 探针——OPEN/RETRY_AFTER 窗口内不探测（跑满 TTL，到期按 Sync 保留规则回归：多数直接回 READY 交还真实流量，保留转换才进 PROBING）；探针只服务 PROBING 条目（recover 生命周期 SetProbing + 保留转换），单 permit、两次成功 READY。api_key 族无合成探测面（/v1/models 与流量无关，已删除——PROBING 视为通过，恢复由时间窗+真实流量判定），codex 族走 SDK usage 快照。成功事件不驱动状态机。删除全部规则后，下次引擎重载（任意规则 CRUD 或重启）会自动重新播种；播种仅看规则表**为空**——全部禁用（行仍在）不触发播种，引擎以零规则运行。
 
 ### 事件模型与匹配语义
 
@@ -1399,7 +1399,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 | 状态码 | 场景 |
 |---|---|
-| `400` | `when`/`then` 含未知字段、`kind` 非法、计数为负、`window_seconds` < 1、比例越界或缺 `count_total_ge`、`then` 无动作、`throttle` 组合非法（scope/mode/duration/use_reset 真值表不满足、与 `fail_account` 并现）、`custom_message` 空串 |
+| `400` | `when`/`then` 含未知字段、`kind` 非法、计数为负、`window_seconds` < 1、比例越界或缺 `count_total_ge`、`throttle` 组合非法（scope/mode/duration/use_reset 真值表不满足、与 `fail_account` 并现）、`custom_message` 空串 |
 | `409` | `priority` 或 `name` 唯一冲突 |
 
 > 配置变更：`scheduler.cooldown_429` / `scheduler.backoff_base` / `scheduler.backoff_max` **已移除**（不向后兼容）——配置含这些键将启动失败（未知键报错）。429 节流、错误摘除与恢复节奏统一由规则引擎的种子规则与自定义 typed 动作（`throttle`/`fail_account`）接管。

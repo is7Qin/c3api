@@ -252,6 +252,20 @@
   `status`（400..599）。不得把 0 当成功状态或从未知码猜测 4xx。生产代码仅本包
   可 import `codexsdk`（`internal/sdkbridge/boundary_gate_test.go`）。
 
+## Codex Responses 重放与拒绝来源
+
+- `ResponsesRetryAdvice` 只读本跳 SDK 建议。真实业务帧进入底层 Write 后报错，或写后在读流、
+  渲染或聚合时失败且没有明确业务拒绝，SDK 用 `ReplayForbidden` 否决重放。写前失败与 SDK
+  自动预热不能据此否决；零值也不是 `ReplayUnsent`。`backpressureError` 用 `Is` 匹配领域
+  哨兵，保留单条 `Unwrap` 链到 SDK 原因；背压本身不证明已写。重试决策仍归 proxy。
+- `ResponsesReadAdvice` 不能授予重放。只有 `ResponsesWSBody` 确认本次读体是 WS 且未回退 HTTP，
+  宿主读失败（网关预算中断或中继行超限）才补否决。`MarkWSReadError` 区分 WS 事件与惰性 HTTP
+  拒绝。非流式转换在聚合成功、输出失败时用 `ConvertedWSResponse` 核实来源：复用本跳
+  `ResponsesWSAttempt`，实际 POST（含回退）不算 WS；不按模板或线程的回退状态猜测。
+- 原生 WS 的 `translateDialError` 为 `DialError` 保留状态和错误链，`EnvelopeError.Body` 为空，
+  不把诊断当拒绝体。REST 的真实 HTTP 拒绝与 `ConvertedWSFrame` 识别的事件仍按各自协议处理；
+  账号级终止走失效链，不向网关合成的错误通知提供原文或输入码。
+
 ## Codex Responses 403 诊断
 
 - 进程 WARN `codex responses 403 evidence`：用网关生成的 `request_id` 关联原错误行；
@@ -549,7 +563,8 @@
 
 ## 不变量
 
-- 不记录/不回显 token、payload、上游原文；SDK error 文本不进入结果。
+- 不记录或回显 token、payload；本层不记录上游原文。SDK 错误链供分类与管理诊断，不能当作公开文案；
+  保留按协议获准透传的真实拒绝体和已建立原生 WS 的逐帧中继，不做通用内容过滤。
 - 生产 Codex 与 one-shot seam 分离：seam 不取 ClientTable、不装 fatal 回调、不轮转；
   两次调用之间没有共享账号状态（不缓存 fatal、不刷新）。
 - 非 200 body 由 SDK 读尽并关闭；调用方 cap transport 负责对应上限。

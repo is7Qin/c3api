@@ -38,7 +38,7 @@ func (h *AdminAPI) PostAccounts(w http.ResponseWriter, r *http.Request) {
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(created))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(created, domain.AccountScopeFrom(r.Context())))
 }
 
 // GetAccounts 账号列表（分页/筛选/排序，含运行时视图，ServerInterface）。
@@ -63,9 +63,10 @@ func (h *AdminAPI) GetAccounts(w http.ResponseWriter, r *http.Request, params Ge
 		httpface.WriteServiceErr(w, err)
 		return
 	}
+	scope := domain.AccountScopeFrom(r.Context())
 	out := make([]AccountView, 0, len(rows))
 	for _, v := range rows {
-		out = append(out, toAPIAccountView(v))
+		out = append(out, toAPIAccountView(v, scope))
 	}
 	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out})
 }
@@ -81,7 +82,7 @@ func (h *AdminAPI) GetAccountsId(w http.ResponseWriter, r *http.Request, id int6
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	out := toAPIAccount(acc)
+	out := toAPIAccount(acc, domain.AccountScopeFrom(r.Context()))
 	out.Health = toAPIAccountHealth(h.svc.GetAccountHealth(id))
 	httpface.WriteJSON(w, http.StatusOK, out)
 }
@@ -121,7 +122,7 @@ func (h *AdminAPI) PatchAccountsId(w http.ResponseWriter, r *http.Request, id in
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc, domain.AccountScopeFrom(r.Context())))
 }
 
 // parseIfMatch 解析 If-Match 前置条件：nil = 缺席（不做前置条件检查）。接受裸
@@ -217,7 +218,7 @@ func (h *AdminAPI) PostAccountsIdRecover(w http.ResponseWriter, r *http.Request,
 		httpface.WriteServiceErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc))
+	httpface.WriteJSON(w, http.StatusOK, toAPIAccount(acc, domain.AccountScopeFrom(r.Context())))
 }
 
 // 创建/导入/登录时 null 与缺席同义，但供应商面必须先判原始键是否在场（含 null）。

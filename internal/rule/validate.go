@@ -150,9 +150,9 @@ func ValidateWhen(w domain.RuleWhen) error {
 	return nil
 }
 
-// ValidateThen then 动作校验：全空 Then{} 合法=纯透传（匹配后码/文双透、上游原样返回、零惩罚）；
-// ResponseCode!=nil 需 400-599；CustomMessage==ptr("") 拒绝。指针即意图，nil=透传；
-// seed-4xx-400 直插 store 的 Then{} 与用户规则 Then{} 语义等价（零惩罚全透）。
+// ValidateThen then 动作校验：全空 Then{} 合法，种子与用户规则均不惩罚、不覆写响应；
+// 未指定文案不代表可公开内部诊断，拒绝内容由出口按来源和协议处理。
+// ResponseCode!=nil 需 400-599；CustomMessage==ptr("") 拒绝。
 // strict typed actions:
 //   - Throttle{scope: account|account_route, mode: retry_after|open, duration_ms?, use_reset}
 //     retry_after requires use_reset=true; open requires use_reset=false and duration>0

@@ -170,7 +170,7 @@ func selectResponseEnvelope(raw []byte, allowFlat bool) responseErrorSource {
 }
 
 // 只有已归因的输入族 400 才取文案；保留未截断的同层原值供限频后的脱敏。
-func (s *responseErrorSource) inputError(status int) clientStreamError {
+func (s *responseErrorSource) inputError(status int, key string) clientStreamError {
 	if status != http.StatusBadRequest || s.code == "" {
 		return clientStreamError{}
 	}
@@ -184,13 +184,13 @@ func (s *responseErrorSource) inputError(status int) clientStreamError {
 	if strings.TrimSpace(message) == "" {
 		message = ""
 	}
-	return clientStreamError{message: domain.TruncateErrMsg(message), code: strings.ToLower(s.code)}
+	return clientStreamError{message: domain.TruncateErrMsg(redactPatchKey(message, key)), code: strings.ToLower(s.code)}
 }
 
 // SDK 事件只能复用本跳已确认的投影，不能从历史 HTTPError.Code 或读标记猜来源。
 // PayloadError 按 relay 已选字段投影；普通 HTTP 400 仅在已提交时读取标准信封。
-func responsesInputError(cause error, body []byte, status int, committed bool) clientStreamError {
-	if status != http.StatusBadRequest {
+func responsesInputError(cause error, body []byte, status int, committed bool, key string) clientStreamError {
+	if status != http.StatusBadRequest || sdkbridge.IsFatal(cause) {
 		return clientStreamError{}
 	}
 	if event, ok := errors.AsType[*responsesEventFailure](cause); ok {
@@ -198,7 +198,7 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 	}
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		source := responseErrorSource{code: pe.Code, message: pe.Message}
-		return source.inputError(status)
+		return source.inputError(status, "") // 静态载荷已在 relay 出口脱敏。
 	}
 	if !committed {
 		return clientStreamError{}
@@ -211,11 +211,11 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 		body = raw
 	}
 	source := selectResponseError(body, "", false)
-	return source.inputError(status)
+	return source.inputError(status, key)
 }
 
 func writeResponsesStreamError(out *sserelay.Output, err error, status int, terminalSeen bool) {
-	e := responsesInputError(err, nil, status, true)
+	e := responsesInputError(err, nil, status, true, "")
 	if e.code == "" {
 		e.message = streamErrMessage(err)
 	}

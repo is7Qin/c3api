@@ -45,32 +45,26 @@ func (c ruleEngineClassifier) ClassifyErrLog(_ context.Context, in ErrLogQuery) 
 	return rule.UnifiedMessage(then, in.ErrorMessage)
 }
 
-// TestUnifiedMessageMatchesRule 对照测试：本包私有 unifiedMessage 与
-// rule.UnifiedMessage **逐分支同结果**。
-//
-// 为什么需要它：两处是同一个公式的**两份实现**（用户面为了不 import 整个规则
-// 引擎而私有了一份三行函数）。没有这条测试，"改一处必须改另一处"只是注释里的
-// 祈使句；有了它，任一侧改公式（比如开始使用被忽略的第二个参数）就是红。
-//
-// 输入覆盖：CustomMessage 有值（覆写）/ nil（透传）/ 空串（空串也是"有值"，
-// 指针即意图——空文案照样覆写，不是透传）/ ResponseCode 存在但无文案。
-func TestUnifiedMessageMatchesRule(t *testing.T) {
-	cases := []struct {
+// 只有端口明确给出的文案才覆盖分类默认；显式空串和 nil 不同，改码不授予透传权限。
+func TestErrLogAudienceMessages(t *testing.T) {
+	for _, tc := range []struct {
 		name string
 		then domain.RuleThen
+		want string
 	}{
-		{"CustomMessage 有值 → 覆写", domain.RuleThen{CustomMessage: new("rate limited")}},
-		{"CustomMessage nil → 透传", domain.RuleThen{}},
-		{"CustomMessage 空串 → 仍覆写（指针即意图）", domain.RuleThen{CustomMessage: new("")}},
-		{"只有 ResponseCode，无文案", domain.RuleThen{ResponseCode: new(502)}},
-		{"ResponseCode + 文案", domain.RuleThen{ResponseCode: new(502), CustomMessage: new("Upstream request failed")}},
-	}
-	for _, tc := range cases {
+		{"custom", domain.RuleThen{CustomMessage: new("try later")}, "try later"},
+		{"nil", domain.RuleThen{}, "upstream rejected request"},
+		{"empty", domain.RuleThen{CustomMessage: new("")}, ""},
+		{"code only", domain.RuleThen{ResponseCode: new(502)}, "upstream rejected request"},
+		{"code and custom", domain.RuleThen{ResponseCode: new(502), CustomMessage: new("try later")}, "try later"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gotMsg, gotOK := unifiedMessage(tc.then)
-			wantMsg, wantOK := rule.UnifiedMessage(tc.then, "上游正文由调用方透传，两版都不读它")
-			require.Equal(t, wantOK, gotOK, "ok 分支必须与 rule.UnifiedMessage 一致")
-			require.Equal(t, wantMsg, gotMsg, "文案必须与 rule.UnifiedMessage 一致")
+			h := newTestUserAPI(t, domain.Rule{Name: "rejected", Enabled: true, Priority: 1,
+				When: domain.RuleWhen{Kind: new("4xx"), Model: new("gpt-4o")}, Then: tc.then})
+			view := h.toAPIErrLog(errRow(domain.Err4xx, 400, "private detail"))
+			require.NotNil(t, view.ErrorMessage)
+			require.Equal(t, tc.want, *view.ErrorMessage)
+			require.Equal(t, 400, *view.StatusCode)
 		})
 	}
 }

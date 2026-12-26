@@ -768,9 +768,11 @@ type Account struct {
 	ID            *int64  `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
-	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
-	LastError        *string    `json:"LastError"`
-	LastUsedAt       *time.Time `json:"LastUsedAt"`
+	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
+
+	// LastError 账号失败诊断（可含出口摘要），仅管理面可见。供应商面始终为 null，失效状态及来源见 FailedAt 和 FailureSource
+	LastError  *string    `json:"LastError"`
+	LastUsedAt *time.Time `json:"LastUsedAt"`
 
 	// LifecycleRevision 配置代际 C（客户端 CAS 令牌 + DB 变更水位）：每次写面落库无条件 +1；PATCH 以 If-Match 作前置条件（陈旧 → 412），recover 以 body expected_revision（陈旧 → 409）
 	LifecycleRevision *int64     `json:"LifecycleRevision,omitempty"`
@@ -1048,9 +1050,11 @@ type AccountView struct {
 	ID            *int64  `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key 及可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
-	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
-	LastError        *string    `json:"LastError"`
-	LastUsedAt       *time.Time `json:"LastUsedAt"`
+	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
+
+	// LastError 账号失败诊断（可含出口摘要），仅管理面可见。供应商面始终为 null，失效状态及来源见 FailedAt 和 FailureSource
+	LastError  *string    `json:"LastError"`
+	LastUsedAt *time.Time `json:"LastUsedAt"`
 
 	// LifecycleRevision 配置代际 C（客户端 CAS 令牌 + DB 变更水位）：每次写面落库无条件 +1；PATCH 以 If-Match 作前置条件（陈旧 → 412），recover 以 body expected_revision（陈旧 → 409）
 	LifecycleRevision *int64     `json:"LifecycleRevision,omitempty"`
@@ -1155,11 +1159,11 @@ type AttemptChainHop struct {
 	// AccountId 上游账号；0 = 无归属（本地拒绝行）
 	AccountId int64 `json:"account_id"`
 
-	// CommitState 交付状态（与日志行同义）；null = 未知
+	// CommitState 本行的下游业务交付状态，与对应日志同义。not_sent 和 upstream_responded 均未交付业务内容，不能据此判断上游是否收到请求或网关是否写出错误。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string   `json:"commit_state"`
 	CreatedAt   time.Time `json:"created_at"`
 
-	// ErrorMessage 错误文本（写点已截断 500）；null = 无
+	// ErrorMessage 管理员查看的本跳诊断（写入时脱敏并截断至 500 字符），不是个人日志的公开文案；null = 无错误文本
 	ErrorMessage *string `json:"error_message"`
 
 	// ErrorType domain.Err* 词表；空 = 无
@@ -1519,7 +1523,7 @@ type ErrLog struct {
 	ClientIP  *string    `json:"ClientIP,omitempty"`
 	CreatedAt *time.Time `json:"CreatedAt,omitempty"`
 
-	// ErrorMessage 错误文本（拒绝文案/上游 body，域内截断 500 字符）；null = 无错误文本
+	// ErrorMessage 管理员诊断（可含上游拒绝详情或出口摘要，写入时脱敏并截断至 500 字符），不是客户端响应；null = 无错误文本
 	ErrorMessage *string        `json:"ErrorMessage"`
 	ErrorType    *ErrorType     `json:"ErrorType,omitempty"`
 	Format       *RequestFormat `json:"Format,omitempty"`
@@ -1539,7 +1543,7 @@ type ErrLog struct {
 	// UserID 鉴权归属用户；0 = 无
 	UserID *int64 `json:"UserID,omitempty"`
 
-	// CommitState 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判
+	// CommitState 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string `json:"commit_state"`
 }
 
@@ -3459,7 +3463,7 @@ type Rule struct {
 	Name      string     `json:"Name"`
 	Priority  int        `json:"Priority"`
 
-	// Then 动作集（只读回显；字段集与语义同 RuleCreate.then——throttle/fail_account/response_code/custom_message；全空 {} = 纯透传规则：命中后码/文双透、零惩罚）
+	// Then 动作集（只读回显；字段集与语义同 RuleCreate.then——throttle/fail_account/response_code/custom_message；全空 {} 不惩罚、不覆写响应，仅按协议透传可公开的拒绝内容）
 	Then      map[string]interface{} `json:"Then"`
 	UpdatedAt time.Time              `json:"UpdatedAt"`
 
@@ -3473,9 +3477,8 @@ type RuleCreate struct {
 	Name     string `json:"name"`
 	Priority int    `json:"priority"`
 
-	// Then 动作集（指针即意图：键缺省/null = 该维度透传不改）。全空对象 {} 合法 =
-	// 纯透传规则：命中后零惩罚、响应码与文案双透传上游原样返回、
-	// 不计惩罚（不投递状态事件）。可用键：
+	// Then 动作集。全空对象 {} 合法：命中后不惩罚、不覆写状态码或文案；
+	// 只有可公开的拒绝内容才按协议透传，不返回内部诊断。可用键：
 	// - throttle：typed 限流动作（与 fail_account 互斥；
 	//   response_code/custom_message 塑形可并存）——
 	//   {scope: account|account_route, mode: retry_after|open, duration_ms?, use_reset}；
@@ -3485,8 +3488,8 @@ type RuleCreate struct {
 	//   且 duration_ms > 0（固定摘除窗口）
 	// - fail_account：true = 命中即判死（终态失效：failed_at + failure_source=rule，CAS fenced，
 	//   恢复唯一入口 /accounts/{id}/recover）；与 throttle 互斥
-	// - response_code：缺省/null = 透传上游状态码；设置 = 覆写为指定码（400-599）
-	// - custom_message：缺省/null = 透传上游错误文案；设置 = 覆写为固定文案（禁止空串）
+	// - response_code：缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599）
+	// - custom_message：缺省/null = 按协议使用可公开的拒绝内容，否则返回固定错误文案；设置 = 覆写为固定文案（禁止空串）
 	// 错误响应面无任何规则命中时默认归一为 502 "upstream rejected request"
 	// （安全默认，未知错误不透传）；可用本对象的 response_code/custom_message 覆写该默认。
 	Then *map[string]interface{} `json:"then,omitempty"`
@@ -3519,11 +3522,9 @@ type RulePatch struct {
 	Name     *string `json:"name,omitempty"`
 	Priority *int    `json:"priority,omitempty"`
 
-	// Then 动作集（指针即意图：键缺省/null = 该维度透传不改）。PUT 部分更新语义：
-	// 键缺省（null/省略）= 保持原值；显式提供时整体替换该对象（显式 {} = 清空），
-	// 并对合并后的完整 when/then 重新校验。全空对象 {} 合法 = 纯透传规则：
-	// 命中后零惩罚、响应码与文案双透传上游原样返回、不计惩罚
-	// （不投递状态事件）。可用键：
+	// Then 动作集。PUT 时省略 then 或传 null 保持原值；显式提供时整体替换该对象，
+	// 并对合并后的完整 when/then 重新校验。传 {} 清空动作：命中后不惩罚、
+	// 不覆写状态码或文案；只有可公开的拒绝内容才按协议透传，不返回内部诊断。可用键：
 	// - throttle：typed 限流动作（与 fail_account 互斥；
 	//   response_code/custom_message 塑形可并存）——
 	//   {scope: account|account_route, mode: retry_after|open, duration_ms?, use_reset}；
@@ -3533,8 +3534,8 @@ type RulePatch struct {
 	//   且 duration_ms > 0（固定摘除窗口）
 	// - fail_account：true = 命中即判死（终态失效：failed_at + failure_source=rule，CAS fenced，
 	//   恢复唯一入口 /accounts/{id}/recover）；与 throttle 互斥
-	// - response_code：缺省/null = 透传上游状态码；设置 = 覆写为指定码（400-599）
-	// - custom_message：缺省/null = 透传上游错误文案；设置 = 覆写为固定文案（禁止空串）
+	// - response_code：缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599）
+	// - custom_message：缺省/null = 按协议使用可公开的拒绝内容，否则返回固定错误文案；设置 = 覆写为固定文案（禁止空串）
 	// 错误响应面无任何规则命中时默认归一为 502 "upstream rejected request"
 	// （安全默认，未知错误不透传）；可用本对象的 response_code/custom_message 覆写该默认。
 	Then *map[string]interface{} `json:"then,omitempty"`
@@ -4668,7 +4669,7 @@ type UsageLog struct {
 	// UserID 鉴权归属用户；0 = 无
 	UserID *int64 `json:"UserID,omitempty"`
 
-	// CommitState 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判
+	// CommitState 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string `json:"commit_state"`
 
 	// PayerIsOrg 组织付款徽标（出生定态：payer_kind='org'；P5）。**只投影布尔**——组织 id（payer_id）不透出，徽标只显示「组织」（spec §9.3）；缺省/false = 个人付款

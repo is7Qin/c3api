@@ -351,18 +351,18 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 }
 
 // seedRules 规则表为空时写入种子规则（fresh setup 哲学；kind=error
-// 旧规则不迁移——管理面重建；指针即意图 ResponseCode/CustomMessage nil=透传；
+// 旧规则不迁移——管理面重建；ResponseCode/CustomMessage nil=不覆写，拒绝内容仅按来源和协议公开；
 // 惩罚动作全部 typed throttle——持久 status/cooldown 已随 cutover 删除，
 // 临时健康由 RuntimeHealth（Redis OPEN/RETRY_AFTER + 探针恢复）唯一承载）：
 //
 //	seed-429（p10）      kind=429   → throttle(account, retry_after, use_reset) + ResponseCode nil(透429) + CustomMessage "rate limited"（码透文不透；ResetAt 缺失回落 30s 默认）
-//	seed-4xx-400（p15）  kind=4xx + http_status=400 → ResponseCode nil + CustomMessage nil（400 全透；其余 4xx 默认归一 502——无规则即归一；直插 store，其 Then{} 与用户规则 Then{} 全透语义等价）
+//	seed-4xx-400（p15）  kind=4xx + http_status=400 → Then{}（与用户规则的空动作等价，不覆写、不惩罚；其余 4xx 无匹配默认归一 502）
 //	seed-5xx-503-overload（p16）kind=5xx + error_message_contains="overload"（小写敏感）→ ResponseCode nil +
-//	                    CustomMessage nil（5xx 侧 overload 全透——码/文原样过，不惩罚不归一；非过载文案落回 seed-5xx 归一）
+//	                    CustomMessage nil（5xx 侧 overload 不覆写、不惩罚；非过载文案落回 seed-5xx 归一）
 //	                    不要求 http_status=503 的原因：已提交的流内失败按规范 §3.1 不合成状态码
 //	                    （status_code=0 ⇒ 规则事件 HTTPStatus 恒 nil），旧版「kind+503+overload」
 //	                    对已提交流永远不命中，于是上游过载被 seed-5xx 罚 10 分钟；改后只按
-//	                    类别+文案匹配并**按 kind 分述**：已提交 5xx+overload 由本条全透；
+//	                    类别+文案匹配并**按 kind 分述**：已提交 5xx+overload 由本条免罚；
 //	                    未提交的零状态 network+overload（zeroStatusFailureClass 归 network）
 //	                    由下面 p17 归一不罚——两条路径都命中，但文案形态各自沿用既有行为。
 //	seed-network-overload（p17）kind=network + error_message_contains="overload"（小写敏感）→
@@ -407,12 +407,12 @@ func (e *RuleEngine) seedRules(ctx context.Context) error {
 		{
 			Name: "seed-4xx-400", Enabled: true, Priority: 15,
 			When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(400)},
-			Then: domain.RuleThen{}, // ResponseCode nil + CustomMessage nil = 全透（种子特例，直插）
+			Then: domain.RuleThen{},
 		},
 		{
 			Name: "seed-5xx-503-overload", Enabled: true, Priority: 16,
 			When: domain.RuleWhen{Kind: new("5xx"), ErrorMessageContains: new("overload")},
-			Then: domain.RuleThen{}, // 过载全透：码/文原样过，不惩罚不归一
+			Then: domain.RuleThen{},
 		},
 		{
 			// network+overload（零状态未提交的 in-band 过载载荷）：与 5xx 侧 p16 同策略
@@ -622,7 +622,7 @@ func strPtr(s string) *string { return new(s) }
 // model）命中者决定结果。窗口条件规则（count_*/ratio_*，ruleNeedsWindow）依赖
 // 历史计数，预判不可得——按"可能命中"保守处理（不参与判定，窗口阈值由 worker
 // Match 精确裁决；prejudge 命中 → punish 保证事件投递，worker 再精确应用）。
-// 指针即意图：then.ResponseCode nil=透传上游码，non-nil=覆写；then.CustomMessage nil=透传上游文，non-nil=覆写；头透传与 kind 解耦（ResponseCode==nil 才透）。
+// 指针即意图：then.ResponseCode nil=透传上游码，non-nil=覆写；then.CustomMessage nil=未指定文案，non-nil=覆写；头透传与 kind 解耦（ResponseCode==nil 才透）。
 // 返回 then 值拷贝（调用方只读不得修改）与 punish（true = 命中规则有惩罚动作
 // ——Throttle 或 FailAccount 任一非 nil/false，应投递 MarkResult 让 worker 精确
 // 应用——含窗口条件规则的"可能命中"保守判定）。
@@ -644,17 +644,19 @@ func (e *RuleEngine) Classify(ev Event) (then domain.RuleThen, punish bool) {
 		hasPunish := r.Then.Throttle != nil || r.Then.FailAccount
 		return r.Then, hasPunish
 	}
-	// 无规则命中 → 默认归一 502/"upstream rejected request"（安全默认，不透传）；ok 事件不归一（透传语义，成功不处理）
-	if ev.Kind == KindOK {
+	return Unmatched(ev.Kind)
+}
+
+// Unmatched 无匹配规则或无法取得账号快照时，不透传错误、不惩罚；成功不处理。
+func Unmatched(kind Kind) (domain.RuleThen, bool) {
+	if kind == KindOK {
 		return domain.RuleThen{}, false
 	}
 	return domain.RuleThen{ResponseCode: new(502), CustomMessage: new("upstream rejected request")}, false
 }
 
-// UnifiedMessage 统一公式 msg=CustomMessage!=nil?*CustomMessage:upstream，响应
-// 与 errlog sanitize 同源（代理日志保留原文边界另述）。返回 (msg, true) 表示
-// 规则覆写了文案；("", false) 表示调用方自行透传上游正文。第二参数仅为保持
-// 调用点对称（上游正文由调用方透传），此处不使用。
+// UnifiedMessage 只取规则提供的公开文案。false 时由调用方按协议和来源决定
+// 能否透传真实拒绝，不能回显诊断。第二参数仅为保持调用点对称，此处不使用。
 func UnifiedMessage(then domain.RuleThen, _ string) (string, bool) {
 	if then.CustomMessage != nil {
 		return *then.CustomMessage, true

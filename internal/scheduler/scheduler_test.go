@@ -867,7 +867,7 @@ func TestRuleKindOf(t *testing.T) {
 }
 
 // TestSchedulerClassify scheduler.Classify 包装：快照取 TemplateID/GroupID 后
-// 委托引擎；then.ResponseCode nil=透码，CustomMessage nil=透文；快照外账号 → (domain.RuleThen{}, false)。
+// 委托引擎；快照缺席或账号已移除不能授权透传，也不能惩罚。
 func TestSchedulerClassify(t *testing.T) {
 	tplx := tpl(1, domain.FormatOpenAIResponsesWS, []string{"gpt-4o"})
 	m := newMemLoader(map[int64][]*domain.Account{10: {
@@ -903,11 +903,26 @@ func TestSchedulerClassify(t *testing.T) {
 	require.NotNil(t, then.ResponseCode)
 	require.Equal(t, 502, *then.ResponseCode)
 	require.True(t, pu)
-	// 快照外账号 → (domain.RuleThen{}, false)
-	then, pu = s.Classify(rule.Event{AccountID: 999, Kind: rule.Kind4xx, HTTPStatus: &http401})
-	require.Nil(t, then.ResponseCode)
-	require.Nil(t, then.CustomMessage)
-	require.False(t, pu)
+	for _, tc := range []struct {
+		name string
+		s    *Scheduler
+		id   int64
+	}{
+		{"missing view", &Scheduler{}, 1},
+		{"missing account", s, 999},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			then, punish := tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.Kind4xx, HTTPStatus: &http401})
+			require.NotNil(t, then.ResponseCode)
+			require.Equal(t, 502, *then.ResponseCode)
+			require.NotNil(t, then.CustomMessage)
+			require.Equal(t, "upstream rejected request", *then.CustomMessage)
+			require.False(t, punish)
+			then, punish = tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.KindOK})
+			require.Empty(t, then)
+			require.False(t, punish)
+		})
+	}
 }
 
 // --- 快照重建复用旧实例（计数器连续性，2026-08-18） ---

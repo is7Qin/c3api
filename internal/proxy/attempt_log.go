@@ -48,15 +48,12 @@ func (p *Proxy) SetAttemptLogs(s AttemptLogSink) {
 
 // recordFailedDispatch 落一行 attempt_logs（唯一投递点，见文件头）。
 //
-// outcome 与分类、重试共用同一跳的计划身份和失败事实。msg 是 classify 落进 err_logs
-// 的那条文本（空 = 无文本 → NULL）。
+// outcome 与分类、重试共用同一跳的计划身份和失败事实。msg 只接收 classifyFailoverAttempt
+// 返回的已脱敏诊断（空 → NULL），不再对拼好的出口注解匹配 key。
 //
 // 无条件性：本函数不读 qualityRecorder/foldOwner —— 观测面未装配时 flow 边会
 // 丢弃，但尝试明细照写（它是审计事实，不是观测面的副产品）。
-//
-// redactKey 是当次 attempt 的账号上游 key：attempt_logs.error_message 与 err_logs
-// 同源（classify 文本），同样在上游回显时脱敏为 [redacted]（spec §8）。
-func (p *Proxy) recordFailedDispatch(ctx context.Context, outcome AttemptOutcome, reqID string, format domain.RequestFormat, callErr error, msg string, latency time.Duration, redactKey string) {
+func (p *Proxy) recordFailedDispatch(ctx context.Context, outcome AttemptOutcome, reqID string, format domain.RequestFormat, callErr error, msg string, latency time.Duration) {
 	if p.attemptLogs == nil {
 		return
 	}
@@ -79,7 +76,7 @@ func (p *Proxy) recordFailedDispatch(ctx context.Context, outcome AttemptOutcome
 		Outcome:      flowOutcomeToken(outcome),
 		ErrorType:    string(attemptErrorType(code, callErr, clientCancel)),
 		CommitState:  new(outcome.Commit.String()), // handled=false 恒已知，不留 NULL
-		ErrorMessage: optionalMessage(redactPatchKey(msg, redactKey)),
+		ErrorMessage: optionalMessage(msg),
 		LatencyMS:    latency.Milliseconds(),
 		CreatedAt:    time.Now(),
 	}

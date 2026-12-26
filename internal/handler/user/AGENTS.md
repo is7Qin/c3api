@@ -102,15 +102,13 @@
   ⚠ 同理**不要**把 `rule.Event` 整个搬进本包：它还含 `RouteClassID` /
   `QualityClassID` / `CandidateFingerprint` / `ExpectedIdentityRevision` 等执行面
   身份字段，用户面语义无关。
-- **`h.rules != nil` 的 nil 语义是「端口缺席 ⇒ 不脱敏」**（`convert.go` 的
-  `toAPIErrLog`）：组合根恒装配，nil 只出现在测试里。⚠ 这个降级**不会**让任何测试
-  变红——漏接适配器的后果是用户看到平台内部错误原文。装配点由
-  `cmd/server/errlog_classifier_wiring_test.go` 的 AST 门禁钉死，改装配必须让那条绿。
-- `unifiedMessage`（本包私有）与 `internal/rule.UnifiedMessage` 是**同一个公式的
-  两份实现**：`msg = CustomMessage != nil ? *CustomMessage : upstream`。私有实现
-  是为不 import 引擎，所以"改一处必须改另一处"由
-  `rule_port_test.go` 的 `TestUnifiedMessageMatchesRule` 对照钉住。⚠ 两者的第二个
-  参数（上游正文）**都未被使用**——不要"顺手"用上，那会与 rule 版分叉。
+- **个人错误日志不透传历史诊断**（`convert.go` 的 `toAPIErrLog`）：network、timeout、
+  abort、4xx、429、5xx 六类只用原诊断、最终请求模型和原有字段匹配当前规则。取端口
+  返回的公开文案（含显式空串）或引擎未匹配时的安全默认；端口缺席或 `ok=false` 时
+  按原类别兜底：4xx 用 `upstream rejected request`，429 用 `rate limited`，其余用
+  `Upstream request failed`。本地准入说明保留，原行不变。实时透传不授权读日志原文。
+  装配由 `cmd/server/errlog_classifier_wiring_test.go` 钉住；行为见 `TestErrLogAudience`、
+  `TestErrLogAudienceMessages`。
 - 本包的**同包测试**仍 import `internal/rule`（`ruleEngineClassifier` 夹具，在
   `rule_port_test.go`）：`convert_test` / `errlog_status_boundary_test` 必须装
   **真实**引擎才能证明「种子规则/透传规则真的生效」「`status_code=0 ⇒ 带

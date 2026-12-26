@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -196,19 +197,15 @@ func TestAccountProxyListEchoesBoth(t *testing.T) {
 	require.Nil(t, free.ProxyName)
 }
 
-// TestAccountProxySupplierSurface 供应商面的读写差异（§3.6 + §6.2 第 6 条）：
-// 能绑自己的代理（200），不能碰平台代理（404），看不见不是自己的代理（键为 null
-// 且 JSON 里不出现它的名字）。
-func TestAccountProxySupplierSurface(t *testing.T) {
-	f := newAccountProxyFixture(t)
-
+func (f accountProxyFixture) supplierCall(t *testing.T) func(method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
 	iss := auth.NewIssuer("s")
 	active := domain.UserSnapshot{Status: domain.UserStatusActive, Role: domain.RoleSupplier}
 	h := NewSupplierSurface(f.api, iss, fakeSnapshot{fakeUsers{sn: active}, fakeMgmt{}})
 	tok, err := iss.Issue(proxyTestSupplierUID, "sup@example.com", string(domain.RoleSupplier), 0)
 	require.NoError(t, err)
 
-	call := func(method, path, body string) *httptest.ResponseRecorder {
+	return func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, SupplierSurfaceBaseURL+path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json")
@@ -216,6 +213,14 @@ func TestAccountProxySupplierSurface(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
+}
+
+// TestAccountProxySupplierSurface 供应商面的读写差异（§3.6 + §6.2 第 6 条）：
+// 能绑自己的代理（200），不能碰平台代理（404），看不见不是自己的代理（键为 null
+// 且 JSON 里不出现它的名字）。
+func TestAccountProxySupplierSurface(t *testing.T) {
+	f := newAccountProxyFixture(t)
+	call := f.supplierCall(t)
 
 	t.Run("binds its own proxy", func(t *testing.T) {
 		seedHandlerAccount(f.store, 10, "acc-sup-own", proxyTestSupplierUID)
@@ -299,10 +304,45 @@ func TestAccountProxySupplierSurface(t *testing.T) {
 		// 创建面的响应体走的是 toAPIAccount（与单读同一函数），故"仓储未展开 ⇒ 两个
 		// null"在此按投影本身钉住：POST 面不可能绕过那份契约（它没有第二条装配路径）。
 		pid := f.platform
-		created := toAPIAccount(&domain.Account{ID: 99, Name: "acc-created", ProxyID: &pid})
+		created := toAPIAccount(&domain.Account{ID: 99, Name: "acc-created", ProxyID: &pid}, domain.PlatformAccountScope())
 		require.Nil(t, created.ProxyId, "创建响应：仓储未展开 ⇒ proxy_id 为 null")
 		require.Nil(t, created.ProxyName, "创建响应：仓储未展开 ⇒ proxy_name 为 null")
 	})
+}
+
+// 即使改绑为供应商自己的代理，历史诊断也不能随列表、详情或写回下发。
+func TestAccountFailureAudience(t *testing.T) {
+	f := newAccountProxyFixture(t)
+	call := f.supplierCall(t)
+	seedHandlerAccount(f.store, 12, "failed", proxyTestSupplierUID)
+	a := f.store.accs[12]
+	a.ProxyID, a.FailureEpoch = &f.platform, 1
+	reason := "transport stopped (proxy_id=" + itoa(f.platform) + " http://proxy.example.com:3128)"
+	at := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, f.store.FailAccountCAS(t.Context(), a.ID, a.IdentityRevision, a.FailureEpoch, domain.FailureSourceRule, at, reason))
+
+	stageAccountProxy(f.store, a.ID, f.privateRow)
+	rec := call(http.MethodPatch, "/accounts/12", `{"proxy_id":`+itoa(f.private)+`}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var supplier Account
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &supplier))
+	require.Nil(t, supplier.LastError)
+	require.Equal(t, new(domain.FailureSourceRule), supplier.FailureSource)
+	require.Equal(t, &at, supplier.FailedAt)
+	require.Equal(t, &f.private, supplier.ProxyId)
+	require.Equal(t, new(proxyTestPrivateName), supplier.ProxyName)
+	for _, path := range []string{"/accounts", "/accounts/12"} {
+		rec := call(http.MethodGet, path, "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.NotContains(t, rec.Body.String(), "proxy.example.com:3128")
+		require.Contains(t, rec.Body.String(), proxyTestPrivateName)
+	}
+
+	// 仓储读会复制行；直接投影同一个对象才能发现转换器原地清空字段。
+	require.Nil(t, toAPIAccount(a, domain.SupplierAccountScope(proxyTestSupplierUID)).LastError)
+	admin := toAPIAccount(a, domain.PlatformAccountScope())
+	require.NotNil(t, admin.LastError)
+	require.Equal(t, reason, *admin.LastError)
 }
 
 // TestAccountPatchFromBodyProxyID 字段级：与 supplier_user_id 共用同一份三态投影，

@@ -385,7 +385,7 @@ func TestAttemptLogLaneAndFormatProjection(t *testing.T) {
 			p.SetAttemptLogs(sink)
 			attempt := scheduler.Attempt{Ordinal: 3, AccountID: 7, Lane: tc.lane}
 			p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
-				"req-proj", tc.format, nil, "boom", 12*time.Millisecond, "")
+				"req-proj", tc.format, nil, "boom", 12*time.Millisecond)
 
 			rows := sink.snapshot()
 			require.Len(t, rows, 1)
@@ -409,7 +409,7 @@ func TestSetAttemptLogsRejectsTypedNil(t *testing.T) {
 	require.NotPanics(t, func() {
 		attempt := scheduler.Attempt{Ordinal: 1, AccountID: 1}
 		p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
-			"req", domain.FormatOpenAIChat, nil, "x", time.Millisecond, "")
+			"req", domain.FormatOpenAIChat, nil, "x", time.Millisecond)
 	}, "未装配/typed nil ⇒ 写点 no-op，不得 panic")
 }
 
@@ -425,13 +425,17 @@ func TestAttemptLogsFatal4xxExhaustedSameErrorType(t *testing.T) {
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 		scheduler.AttemptPlanIdentity{RequestID: "req-fatal-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
-	p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+	w := httptest.NewRecorder()
+	p.failoverLoopWithPlan(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		domain.FormatOpenAIChat, "req-fatal-4xx", 10, time.Now(), "gpt-4o", nil,
 		sel, plan, attempt, attemptState{},
 		fatalPipelineAttempt{code: http.StatusUnauthorized, err: &codexsdk.RefreshOAuthError{}}, &httpSink{}, false)
+	require.Equal(t, 502, w.Code)
+	require.Equal(t, "upstream rejected request", gjsonString(w.Body.Bytes(), "error.message"))
 
 	rows := sink.snapshot()
 	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].ErrorMessage)
 	require.Equal(t, string(domain.Err4xx), rows[0].ErrorType, "attempt 行：401 ⇒ Err4xx")
 	require.Equal(t, "4xx", rows[0].Outcome)
 	require.EqualValues(t, 1, rows[0].Ordinal)
@@ -443,6 +447,7 @@ func TestAttemptLogsFatal4xxExhaustedSameErrorType(t *testing.T) {
 		require.Equal(t, domain.Err4xx, row.ErrorType,
 			"err_logs 的 fatal 行与耗尽行都必须是 Err4xx（不能一个 4xx 一个 5xx）")
 		require.Equal(t, http.StatusUnauthorized, row.StatusCode)
+		require.Equal(t, rows[0].ErrorMessage, row.ErrorMessage)
 		require.NotNil(t, row.AttemptOrdinal)
 		require.EqualValues(t, rows[0].Ordinal, *row.AttemptOrdinal, "两表指向同一个 attempt")
 	}
