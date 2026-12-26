@@ -369,6 +369,8 @@ func TestRiskWSDeclaration(t *testing.T) {
 		{"plain error keeps health", `{"type":"error","status":400,"code":"cyber_policy","response":{"error":{"code":"usage_limit_reached"}}}`, 429, true},
 		{"failed owns response", `{"type":"response.failed","error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, 400, true},
 		{"rejected ignores sibling", `{"type":"response.rejected","error":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`, 400, false},
+		{"failed ignores deeper code", `{"type":"response.failed","response":{"error":{"code":"invalid_prompt","error":{"code":"cyber_policy"}}}}`, 400, false},
+		{"rejected owns direct code", `{"type":"response.rejected","response":{"error":{"code":"cyber_policy","error":{"code":"usage_limit_reached"}}}}`, 429, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, peers := newWSRoundSession(t, credential.TypeCodexPAT, 4)

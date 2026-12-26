@@ -2,8 +2,10 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -148,6 +150,80 @@ func TestAdmissionWSReaderDefersPayloadAndKeepsLimit(t *testing.T) {
 	}
 	_, _, err := r.read()
 	require.ErrorIs(t, err, websocket.ErrMessageTooBig, "only the relay should hit the message size limit")
+}
+
+// Split the second uncompressed message exactly after its masked header. A
+// read for the payload proves the relay has already consumed the header.
+type wsPayloadGate struct {
+	net.Conn
+	remaining       int
+	reading, resume chan struct{}
+}
+
+func (c *wsPayloadGate) Read(buf []byte) (int, error) {
+	if c.remaining > 0 {
+		n, err := c.Conn.Read(buf[:min(len(buf), c.remaining)])
+		c.remaining -= n
+		return n, err
+	}
+	if c.remaining == 0 {
+		c.remaining--
+		close(c.reading)
+		<-c.resume
+	}
+	return c.Conn.Read(buf)
+}
+
+type wsGatedUpgrade struct {
+	http.ResponseWriter
+	gate *wsPayloadGate
+}
+
+func (w wsGatedUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	w.gate.Conn = conn
+	return w.gate, rw, err
+}
+
+func TestAdmissionWSFollowupHeaderPrecedesActivation(t *testing.T) {
+	s, peers := newWSRoundSession(t, credential.TypeSIWC, 4)
+	s.p.risk, s.p.bill = newGatewayRisk(t, "observe"), riskHooks(t)
+	gate := &wsPayloadGate{remaining: 6 + len(riskWSCreate) + 6, reading: make(chan struct{}), resume: make(chan struct{})}
+	done := make(chan struct{})
+	s.done = done
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		s.p.HandleResponsesWS(wsGatedUpgrade{w, gate}, r)
+	}))
+	t.Cleanup(gw.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, _, err := websocket.Dial(ctx, "ws"+gw.URL[4:]+"/v1/responses", &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer ck-1"}}})
+	require.NoError(t, err)
+	s.client = client
+	t.Cleanup(func() { _ = client.CloseNow() })
+	t.Cleanup(func() {
+		select {
+		case <-gate.resume:
+		default:
+			close(gate.resume)
+		}
+	})
+	require.NoError(t, client.Write(ctx, websocket.MessageText, []byte(riskWSCreate)))
+	s.acceptFirst(t, peers)
+	s.reply(t, riskFailed)
+	require.NoError(t, client.Write(ctx, websocket.MessageText, []byte(riskWSCreate)))
+	waitAdmissionWSDone(t, gate.reading)
+	riskMode(t, s.p.risk, "enforce")
+	riskReady(t, s.p.risk, "ws")
+	close(gate.resume)
+	readResponsesWSFrame(t, s.peer)
+	s.reply(t, riskCompleted("b"))
+	s.create(t)
+	s.reply(t, riskCompleted("c"))
+	rows, _ := s.finish(t, ResultSuccess)
+	checkRiskSplit(t, roundRowOf(t, rows, 2), false)
+	checkRiskSplit(t, roundRowOf(t, rows, 3), true)
 }
 
 func TestAdmissionWSQueuedFramesAndConnectionOwnership(t *testing.T) {

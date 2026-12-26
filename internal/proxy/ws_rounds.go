@@ -718,7 +718,10 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 		failure = classifyPayloadFailure(pe, event.status, pe.Error())
 		if p.risk.CanObserve() && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
 			code := pe.Code
-			if kind == respFrameError && event.failure != nil {
+			if kind == respFrameFailed || kind == respFrameRejected {
+				// The terminal owns response.error itself, not an envelope inside it.
+				code = riskDeclaration(f, riskTerminalFrame)
+			} else if kind == respFrameError && event.failure != nil {
 				// A plain error owns error.code (or code), not response.error.
 				code = riskDeclaration(f, riskErrorFrame)
 			}

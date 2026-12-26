@@ -46,16 +46,23 @@ func (r *wsAdmissionRead) start(ctx context.Context, p *Proxy) <-chan struct{} {
 		}()
 		defer worker.CatchPanic("ws-admission-read", p.log)
 		r.err = context.Canceled // fail closed even if Reader panics
-		r.typ, r.reader, r.err = r.client.Reader(ctx)
-		if r.err == nil && p.risk != nil && p.bill != nil {
-			r.started = time.Now().UnixNano() // can precede or follow promotion
-		}
+		r.header(ctx, p)
 	}()
 	return peer
 }
 
+// Both readers timestamp the header, never the last fragment of a create.
+func (r *wsAdmissionRead) header(ctx context.Context, p *Proxy) {
+	r.typ, r.reader, r.err = r.client.Reader(ctx)
+	if r.err == nil && p.risk != nil && p.bill != nil {
+		r.started = time.Now().UnixNano()
+	}
+}
+
 func (r *wsAdmissionRead) read() (websocket.MessageType, []byte, error) {
-	<-r.done
+	if r.done != nil {
+		<-r.done
+	}
 	if r.err != nil {
 		return 0, nil, r.err
 	}
