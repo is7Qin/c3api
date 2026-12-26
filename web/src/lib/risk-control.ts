@@ -7,6 +7,7 @@ import type { components } from './api/schema.d.ts'
 
 type RiskFilter = components['schemas']['RiskFilter']
 type RiskMode = components['schemas']['RiskMode']
+type RiskPolicy = components['schemas']['RiskPolicy']
 type RiskPage = components['schemas']['RiskPage']
 export type RiskDraft = Partial<Record<Exclude<keyof RiskFilter, 'limit' | 'cursor'>, string>>
 
@@ -19,13 +20,15 @@ const isMode = (value: string): value is RiskMode => value === 'off' || value ==
 const isInteger = (value: string, min: number, max = Number.MAX_SAFE_INTEGER) =>
   /^\d+$/.test(value) && Number(value) >= min && Number(value) <= max
 
-export function buildRiskPolicy(mode: string, hours: string, capacity: string): components['schemas']['RiskPolicy'] | null {
+export function buildRiskPolicy(mode: string, hours: string, capacity: string): RiskPolicy | null {
   if (!isMode(mode) || !isInteger(hours, 1, 168) || !isInteger(capacity, 1, 100000)) return null
   return { mode, ttl_hours: Number(hours), capacity: Number(capacity) }
 }
 
-export function confirmEnforce(current: RiskMode, next: RiskMode) {
-  return current !== 'enforce' && next === 'enforce'
+// A cached GET cannot prove enforcement is still active. Only the dialog's
+// approval of this exact PUT can authorize a save targeting Enforce.
+export function confirmEnforce(next: RiskPolicy, approved?: RiskPolicy) {
+  return next.mode === 'enforce' && (approved?.mode !== next.mode || approved.ttl_hours !== next.ttl_hours || approved.capacity !== next.capacity)
 }
 
 export function buildRiskFilter(draft: RiskDraft, limit = 20): RiskFilter | null {

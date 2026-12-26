@@ -61,18 +61,33 @@ test('invalid filters never silently widen a search or round a numeric ID', () =
   for (const limit of [0, 1.5, 101]) assert.equal(buildRiskFilter({}, limit), null)
 })
 
-test('policy accepts whole hours and capacity within bounds; only entering enforce needs confirmation', () => {
+test('policy accepts whole hours and capacity within bounds; every save targeting enforce needs confirmation', () => {
   assert.deepEqual(buildRiskPolicy('off', '1', '1'), { mode: 'off', ttl_hours: 1, capacity: 1 })
   assert.deepEqual(buildRiskPolicy('observe', '168', '100000'), { mode: 'observe', ttl_hours: 168, capacity: 100000 })
   assert.deepEqual(buildRiskPolicy('enforce', '24', '100000'), { mode: 'enforce', ttl_hours: 24, capacity: 100000 })
   for (const v of ['', '0', '1.4', '169']) assert.equal(buildRiskPolicy('off', v, '100'), null)
   for (const v of ['', '0', '2e3', '100001']) assert.equal(buildRiskPolicy('observe', '24', v), null)
   assert.equal(buildRiskPolicy('other', '24', '100'), null)
-  assert.equal(confirmEnforce('observe', 'enforce'), true)
-  assert.equal(confirmEnforce('off', 'enforce'), true)
-  assert.equal(confirmEnforce('enforce', 'enforce'), false)
-  assert.equal(confirmEnforce('enforce', 'off'), false)
-  assert.equal(confirmEnforce('off', 'observe'), false)
+  assert.equal(confirmEnforce(buildRiskPolicy('enforce', '24', '100')!), true)
+  assert.equal(confirmEnforce(buildRiskPolicy('off', '24', '100')!), false)
+  assert.equal(confirmEnforce(buildRiskPolicy('observe', '24', '100')!), false)
+})
+
+test('a second editor disabling enforcement makes a stale hours-only PUT a potential activation', () => {
+  const tabA = new QueryClient(), tabB = new QueryClient()
+  const key = ['risk-policy', 0]
+  const initial = buildRiskPolicy('enforce', '24', '100')!
+  for (const tab of [tabA, tabB]) tab.setQueryData(key, initial)
+  tabB.setQueryData(key, { ...initial, mode: 'off' })
+  const stale = tabA.getQueryData<typeof initial>(key)!
+  const edited = buildRiskPolicy(stale.mode, '48', String(stale.capacity))!
+  assert.equal(tabB.getQueryData<typeof initial>(key)?.mode, 'off')
+  assert.equal(confirmEnforce(edited), true)
+  assert.equal(confirmEnforce(edited, initial), true, 'an approval for different hours cannot be reused')
+  assert.equal(confirmEnforce(edited, { ...edited, capacity: 50 }), true)
+  assert.equal(confirmEnforce(edited, { ...edited, mode: 'off' }), true)
+  assert.equal(confirmEnforce(edited, { ...edited }), false)
+  tabA.clear(); tabB.clear()
 })
 
 const row: components['schemas']['RiskSession'] = {
@@ -192,6 +207,47 @@ test('SSR shows global capacity warning and escaped ID, and distinguishes no mat
   assert.match(html, /<h1[^>]*>Risk Control<\/h1>/)
   await i18n.changeLanguage('zh-CN')
   assert.match(render().match(/<h1[^>]*>.*?<\/h1>/)?.[0] ?? '', /<h1[^>]*>风控中心<\/h1>/)
+})
+
+test('a failed candidate query shows a local safe retry and leaves the numeric ID picker available', async t => {
+  const vite = await testServer(t)
+  Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'en' }, configurable: true })
+  const { default: i18n } = await vite.ssrLoadModule('/src/lib/i18n.ts')
+  const { default: RiskControl } = await vite.ssrLoadModule('/src/pages/risk-control.tsx')
+  const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false, refetchOnMount: false } } })
+  t.after(() => client.clear())
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(RiskControl)))
+  render()
+  const key = ['risk-candidates', 'key_id', '']
+  const candidates = client.getQueryCache().find({ queryKey: key })!
+  candidates.setState({ status: 'error', error: new Error('backend detail') })
+  const html = render()
+  const picker = html.slice(html.indexOf('id="risk-key_id"'), html.indexOf('id="risk-group_id"'))
+  assert.ok(picker.includes(i18n.t('risk.candidatesFailed')) && picker.includes(i18n.t('common.retry')))
+  assert.ok(!html.includes('backend detail'))
+  client.setQueryData(key, [])
+  assert.ok(!render().includes(i18n.t('risk.candidatesFailed')))
+})
+
+test('the policy editor survives a failed policy refresh and keeps its save lifecycle during epoch reloads', async t => {
+  const vite = await testServer(t)
+  Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => 'en' }, configurable: true })
+  const { default: i18n } = await vite.ssrLoadModule('/src/lib/i18n.ts')
+  const { default: RiskControl } = await vite.ssrLoadModule('/src/pages/risk-control.tsx')
+  const { adminApi: api } = await vite.ssrLoadModule('/src/lib/api/client.ts')
+  const client = new QueryClient({ defaultOptions: { queries: { retryOnMount: false, refetchOnMount: false } } })
+  t.after(() => client.clear())
+  const render = () => renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(RiskControl)))
+  const key = ['risk-policy', 0]
+  client.setQueryData(key, { mode: 'observe', ttl_hours: 24, capacity: 100 })
+  client.getQueryCache().find({ queryKey: key })!.setState({ status: 'error', error: new Error('not-for-display') })
+  const error = render()
+  assert.ok(error.includes(i18n.t('risk.policyFailed')) && !error.includes('not-for-display'))
+  assert.match(error.match(/<input[^>]*id="risk-hours"[^>]*>/)?.[0] ?? '', /disabled/)
+  client.setQueryData(['risk-epoch'], 1)
+  const options = t.mock.method(client, 'defaultMutationOptions')
+  render()
+  assert.ok(options.mock.calls.some(c => c.result?.mutationFn === api.updateRiskPolicy), 'refresh must not unmount the draft owner')
 })
 
 test('a delayed save or release after remount refreshes both reads; a late PUT result never supersedes a newer save', async t => {

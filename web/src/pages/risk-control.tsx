@@ -66,36 +66,45 @@ function useCandidates(field: Entity) {
     staleTime: 60_000,
     placeholderData: keepPreviousData,
   })
-  return { field, open, onOpenChange: setOpen, onInputChange: setTerm, options: candidates.data ?? [], loading: candidates.isFetching }
+  return {
+    field, open: open && !candidates.isError, onOpenChange: setOpen, onInputChange: setTerm,
+    options: candidates.data ?? [], loading: candidates.isFetching,
+    retry: candidates.isError ? () => void candidates.refetch() : undefined,
+  }
 }
 
 function PolicyEditor({ policy, busy, refresh, modes }: {
-  policy: Policy; busy: boolean; refresh: () => void; modes: Record<Policy['mode'], string>
+  policy?: Policy; busy: boolean; refresh: () => void; modes: Record<Policy['mode'], string>
 }) {
   const { t } = useTranslation()
   const [draft, setDraft] = useState<Partial<Record<keyof Policy, string>>>({})
-  const [confirm, setConfirm] = useState(false)
-  const mode = draft.mode ?? policy.mode
-  const hours = draft.ttl_hours ?? String(policy.ttl_hours)
-  const capacity = draft.capacity ?? String(policy.capacity)
-  const next = buildRiskPolicy(mode, hours, capacity)
+  const [confirm, setConfirm] = useState<Policy | null>(null)
   const save = useMutation({
     mutationFn: api.updateRiskPolicy,
     gcTime: 0,
     onSettled: refresh,
     onSuccess: () => {
-      setConfirm(false)
       setDraft({})
       toast.add({ title: t('risk.saved'), type: 'success' })
     },
     onError: () => toast.add({ title: t('risk.saveFailed'), type: 'error' }),
   })
+  // Keep edits and the in-flight mutation mounted across refreshes, not approval.
+  if (confirm && (busy || !policy)) setConfirm(null)
+  if (!policy) return null
+  const mode = draft.mode ?? policy.mode
+  const hours = draft.ttl_hours ?? String(policy.ttl_hours)
+  const capacity = draft.capacity ?? String(policy.capacity)
+  const next = buildRiskPolicy(mode, hours, capacity)
   const disabled = busy || save.isPending
   const unchanged = next?.mode === policy.mode && next.ttl_hours === policy.ttl_hours && next.capacity === policy.capacity
-  const submit = () => {
-    if (!next || disabled || unchanged) return
-    if (confirmEnforce(policy.mode, next.mode) && !confirm) setConfirm(true)
-    else save.mutate(next)
+  const submit = (approved?: Policy) => {
+    if (!next || disabled || unchanged || (approved && next.mode !== 'enforce')) return
+    if (confirmEnforce(next, approved)) setConfirm(next)
+    else {
+      setConfirm(null)
+      save.mutate(next)
+    }
   }
   return (
     <>
@@ -111,21 +120,21 @@ function PolicyEditor({ policy, busy, refresh, modes }: {
           <Input id="risk-capacity" type="number" min={1} max={100000} required value={capacity} disabled={disabled}
             onChange={e => setDraft({ ...draft, capacity: e.target.value })} />
         </div>
-        <Button className="lg:justify-self-end" disabled={disabled || !next || unchanged} onClick={submit}>
+        <Button className="lg:justify-self-end" disabled={disabled || !next || unchanged} onClick={() => submit()}>
           {save.isPending ? t('common.saving') : t('common.saveChanges')}
         </Button>
       </div>
       {!next && <p role="alert" className="text-destructive">{t('risk.policyInvalid')}</p>}
       <p className="text-xs text-muted-foreground">{t('risk.retention')}</p>
-      <Dialog open={confirm} onOpenChange={open => { if (!save.isPending) setConfirm(open) }}>
+      <Dialog open={!!confirm} onOpenChange={open => { if (!open) setConfirm(null) }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('risk.confirmTitle')}</DialogTitle>
             <DialogDescription>{t('risk.confirmAll')}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" disabled={save.isPending} onClick={() => setConfirm(false)}>{t('common.cancel')}</Button>
-            <Button disabled={disabled || !next} onClick={submit}>{t('risk.confirmSave')}</Button>
+            <Button variant="outline" onClick={() => setConfirm(null)}>{t('common.cancel')}</Button>
+            <Button disabled={disabled || !next || unchanged} onClick={() => confirm && submit(confirm)}>{t('risk.confirmSave')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -219,9 +228,9 @@ export default function RiskControl() {
           <h2 className="font-medium">{t('risk.policy')}</h2>
           <p className="text-muted-foreground">{t('risk.billing')}</p>
         </div>
+        <PolicyEditor policy={policy.data} busy={policy.isFetching || policy.isError} refresh={refresh} modes={modes} />
         {policy.isError ? error(t('risk.policyFailed'), () => void policy.refetch())
-          : !policy.data ? <Skeleton className="h-14" />
-          : <PolicyEditor policy={policy.data} busy={policy.isFetching} refresh={refresh} modes={modes} />}
+          : !policy.data && <Skeleton className="h-14" />}
       </Card>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -238,11 +247,12 @@ export default function RiskControl() {
       </Alert>}
       <Card className="p-4">
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
-          {entities.map(({ field, label, ...picker }) => (
+          {entities.map(({ field, label, retry, ...picker }) => (
             <div key={field} className="min-w-0 space-y-1.5">
               <Label htmlFor={`risk-${field}`}>{label}</Label>
               <FilterCombobox {...picker} id={`risk-${field}`} value={filters[field] ?? ''} placeholder={t('logs.filter.searchHint')}
                 onSelect={v => change({ [field]: v })} />
+              {retry && error(t('risk.candidatesFailed'), retry)}
             </div>
           ))}
           <div className="col-span-2 space-y-1.5">
