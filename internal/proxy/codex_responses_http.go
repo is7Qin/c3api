@@ -476,14 +476,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
-	streamCtx := ctx // immutable: the post-relay TTFT context must not escape into callbacks
 	backend := sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend
 	observeError := func(data []byte) {
 		if backend {
 			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
 		}
 		if p.risk.CanObserve() {
-			p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
+			p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
 		}
 	}
 	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
@@ -513,11 +512,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				if plan.mapper != nil {
 					observeError(ev.Data)
 				} else if p.risk.CanObserve() {
-					p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
+					p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
 				}
 			} else if (info.Rejected || info.Terminal && !info.usageTerminal()) && p.risk.CanObserve() {
 				// Raw source bytes survive a mapping/drop only for this callback.
-				p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
+				p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
 			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
 			counts.onFrame(info.Kind, ev.Data)
@@ -604,9 +603,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		sel.HandleOrDetached().StepIdentity()
 	}
 	ttft := sample.ttft
-	if ttft != nil {
-		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-	}
 	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
@@ -640,7 +636,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			o.BusinessFrameSent = true
 			o.Terminal = true
 			emitCodexOutcome(ctx, p, sel, o, nil)
-			p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start)), commitStateFor(framesSent, writeFailed, true)))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start))
+			l.TTFTMS = ttft
+			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
 			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
@@ -676,7 +674,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if f.ET == domain.ErrAbort {
 			// 0c 客户端侧结束（下行写不进去）：abort 行 + 不投递健康事件。
 			// clientCancel 由归因派生（序 0c ⇒ abort）。
-			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
+			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
 			return 0, nil, true, nil
 		}
 		if out.Committed() {
@@ -698,6 +696,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		o.Terminal = true
 		emitCodexOutcome(ctx, p, sel, o, timeoutHealth(f, framesSent))
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
+		l.TTFTMS = ttft
 		l.ErrorMessage = f.message()
 		p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 		return f.handled(readErr)
@@ -709,7 +708,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	o.BusinessFrameSent = true
 	o.Terminal = true
 	emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.KindOK})
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
+	l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrNone, ut, start))
+	l.TTFTMS = ttft
+	p.finish(sel, withCommit(l, CommitResponseStarted))
 	return http.StatusOK, nil, true, nil
 }
 

@@ -113,10 +113,8 @@ func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFo
 		cr: outcome.Usage.CacheReadTokens, cc: outcome.Usage.CacheCreationTokens,
 		cc1h: 0, calls: 0, tools: domain.ToolCallCounts{},
 	}
-	if outcome.Timing.TTFTMS != nil {
-		ctx = context.WithValue(ctx, ctxKeyTTFT{}, outcome.Timing.TTFTMS)
-	}
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, status, et, u, start)), commit)
+	l.TTFTMS = outcome.Timing.TTFTMS
 	// 中止/失败行必须留因：取归因文本（上游信封原文优先）。成功行 f 为零值 ⇒ NULL。
 	l.ErrorMessage = f.message()
 	// Single owner observation (quality + bounded flow) + health marking; the

@@ -267,7 +267,7 @@ func (r *round) usageSnapshot() usageTuple {
 //   - started 传 r.StartedAt ⇒ LatencyMS = 本轮到结算的耗时（不是连接总时长）；
 //   - CreatedAt 覆盖为轮起点（buildLog 默认落库时刻——单轮车道保持该默认，
 //     多轮车道的 created_at 必须是轮起点，见 createdAt 注释）；
-//   - TTFTMS 取本轮首帧耗时（buildLog 不设该列；ctx 里那份是连接级的）。
+//   - TTFTMS 取本轮首帧耗时，无首帧则 nil；不跨轮继承。
 //
 // u 形参**保留**（调用点零改动：round.go/ws_report.go/ws_relay.go/round_test.go
 // 仍传 r.usage/rd.usage；token 分量由实参给），函数体内只用 round.counts 覆盖

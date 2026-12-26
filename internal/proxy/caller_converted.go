@@ -311,9 +311,6 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
 			err = gw.closeArrayIfNeeded(out)
 		}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		if target == domain.FormatGemini {
 			sampled.it, sampled.ot, sampled.cr = gusage.tuple()
 		} else if target == domain.FormatAnthropic {
@@ -370,6 +367,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			}
 			p.observeDispatchOutcome(ctx, outcome, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, logStatusForFailure(f), f.ET, u, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -382,7 +380,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
 		// 成功出口复用同一元组（total 由 buildLog 按分量合成，见上）。
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start))
+		l.TTFTMS = ttft
+		p.finish(sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 

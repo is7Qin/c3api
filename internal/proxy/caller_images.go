@@ -122,9 +122,6 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			},
 		})
 		resp.Body.Close()
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		u := usageTuple{ii: imgII, io: imgIO, calls: imgCount}
 		usage := AttemptUsage{InputTokens: imgII, OutputTokens: imgIO, CallCount: imgCount}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
@@ -146,6 +143,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 				outcome := mergeDispatchBase(ctx, imagesOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultClientCancel, 0, CommitResponseStarted, ttft != nil, true, false))
 				p.observeDispatchOutcome(ctx, outcome, nil)
 				l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, logStatusForFailure(f), f.ET, u, start))
+				l.TTFTMS = ttft
 				l.ErrorMessage = f.message()
 				// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 				// clientCancel 由出口归因派生（0a）。
@@ -168,6 +166,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			outcome := mergeDispatchBase(ctx, imagesOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultFailed, AttemptStatus(code), commit, business, true, false))
 			p.observeDispatchOutcome(ctx, outcome, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, logStatusForFailure(f), f.ET, u, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0b/0c）。
@@ -177,7 +176,9 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 		outcome := mergeDispatchBase(ctx, imagesOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultSuccess, 200, CommitResponseStarted, true, true, false))
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, 200, domain.ErrNone, u, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, 200, domain.ErrNone, u, start))
+		l.TTFTMS = ttft
+		p.finish(sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 

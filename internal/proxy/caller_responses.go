@@ -188,9 +188,6 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				err = t
 			}
 		}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
 		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
 		if err != nil {
@@ -244,6 +241,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
@@ -258,7 +256,9 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		oc.BusinessFrameSent = true
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
+		l.TTFTMS = ttft
+		p.finish(sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 	reqModel := gjson.GetBytes(body, "model").String()

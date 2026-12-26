@@ -467,6 +467,7 @@ func TestImagesStreamDirectBilling(t *testing.T) {
 	l := store.logs[0]
 	require.Equal(t, domain.FormatOpenAIImages, l.Format)
 	require.Equal(t, domain.ErrNone, l.ErrorType)
+	require.NotNil(t, l.TTFTMS, "图片直通按上游首帧计时")
 	require.Equal(t, int64(2), l.CallCount, "count = completed 帧数累积（partial/DONE 不计）")
 	require.Equal(t, int64(2000), l.InputTokens, "usage 取末个 completed 帧（覆盖语义）")
 	require.Equal(t, int64(8000), l.OutputTokens)

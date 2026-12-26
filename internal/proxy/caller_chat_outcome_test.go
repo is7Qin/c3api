@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -50,6 +51,37 @@ func TestChatOutcomeSuccessIsTerminalResponseStarted(t *testing.T) {
 	require.Equal(t, AttemptStatus(200), o.HTTPStatus)
 	require.NotNil(t, o.Timing.TTFTMS)
 	require.Equal(t, int64(12), *o.Timing.TTFTMS)
+}
+
+func TestAttemptTimingFormatOutcome(t *testing.T) {
+	ctx := t.Context()
+	start := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	sel := &api.Selection{TemplateID: 1, AccountID: 1, Model: "gpt-4o"}
+	base := chatDispatchedBase(sel, "req-1", sel.Model, start)
+	store := &captureLogStore{}
+	p := &Proxy{cfg: Config{UsageCapture: true}, rec: usageRecorder(store)}
+	record := func(ttft *int64) {
+		o := chatOutcomeForSuccess(base, ttft, usageTuple{it: 1})
+		if err := p.reportChatOutcome(ctx, o, sel, "req-1", 10, sel.Model, start, streamFailure{}, o.Commit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var zero int64
+	record(&zero)
+	record(nil)
+	rows := drainLogs(t, p, store)
+	require.Len(t, rows, 2)
+	require.NotNil(t, rows[0].TTFTMS)
+	require.Zero(t, *rows[0].TTFTMS)
+	require.Same(t, &zero, rows[0].TTFTMS)
+	require.Nil(t, rows[1].TTFTMS)
+
+	// 保留 chat/Gemini 共用的整条建行路径，只排除入队扩容。
+	p.cfg.UsageCapture = false
+	without := testing.AllocsPerRun(1000, func() { record(nil) })
+	with := testing.AllocsPerRun(1000, func() { record(&zero) })
+	t.Logf("allocs/record: nil=%v measured=%v", without, with)
+	require.Equal(t, without, with, "已有 TTFT 不应再分配载体")
 }
 
 func TestChatOutcomeClientCancelHasExactlyOneCommitState(t *testing.T) {

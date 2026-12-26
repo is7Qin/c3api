@@ -62,8 +62,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		var it, ot, cr, cc int64
 		// TTFT 采集（首 token 时间毫秒）：首个 SSE 帧（任意事件）到达时间——
 		// 统一写出前 seam 回调（Mapper 之后、写缓冲之前），与客户端感知首 chunk
-		// 最接近；单帧旁路零成本（time.Now 一次 + 毫秒换算）。首帧后写入 ctx
-		// （logWithCtx 读取）；无首 token 路径（Relay 前失败）不写入 → nil。
+		// 最接近；本跳 outcome 和日志共用首帧采样，无首帧则 nil。
 		var ttft *int64
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
@@ -87,9 +86,6 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 			},
 		})
 		resp.Body.Close()
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		if err != nil {
 			err = redactStreamPayload(err, upstreamKeyOf(sel))
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。

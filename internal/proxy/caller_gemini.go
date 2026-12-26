@@ -123,9 +123,6 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 		// gemini 上游没有缓存写（cc）/宿主工具（calls/tools）信号：显式零值。
 		u := usageTuple{it: it, ot: ot, cr: cr, cc: 0, cc1h: 0, calls: 0, tools: domain.ToolCallCounts{}}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
 		if err != nil {
 			err = redactStreamPayload(err, upstreamKeyOf(sel))

@@ -960,10 +960,11 @@
       `err_logs` 由 BASE 的 1 行变 **0 行**（错误事实只在 `attempt_logs`；`err_logs` 只在
       耗尽/终态/本地拒绝落）——以 `err_logs` 统计错误率的看板看不到「已恢复的失败尝试」，
       需知悉。
-    - **TTFT 口径**：零语义交付失败的 err 行 `TTFTMS` 为 **NULL**（`writeFailoverExhausted`
-      用入口 ctx 建行，不带 `ctxKeyTTFT{}`）；TTFT 事实仍进派发观测
-      `AttemptTiming.TTFTMS`（`carryStreamUsage`，见 `codex_responses_http_test.go` 的
-      `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）。已交付形态的失败行照旧带 TTFT。
+    - **TTFT 按尝试归属**：SSE 中继出口把本跳采样的 `*int64` 直接写入对应行（Chat/Gemini 共用
+      `reportFormatOutcome` 读取 `outcome.Timing.TTFTMS`），0 毫秒不等于未测；不经 ctx 或 `reqMeta`。
+      零语义交付交回骨架时，`carryStreamUsage` 仍把采样交给本跳派发观测（见
+      `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）；`writeFailoverExhausted` 建的耗尽行 `TTFTMS`
+      恒为 **NULL**，不继承任何一跳的采样。已交付失败行保留本跳 TTFT。
     - **客户端面变化（已声明）**：零语义交付的流失败不再补 SSE 错误帧（客户端也看不到截断
       原文）——无心跳/未提交形态落 **HTTP 错误面**（502 + 规则归一文案，截断原文进
       `err_logs.error_message`）；已被网关心跳提交的形态只写**一组** SSE 错误帧。上游注释帧在

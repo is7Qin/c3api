@@ -222,6 +222,7 @@ func TestStreamFailureH5DownstreamWriteFailureAfterFramesIsSentAmbiguous(t *test
 	raw := storeRows(store)
 	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 1}, inbandTracks(raw), "rows=%+v", raw)
 	row := failureRow(t, raw)
+	require.NotNil(t, row.TTFTMS, "尾帧写失败的中止行保留首帧时间")
 	require.Equal(t, domain.ErrAbort, row.ErrorType, "序 0c：客户端侧结束")
 	requireCommitState(t, row, CommitSentAmbiguous)
 	require.True(t, commitStateBillable(row.CommitState), "写过业务帧 ⇒ 可计费")
@@ -321,7 +322,11 @@ func TestStreamFailureH7DispatchedFailureOutcomesValidate(t *testing.T) {
 		p := newInbandChatProxy(t, up.URL, 0, store)
 		_, fc := wireObserverHarness(t, p)
 		_ = postChatStream(t, p)
-		requireValidOutcomes(t, fc.snapshot())
+		outcomes := fc.snapshot()
+		requireValidOutcomes(t, outcomes)
+		require.Len(t, outcomes, 1)
+		require.NotNil(t, outcomes[0].Timing.TTFTMS)
+		require.Same(t, outcomes[0].Timing.TTFTMS, failureRow(t, drainLogs(t, p, store)).TTFTMS)
 	})
 
 	t.Run("codex HTTP 零帧写失败（网关超时）", func(t *testing.T) {
@@ -339,6 +344,8 @@ func TestStreamFailureH7DispatchedFailureOutcomesValidate(t *testing.T) {
 				require.Equal(t, CommitSentAmbiguous, o.Commit)
 
 				row := failureRow(t, storeRows(h.store))
+				require.Nil(t, o.Timing.TTFTMS, "仅心跳写失败，尚未收到真实载荷")
+				require.Nil(t, row.TTFTMS)
 				require.Equal(t, domain.ErrTimeout, row.ErrorType, "序 0b：网关预算到期（sentinel）⇒ timeout")
 				requireCommitState(t, row, CommitUpstreamResponded)
 			})
