@@ -40,6 +40,22 @@ func CodexLocalReject(err error) (code, message string) {
 	return "", ""
 }
 
+// CodexLocalRejectDiagnostic 仅为管理错误日志区分 SDK 本地拒绝原因，不回显错误原文。
+// 通用拒绝或未知错误返回空串，由调用方沿用原日志文案。
+func CodexLocalRejectDiagnostic(err error) string {
+	switch {
+	case errors.Is(err, codexsdk.ErrPlatformPreviousResponseNotFound):
+		return "invalid request body: previous_response_not_found"
+	case errors.Is(err, codexsdk.ErrPlatformChoiceConflict):
+		return "invalid request body: siwc_choice_conflict"
+	case errors.Is(err, codexsdk.ErrPlatformSearchHistory):
+		return "invalid request body: siwc_search_history"
+	case errors.Is(err, codexsdk.ErrPlatformLegacyHistory):
+		return "invalid request body: siwc_legacy_history"
+	}
+	return ""
+}
+
 // IsWSIdleTimeout 判定错误是否为 SDK WS 通道的读空闲超时（一次取帧等待里没有任何
 // 可交付帧；Ping/Pong 不续命）。归上游侧超时，不是网关自身预算到期。
 func IsWSIdleTimeout(err error) bool { return errors.Is(err, codexsdk.ErrWSIdleTimeout) }

@@ -29,19 +29,17 @@ const codexInvalidBodyWant = `{"error":{"message":"invalid request body","type":
 // commit_state=not_sent；MarkResult 0 次（规则事件提交数相对 rulesBefore 差值为 0
 // ——默认规则表对 4xx 无动作，只看健康投递会漏掉 MarkResult(Kind4xx)）、无健康
 // 投递、账号仍可用、并发槽已释放。
-func assertCodexLocalRejectLog(t *testing.T, p *Proxy, store *captureLogStore, rulesBefore uint64, format domain.RequestFormat, accounts ...int64) {
+func assertCodexLocalRejectLog(t *testing.T, p *Proxy, store *captureLogStore, rulesBefore uint64, format domain.RequestFormat, diagnostic string, accounts ...int64) {
 	t.Helper()
-	waitStoreLogs(t, store, 1)
-	require.NoError(t, p.rec.Close(context.Background()))
-	store.mu.Lock()
-	require.Len(t, store.logs, 1, "本地拒绝恰一行记录（无故障转移）")
-	lg := store.logs[0]
-	store.mu.Unlock()
+	require.Zero(t, p.rec.Pending(), "本地拒绝不写 usage_logs")
+	rows := preDeliveryCodexRows(t, p, store, 1)
+	require.Len(t, rows, 1, "本地拒绝恰一行记录（无故障转移）")
+	lg := rows[0]
 	require.Equal(t, http.StatusBadRequest, lg.StatusCode)
 	require.Equal(t, domain.Err4xx, lg.ErrorType)
 	require.Equal(t, format, lg.Format)
 	require.NotNil(t, lg.ErrorMessage)
-	require.Equal(t, codexInvalidBodyMsg, *lg.ErrorMessage)
+	require.Equal(t, diagnostic, *lg.ErrorMessage)
 	require.NotNil(t, lg.CommitState, "出网前拒绝：交付事实确定")
 	require.Equal(t, CommitNotSent.String(), *lg.CommitState)
 	require.Equal(t, rulesBefore, p.sched.RuleEventsSubmitted(), "本地拒绝 MarkResult 0 次（零规则事件）")
@@ -86,7 +84,7 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 			require.Equal(t, before+1, convLocalRejects.Load(), "conv_local_rejects 递增")
 			require.Zero(t, upc.callsN(), "未出网、不转移")
 			require.Zero(t, recorderCalls(failures), "不上报失效")
-			assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponses, 10, 20)
+			assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponses, "invalid request body", 10, 20)
 		})
 	}
 
@@ -108,7 +106,7 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 			require.JSONEq(t, codexInvalidBodyWant, rec.Body.String(), "转换车道同样是 OpenAI 错误形态")
 			require.Equal(t, before+1, convLocalRejects.Load())
 			require.Zero(t, upc.callsN())
-			assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIChat, 10, 20)
+			assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIChat, "invalid request body", 10, 20)
 		})
 	}
 
@@ -132,7 +130,7 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 		require.Equal(t, before+1, convLocalRejects.Load())
 		require.Zero(t, hooks.upgradesN(), "Dial 未拨号即返回、不转移")
 		require.Zero(t, recorderCalls(failures))
-		assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponsesWS, 10, 20)
+		assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponsesWS, "invalid request body", 10, 20)
 	})
 
 	t.Run("ws_dial_error_chain", func(t *testing.T) {
@@ -175,7 +173,7 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 		require.Empty(t, hooks.framesSnapshot(), "被拒首帧不出网")
 		require.Zero(t, recorderCalls(failures))
 		require.Equal(t, before+1, convLocalRejects.Load())
-		assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponsesWS, 10, 20)
+		assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponsesWS, "invalid request body", 10, 20)
 	})
 
 	t.Run("ws_first_frame_preserves_cause_not_body", func(t *testing.T) {

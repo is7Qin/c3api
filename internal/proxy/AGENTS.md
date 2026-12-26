@@ -484,8 +484,9 @@
   复用首帧映射；换模型须重连。SIWC 不能重叠 create。SDK 校验匹配活动 ID 的 `response.interrupt`
   （`discard_partial_items`）；转发不代表平台一定接受，`accepted` / `failed` 回执均不是生成终态。
 - **SIWC 输入兼容仅由 SDK 整形**（HTTP、HTTP→WS、原生 WS 同源）：兼容的明文 `agent_message`
-  和成对旧 shell / 客户端工具搜索历史转为标明来源的 user 数据，不新增可执行声明。支持的延迟工具
-  立即可见；`tool_choice` 按最终可见集合检查，无法保真的限制或内容拒绝，不能静默删任务或放宽选择。
+  和成对旧 shell 历史转为标明来源的 user 数据。合法 client `tool_search` 与配对发现历史原样保留，
+  裸声明过滤、不补 `execution`；保留支持的 `defer_loading` 与 `web_search.filters`，不把受限搜索降级为裸搜索。
+  `tool_choice` 按可见工具集合检查，无法保真的限制或内容拒绝，不能静默删任务或放宽选择。
 - 普通请求续接零 Redis（`TestContinuationOrdinaryRequestsZeroRedis`）；带 `previous_response_id`
   的首请求按计划和 `Selection.SkipContinuation` 决定是否查绑定。Codex 会话路径的 Redis 访问由 SDK
   会话簿按设计 §3 发生（本副本命中零 Redis，`TestCodexConversationLocalHitZeroRedis`），
@@ -515,8 +516,12 @@
   `unsupported_request`。其它形态错误沿用无 code 的 `invalid_request_error`，禁止按文案猜重放码。
   HTTP 未提交时回 400 `{"error":{…}}`，已提交只写一组 Responses 错误帧（`TestResponsesCommittedLocalReject`）；
   WS 回 `{"type":"error","status":400,"error":{…}}`。HTTP、WS 拨号/首帧由 `finishCodexInvalidBody`
-  记录 400/`Err4xx`/`not_sent`，WS 随后关闭。**后续帧**本地拒绝只计 `conv_local_rejects`、回错误帧，
-  不消耗在途轮、不建失败轮、连接继续。各处均不冷却、不换号、不把本地拒绝当上游派发结果。
+  记录 400/`Err4xx`/`not_sent`，WS 随后关闭。`sdkbridge.CodexLocalRejectDiagnostic` 只按错误链为
+  这条管理错误行选择固定文案：`invalid request body: siwc_choice_conflict`、`invalid request body: siwc_search_history`、
+  `invalid request body: siwc_legacy_history` 或 `invalid request body: previous_response_not_found`。
+  其它拒绝仍记 `invalid request body`，历史行不回填；个人错误日志按 4xx 规则投影，不直接显示诊断。
+  **后续帧**本地拒绝只计 `conv_local_rejects`、回错误帧，不写新行、不消耗在途轮、不建失败轮，连接继续。
+  各处均不冷却、不换号、不把本地拒绝当上游派发结果。
 - **流内账号级终止必须上报失效链**（spec `upstream-error-attribution` §2 A1）：
   `streamCodexResponsesCore`（HTTP 入口 + codex 通道）在 `sserelay.Relay` 返回后、
   `terminalCloseOut` 改写 `err` **之前**做一次

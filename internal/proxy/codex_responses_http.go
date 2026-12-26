@@ -355,7 +355,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// SDK 本地拒绝（§5.4）：客户端错误、未出网——本地 400 终止，不分类不转移。
 		if isCodexInvalidBody(err) {
-			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, out.LogFormat())
+			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, out.LogFormat(), err)
 			writeCodexInvalidBody(out.Writer(), err)
 			return 0, nil, true, nil
 		}
@@ -458,7 +458,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 后的新形态，首跳可能已用网关心跳提交 wire（§13 B1）：此时不能再
 		// WriteHeader/写 JSON，改只写一组 Responses 错误帧（记录面不变）。
 		if isCodexInvalidBody(err) {
-			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat)
+			p.finishCodexInvalidBody(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, err)
 			if delivery.isCommitted() {
 				writeCommittedStreamError(w, domain.FormatOpenAIResponses, codexInvalidBodyMsg)
 				return 0, nil, true, nil

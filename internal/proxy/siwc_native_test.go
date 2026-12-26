@@ -20,21 +20,24 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/usage"
 )
 
 const (
 	siwcBadAgent    = `"input":[{"type":"agent_message","encrypted_content":"private"}]`
 	siwcBadChoice   = `"tools":[{"type":"mcp"}],"tool_choice":"required"`
+	siwcBadSearch   = `"input":[{"type":"tool_search_output","execution":"client","call_id":"c1","tools":[]}]`
 	siwcStale       = `"previous_response_id":"private-id","input":[]`
 	siwcUnsupported = `{"type":"invalid_request_error","code":"unsupported_request","message":"Unsupported request content or tool choice."}`
 	siwcNotFound    = `{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response was not found."}`
 )
 
 func TestSIWCRejectBeforeDispatch(t *testing.T) {
-	for _, tc := range []struct{ name, body, want string }{
-		{"agent", siwcBadAgent, siwcUnsupported},
-		{"choice", siwcBadChoice, siwcUnsupported},
-		{"stale", siwcStale, siwcNotFound},
+	for _, tc := range []struct{ name, body, want, diagnostic string }{
+		{"agent", siwcBadAgent, siwcUnsupported, "invalid request body: siwc_legacy_history"},
+		{"choice", siwcBadChoice, siwcUnsupported, "invalid request body: siwc_choice_conflict"},
+		{"search", siwcBadSearch, siwcUnsupported, "invalid request body: siwc_search_history"},
+		{"stale", siwcStale, siwcNotFound, "invalid request body: previous_response_not_found"},
 	} {
 		for _, lane := range []string{"http", "http-ws", "native"} {
 			if lane != "native" && tc.name == "stale" {
@@ -58,8 +61,9 @@ func TestSIWCRejectBeforeDispatch(t *testing.T) {
 					}
 					p, failures = newTestCodexRespProxy(t, credential.TypeSIWC, accounts, up.URL, nil, nil, logs, withCodexResponsesTransport(tr))
 				}
-				srv := httptest.NewServer(AIRouter(p))
-				defer srv.Close()
+				attempts := &captureAttemptSink{}
+				p.SetAttemptLogs(attempts)
+				srv, barrier := newBarrierServer(t, AIRouter(p))
 				rules, before := p.sched.RuleEventsSubmitted(), ConvLocalRejects()
 				format := domain.FormatOpenAIResponses
 				if lane == "native" {
@@ -77,15 +81,35 @@ func TestSIWCRejectBeforeDispatch(t *testing.T) {
 					require.Equal(t, 400, resp.StatusCode, "%s", body)
 					require.JSONEq(t, `{"error":`+tc.want+`}`, string(body))
 				}
+				barrier.waitHandlers(t, 1, tc.name)
+				require.Empty(t, attempts.snapshot())
 				require.Empty(t, hooks.httpBodies())
 				require.Empty(t, hooks.requests())
 				require.Zero(t, hooks.upgradeCount())
 				require.Zero(t, recorderCalls(failures))
 				require.Equal(t, before+1, ConvLocalRejects())
-				assertCodexLocalRejectLog(t, p, logs, rules, format, 10, 20)
+				assertCodexLocalRejectLog(t, p, logs, rules, format, tc.diagnostic, 10, 20)
 			})
 		}
 	}
+	t.Run("upstream_400", func(t *testing.T) {
+		// 同一公开错误若来自上游，仍有真实派发，不计入本地拒绝。
+		const rejection = `{"error":` + siwcUnsupported + `}`
+		up, calls := newCodexHTTPUpstream(t, codexHTTPStep{status: 400, body: rejection})
+		testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
+		t.Cleanup(func() { testEgressRoundTripper = nil })
+		p, _ := newTestCodexRespProxy(t, credential.TypeSIWC,
+			map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at", "rt")}, up.URL, nil, nil, &captureLogStore{})
+		attempts := &captureAttemptSink{}
+		p.SetAttemptLogs(attempts)
+		before := ConvLocalRejects()
+		resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi"}`)
+		require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+		require.JSONEq(t, rejection, body)
+		require.Equal(t, 1, calls.callsN())
+		require.Len(t, attempts.snapshot(), 1)
+		require.Equal(t, before, ConvLocalRejects())
+	})
 }
 
 func TestSIWCNativeModelNoChange(t *testing.T) {
@@ -137,14 +161,17 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	defer up.Close()
 	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 	t.Cleanup(func() { testEgressRoundTripper = nil })
+	logs, errs := &captureLogStore{}, &captureLogStore{}
 	p, failures := newTestCodexRespProxy(t, credential.TypeSIWC,
 		map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at", "rt")}, up.URL,
-		map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: "upstream-b", Mode: domain.ModelMappingModeExplicit}}, nil, &captureLogStore{},
+		map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: "upstream-b", Mode: domain.ModelMappingModeExplicit}}, nil, logs,
 		func(tpl *domain.Template, _ *domain.Account, _ *scheduler.Config) {
 			tpl.SupportedFormats = []domain.RequestFormat{domain.FormatOpenAIResponsesWS}
 		})
-	srv := httptest.NewServer(http.HandlerFunc(p.HandleResponsesWS))
-	defer srv.Close()
+	p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, errs, nil)
+	attempts := &captureAttemptSink{}
+	p.SetAttemptLogs(attempts)
+	srv, barrier := newBarrierServer(t, http.HandlerFunc(p.HandleResponsesWS))
 	c := dialResponsesWS(t, srv)
 	defer c.CloseNow()
 	var peer *websocket.Conn
@@ -196,6 +223,7 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	require.Equal(t, output, tool.Get("input").Raw)
 	_ = c.CloseNow()
 	_ = peer.CloseNow()
+	barrier.waitHandlers(t, 1, "first connection")
 	peer = nil
 	c = dialResponsesWS(t, srv)
 	defer c.CloseNow()
@@ -209,6 +237,7 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 		{`"model":null,"input":[]`, `{"type":"invalid_request_error","message":"invalid request body"}`},
 		{alias + siwcBadAgent, siwcUnsupported},
 		{alias + siwcBadChoice, siwcUnsupported},
+		{alias + siwcBadSearch, siwcUnsupported},
 		// SDK 会把非 interrupt 的其它 type 重写成 create，不能借此绕过冻结映射。
 		{`"type":"other","model":"gpt-4o"`, `{"type":"invalid_request_error","message":"invalid request body"}`},
 		{`"type":"other","model":"other"`, `{"type":"invalid_request_error","message":"Reconnect to change the model."}`},
@@ -241,5 +270,18 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	reply(`{"type":"response.interrupt.accepted","response_id":"active"}`)
 	reply(`{"type":"response.incomplete","response":{"id":"active","incomplete_details":{"reason":"interrupted"}}}`)
 	create(alias, `"previous_response_id":"active","input":[]`, "active", "medium", "after")
+	_ = c.CloseNow()
+	_ = peer.CloseNow()
+	barrier.waitHandlers(t, 2, "second connection")
+	require.Equal(t, before+1, ConvLocalRejects(), "重叠 create 只拒绝一次")
 	require.Zero(t, recorderCalls(failures))
+	require.Empty(t, attempts.snapshot())
+	rows, errRows := drainSurface(t, p, logs, errs)
+	require.Empty(t, errRows)
+	require.Len(t, rows, 7, "只结算两条连接的四轮和三轮成功请求")
+	for i, want := range []int{1, 2, 3, 4, 1, 2, 3} {
+		require.Equal(t, http.StatusOK, rows[i].StatusCode)
+		require.Equal(t, domain.ErrNone, rows[i].ErrorType)
+		require.Equal(t, want, roundIndexSuffix(rows[i].RequestID), "拒绝不占轮号")
+	}
 }

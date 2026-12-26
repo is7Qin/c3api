@@ -7,6 +7,7 @@ package sdkbridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,23 +24,37 @@ import (
 )
 
 func TestSIWCWrappedLocalReject(t *testing.T) {
+	const unsupported = "Unsupported request content or tool choice."
 	for _, tc := range []struct {
-		err       error
-		code, msg string
+		err                   error
+		diagnostic, code, msg string
 	}{
-		{codexsdk.ErrPlatformPreviousResponseNotFound, "previous_response_not_found", "Previous response was not found."},
-		{codexsdk.ErrPlatformUnsupportedRequest, "unsupported_request", "Unsupported request content or tool choice."},
-		{codexsdk.ErrInvalidRequestBody, "", ""},
+		{codexsdk.ErrPlatformChoiceConflict, "invalid request body: siwc_choice_conflict", "unsupported_request", unsupported},
+		{codexsdk.ErrPlatformSearchHistory, "invalid request body: siwc_search_history", "unsupported_request", unsupported},
+		{codexsdk.ErrPlatformLegacyHistory, "invalid request body: siwc_legacy_history", "unsupported_request", unsupported},
+		{codexsdk.ErrPlatformPreviousResponseNotFound, "invalid request body: previous_response_not_found", "previous_response_not_found", "Previous response was not found."},
+		{codexsdk.ErrPlatformUnsupportedRequest, "", "unsupported_request", unsupported},
+		{codexsdk.ErrInvalidRequestBody, "", "", ""},
 	} {
-		wrapped := NewEnvelopeError(400, "private", &codexsdk.DialError{Err: tc.err})
-		require.True(t, IsInvalidBody(wrapped))
-		code, msg := CodexLocalReject(wrapped)
-		require.Equal(t, tc.code, code)
-		require.Equal(t, tc.msg, msg)
-		code, msg = CodexLocalReject(errors.New(tc.err.Error()))
-		require.Empty(t, code)
-		require.Empty(t, msg)
+		for _, err := range []error{
+			tc.err,
+			fmt.Errorf("private: %w", tc.err),
+			NewEnvelopeError(400, "private", &codexsdk.DialError{Err: tc.err}),
+		} {
+			require.True(t, IsInvalidBody(err))
+			code, msg := CodexLocalReject(err)
+			require.Equal(t, tc.code, code)
+			require.Equal(t, tc.msg, msg)
+			require.Equal(t, tc.diagnostic, CodexLocalRejectDiagnostic(err))
+
+			lookalike := errors.New(err.Error())
+			require.Empty(t, CodexLocalRejectDiagnostic(lookalike))
+			code, msg = CodexLocalReject(lookalike)
+			require.Empty(t, code)
+			require.Empty(t, msg)
+		}
 	}
+	require.Empty(t, CodexLocalRejectDiagnostic(nil))
 }
 
 // V20（spec §5.7 要求 6 / §8 V20）：平台面折叠 `configuration_update` 输入项，
