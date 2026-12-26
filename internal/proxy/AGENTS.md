@@ -394,8 +394,16 @@
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（REST 复用 `scanRequestFields` 的裸键首值，WS 取首帧）。
-  入口只记原始切片，物化只在 Codex 尝试里构造 `ConversationKey` 时发生；转换车道用入口
-  原始头与原始体。提取的标识只用于 `ConversationKey`（SHA-256）与粘性哈希，不额外写入报文或日志。
+  入口只记原始切片，会话簿只在 Codex 尝试里构造 `ConversationKey` 时物化；转换车道用入口
+  原始头与原始体。提取的标识用于 `ConversationKey`（SHA-256）与粘性哈希，不额外写入报文或日志。
+  **唯一有界例外**：`risk.go` 的可选计费策略只取显式粘性来源（Session-Id 优先；体键按完整 JSON 解码，
+  非空、无控制字符、最多 256 UTF-8 字节，排除凭据）。仅 Codex（含 SIWC）Responses 明确声明
+  `cyber_policy` 输入拒绝时，每请求或已确认 WS 轮最多一次，由 `risk.Engine` 在入队前独立复制，
+  原值仅在限时 Redis 管理记录中供管理员查看，不进日志、DB、指标或 Redis 键。词表与错误状态仍以 SDK 为准。
+  `enforce` 仅在后续同网关 Key ID、同会话的可计费文本行把缓存读移入普通输入；不改总量、缓存写、
+  上游或下行、质量观测、健康与重试。收尾查本地视图，不新增请求级 I/O；HTTP 用准入前的起点，WS
+  后续轮用已确认 create 的入站时间，不能确定归属或起点时不加价。`BillCacheAsInput` 只是交付判定前的
+  临时布尔值，计价入口消费并清除，不携带请求指针或标识。
   这不改变普通 HTTP 的 `RelayHeaders`，也不抹去独立的显式协议字段：Chat → Responses 与原生
   Responses 一样，静态上游可收到显式 `prompt_cache_key` 和 `prompt_cache_retention`（可信
   `request_patch` 最后生效）；SIWC 平台由 SDK 保留显式 body key、过滤 retention。两者都不根据
@@ -992,7 +1000,8 @@
   - `usageTuple` **没有 total 字段**，上游下发的 `total_tokens` 一律丢弃（同列不同义的历史
     缺陷就是「透传 vs 自算」并存）；提取函数只回 it/ot/cr/cc（`chatUsageFromResponse` /
     `responsesUsageFromResponse` 四返回值）。
-  - `InputTokens` 仍是**净额**（协议与计费口径都不变）；命中率分母是 gross，不是它。
+  - `InputTokens` 在提取与 `buildLog` 时仍是**净额**；命中率分母是 gross。仅上述会话策略命中时，
+    `applyBilling` 在计价快照前改计费行的净额与缓存读拆分，`TotalTokens` 和原协议口径不变。
   - **缓存分量的非负归一发生在 token 解析处（四读点），`buildLog` 只合成**（spec
     `2026-12-07-stats-cache-backlog` D9）：`usage_extract.go` 的 `usageFieldsFromInterval`
     （cr/cc，流式 chat/responses 共用）、`scanAnthropicUsageFrame` 的 `cache_read_input_tokens`

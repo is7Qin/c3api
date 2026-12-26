@@ -75,7 +75,7 @@ var frozenWorkerOrder = []string{
 	"contBindW", "convW", "quotaW", "pricingSync", "retention", "tempReclaim",
 	"subscriptionSweep", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
-	"accConcSync", "slotSessions", "disco", "listener", "authSync",
+	"accConcSync", "slotSessions", "risk", "disco", "listener", "authSync",
 }
 
 // TestWorkerOrderTable 钉住表本身：名字序列、可缺席槽恰好 6 个、可展开槽只有一个。

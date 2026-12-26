@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -14,11 +15,12 @@ import (
 // waits. The payload stays on the socket until the relay takes over. A close
 // behind that message is not observable without first consuming the payload.
 type wsAdmissionRead struct {
-	client *websocket.Conn
-	done   chan struct{}
-	typ    websocket.MessageType
-	reader io.Reader
-	err    error
+	client  *websocket.Conn
+	done    chan struct{}
+	typ     websocket.MessageType
+	reader  io.Reader
+	err     error
+	started int64 // message header arrival, published with reader by closing done
 }
 
 // A successful Reader must survive promotion: cancelling it closes the socket.
@@ -44,13 +46,23 @@ func (r *wsAdmissionRead) start(ctx context.Context, p *Proxy) <-chan struct{} {
 		}()
 		defer worker.CatchPanic("ws-admission-read", p.log)
 		r.err = context.Canceled // fail closed even if Reader panics
-		r.typ, r.reader, r.err = r.client.Reader(ctx)
+		r.header(ctx, p)
 	}()
 	return peer
 }
 
+// Both readers timestamp the header, never the last fragment of a create.
+func (r *wsAdmissionRead) header(ctx context.Context, p *Proxy) {
+	r.typ, r.reader, r.err = r.client.Reader(ctx)
+	if r.err == nil && p.risk != nil && p.bill != nil {
+		r.started = time.Now().UnixNano()
+	}
+}
+
 func (r *wsAdmissionRead) read() (websocket.MessageType, []byte, error) {
-	<-r.done
+	if r.done != nil {
+		<-r.done
+	}
 	if r.err != nil {
 		return 0, nil, r.err
 	}

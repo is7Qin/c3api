@@ -6,6 +6,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -49,6 +50,23 @@ func (r *SettingRepo) GetAll(ctx context.Context) ([]*domain.Setting, error) {
 		}
 	}
 	return out, nil
+}
+
+// WriteRiskPolicyCAS commits the activation decision only against the row that
+// supplied it. A concurrent first insert is a conflict, not an upsert.
+func (r *Repository) WriteRiskPolicyCAS(ctx context.Context, key string, old *domain.Setting, value string) (bool, error) {
+	args := []any{key, domain.SettingTypeString, value}
+	query := `INSERT INTO settings (key,type,value,updated_at) VALUES ($1,$2,$3,now()) ON CONFLICT (key) DO NOTHING`
+	if old != nil {
+		query = `UPDATE settings SET type=$2, value=$3, updated_at=now() WHERE key=$1 AND type=$4 AND value=$5`
+		args = append(args, old.Type, old.Value)
+	}
+	var result sql.Result
+	if err := r.driver.Exec(ctx, query, args, &result); err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n == 1, err
 }
 
 // Set 设置（upsert：新 key 建行、已存在覆盖 value/type）。

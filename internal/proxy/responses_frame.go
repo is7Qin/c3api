@@ -105,6 +105,7 @@ type responsesFrameInfo struct {
 	Terminal   bool
 	Content    bool
 	ErrorEvent bool // Explicit or inferred error, independent of content and terminal semantics.
+	Rejected   bool // Declaration only: does not change delivery or terminal semantics.
 }
 
 // usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
@@ -146,6 +147,7 @@ func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
 	info := responsesFrameInfo{
 		Kind:       kind,
 		ErrorEvent: declared || eventError,
+		Rejected:   string(typ) == "response.rejected" || string(ev.Event) == "response.rejected",
 		// Completed / Incomplete **必须门前算**（#35：截断终态帧的 token 照计）。
 		Completed:  kind == respFrameCompleted || eventCompleted,
 		Incomplete: kind == respFrameIncomplete || eventIncomplete,

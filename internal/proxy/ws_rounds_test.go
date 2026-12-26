@@ -24,6 +24,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/testsupport/racetest"
@@ -161,9 +162,12 @@ func (s *wsRoundSession) finish(t *testing.T, result AttemptResult) ([]*domain.U
 }
 
 func TestAdmissionWSSIWCRounds(t *testing.T) {
-	park := func(t *testing.T, first string) (*wsRoundSession, <-chan *websocket.Conn, func()) {
+	park := func(t *testing.T, first string, e *risk.Engine) (*wsRoundSession, <-chan *websocket.Conn, func()) {
 		t.Helper()
 		s, peers := newWSRoundSession(t, credential.TypeSIWC, 1)
+		if e != nil {
+			s.p.risk, s.p.bill = e, riskHooks(t)
+		}
 		f := &admissionFixture{Proxy: s.p}
 		f.cfg.ConcurrencyWaitTimeout = 10 * time.Second
 		f.waiting = admission.New(1)
@@ -175,7 +179,7 @@ func TestAdmissionWSSIWCRounds(t *testing.T) {
 		return s, peers, holder.Handle.Release
 	}
 	t.Run("pending create", func(t *testing.T) {
-		s, peers, release := park(t, wsRoundCreate)
+		s, peers, release := park(t, wsRoundCreate, nil)
 		const next = `{"model":"gpt-4o","previous_response_id":"a","input":[]}`
 		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(next)))
 		release()
@@ -200,8 +204,37 @@ func TestAdmissionWSSIWCRounds(t *testing.T) {
 		}
 		require.EqualValues(t, 1, s.p.admission.admitted.Load())
 	})
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("marked before admission=%t", before), func(t *testing.T) {
+			e := newGatewayRisk(t, "enforce")
+			mark := func() {
+				e.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "conversation_id"})
+				riskReady(t, e, "ws")
+			}
+			if before {
+				mark()
+			}
+			s, peers, release := park(t, riskWSCreate, e)
+			release()
+			s.acceptFirst(t, peers)
+			s.reply(t, riskCompleted("a"))
+			if !before {
+				mark()
+			}
+			s.create(t) // parked Reader receives the header only now
+			s.reply(t, riskCompleted("b"))
+			s.create(t)
+			s.reply(t, riskCompleted("c"))
+			rows, errs := s.finish(t, ResultSuccess)
+			require.Empty(t, errs)
+			require.Len(t, rows, 3)
+			for i, want := range []bool{before, true, true} {
+				checkRiskSplit(t, roundRowOf(t, rows, i+1), want)
+			}
+		})
+	}
 	t.Run("typed pre-dial rejection", func(t *testing.T) {
-		s, peers, release := park(t, `{"type":"response.create","model":"gpt-4o",`+siwcStale+`}`)
+		s, peers, release := park(t, `{"type":"response.create","model":"gpt-4o",`+siwcStale+`}`, nil)
 		release()
 		require.JSONEq(t, `{"type":"error","status":400,"error":`+siwcNotFound+`}`, string(readResponsesWSFrame(t, s.client)))
 		// Do not acknowledge a close: the idle admission reader must be joined.
@@ -1158,7 +1191,7 @@ func TestWSRoundIndependentCreatedOverflow(t *testing.T) {
 				writeCtx, stopWrite := context.WithCancel(t.Context()) // cancellation can precede the verdict
 				defer stopWrite()
 				done := make(chan error, 1)
-				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil) }()
+				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil, 0) }()
 				<-w.started
 				require.True(t, observe(roundWireCompleted("b", 2, 3)))
 				require.True(t, observe(roundWireCreated("c")))
@@ -1225,7 +1258,7 @@ func TestWSRoundConfirmedDeltaDoesNotWaitForWriter(t *testing.T) {
 	r.state = RoundCompletedWithUsage
 	r.ws.active, _ = wsID([]byte(`"a"`))
 	c := r.ws.creates
-	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate)))
+	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate), 0))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	got := make(chan bool, 1)
@@ -1246,7 +1279,7 @@ func (r *round) writeNextWSCreate(ctx context.Context, up wsRelayTransport, sel 
 	if create, msg := siwcClientCreate(frame, sel.Model); !create || msg != "" {
 		return fmt.Errorf("expected SIWC create, got %q", msg)
 	}
-	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model))
+	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model), 0)
 }
 
 func TestWSRoundFirstDeltaZeroAlloc(t *testing.T) {
@@ -1296,7 +1329,7 @@ func BenchmarkWSRoundFirstDelta(b *testing.B) {
 			ft := &firstWriteFailTransport{} // first Write with a nil error is a no-op
 			for range b.N {
 				ft.failed.Store(false)
-				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil); err != nil {
+				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil, 0); err != nil {
 					b.Fatal(err)
 				}
 			}

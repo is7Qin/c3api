@@ -71,16 +71,22 @@ func firstHeaderValue(h http.Header, canonicalKey string) string {
 // （`Pool.ClaimAffine`），所以**任何参与键集合的变更都是破坏性变更**（滚动升级期同
 // 对话可能两套 session/两个缓存域，首次部署冷启动一次）。见 `internal/proxy/AGENTS.md`。
 func (ch convHeaders) sessionAffinity() (uint64, bool) {
-	if ch.session != "" {
-		return scheduler.CacheAffinityHash(ch.session), true
-	}
-	if ch.xSession != "" {
-		return scheduler.CacheAffinityHash(ch.xSession), true
-	}
-	if ch.thread != "" {
-		return scheduler.CacheAffinityHash(ch.thread), true
+	if value, _ := ch.sessionValue(); value != "" {
+		return scheduler.CacheAffinityHash(value), true
 	}
 	return 0, false
+}
+
+func (ch convHeaders) sessionValue() (value, source string) {
+	switch {
+	case ch.session != "":
+		return ch.session, "session-id"
+	case ch.xSession != "":
+		return ch.xSession, "x-session-id"
+	case ch.thread != "":
+		return ch.thread, "thread-id"
+	}
+	return "", ""
 }
 
 // affinityIdentity 粘性键：Session-Id 头、X-Session-Id 头、Thread-Id 头，然后体键
@@ -121,17 +127,17 @@ var frameAffinityKeys = [...]string{"prompt_cache_key", "conversation_id", "sess
 // convRaw 是该体值在 frame 里的原始字节切片（含引号，引用 frame，零复制）——
 // 体对话标识与体粘性键是同一组键、同一顺序、同一"非空字符串"判据，故同源。
 // 头命中时不扫首帧，convRaw 为 nil（此时对话标识也来自头，见 setConversation）。
-func affinityIdentityFromFrame(ch convHeaders, frame []byte) (hash uint64, ok bool, convRaw []byte) {
+func affinityIdentityFromFrame(ch convHeaders, frame []byte) (hash uint64, ok bool, convRaw []byte, bodyKey uint8) {
 	if hash, ok := ch.sessionAffinity(); ok {
-		return hash, true, nil
+		return hash, true, nil, 0
 	}
-	for _, key := range frameAffinityKeys {
+	for i, key := range frameAffinityKeys {
 		result := gjson.GetBytes(frame, key)
 		if result.Type == gjson.String && result.Str != "" {
-			return scheduler.CacheAffinityHash(result.Str), true, frameRawValue(frame, result, key)
+			return scheduler.CacheAffinityHash(result.Str), true, frameRawValue(frame, result, key), uint8(i)
 		}
 	}
-	return 0, false, nil
+	return 0, false, nil, 0
 }
 
 // frameRawValue 取 gjson 结果在原 frame 中的原始字节区间（Index 已知时零扫描；
@@ -150,9 +156,10 @@ func frameRawValue(frame []byte, r gjson.Result, key string) []byte {
 // 的原始切片由亲和取值同时给出（同一组键、同一顺序），零新增分配。
 func (rm *reqMeta) setWSEntryIdentity(h http.Header, first []byte) {
 	ch := readConvHeaders(h)
-	var convRaw []byte
-	rm.AffinityHash, rm.HasAffinity, convRaw = affinityIdentityFromFrame(ch, first)
+	hash, ok, convRaw, source := affinityIdentityFromFrame(ch, first)
+	rm.AffinityHash, rm.HasAffinity = hash, ok
 	rm.setConversation(ch, convRaw, nil, nil, nil)
+	rm.ingressHeaders, rm.bodyKey = h, source
 }
 
 // nonEmptyJSONString 原始值是非空 JSON 字符串（非 `""`、首字节是引号）。零分配。
@@ -183,7 +190,7 @@ func explicitBodyID(conversation, session []byte) ([]byte, byte) {
 func (rm *reqMeta) setConversation(ch convHeaders, rawPromptCacheKey, rawConversationID, rawSessionID []byte, bps *[2][]byte) {
 	var header string
 	var body []byte
-	var source byte
+	var source, bodyKey byte
 	switch {
 	case ch.thread != "":
 		header, source = ch.thread, bpsThreadHeader
@@ -191,10 +198,13 @@ func (rm *reqMeta) setConversation(ch convHeaders, rawPromptCacheKey, rawConvers
 		header, source = ch.session, bpsSessionHeader
 	case ch.xSession != "":
 		header, source = ch.xSession, bpsXSessionHeader
-	case nonEmptyJSONString(rawPromptCacheKey):
-		body = rawPromptCacheKey
 	default:
-		body, _ = explicitBodyID(rawConversationID, rawSessionID)
+		for i, raw := range [...][]byte{rawPromptCacheKey, rawConversationID, rawSessionID} {
+			if nonEmptyJSONString(raw) {
+				body, bodyKey = raw, uint8(i)
+				break
+			}
+		}
 	}
 	if bps != nil {
 		rm.bpsSource, rm.bpsBody, rm.bpsKey = source, nil, [32]byte{}
@@ -202,7 +212,7 @@ func (rm *reqMeta) setConversation(ch convHeaders, rawPromptCacheKey, rawConvers
 			rm.bpsBody, rm.bpsSource = explicitBodyID(bps[0], bps[1])
 		}
 	}
-	rm.convHeader, rm.convBody = header, body
+	rm.convHeader, rm.convBody, rm.bodyKey = header, body, bodyKey
 	rm.hasConv = header != "" || body != nil
 }
 
@@ -284,9 +294,9 @@ func bpsHTTPReuseKey(r *http.Request, transport domain.CodexResponsesTransport) 
 // conversation 只在 Codex 尝试构造对话键时物化。体值至多解码一次；
 // 出口定型、SDK 调用及跨域重试复用标识，不复用上一域的键。
 func (rm *reqMeta) conversation() string {
-	if rm.convBody != nil {
+	if rm.convHeader == "" && rm.convBody != nil {
 		v, _ := parseStringValue(rm.convBody)
-		rm.convHeader, rm.convBody = string(v), nil
+		rm.convHeader = string(v)
 	}
 	return rm.convHeader
 }

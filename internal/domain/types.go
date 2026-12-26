@@ -1059,6 +1059,8 @@ type UsageLog struct {
 	AboveHit    bool
 	Overdraft   bool
 	FreeOnly    bool `json:"-"` // 仅靠倍率 0 获准：保留 RawCost，Cost 恒为 0。计价中间态，不落库。
+	// BillCacheAsInput 仅传递匹配结果到交付判定后的计价点，入队前清除。
+	BillCacheAsInput bool `json:"-"`
 	// Billed 扣费收敛标记（ledger-cursor，spec 2026-08-23）：false=待对账
 	// 消费者扣减；true=扣费事务已完成（或出生吸收态——计费关闭/匿名行）。
 	// 出生标记由 proxy.routeLog 按 NOT BillingCapture OR UserID<=0 盖章；

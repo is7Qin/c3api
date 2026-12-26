@@ -33,6 +33,7 @@ import (
 	accountprobe "github.com/is7qin/c3api/internal/probe"
 	"github.com/is7qin/c3api/internal/proxy"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -93,6 +94,7 @@ type billingFace struct {
 	svc      *service.Service
 	bps      *sdkbridge.BPS
 	snapReg  *snapshot.Registry
+	risk     *risk.Engine
 	disp     *dispatcher
 	listener *notify.Listener
 	authSync *authSync
@@ -421,8 +423,10 @@ func newBillingFace(d billingDeps) *billingFace {
 	}
 	// NOTIFY 监听装配。变更分发器放装配侧——notify 不 import
 	// invalidate（依赖环约束）。
+	f.risk = risk.New(repos, rdb, log)
 	disp := &dispatcher{
 		inv:       inv,
+		riskWake:  f.risk.Wake,
 		svc:       svc,
 		snapshots: snapReg,
 		log:       log,

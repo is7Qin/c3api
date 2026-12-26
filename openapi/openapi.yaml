@@ -24,6 +24,7 @@ tags:
   - name: routing
   # 探测规则（spec-probe-rules）：账号×规则状态格是**观测面**，不影响路由/调度。
   - name: probe-rules
+  - name: risk
   - name: admin-supplier
   # 支付网关（spec-payment-gateway v2 2026-11-12 r4）：公开回调面 tag payment 挂载
   # /api/payment/{account}/*（网关无 JWT，故不进鉴权组；access log 只记 path 不记
@@ -4123,6 +4124,80 @@ paths:
               schema: { $ref: '#/components/schemas/UsersTopResponse' }
         default:
           $ref: '#/components/responses/Error'
+  /risk/policy:
+    get:
+      operationId: GetRiskPolicy
+      tags: [risk]
+      summary: Get this gateway's confirmed session billing policy
+      responses:
+        '200':
+          description: Current policy (initially off, 24 hours, 100000 sessions)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RiskPolicy' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+    put:
+      operationId: PutRiskPolicy
+      tags: [risk]
+      summary: Replace the entire session billing policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RiskPolicy' }
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RiskPolicy' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /risk/sessions/search:
+    post:
+      operationId: SearchRiskSessions
+      tags: [risk]
+      summary: Search current, unexpired sessions (admin only; never put client IDs in URLs)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RiskFilter' }
+      responses:
+        '200':
+          description: Bounded scan, latest expiry first. Continue even on empty pages until next_cursor is null.
+          headers:
+            Cache-Control:
+              required: true
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RiskPage' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /risk/sessions/{id}:
+    delete:
+      operationId: DeleteRiskSession
+      tags: [risk]
+      summary: Release one mark by its opaque record ID, not the client session ID
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/RiskRecordID' }
+      responses:
+        '204': { description: Released or already absent }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409':
+          description: A newer trigger prevented release. Refresh before retrying.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503': { $ref: '#/components/responses/Error' }
   # 运维观测面（/admin/ops/workers，并入管理面）：路由由 oapi-codegen
   # chi-server 生成（BaseURL /api/admin 拼接），鉴权走 /api/admin 组 adminAuth；类型在
   # 契约（handler/api.gen.go + 前端 schema.d.ts 同源）。
@@ -7868,6 +7943,87 @@ components:
           type: array
           items: { $ref: '#/components/schemas/RoutingPlanRoute' }
           description: 全身份确定性路由序（与发布字节守卫同序）
+    RiskMode:
+      type: string
+      enum: ['off', observe, enforce]
+      x-enum-varnames: [RiskModeOff, RiskModeObserve, RiskModeEnforce]
+    RiskPolicy:
+      type: object
+      additionalProperties: false
+      description: >-
+        Observe records cyber_policy rejections without changing charges. Enforce bills cache reads as ordinary input
+        on subsequent requests for all active marks, including observed marks. Client and upstream usage stay unchanged.
+        Off stops marking and charging without clearing records. TTL changes apply only to new or renewed marks.
+      required: [mode, ttl_hours, capacity]
+      properties:
+        mode: { $ref: '#/components/schemas/RiskMode' }
+        ttl_hours: { type: integer, minimum: 1, maximum: 168 }
+        capacity: { type: integer, minimum: 1, maximum: 100000, description: Lowering the cap does not evict existing marks. }
+    RiskRecordID:
+      type: string
+      description: Opaque record identifier, also used as a pagination cursor.
+      pattern: '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
+    RiskSource:
+      type: string
+      enum: [session-id, x-session-id, thread-id, prompt_cache_key, conversation_id, session_id]
+      x-enum-varnames: [RiskSessionHeader, RiskXSessionHeader, RiskThreadHeader, RiskPromptCacheKey, RiskConversationID, RiskSessionID]
+    RiskType:
+      type: string
+      enum: [cyber_policy]
+    RiskFilter:
+      type: object
+      additionalProperties: false
+      description: Combine filters with AND. All bounds are inclusive. Omit unused filters; submit an empty object for the first unfiltered page.
+      properties:
+        user_id: { type: integer, format: int64, minimum: 1 }
+        key_id: { type: integer, format: int64, minimum: 1 }
+        group_id: { type: integer, format: int64, minimum: 1 }
+        account_id: { type: integer, format: int64, minimum: 1 }
+        session_id: { type: string, minLength: 1, maxLength: 256, description: Exact client session ID (at most 256 UTF-8 bytes). }
+        source: { $ref: '#/components/schemas/RiskSource' }
+        model: { type: string, minLength: 1, maxLength: 256, description: Case-sensitive substring (at most 256 UTF-8 bytes). }
+        type: { $ref: '#/components/schemas/RiskType' }
+        mode: { $ref: '#/components/schemas/RiskMode' }
+        min_count: { type: integer, minimum: 1 }
+        max_count: { type: integer, minimum: 1 }
+        first_from: { type: string, format: date-time }
+        first_to: { type: string, format: date-time }
+        last_from: { type: string, format: date-time }
+        last_to: { type: string, format: date-time }
+        expires_from: { type: string, format: date-time }
+        expires_to: { type: string, format: date-time }
+        min_remaining_seconds: { type: integer, format: int64, minimum: 0 }
+        max_remaining_seconds: { type: integer, format: int64, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 100, description: Page size (default 20). }
+        cursor: { $ref: '#/components/schemas/RiskRecordID' }
+    RiskSession:
+      type: object
+      required: [id, user_id, key_id, group_id, account_id, session_id, source, model, type, mode, count, first_at, last_at, expires_at]
+      properties:
+        id: { $ref: '#/components/schemas/RiskRecordID' }
+        user_id: { type: integer, format: int64 }
+        key_id: { type: integer, format: int64 }
+        group_id: { type: integer, format: int64 }
+        account_id: { type: integer, format: int64 }
+        session_id: { type: string, minLength: 1, maxLength: 256, description: Original client session ID. Sensitive; do not log or use in URLs. }
+        source: { $ref: '#/components/schemas/RiskSource' }
+        model: { type: string, maxLength: 256 }
+        type: { $ref: '#/components/schemas/RiskType' }
+        mode: { $ref: '#/components/schemas/RiskMode' }
+        count: { type: integer, minimum: 1 }
+        first_at: { type: string, format: date-time }
+        last_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+    RiskPage:
+      type: object
+      required: [rows, total, capacity, warning, now, next_cursor]
+      properties:
+        rows: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/RiskSession' } }
+        total: { type: integer, minimum: 0, description: All active marks regardless of filters. }
+        capacity: { type: integer, minimum: 1, maximum: 100000 }
+        warning: { type: boolean, description: True when total reaches at least 80% of capacity. }
+        now: { type: string, format: date-time, description: Server time used to evaluate expiry and remaining whole seconds. }
+        next_cursor: { type: string, nullable: true, description: Opaque cursor for the next scan window or null at the end. }
     # 运维观测（/admin/ops/workers）：WorkerStatus/SnapshotState/WorkersResponse
     # 类型由本契约生成（ops tag → handler/api.gen.go + 前端 schema.d.ts），
     # handler/ops.go 唯一实现；字段清单见 WorkerStatus.stats.description。
@@ -7970,6 +8126,8 @@ components:
         #     超时 ⇒ 不写）, stale int64（代际不符/账号不可解析 ⇒ 丢弃）,
         #     unsupported int64（凭据类型未注册 resolver ⇒ 跳过）, queued int
         #     （当前队列积压）
+        #   risk (cumulative int64 counters): risk_queue_dropped, risk_capacity_dropped,
+        #     risk_stale_dropped, risk_write_lost, risk_sync_errors, risk_policy_errors
         #   pricing-sync: running bool, last_sync_unix_ms int64（最近 fetch 尝试时刻）
         #   retention: last_patrol_unix_ms int64（最近巡检完成时刻）,
         #     last_dropped_log_partitions int64, last_dropped_errlog_partitions int64,

@@ -41,7 +41,8 @@ func TestAffinityIdentity_emptyExplicitKeyUsesNoAffinity(t *testing.T) {
 
 func TestAffinityIdentityFromFrame_readsOnlyTopLevelExplicitKeys(t *testing.T) {
 	frame := []byte(`{"input":{"session_id":"nested"},"conversation_id":"conversation"}`)
-	hash, has, raw := affinityIdentityFromFrame(convHeaders{}, frame)
+	hash, has, raw, source := affinityIdentityFromFrame(convHeaders{}, frame)
+	require.Equal(t, "conversation_id", frameAffinityKeys[source])
 	require.True(t, has)
 	require.Equal(t, scheduler.CacheAffinityHash("conversation"), hash)
 	require.Equal(t, `"conversation"`, string(raw))
