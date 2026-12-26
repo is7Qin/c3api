@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -93,7 +95,7 @@ func TestIngressProjectionPrevious(t *testing.T) {
 			dup, hints := scanRequestFields(body, format, &vals)
 			require.Empty(t, dup)
 			prev := gjson.GetBytes(body, "previous_response_id")
-			id, ambiguous := hints.prevID, hints.prevAmbiguous
+			id, ambiguous := hints.previous.materialize(body)
 			if prev.Exists() && duplicateTopLevelKey(body, []string{"previous_response_id"}) != "" {
 				require.True(t, ambiguous, tc.raw)
 				require.Empty(t, id, tc.raw)
@@ -104,6 +106,26 @@ func TestIngressProjectionPrevious(t *testing.T) {
 			require.Equal(t, tc.want, id, tc.raw)
 			require.Nil(t, hints.messages)
 		}
+	}
+}
+
+func TestIngressProjectionRejectedPrevious(t *testing.T) {
+	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}}
+	for _, invalid := range []string{`"stream":42`, `"model":false`, `"service_tier":{}`} {
+		raw := `{"previous_response_id":"` + strings.Repeat("x", 4<<10) + `",` + invalid + `}`
+		body := []byte(raw)
+		// Measure only the shared projection, not pooled JSON error encoding under -race.
+		for _, format := range []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS} {
+			require.Zero(t, testing.AllocsPerRun(100, func() {
+				var vals [6][]byte
+				scanRequestFields(body, format, &vals)
+			}), "must not copy the predecessor before validation: %s %s", format, invalid)
+		}
+		r, _ := entryRequest(raw, nil)
+		w := httptest.NewRecorder()
+		_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIResponses, formatParams{}, w, r, &reqMeta{}, "req", 1, time.Time{})
+		require.False(t, ok)
+		require.Equal(t, http.StatusBadRequest, w.Code)
 	}
 }
 
@@ -245,6 +267,45 @@ func TestIngressProjectionDirectModel(t *testing.T) {
 	}
 }
 
+func TestIngressProjectionStreamingChat(t *testing.T) {
+	const format = domain.FormatOpenAIChat
+	tpl := newImplicitTpl("http://127.0.0.1", format, domain.ModelMappingModeExplicit)
+	var wire []byte
+	p := newPatchProxy(t, tpl, nil, nil, nil, "", roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		var err error
+		wire, err = io.ReadAll(r.Body)
+		return &http.Response{StatusCode: http.StatusBadRequest, Body: http.NoBody}, err // stop before relay
+	}))
+	sel, err := p.sched.Select(10, format, "client-model")
+	require.NoError(t, err)
+	defer sel.Handle.Release()
+	w, r := httptest.NewRecorder(), chatReq("ck-1")
+	send := func(ctx context.Context, body []byte) {
+		code, _, _, err := p.callers[format].Call(ctx, w, r, "req", 10, time.Time{}, sel, "", body, true)
+		if err != nil || code != http.StatusBadRequest {
+			t.Fatalf("unexpected upstream result: %d %v", code, err)
+		}
+	}
+	// Standalone callers must still inject stream, even with an escaped model.
+	send(r.Context(), []byte(`{"model":"a\/b"}`))
+	require.Equal(t, `{"model":"upstream-model","stream":true}`, string(wire))
+
+	const prefix = `"stream" : true ,"n":9007199254740993,"model":"`
+	measure := func(model string) float64 {
+		body, err := stripServiceTier([]byte(`{"service_tier":"flex",` + prefix + model + `"}`))
+		require.NoError(t, err)
+		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, &reqMeta{plainModel: true})
+		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{base: AttemptOutcome{RequestedModel: model}})
+		n := testing.AllocsPerRun(200, func() { send(ctx, body) })
+		require.Equal(t, `{`+prefix+`upstream-model"}`, string(wire))
+		return n
+	}
+	noop, mapped := measure("upstream-model"), measure("client-model")
+	body := []byte(`{` + prefix + `client-model"}`)
+	splice := testing.AllocsPerRun(200, func() { _, _ = sjson.SetBytes(body, "model", sel.Model) })
+	require.LessOrEqual(t, mapped-noop, splice, "a validated stream only needs a model splice")
+}
+
 func BenchmarkIngressProjection(b *testing.B) {
 	for _, size := range []int{4, 64} {
 		for _, previous := range []bool{false, true} {
@@ -261,9 +322,10 @@ func BenchmarkIngressProjection(b *testing.B) {
 				for b.Loop() {
 					var vals [6][]byte
 					dup, hints := scanRequestFields(body, domain.FormatOpenAIResponses, &vals)
+					id, ambiguous := hints.previous.materialize(body)
 					model, validated := directRequestModel(ctx, body)
 					out, err := setKnownModel(body, model, "gpt-4o")
-					if !json.Valid(body) || dup != "" || (hints.prevID != "") != previous || model != "gpt-4o" || !validated || validateNonStreamBody(body, validated) != nil || err != nil || &out[0] != &body[0] {
+					if !json.Valid(body) || dup != "" || ambiguous || (id != "") != previous || model != "gpt-4o" || !validated || validateNonStreamBody(body, validated) != nil || err != nil || &out[0] != &body[0] {
 						b.Fatal("incorrect entry or no-op rewrite")
 					}
 				}

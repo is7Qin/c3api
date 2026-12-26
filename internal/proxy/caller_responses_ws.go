@@ -189,7 +189,6 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(first))
-	in.prevID, in.prevAmbiguous = hints.prevID, hints.prevAmbiguous
 	in.protocol, in.client = contProtocolWS, client
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
@@ -197,6 +196,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		wsCloseAfterError(client, false)
 		return
 	}
+	in.prevID, in.prevAmbiguous = hints.previous.materialize(first)
 	d := p.admitFirst(&in)
 	defer d.release()
 	if d.err == nil && d.local == nil {

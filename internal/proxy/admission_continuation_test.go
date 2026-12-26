@@ -445,7 +445,8 @@ func TestAdmissionContinuationOrdinaryNoAllocs(t *testing.T) {
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
 		var vals [6][]byte
 		dup, hints := scanRequestFields(body, domain.FormatOpenAIResponses, &vals)
-		if dup != "" || hints.prevID != "" || hints.prevAmbiguous {
+		id, ambiguous := hints.previous.materialize(body)
+		if dup != "" || id != "" || ambiguous {
 			t.Fatal("nested predecessor should not affect routing")
 		}
 	}))

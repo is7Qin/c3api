@@ -248,6 +248,16 @@ func TestChatCacheExplicitWire(t *testing.T) {
 					headers = map[string]string{"Session-Id": "client-session", "Thread-Id": thread}
 				}
 				suffix := fmt.Sprintf(`,"stream":%t%s}`, stream, params)
+				if backend && book {
+					before := f.p.conversations.Stats()
+					defer func() {
+						if t.Failed() {
+							after := f.p.conversations.Stats()
+							t.Logf("pair deltas: ConvOpenFailures=%d ConvOneShotIdentities=%d",
+								after.ConvOpenFailures-before.ConvOpenFailures, after.ConvOneShotIdentities-before.ConvOneShotIdentities)
+						}
+					}()
+				}
 				code, reply := postConv(t, f.p, "ck-1", native+suffix, headers)
 				require.Equal(t, http.StatusOK, code)
 				require.True(t, strings.Contains(reply, "Hello"))

@@ -1410,33 +1410,42 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 // Only Chat borrows messages. Responses REST selects the BPS identity from
 // decoded aliases separately from the literal fields used for affinity.
 type ingressHints struct {
-	messages      []byte
-	bps           [2][]byte
-	prevID        string
-	prevAmbiguous bool
+	messages []byte
+	bps      [2][]byte
+	previous previousResponseField
+}
+
+// Offsets refer only to the original body. Materialize an owned ID after
+// validation and before admission, never retaining the body through a wait.
+type previousResponseField struct {
+	start, end int
+	ambiguous  bool
+}
+
+func (f previousResponseField) materialize(body []byte) (string, bool) {
+	if f.end == 0 || f.ambiguous {
+		return "", f.ambiguous
+	}
+	return gjson.ParseBytes(body[f.start:f.end]).String(), false
 }
 
 type ingressProjection struct {
-	vals                         *[6][]byte
-	bps                          *[2][]byte
-	previous                     []byte
-	ws, responses, prevAmbiguous bool
+	vals     *[6][]byte
+	bps      *[2][]byte
+	previous *previousResponseField
+	ws       bool
 }
 
 func scanRequestFields(body []byte, format domain.RequestFormat, vals *[6][]byte) (dup string, hints ingressHints) {
 	*vals = [6][]byte{}
-	ws := format == domain.FormatOpenAIResponsesWS
-	fields := ingressProjection{vals: vals, ws: ws, responses: ws || format == domain.FormatOpenAIResponses}
+	fields := ingressProjection{vals: vals, ws: format == domain.FormatOpenAIResponsesWS}
+	if fields.ws || format == domain.FormatOpenAIResponses {
+		fields.previous = &hints.previous
+	}
 	if format == domain.FormatOpenAIResponses {
 		fields.bps = &hints.bps
 	}
 	dup, hints.messages = scanTopLevelFields(body, sensitiveBodyKeys, nil, &fields, format == domain.FormatOpenAIChat)
-	if dup == "" && fields.previous != nil {
-		hints.prevAmbiguous = fields.prevAmbiguous
-		if !hints.prevAmbiguous {
-			hints.prevID = gjson.ParseBytes(fields.previous).String()
-		}
-	}
 	return dup, hints
 }
 
@@ -1507,9 +1516,9 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ing
 			if fields == nil {
 				continue
 			}
-			if fields.responses && (string(name) == "previous_response_id" || escaped && modelStringEquals(rawName, "previous_response_id")) {
-				fields.prevAmbiguous = fields.previous != nil // null and empty count as present
-				fields.previous = body[j:valEnd]
+			if prev := fields.previous; prev != nil && (string(name) == "previous_response_id" || escaped && modelStringEquals(rawName, "previous_response_id")) {
+				prev.ambiguous = prev.end != 0 // null and empty count as present
+				prev.start, prev.end = j, valEnd
 				continue
 			}
 			if chat && escaped {
