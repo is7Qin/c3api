@@ -5,6 +5,7 @@ package risk
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json/v2"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,25 @@ const (
 // Settings is satisfied by the repository, without general settings invalidation.
 type Settings interface {
 	GetSetting(context.Context, string) (*domain.Setting, error)
-	SetSetting(context.Context, string, domain.SettingType, string) (*domain.Setting, error)
+	WriteRiskPolicyCAS(context.Context, string, *domain.Setting, string) (bool, error)
+}
+
+// Keep the generation private: clients edit policy fields, never activation.
+type storedPolicy struct {
+	domain.RiskPolicy
+	Generation [16]byte `json:"generation"`
+}
+
+func decodePolicy(row *domain.Setting) storedPolicy {
+	if row == nil {
+		return storedPolicy{RiskPolicy: domain.RiskPolicy{Mode: "off", TTLHours: 24, Capacity: maxCapacity}}
+	}
+	var p storedPolicy
+	if row.Type != domain.SettingTypeString || json.Unmarshal([]byte(row.Value), &p, json.RejectUnknownMembers(true)) != nil ||
+		!validPolicy(p.RiskPolicy) || p.Generation == [16]byte{} {
+		return storedPolicy{}
+	}
+	return p
 }
 
 type Engine struct {
@@ -36,6 +55,7 @@ type Engine struct {
 	publishMu    sync.Mutex
 	saveMu       sync.Mutex
 	policyRev    uint64
+	generation   [16]byte // guarded by publishMu, only needed at policy publication
 	policyErrors atomic.Int64
 	releases     uint64
 	progress     progress // single writer: the worker
@@ -80,19 +100,25 @@ func (e *Engine) SavePolicy(ctx context.Context, p domain.RiskPolicy) error {
 	}
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
-	data, err := json.Marshal(p)
-	if err != nil {
-		return domain.ErrRiskInvalid
+	row, err := e.store.GetSetting(ctx, settingKey)
+	next := decodePolicy(row)
+	if next.Generation == [16]byte{} || (p.Mode == "enforce" && next.Mode != "enforce") {
+		_, _ = rand.Read(next.Generation[:])
 	}
-	row, err := e.store.SetSetting(ctx, settingKey, domain.SettingTypeString, string(data))
+	next.RiskPolicy = p
+	data, marshalErr := json.Marshal(next)
+	var written bool
+	if err == nil && marshalErr == nil {
+		written, err = e.store.WriteRiskPolicyCAS(ctx, settingKey, row, string(data))
+	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
 	e.policyRev++
-	if err != nil || row == nil || row.Type != domain.SettingTypeString || row.Value != string(data) {
-		e.publishPolicy(domain.RiskPolicy{})
+	if err != nil || !written {
+		e.publishPolicy(storedPolicy{})
 		return domain.ErrRiskUnavailable
 	}
-	e.publishPolicy(p)
+	e.publishPolicy(next)
 	return nil
 }
 
@@ -102,13 +128,9 @@ func (e *Engine) reload(ctx context.Context) {
 	rev := e.policyRev
 	e.publishMu.Unlock()
 	row, err := e.store.GetSetting(ctx, settingKey)
-	var p domain.RiskPolicy
-	switch {
-	case err != nil:
-	case row == nil:
-		p = domain.RiskPolicy{Mode: "off", TTLHours: 24, Capacity: maxCapacity}
-	case row.Type != domain.SettingTypeString || json.Unmarshal([]byte(row.Value), &p, json.RejectUnknownMembers(true)) != nil || !validPolicy(p):
-		p = domain.RiskPolicy{}
+	var p storedPolicy
+	if err == nil {
+		p = decodePolicy(row)
 	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
@@ -119,18 +141,20 @@ func (e *Engine) reload(ctx context.Context) {
 
 // publishMu is only held at publication, never during a store call. An empty
 // mode indicates a failed read/write, not a confirmed off setting.
-func (e *Engine) publishPolicy(p domain.RiskPolicy) {
+func (e *Engine) publishPolicy(p storedPolicy) {
 	old := e.view.Load()
 	if p.Mode == "" {
 		e.policyErrors.Add(1)
 		e.log.Warn("risk policy unavailable; enforcement suspended")
 	}
-	if old.policy == p {
+	changed := e.generation != p.Generation
+	if old.policy == p.RiskPolicy && !changed {
 		return
 	}
+	e.generation = p.Generation
 	next := *old
-	next.policy = p
-	if p.Mode == "enforce" && old.policy.Mode != "enforce" {
+	next.policy = p.RiskPolicy
+	if p.Mode == "enforce" && (old.policy.Mode != "enforce" || changed) {
 		next.activated = e.now()
 	}
 	e.view.Store(&next)

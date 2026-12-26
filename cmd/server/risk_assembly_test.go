@@ -151,6 +151,35 @@ func TestRiskAssembly(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, domain.RiskPolicy{Mode: "enforce", TTLHours: 1, Capacity: 2}, p)
 
+	// A stale writer must determine transitions using the persisted row, not its local mode.
+	stored := func() string {
+		r, err := repos.GetSetting(ctx, "risk.cyber_policy")
+		require.NoError(t, err)
+		require.NotNil(t, r)
+		return r.Value
+	}
+	original := stored()
+	stale, err := repos.GetSetting(ctx, "risk.cyber_policy")
+	require.NoError(t, err)
+	p.TTLHours++
+	require.NoError(t, b.SavePolicy(ctx, p))
+	p.TTLHours--
+	require.NoError(t, a.SavePolicy(ctx, p))
+	require.JSONEq(t, original, stored(), "TTL-only edits preserve activation")
+	p.Mode = "off"
+	require.NoError(t, b.SavePolicy(ctx, p))
+	p.Mode = "enforce"
+	require.NoError(t, a.SavePolicy(ctx, p))
+	current := stored()
+	require.NotEqual(t, original, current, "same public values after re-enable need a new activation")
+	for _, old := range []*domain.Setting{nil, stale} {
+		written, err := repos.WriteRiskPolicyCAS(ctx, "risk.cyber_policy", old, original)
+		require.NoError(t, err)
+		require.False(t, written, "concurrent insert or update cannot roll back activation")
+	}
+	require.Equal(t, current, stored())
+	require.JSONEq(t, saved, do(admin, "GET", policy, "", 200).Body.String())
+
 	for _, body := range []string{`{"limit":0}`, `{"limit":101}`, `{"cursor":"bad"}`, `{"user_id":0}`, `{"key_id":-1}`,
 		`{"session_id":""}`, `{"session_id":"` + strings.Repeat("界", 86) + `"}`, `{"mode":"unknown"}`, `{"mode":""}`,
 		`{"source":"unsupported"}`, `{"type":"other"}`, `{"min_count":0}`, `{"min_count":3,"max_count":1}`,

@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -17,15 +19,18 @@ import (
 var base = time.Date(2026, 8, 15, 10, 0, 0, 0, time.UTC)
 
 type settings struct {
+	mu   sync.Mutex
 	row  *domain.Setting
 	err  error
 	read func()
 }
 
 func (s *settings) GetSetting(_ context.Context, key string) (*domain.Setting, error) {
-	row, err := s.row, s.err
-	if s.read != nil {
-		s.read()
+	s.mu.Lock()
+	row, err, read := s.row, s.err, s.read
+	s.mu.Unlock()
+	if read != nil {
+		read()
 	}
 	if row != nil && key != row.Key {
 		return nil, nil
@@ -33,12 +38,14 @@ func (s *settings) GetSetting(_ context.Context, key string) (*domain.Setting, e
 	return row, err
 }
 
-func (s *settings) SetSetting(_ context.Context, key string, typ domain.SettingType, value string) (*domain.Setting, error) {
-	if s.err != nil {
-		return nil, s.err
+func (s *settings) WriteRiskPolicyCAS(_ context.Context, key string, old *domain.Setting, value string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil || s.row != old {
+		return false, s.err
 	}
-	s.row = &domain.Setting{Key: key, Type: typ, Value: value}
-	return s.row, nil
+	s.row = &domain.Setting{Key: key, Type: domain.SettingTypeString, Value: value}
+	return true, nil
 }
 
 func TestRiskPolicy(t *testing.T) {
@@ -62,7 +69,7 @@ func TestRiskPolicy(t *testing.T) {
 	require.NoError(t, e.SavePolicy(ctx, policy))
 	require.Equal(t, "risk.cyber_policy", store.row.Key)
 	require.Equal(t, domain.SettingTypeString, store.row.Type)
-	require.JSONEq(t, `{"mode":"enforce","ttl_hours":168,"capacity":1}`, store.row.Value)
+	require.Contains(t, store.row.Value, `"generation":`)
 	peer := New(store, nil, nil)
 	peer.reload(ctx)
 	got, err = peer.Policy(ctx)
@@ -70,6 +77,8 @@ func TestRiskPolicy(t *testing.T) {
 	require.Equal(t, policy, got)
 	require.True(t, peer.CanObserve())
 	for _, raw := range []string{``, `null`, `{"mode":"enforce"}`, `{"mode":"enforce","ttl_hours":1.5,"capacity":1}`,
+		`{"mode":"enforce","ttl_hours":2,"capacity":1}`, `{"mode":"enforce","ttl_hours":2,"capacity":1,"generation":"bad"}`,
+		strings.Replace(store.row.Value, `"capacity":1`, `"capacity":1,"unknown":2`, 1),
 		`{"mode":"enforce","ttl_hours":2,"capacity":1,"bad":1}`, `{"mode":"off","mode":"enforce","ttl_hours":2,"capacity":1}`,
 		`{"mode":"enforce","ttl_hours":2,"capacity":100001}`, `{"mode":"yes","ttl_hours":2,"capacity":1}`} {
 		store.row.Value = raw
@@ -87,6 +96,31 @@ func TestRiskPolicy(t *testing.T) {
 	require.False(t, e.CanObserve())
 }
 
+func TestRiskPolicyMissedTransition(t *testing.T) {
+	ctx, clock := t.Context(), base
+	a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 2)
+	a.Observe(event("active"))
+	a.tick(ctx)
+	b.tick(ctx)
+	started := base.Add(time.Minute)
+	clock = base.Add(2 * time.Minute)
+	p := domain.RiskPolicy{Mode: "enforce", TTLHours: 2, Capacity: 2}
+	require.NoError(t, a.SavePolicy(ctx, p))
+	b.reload(ctx)
+	require.True(t, b.Match(1, "active", started, clock), "TTL-only edit must not move activation")
+	p.Mode = "off"
+	require.NoError(t, a.SavePolicy(ctx, p))
+	p.Mode = "enforce"
+	require.NoError(t, a.SavePolicy(ctx, p))
+	clock = clock.Add(time.Minute)
+	b.reload(ctx) // missed the intermediate off, and all public fields are identical
+	b.tick(ctx)
+	require.False(t, b.Match(1, "active", started, clock))
+	require.False(t, b.Match(1, "active", clock, clock))
+	later := clock.Add(time.Second)
+	require.True(t, b.Match(1, "active", later, later))
+}
+
 func TestRiskPolicyDelayedRead(t *testing.T) {
 	ctx, store := t.Context(), &settings{}
 	e := New(store, nil, nil)
@@ -94,6 +128,7 @@ func TestRiskPolicyDelayedRead(t *testing.T) {
 	store.read = func() { close(started); <-resume }
 	go func() { defer close(done); e.reload(ctx) }()
 	<-started
+	store.read = nil
 	p := domain.RiskPolicy{Mode: "observe", TTLHours: 1, Capacity: 100000}
 	err := e.SavePolicy(ctx, p)
 	close(resume)

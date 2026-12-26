@@ -77,17 +77,18 @@ func TestRiskWorkerBoundaries(t *testing.T) {
 func TestRiskWorkerCloseTimeout(t *testing.T) {
 	ctx := t.Context()
 	started, resume := make(chan struct{}), make(chan struct{})
+	s := &settings{}
+	e := New(s, testRedis(t, miniredis.RunT(t).Addr()), nil)
+	require.NoError(t, e.SavePolicy(ctx, domain.RiskPolicy{Mode: "observe", TTLHours: 1, Capacity: 1}))
 	first := true
-	s := &settings{read: func() {
+	s.read = func() {
 		if first {
 			first = false
 			return
 		}
 		close(started)
 		<-resume
-	}}
-	e := New(s, testRedis(t, miniredis.RunT(t).Addr()), nil)
-	require.NoError(t, e.SavePolicy(ctx, domain.RiskPolicy{Mode: "observe", TTLHours: 1, Capacity: 1}))
+	}
 	require.NoError(t, e.Start(ctx))
 	e.Wake()
 	select {
@@ -114,9 +115,12 @@ func TestRiskWorkerCloseTimeout(t *testing.T) {
 
 func TestRiskWorkerWake(t *testing.T) {
 	ctx := t.Context()
-	s := &settings{err: errors.New("offline")}
+	s := &settings{}
+	require.NoError(t, New(s, nil, nil).SavePolicy(ctx, domain.RiskPolicy{Mode: "enforce", TTLHours: 24, Capacity: 50}))
+	s.err = errors.New("offline")
 	mr := miniredis.RunT(t)
 	e := New(s, testRedis(t, mr.Addr()), nil)
+	e.now = func() time.Time { return base }
 	require.NoError(t, e.Start(ctx))
 	t.Cleanup(func() { require.NoError(t, e.Close(context.Background())) })
 	require.Error(t, e.Start(ctx))
@@ -125,13 +129,15 @@ func TestRiskWorkerWake(t *testing.T) {
 	require.ErrorIs(t, err, domain.ErrRiskUnavailable)
 	_, err = e.Search(ctx, domain.RiskFilter{})
 	require.ErrorIs(t, err, domain.ErrRiskUnavailable)
+	s.mu.Lock()
 	s.err = nil
-	s.row = &domain.Setting{Key: "risk.cyber_policy", Type: domain.SettingTypeString, Value: `{"mode":"enforce","ttl_hours":24,"capacity":50}`}
+	s.mu.Unlock()
 	e.Wake()
 	require.Eventually(t, e.Enforcing, 5*time.Second, time.Millisecond)
 	e.Observe(event("started"))
 	e.Wake()
-	require.Eventually(t, func() bool { now := time.Now(); return e.Match(1, "started", now, now) }, 5*time.Second, time.Millisecond)
+	now := base.Add(time.Second)
+	require.Eventually(t, func() bool { return e.Match(1, "started", now, now) }, 5*time.Second, time.Millisecond)
 	e.Observe(event("drained"))
 	require.NoError(t, e.Close(ctx))
 	require.Equal(t, 2, search(t, e, domain.RiskFilter{}).Total)
@@ -150,6 +156,7 @@ func BenchmarkRisk(b *testing.B) {
 		return &ed.view
 	}
 	b.Run("Compact100K", func(b *testing.B) {
+		e.view.Store(nil) // exclude the previous repeat's 100k execution view
 		runtime.GC()
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)

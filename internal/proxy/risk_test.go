@@ -34,10 +34,8 @@ func (s *riskSettings) GetSetting(context.Context, string) (*domain.Setting, err
 	return s.Load(), nil
 }
 
-func (s *riskSettings) SetSetting(_ context.Context, _ string, typ domain.SettingType, value string) (*domain.Setting, error) {
-	row := &domain.Setting{Type: typ, Value: value}
-	s.Store(row)
-	return row, nil
+func (s *riskSettings) WriteRiskPolicyCAS(_ context.Context, key string, old *domain.Setting, value string) (bool, error) {
+	return s.CompareAndSwap(old, &domain.Setting{Key: key, Type: domain.SettingTypeString, Value: value}), nil
 }
 
 func riskMode(t testing.TB, e *risk.Engine, mode string) {
