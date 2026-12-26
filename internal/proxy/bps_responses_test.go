@@ -7,6 +7,8 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/types"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -373,6 +375,48 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The scheduler test supplies a precomputed error. Guard the caller's actual
+// returns too: the loop unwraps preDeliveryFailure before reading retry advice.
+func TestBPSDeadlineDispositionHandoffs(t *testing.T) {
+	_, file := parseProxyFile(t, "caller_responses.go")
+	const ws = "prepared.Transport() == sdkbridge.BPSTransportWS"
+	const read = "withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)"
+	var got []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "callWithDelivery" {
+			continue
+		}
+		for node := range ast.Preorder(fn.Body) {
+			switch s := node.(type) {
+			case *ast.AssignStmt:
+				if len(s.Lhs) == 1 && isPkgIdent(s.Lhs[0], "bpsWSRead") {
+					got = append(got, "bpsWSRead = "+types.ExprString(s.Rhs[0]))
+				}
+			case *ast.ReturnStmt:
+				if len(s.Results) != 4 || countFuncCalls(s.Results[3], "withBPSReadVeto") == 0 {
+					continue
+				}
+				site, cause := types.ExprString(s.Results[0]), s.Results[3]
+				if wrap, ok := cause.(*ast.CompositeLit); ok && isPkgIdent(wrap.Type, "preDeliveryFailure") {
+					for _, field := range wrap.Elts {
+						if kv, ok := field.(*ast.KeyValueExpr); ok && isPkgIdent(kv.Key, "err") {
+							site, cause = "preDeliveryFailure.err", kv.Value
+						}
+					}
+				}
+				got = append(got, site+": "+types.ExprString(cause))
+			}
+		}
+	}
+	require.ElementsMatch(t, []string{
+		"bpsWSRead = " + ws,
+		"upstreamStatusOf(err): " + read,
+		"preDeliveryFailure.err: " + read,
+		"code: withBPSReadVeto(callErr, " + ws + ")",
+	}, got)
 }
 
 type bpsTestStatusError int
