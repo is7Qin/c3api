@@ -1145,7 +1145,7 @@ type UserAuthResponse struct {
 	User  User   `json:"user"`
 }
 
-// UserErrLog 用户面错误明细（= ErrLog 删 AccountID/TemplateID——用户无上游账号拓扑概念）
+// UserErrLog 用户面错误明细（不含 AccountID/TemplateID，仅展示公开错误信息）
 type UserErrLog struct {
 	// BillingTier 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径
 	BillingTier *string `json:"BillingTier"`
@@ -1154,7 +1154,7 @@ type UserErrLog struct {
 	ClientIP  *string    `json:"ClientIP,omitempty"`
 	CreatedAt *time.Time `json:"CreatedAt,omitempty"`
 
-	// ErrorMessage 错误文本（拒绝文案/上游 body，域内截断 500 字符）；null = 无错误文本
+	// ErrorMessage 个人可见的错误信息。上游失败按读取时的规则显示公开文案或安全默认值，不回显历史诊断，也不还原当时透传的拒绝原文；本地准入说明保留。null = 无错误文本
 	ErrorMessage *string        `json:"ErrorMessage"`
 	ErrorType    *ErrorType     `json:"ErrorType,omitempty"`
 	Format       *RequestFormat `json:"Format,omitempty"`
@@ -1173,7 +1173,7 @@ type UserErrLog struct {
 	// UserID 鉴权归属用户；0 = 无
 	UserID *int64 `json:"UserID,omitempty"`
 
-	// CommitState 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判
+	// CommitState 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string `json:"commit_state"`
 }
 
@@ -1403,7 +1403,7 @@ type UserUsageLog struct {
 	// UserID 鉴权归属用户；0 = 无
 	UserID *int64 `json:"UserID,omitempty"`
 
-	// CommitState 交付状态（spec-stream-failure-truth §5.2）；取值域 not_sent/sent_ambiguous/upstream_responded/response_started；null = 未知（历史行或未经该路径），不得解释为 not_sent/upstream_responded；历史行可能带已退役的第五值（已并入 response_started）——按未知处理，不回填、不重判
+	// CommitState 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string `json:"commit_state"`
 
 	// PayerIsOrg 组织付款徽标（出生定态：payer_kind='org'；P5）。**只投影布尔**——组织 id（payer_id）不透出，徽标只显示「组织」（spec §9.3）；缺省/false = 个人付款

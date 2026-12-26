@@ -259,9 +259,11 @@ type Account struct {
 	ID            *int64  `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
-	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
-	LastError        *string    `json:"LastError"`
-	LastUsedAt       *time.Time `json:"LastUsedAt"`
+	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
+
+	// LastError 账号失败诊断（可含出口摘要），仅管理面可见。供应商面始终为 null，失效状态及来源见 FailedAt 和 FailureSource
+	LastError  *string    `json:"LastError"`
+	LastUsedAt *time.Time `json:"LastUsedAt"`
 
 	// LifecycleRevision 配置代际 C（客户端 CAS 令牌 + DB 变更水位）：每次写面落库无条件 +1；PATCH 以 If-Match 作前置条件（陈旧 → 412），recover 以 body expected_revision（陈旧 → 409）
 	LifecycleRevision *int64     `json:"LifecycleRevision,omitempty"`
@@ -521,9 +523,11 @@ type AccountView struct {
 	ID            *int64  `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
-	IdentityRevision *int64     `json:"IdentityRevision,omitempty"`
-	LastError        *string    `json:"LastError"`
-	LastUsedAt       *time.Time `json:"LastUsedAt"`
+	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
+
+	// LastError 账号失败诊断（可含出口摘要），仅管理面可见。供应商面始终为 null，失效状态及来源见 FailedAt 和 FailureSource
+	LastError  *string    `json:"LastError"`
+	LastUsedAt *time.Time `json:"LastUsedAt"`
 
 	// LifecycleRevision 配置代际 C（客户端 CAS 令牌 + DB 变更水位）：每次写面落库无条件 +1；PATCH 以 If-Match 作前置条件（陈旧 → 412），recover 以 body expected_revision（陈旧 → 409）
 	LifecycleRevision *int64     `json:"LifecycleRevision,omitempty"`

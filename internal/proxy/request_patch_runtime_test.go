@@ -31,6 +31,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/pkg/aiclient"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -338,6 +339,391 @@ func TestRequestPatchErrLogsRedactKey(t *testing.T) {
 	require.NotEmpty(t, attemptRows, "4xx dispatch 应落 attempt_logs 行")
 	require.NotNil(t, attemptRows[len(attemptRows)-1].ErrorMessage)
 	require.NotContains(t, *attemptRows[len(attemptRows)-1].ErrorMessage, key, "attempt_logs.error_message 同步脱敏")
+}
+
+const staticFirstKey, staticNextKey = "SYNTHETIC-LOG-MARKER-XYZ", "SYNTHETIC-SECOND-MARKER"
+
+func newStaticFailureFixture(t *testing.T, replies ...preDeliveryReply) (*retryFixture, *preDeliveryUpstream) {
+	t.Helper()
+	up, script := newPreDeliveryUpstream(t, "/v1/responses", replies...)
+	rt := up.Client().Transport
+	f := newRetryFixture(t, rt, domain.CodexResponsesTransportHTTP, 2, true)
+	f.staticSecond(t, rt)
+	tpl := f.accounts[1].Template
+	f.accounts[0] = contAcc(1, tpl, staticFirstKey, up.URL)
+	f.accounts[1] = contAcc(2, tpl, staticNextKey, up.URL)
+	f.reload(t)
+	pinPreDeliveryRoute(f.Proxy, 1, 2)
+	return f, script
+}
+
+func TestStaticFailureProjection(t *testing.T) {
+	for _, n := range []int{12, 490} {
+		prefix := strings.Repeat("X", n)
+		failure := func(message string) string {
+			return sseData("error", `{"type":"error","error":{"type":"server_error","message":"`+message+`"}}`)
+		}
+		check := func(t *testing.T, text string) {
+			t.Helper()
+			require.NotContains(t, text, "SYNTHETIC-")
+			require.Equal(t, prefix+"[redacted]", text)
+		}
+		t.Run(fmt.Sprintf("before_delivery/%d", n), func(t *testing.T) {
+			f, up := newStaticFailureFixture(t, preDeliveryReply{200, failure(prefix + staticFirstKey)}, preDeliveryReply{200, failure(prefix + staticNextKey)})
+			warn := newRejectWarnFixture(t)
+			warn.attach(f.Proxy)
+			w := f.serve(contResponsesReq(retryRequest))
+			row := f.drain(t, 2, 0)
+			require.Equal(t, 502, w.Code)
+			require.NotContains(t, w.Body.String(), "SYNTHETIC-")
+			require.Equal(t, []string{"Bearer " + staticFirstKey, "Bearer " + staticNextKey}, up.authList())
+			f.sched.FlushRules()
+			events := f.health.throttles()
+			require.Len(t, events, 2)
+			records := warn.records(t)
+			require.Len(t, records, 2)
+			for _, rec := range records {
+				require.Equal(t, "upstream connection failure", rec["msg"])
+				require.NotContains(t, fmt.Sprint(rec), "SYNTHETIC-")
+				require.Equal(t, prefix+"[redacted]", rec["error"])
+			}
+			for _, e := range events {
+				check(t, e.message)
+			}
+			for _, a := range f.attempts.snapshot() {
+				require.NotNil(t, a.ErrorMessage)
+				check(t, *a.ErrorMessage)
+			}
+			require.NotNil(t, row.ErrorMessage)
+			check(t, *row.ErrorMessage)
+		})
+		t.Run(fmt.Sprintf("after_delta/%d", n), func(t *testing.T) {
+			pad := prefix[1:]
+			payload := failure(pad + `\u0000` + staticFirstKey)
+			f, up := newStaticFailureFixture(t, preDeliveryReply{200, sseData("response.output_text.delta", retryDelta) + payload})
+			warn := newRejectWarnFixture(t)
+			warn.attach(f.Proxy)
+			w := f.serve(contResponsesReq(retryRequest))
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Equal(t, 200, w.Code)
+			require.Equal(t, 1, up.attempts())
+			require.Empty(t, f.attempts.snapshot())
+			require.Len(t, us, 1)
+			require.Len(t, es, 1)
+			requireCommitState(t, us[0], CommitSentAmbiguous)
+			f.sched.FlushRules()
+			events := f.health.throttles()
+			require.Len(t, events, 1)
+			frames := sseFrames(t, w.Body.String())
+			require.Len(t, frames, 3)
+			require.Equal(t, retryDelta, frames[0].Raw)
+			require.Equal(t, "server_error", frames[1].Get("error.type").Str)
+			require.Equal(t, "response.failed", frames[2].Get("type").Str)
+			require.Equal(t, frames[1].Get("error.message").Str, frames[2].Get("response.error.message").Str)
+			require.Equal(t, pad+"\x00[redacted]", frames[1].Get("error.message").Str)
+			require.NotContains(t, w.Body.String(), "SYNTHETIC-")
+			records := warn.records(t)
+			require.NotEmpty(t, records)
+			require.NotContains(t, fmt.Sprint(records), "SYNTHETIC-")
+			if n == 490 {
+				t.Run("PG", func(t *testing.T) {
+					require.NoError(t, modelsPGTestDB(t).ErrLogs.InsertBatch(t.Context(), es))
+				})
+			}
+			want := pad + "�[redacted]"
+			require.Equal(t, want, events[0].message)
+			for _, row := range []*domain.UsageLog{us[0], es[0]} {
+				require.NotNil(t, row.ErrorMessage)
+				require.Equal(t, want, *row.ErrorMessage)
+			}
+		})
+	}
+
+	t.Run("transport_WARN", func(t *testing.T) {
+		url := malformedEchoURL(t, "")
+		for _, tc := range []struct {
+			format          domain.RequestFormat
+			path, body, msg string
+		}{
+			{domain.FormatOpenAIChat, "/v1/chat/completions", `{"model":"gpt-4o","stream":true,"messages":[]}`, "upstream connection failure"},
+			{domain.FormatOpenAISearch, "/v1/alpha/search", `{"model":"gpt-4o","input":"q"}`, "upstream search connection failure"},
+		} {
+			t.Run(string(tc.format), func(t *testing.T) {
+				logs := &captureLogStore{}
+				tpl := customPatchTpl(t, 1, url, []domain.RequestFormat{tc.format}, "")
+				p := newPatchProxy(t, tpl, nil, nil, logs, "", nil)
+				warn := newRejectWarnFixture(t)
+				warn.attach(p)
+				w := postViaRouter(p, tc.path, map[string]string{"Authorization": "Bearer ck-1"}, []byte(tc.body))
+				require.Equal(t, 502, w.Code)
+				drainLogs(t, p, logs)
+				records := warn.records(t)
+				require.Len(t, records, 1)
+				require.Equal(t, tc.msg, records[0]["msg"])
+				require.NotContains(t, fmt.Sprint(records), "sk-upstream")
+				require.Contains(t, records[0]["error"], "transport-Bearer-[redacted]-")
+				require.Contains(t, records[0]["error"], "-end")
+			})
+		}
+	})
+
+	t.Run("HTTP_diagnostics", func(t *testing.T) {
+		pad := strings.Repeat("界", 487)
+		f, up := newStaticFailureFixture(t,
+			preDeliveryReply{429, `{"error":{"message":"限流\u0000` + pad + staticFirstKey + `"}}`},
+			preDeliveryReply{503, `{"error":{"message":"故障\u0000` + pad + staticNextKey + `"}}`})
+		w := f.serve(contResponsesReq(retryRequest))
+		row := f.drain(t, 2, 503)
+		require.Equal(t, 502, w.Code)
+		require.Equal(t, []string{"Bearer " + staticFirstKey, "Bearer " + staticNextKey}, up.authList())
+		f.sched.FlushRules()
+		for i, label := range []string{"限流", "故障"} {
+			events := f.health.eventsFor(int64(i + 1))
+			require.Len(t, events, 1)
+			require.NotContains(t, events[0].message, "SYNTHETIC-")
+			require.Equal(t, label+"�"+pad+"[redacted]", events[0].message)
+			a := f.attempts.snapshot()[i]
+			require.NotNil(t, a.ErrorMessage)
+			require.Equal(t, events[0].message, *a.ErrorMessage)
+		}
+		require.NotNil(t, row.ErrorMessage)
+		require.Equal(t, "故障�"+pad+"[redacted]", *row.ErrorMessage)
+	})
+
+	t.Run("WS_handshake", func(t *testing.T) {
+		f, up := newStaticFailureFixture(t, preDeliveryReply{400, `{"error":{"message":"diagnostic ` + staticFirstKey + `"}}`})
+		wire := f.nativeFailure(t, wsRoundCreate)
+		row := f.drain(t, 1, 400)
+		require.Equal(t, []string{"Bearer " + staticFirstKey}, up.authList())
+		require.NotContains(t, string(wire), "SYNTHETIC-")
+		require.Equal(t, "diagnostic [redacted]", gjson.GetBytes(wire, "error.message").Str)
+		require.NotNil(t, row.ErrorMessage)
+		require.Equal(t, "diagnostic [redacted]", *row.ErrorMessage)
+	})
+}
+
+// Let net/http report the echoed fixture key in a malformed status line or trailer.
+func malformedEchoURL(t *testing.T, prefix string) string {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		auth := strings.ReplaceAll(r.Header.Get("Authorization"), " ", "-")
+		_, _ = fmt.Fprintf(conn, "%stransport-%s-%s-end\r\n\r\n", prefix, auth, strings.Repeat("x", 501))
+	}))
+	t.Cleanup(up.Close)
+	return up.URL
+}
+
+func TestStaticFailureProjectionTrailer(t *testing.T) {
+	testHealthSink.reset()
+	delta := sseData("response.output_text.delta", retryDelta)
+	prefix := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n", len(delta), delta)
+	logs := &captureLogStore{}
+	p := newTestProxyFormatLogs(t, malformedEchoURL(t, prefix), domain.FormatOpenAIResponses, logs)
+	w := postResponsesStream(t, p)
+	require.Equal(t, 200, w.Code)
+	require.Contains(t, w.Body.String(), retryDelta)
+	require.NotContains(t, w.Body.String(), "sk-upstream")
+	rows := drainLogs(t, p, logs)
+	require.Len(t, rows, 2)
+	p.sched.FlushRules()
+	events := testHealthSink.throttles()
+	require.Len(t, events, 1)
+	require.Contains(t, events[0].message, "transport-Bearer-[redacted]-")
+	require.Len(t, events[0].message, 500)
+	for _, row := range rows {
+		require.NotNil(t, row.ErrorMessage)
+		require.Equal(t, events[0].message, *row.ErrorMessage)
+	}
+}
+
+func TestStaticFailureProjectionDiagnosticOnce(t *testing.T) {
+	// The key is a substring of the replacement. Its closing bracket may be clipped at 500.
+	const key = "redacted"
+	for _, n := range []int{490, 491} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			testHealthSink.reset()
+			pad := strings.Repeat("X", n)
+			raw := `{"error":{"message":"` + pad + key + `"}}`
+			payload := sseData("error", raw)
+			up, script := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{503, raw},
+				preDeliveryReply{200, payload}, preDeliveryReply{200, sseData("response.output_text.delta", retryDelta) + payload})
+			tpl := preDeliveryNativeTemplate(up.URL, 1)
+			acc := contAcc(1, tpl, key, up.URL)
+			logs, attempts := &captureLogStore{}, &captureAttemptSink{}
+			p := newPatchProxy(t, tpl, map[int64][]*domain.Account{10: {acc}}, nil, logs, "", nil)
+			p.SetAttemptLogs(attempts)
+			warn := newRejectWarnFixture(t)
+			warn.attach(p)
+			for _, status := range []int{502, 502, 200} {
+				require.Equal(t, status, postResponsesStream(t, p).Code)
+			}
+			require.Equal(t, []string{"Bearer redacted", "Bearer redacted", "Bearer redacted"}, script.authList())
+			rows := drainLogs(t, p, logs)
+			p.sched.FlushRules()
+			events := testHealthSink.throttles()
+			require.Len(t, events, 3)
+			require.Len(t, rows, 4)
+			hops := attempts.snapshot()
+			require.Len(t, hops, 2)
+			full := pad + "[redacted]"
+			want := full[:500]
+			for _, event := range events {
+				require.Equal(t, want, event.message)
+			}
+			for _, row := range rows {
+				require.NotNil(t, row.ErrorMessage)
+				require.Equal(t, want, *row.ErrorMessage)
+			}
+			for _, row := range hops {
+				require.NotNil(t, row.ErrorMessage)
+				require.Equal(t, want, *row.ErrorMessage)
+			}
+			records := warn.records(t)
+			require.NotEmpty(t, records)
+			require.Equal(t, "upstream connection failure", records[0]["msg"])
+			require.Equal(t, full, records[0]["error"])
+		})
+	}
+}
+
+// The 37-rune note leaves nine characters after a 454-rune prefix. Keep the
+// marker whole or omit it; never redact matching text in the generated note.
+func TestStaticFailureProjectionDiagnosticEgress(t *testing.T) {
+	const note = " (proxy_id=7 socks5://127.0.0.1:1080)"
+	for _, tc := range []struct{ name, key, pad, beforeKey, wantTail string }{
+		{"fits", "redacted", strings.Repeat("X", 453), "", "[redacted]"},
+		{"overlap", "redacted", strings.Repeat("X", 454), "", ""},
+		{"short", "red", strings.Repeat("X", 455), "", ""},
+		{"multibyte", staticFirstKey, strings.Repeat("界", 454), "", ""},
+		{"literal", staticFirstKey, strings.Repeat("X", 454), "[redacted text", "[redacted"},
+		{"note_label", "proxy", strings.Repeat("X", 453), "", "[redacted]"},
+		{"note_scheme", "socks5", strings.Repeat("X", 454), "", ""},
+		{"note_port", "1080", strings.Repeat("X", 455), "", ""},
+		{"key_only", "127.0.0.1", "", "", "[redacted]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := sseData("error", `{"type":"error","error":{"message":"`+tc.pad+tc.beforeKey+tc.key+`"}}`)
+			up, script := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{200, payload})
+			px := &domain.Proxy{ID: 7, Scheme: domain.ProxySchemeSOCKS5, Host: "127.0.0.1", Port: 1080, Enabled: true}
+			f := newRetryFixtureWithProxy(t, up.Client().Transport, domain.CodexResponsesTransportHTTP, 1, px)
+			f.clients = aiclient.NewFactory(up.Client(), aiclient.Config{UpstreamTimeout: f.cfg.UpstreamTimeout, UpstreamStreamTimeout: f.cfg.UpstreamStreamTimeout})
+			acc := contAcc(1, preDeliveryNativeTemplate(up.URL, 1), tc.key, up.URL)
+			acc.ProxyID, acc.Proxy = &px.ID, px
+			f.accounts[0] = acc
+			f.reload(t)
+			pinPreDeliveryRoute(f.Proxy, 1)
+
+			w := f.serve(contResponsesReq(retryRequest))
+			row := f.drain(t, 1, 0)
+			require.Equal(t, []string{"Bearer " + tc.key}, script.authList())
+			require.Equal(t, 502, w.Code)
+			require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, w.Body.String())
+			f.sched.FlushRules()
+			events := f.health.throttles()
+			require.Len(t, events, 1)
+			attempt := f.attempts.snapshot()[0]
+			require.NotNil(t, attempt.ErrorMessage)
+			require.NotNil(t, row.ErrorMessage)
+			for _, message := range []string{events[0].message, *attempt.ErrorMessage, *row.ErrorMessage} {
+				require.LessOrEqual(t, len([]rune(message)), 500)
+				require.True(t, strings.HasSuffix(message, note), "incomplete egress note: %q", strings.TrimPrefix(message, tc.pad))
+				require.Equal(t, events[0].message, message)
+			}
+			require.Equal(t, tc.pad+tc.wantTail+note, events[0].message)
+		})
+	}
+}
+
+func TestStaticFailureProjectionQuota(t *testing.T) {
+	const rejection = `{"error":{"code":"rate_limit_exceeded","type":"vendor-sk-upstream","message":"busy"}}`
+	pass := domain.Rule{Name: "pass-429", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}
+	for _, tc := range []struct {
+		name  string
+		reply preDeliveryReply
+	}{
+		{"SSE", preDeliveryReply{200, sseData("error", rejection)}},
+		{"HTTP", preDeliveryReply{429, rejection}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, script := newPreDeliveryUpstream(t, "/v1/responses", tc.reply)
+			p := newTestProxyRules(t, up.URL, domain.FormatOpenAIResponses, pass)
+			w := postResponsesStream(t, p)
+			require.Equal(t, []string{"Bearer sk-upstream"}, script.authList())
+			require.Equal(t, 429, w.Code)
+			require.Equal(t, "1", w.Header().Get("Retry-After"))
+			if tc.reply.status == 429 {
+				require.Equal(t, rejection, w.Body.String(), "真实 HTTP 拒绝原样透传")
+			} else {
+				require.JSONEq(t, `{"error":{"type":"vendor-[redacted]","message":"busy"}}`, w.Body.String())
+			}
+		})
+	}
+
+	t.Run("type_only_cooldown", func(t *testing.T) {
+		// The type doubles as the fixture key. Redacting the cause would lose both status and floor.
+		testHealthSink.reset()
+		up, _ := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{200, typOnlyExhaustionFrame})
+		tpl := preDeliveryNativeTemplate(up.URL, 1)
+		acc := contAcc(1, tpl, "usage_limit_reached", up.URL)
+		p := newPatchProxy(t, tpl, map[int64][]*domain.Account{10: {acc}}, nil, nil, "", nil)
+		require.Equal(t, 429, postResponsesStream(t, p).Code)
+		p.sched.FlushRules()
+		events := testHealthSink.throttles()
+		require.Len(t, events, 1)
+		require.Equal(t, 10*time.Minute, events[0].floor)
+	})
+}
+
+func TestStaticFailureProjectionPayloadIdentity(t *testing.T) {
+	pe := &sserelay.PayloadError{Type: "usage_limit_reached", Code: "busy", Message: "busy " + staticFirstKey}
+	wrapped := fmt.Errorf("reader: %w", pe)
+	require.Same(t, wrapped, redactStreamPayload(wrapped, staticFirstKey))
+	require.Same(t, pe, redactStreamPayload(pe, ""))
+	require.Same(t, pe, redactStreamPayload(pe, staticNextKey))
+	projected := redactStreamPayload(pe, staticFirstKey)
+	require.Equal(t, "busy "+staticFirstKey, pe.Message)
+	require.Equal(t, &sserelay.PayloadError{Type: "usage_limit_reached", Code: "busy", Message: "busy [redacted]"}, projected)
+}
+
+func TestStaticFailureProjectionOtherStreams(t *testing.T) {
+	for _, tc := range []struct {
+		format            domain.RequestFormat
+		path, body, frame string
+	}{
+		{domain.FormatOpenAIChat, "/v1/chat/completions", `{"model":"gpt-4o","messages":[],"stream":true}`, chatNormalFrame},
+		{domain.FormatAnthropic, "/v1/messages", `{"model":"gpt-4o","messages":[],"stream":true,"max_tokens":16}`, sseData("message_start", `{"type":"message_start"}`)},
+		{domain.FormatGemini, "/v1beta/models/gpt-4o:streamGenerateContent", geminiBody, sseData("", geminiNativeFrames[0])},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			testHealthSink.reset()
+			failure := sseData("error", `{"type":"error","error":{"message":"rejected sk-upstream"}}`)
+			up, script := newPreDeliveryUpstream(t, tc.path, preDeliveryReply{200, tc.frame + failure})
+			logs := &captureLogStore{}
+			p := newTestProxyFormatLogs(t, up.URL, tc.format, logs)
+			w := postViaRouter(p, tc.path, map[string]string{"Authorization": "Bearer ck-1"}, []byte(tc.body))
+			rows := drainLogs(t, p, logs)
+			require.Equal(t, 1, script.attempts())
+			require.Equal(t, 200, w.Code)
+			require.NotContains(t, w.Body.String(), "sk-upstream")
+			require.Contains(t, w.Body.String(), "rejected [redacted]")
+			p.sched.FlushRules()
+			events := testHealthSink.throttles()
+			require.Len(t, events, 1)
+			require.Equal(t, "rejected [redacted]", events[0].message)
+			require.Len(t, rows, 2)
+			for _, row := range rows {
+				require.NotNil(t, row.ErrorMessage)
+				require.Equal(t, events[0].message, *row.ErrorMessage)
+			}
+		})
+	}
 }
 
 // TestRequestPatchHelpersNoConfigZeroAllocs 无配置零成本（spec A5/§7.1）：

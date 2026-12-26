@@ -73,17 +73,11 @@ func newReqID() string {
 //
 // 语义：
 //   - handled == true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
-//     已写出无记录），不可转移。仅已归因的流内 4xx 可携带 code + 原始读错
+//     已写出无记录），不可转移。仅已归因的流内 4xx 可携带 code + 本跳读错
 //     （respBody=nil）供骨架观测后返回；其余终态直接返回。
-//   - handled == false → 上游未接受，骨架接手：
-//     code 429 → MarkResult(Kind429) + Release + 转移
-//     code >= 500 或 code == 0（连接级/凭据错）→ MarkResult(RuleKindOf(code)) + Release + 转移
-//     code 4xx（err == nil）→ 骨架 finish(buildLog(Err4xx)) + 透传 respBody
-//     （空 → 网关文案 "upstream rejected request"）
-//   - err 非 nil 仅在错误路径返回（分类由 code 承载）；骨架用它提取错误文本
-//     （部署故障修复）：code==0 → err.Error() 落 ErrorMessage/last_error +
-//     Warn（err 全文），4xx → respBody 原文落 ErrorMessage。成功路径 err 恒
-//     nil（零新增分配）。
+//   - handled == false → 骨架接手分类、记录及重试决策，不代表上游未收到请求。
+//     respBody 只放上游拒绝内容或明确的协议拒绝；只有非零状态且非账号判死
+//     才能按规则透传。err 保留原始原因链，供分类和诊断，不用作公开文案。
 //   - 例外（首字节前客户端断连，分类正确性）：code==0 且 r.Context().Err()!=nil
 //     （客户端已断开）→ 记 499+ErrAbort 立即返回——不 failover、不 MarkResult、
 //     不冷却（否则连接级误分类把无辜账号冷却 + failover 空转）。
@@ -539,7 +533,7 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 			logx.String("request_id", reqID),
 			logx.Int64("account_id", sel.AccountID),
 			logx.String("model", sel.Model),
-			logx.Error(callErr))
+			logx.String("error", redactPatchKey(callErr.Error(), upstreamKeyOf(sel))))
 	}
 	return code, respBody, nil, handled, callErr
 }

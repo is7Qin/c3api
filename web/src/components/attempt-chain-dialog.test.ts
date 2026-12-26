@@ -21,9 +21,12 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import react from '@vitejs/plugin-react'
 import { createServer } from 'vite'
 import type { ViteDevServer } from 'vite'
+import type { components } from '../lib/api/schema.d.ts'
+import en from '../locales/en.ts'
+import zh from '../locales/zh.ts'
 
 // i18n 在模块求值时读 localStorage（真实浏览器语义）；测试进程里给一个最小替身。
-// 文案断言一律走 `i18n.t(key)`（语言无关）——不硬编码中/英文本，换 locale 不会假红。
+// 渲染断言走 i18n.t(key)，交付状态的两种译文另行核对。
 const store = new Map<string, string>()
 globalThis.localStorage = {
   getItem: (k: string) => store.get(k) ?? null,
@@ -51,7 +54,7 @@ before(async () => {
     logLevel: 'error',
     plugins: [react()],
     resolve: { alias: { '@': path.resolve(webRoot, 'src') } },
-    server: { middlewareMode: true },
+    server: { middlewareMode: true, hmr: false, ws: false },
     appType: 'custom',
   })
   const i18n = await server.ssrLoadModule('/src/lib/i18n.ts')
@@ -135,6 +138,23 @@ function render(data: Chain | undefined): string {
 function countText(html: string, value: string): number {
   return html.split(`>${value}<`).length - 1
 }
+
+test('commit state describes business delivery', async () => {
+  assert.equal(zh.commitState.not_sent, '未交付业务内容')
+  assert.equal(en.commitState.not_sent, 'No business content delivered')
+  assert.equal(zh.commitState.upstream_responded, '已有响应，未交付业务内容')
+  assert.equal(en.commitState.upstream_responded, 'Response started, no business content delivered')
+
+  const { STREAM_BROKEN_COMMIT_STATES, isStreamBroken } = await server.ssrLoadModule('/src/components/log-display.tsx')
+  assert.deepEqual(STREAM_BROKEN_COMMIT_STATES, ['sent_ambiguous', 'response_started'])
+  for (const commit_state of [null, 'not_sent', 'upstream_responded', 'sent_ambiguous', 'response_started']) {
+    const html = render(chainData({ hops: [hop({ commit_state })] }))
+    assert.equal(countText(html, commit_state ? t(`commitState.${commit_state}`) : '—'), 1)
+    assert.equal(isStreamBroken({ commit_state, ErrorType: 'network' }),
+      commit_state === 'sent_ambiguous' || commit_state === 'response_started')
+    assert.equal(isStreamBroken({ commit_state, ErrorType: 'none' }), false)
+  }
+})
 
 test('ordinal=null 渲染 — 且带「无序号」徽标（不折成 0）', () => {
   const html = render(chainData({
@@ -247,9 +267,10 @@ test('短 request_id 不截断（无省略号）', () => {
   assert.ok(!html.includes('…'))
 })
 
-test('长错误信息和 IP 的复制按钮保留全文，空值只显示 —', () => {
+test('个人公开错误信息、长文和 IP 的复制按钮与标题保留原值，空值只显示 —', () => {
   assert.ok(CopyLogValue, 'log-display 未导出 CopyLogValue')
-  for (const value of ['upstream timeout '.repeat(20), '192.0.2.1', '2001:db8:1234:5678:90ab:cdef:1234:5678']) {
+  const userLog = { ErrorType: 'network', ErrorMessage: 'Upstream request failed' } satisfies components['schemas']['UserErrLog']
+  for (const value of [userLog.ErrorMessage, 'upstream timeout '.repeat(20), '192.0.2.1', '2001:db8:1234:5678:90ab:cdef:1234:5678']) {
     const html = renderToStaticMarkup(createElement(CopyLogValue, { value }))
     assert.match(html, /<button /)
     assert.ok(html.includes(`title="${value}"`))

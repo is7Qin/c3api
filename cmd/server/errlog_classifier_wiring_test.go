@@ -14,12 +14,8 @@ import (
 // TestErrLogClassifierCtorWiring 钉住用户面 err_logs 脱敏端口的装配形状：
 // 它必须作为 userapi.Router 的**独立构造实参**注入，不得回填、不得塞进 Features。
 //
-// 为什么需要这条门禁：端口化的收益（handler/user 不再 import 规则引擎）完全
-// 建立在"组合根真的把适配器接上了"这个前提上——而漏接的后果**不是编译错误**，
-// 而是运行期静默降级：ErrLogClassifier 为 nil ⇒ 用户面 err_logs 的 error_message
-// 原样输出，平台内部错误文本（上游账户、账单细节）直接泄漏给终端用户，且所有
-// 既有测试仍然全绿（nil 语义本身就是合法的"不脱敏"）。把装配点钉成结构事实，
-// 漏接就是红。
+// 漏接不是编译错误：个人日志仍会按错误类别安全兜底，但会静默忽略管理员配置的
+// 公开文案。用装配门禁捕获这种降级。
 func TestErrLogClassifierCtorWiring(t *testing.T) {
 	// 缺席钉扫**整包**：回填式 setter 写进任一 wiring_*.go 都红。
 	// 端口本身没有 setter——这条钉的是"将来有人图省事加一个"。

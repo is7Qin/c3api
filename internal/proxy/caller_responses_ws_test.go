@@ -589,10 +589,8 @@ func TestResponsesWSFailoverZeroReleasesSlot(t *testing.T) {
 	require.Zero(t, p.rec.Pending(), "4xx path produces no pending (err_logs)")
 }
 
-// TestResponsesWSDial4xxPassthrough 静态拨号 4xx 透传统一循环分类（行为契约：
-// WS 静态拨号 4xx 从循环内搬入循环统一段——finish + 错误帧，emOr 语义保持）：
-// 4xx 确定性拒绝不转移（错误帧带上游 body message，无 429 冷却）、Err4xx 记录
-// + ErrorMessage 取归一错误文本（上游 body message，非原始 body）、并发槽释放。
+// TestResponsesWSDial4xxPassthrough 静态握手 403 未命中规则，错误帧用固定句，
+// 日志保留上游 message；显式放行同一拒绝见 TestWSDialVisibility。
 func TestResponsesWSDial4xxPassthrough(t *testing.T) {
 	up, hooks := newCodexWSUpstream(t, []int{403}, 0)
 	defer up.Close()
@@ -605,7 +603,7 @@ func TestResponsesWSDial4xxPassthrough(t *testing.T) {
 		[]byte(`{"type":"response.create","model":"gpt-4o","input":"hi"}`)))
 	ef := readResponsesWSFrame(t, c)
 	require.Contains(t, string(ef), `"type":"error"`)
-	require.Contains(t, string(ef), "upstream rejected", "错误帧取归一错误文本（emOr 语义）")
+	require.Equal(t, "upstream rejected request", gjsonString(ef, "error.message"), "403 未命中规则，不透传上游文案")
 	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
 	require.Equal(t, 1, hooks.upgradesN(), "4xx 确定性拒绝不转移")
 
@@ -623,7 +621,7 @@ func TestResponsesWSDial4xxPassthrough(t *testing.T) {
 	require.Equal(t, domain.Err4xx, lg.ErrorType)
 	require.Equal(t, http.StatusForbidden, lg.StatusCode)
 	require.NotNil(t, lg.ErrorMessage, "错误文本必须落盘")
-	require.Equal(t, "upstream rejected", *lg.ErrorMessage, "ErrorMessage = 归一错误文本（同错误帧）")
+	require.Equal(t, "upstream rejected", *lg.ErrorMessage, "日志保留上游 message")
 }
 
 // TestResponsesWSDial4xxNoBodyDecoupled 分通道验证：静态拨号 4xx 且上游

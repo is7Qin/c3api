@@ -422,9 +422,9 @@ export default {
     "billing": "Billing error"
   },
   "commitState": {
-    "not_sent": "Not sent",
+    "not_sent": "No business content delivered",
     "sent_ambiguous": "Sent (ambiguous)",
-    "upstream_responded": "Upstream responded (not delivered)",
+    "upstream_responded": "Response started, no business content delivered",
     "response_started": "Response started"
   },
   "error403": {

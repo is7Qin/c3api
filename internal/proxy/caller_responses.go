@@ -197,6 +197,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
 		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
 		if err != nil {
+			err = redactStreamPayload(err, upstreamKeyOf(sel))
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
 			// BPS HTTP→WS 也会在读体期才报告禁止重放。保留这条事实给两个交接出口，
@@ -207,12 +208,17 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				}
 			}
 			if exit == streamExitUncommitted {
-				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
-				// body 带上游原文（PayloadError.RawJSON，与 codex 车道同契约，spec §14 F2）：
-				// 否则 429 行的 ErrorMessage 恒空（pipeline 429 分支没有 callErr 兜底），
-				// 4xx 客户端 body 也会丢掉上游 message（退化成固定信封）。
-				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-				return upstreamStatusOf(err), upstreamBody(err), false, markGatewayBudget(ctx, err)
+				// PayloadError.RawJSON 是网关重建的拒绝体。Message 已脱敏；Type 只在
+				// 写出副本中替换，归因和冷却仍读原 Type、Code。空体诊断由 pipeline 取 cause。
+				bodyErr := err
+				if pe, ok := err.(*sserelay.PayloadError); ok {
+					if typ := redactPatchKey(pe.Type, upstreamKeyOf(sel)); typ != pe.Type {
+						safe := *pe
+						safe.Type = typ
+						bodyErr = &safe
+					}
+				}
+				return upstreamStatusOf(err), upstreamBody(bodyErr), false, markGatewayBudget(ctx, err)
 			}
 			// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 			// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
@@ -224,7 +230,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				return 0, nil, false, preDeliveryFailure{err: markGatewayBudget(ctx, err), committed: out.Committed()}
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5），出口只提供事实。
-			f := streamFailureOf(ctx, exit, err)
+			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()

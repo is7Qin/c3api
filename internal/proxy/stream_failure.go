@@ -118,9 +118,8 @@ func classifyTruncation(content bool) streamFailure {
 // 只取码不写日志——debug 痕迹照旧只由车道侧的 truncationOf 产生。
 //
 // reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
-// 让 `error_message_contains: "overload"` 之类的规则把上游文案当策略输入——
-// seed-5xx-503-overload（p16，5xx 侧全透 ⇒ 10m 冷却静默消失，客户端还会拿到原文）
-// 与 seed-network-overload（p17，network 侧归一不罚 ⇒ 5s 冷却静默消失）都会被触发。
+// 误触发 `error_message_contains: "overload"`，使 seed-5xx-503-overload 或
+// seed-network-overload 跳过原有的 10m 或 5s 冷却。关闭原因不是可公开的拒绝正文。
 func truncationCause(cause error, content bool, log *logx.Logger) *streamTruncated {
 	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
 	if !ok {
@@ -472,7 +471,7 @@ func timeoutHealth(f streamFailure, businessFramesSent bool) *AttemptHealthEvent
 //
 // 序 0a（客户端先取消、非 Output 自取消）不经过本函数：调用方直接记 abort 且不
 // 投递健康（I3/I8）。
-func streamFailureOf(ctx context.Context, kind streamExitKind, cause error) streamFailure {
+func streamFailureOf(ctx context.Context, kind streamExitKind, cause error, key string) streamFailure {
 	switch kind {
 	case streamExitClientCancel:
 		// 序 0a：客户端侧结束。调用方一般不走到这里（0a 直接记 abort），此处给出
@@ -481,7 +480,10 @@ func streamFailureOf(ctx context.Context, kind streamExitKind, cause error) stre
 	case streamExitWriteFailed:
 		// 下面按 context.Cause 分 0b / 0c。
 	default:
-		return classifyStreamFailure(cause)
+		// 读错（如损坏的 HTTP trailer）也能回显本跳 key，并不一定是 PayloadError。
+		f := classifyStreamFailure(cause)
+		f.Message = diagnosticText(f.Message, key)
+		return f
 	}
 	if errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
 		// 序 0b：网关自己的流预算到期（上游不产出），不是客户端结束。
@@ -521,18 +523,6 @@ func userFacingFailureMessage(et domain.ErrorType, cause error) *string {
 		return &m
 	}
 	return causeMessage(cause)
-}
-
-// failureMessage 归因文本（与日志 error_message 同一口径，复用 causeMessage）：
-// 上游信封 message 优先，退 err.Error()，两者都空 ⇒ 空串（落库保持 NULL 语义）。
-func failureMessage(cause error) string {
-	if event, ok := cause.(*responsesEventFailure); ok && event.input.code != "" {
-		return event.input.message // 同源文案已经有界；空值不回退 SDK 错误文本。
-	}
-	if m := causeMessage(cause); m != nil {
-		return *m
-	}
-	return ""
 }
 
 // message 归因文本的落盘形式（空 ⇒ nil，保持 NULL 语义：不留空串）。

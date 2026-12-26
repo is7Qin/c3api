@@ -691,11 +691,17 @@ func (t responsesWSTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	return resp, err
 }
 
+// ConvertedWSResponse distinguishes a converted WS result from an HTTP
+// response (including fallback). A failed handshake is not a result.
+func ConvertedWSResponse(ctx context.Context) bool {
+	a, _ := ctx.Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt)
+	return a != nil && !a.httpResponse
+}
+
 // ConvertedWSFrame returns only event bytes from converted Responses attempts.
 // Read errors have SDK provenance; call errors include prewarm and aggregation.
 func ConvertedWSFrame(ctx context.Context, err error) []byte {
-	a, _ := ctx.Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt)
-	if a == nil || a.httpResponse {
+	if !ConvertedWSResponse(ctx) {
 		return nil
 	}
 	switch e := err.(type) {
@@ -1668,6 +1674,16 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 	a.reportCredentialEvent(e, p.srcRev, p.failureEpoch, fatal)
 }
 
+// Keep a single Unwrap chain to the SDK's attempt-local advice. The domain
+// sentinel classifies the cause but says nothing about business submission.
+type backpressureError struct{ error }
+
+func (e backpressureError) Error() string {
+	return domain.ErrUpstreamBackpressure.Error() + ": " + e.error.Error()
+}
+func (e backpressureError) Unwrap() error        { return e.error }
+func (e backpressureError) Is(target error) bool { return target == domain.ErrUpstreamBackpressure }
+
 // translateError SDK 错误 → 网关侧错误翻译（错误契约）：
 //   - fatal 五类（errors.As——RefreshOAuthError / AuthPermanentlyRevokedError /
 //     AccountDisabledError / CallbackDeliveryError）→ 双源去重单次上报（回调
@@ -1679,16 +1695,9 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 //   - *HTTPError → 信封包装（EnvelopeError：StatusCode()/RawJSON()/Unwrap 链；
 //     *HTTPError 自身已有 RawJSON()，包装保留是为了 StatusCode() 方法面与 Unwrap 链）
 //   - 其余（网络/解析等）原样透传（code 0 连接级分类）
-//
-// 背压（codexsdk.ErrWSBackpressure）是**传输层**错误而非协议终态：上游没坏、
-// 下游消费太慢。sentinel 换 sentinel（不按字符串匹配），并保留原始错误链——
-// `errors.Is(mapped, domain.ErrUpstreamBackpressure)` 与
-// `errors.Is(mapped, codexsdk.ErrWSBackpressure)` 同时为真，调用方既能按网关
-// 语义分类（不误判成网络失败/鉴权失败去重试与冷却账号），又能回溯 SDK 原始面。
-// 包装风格与 repository/usage_repo.go:86 的 ErrPartitionUnavailable 一致。
 func (a *Codex) translateError(e *codexEntry, srcRev, failureEpoch int64, err error) error {
 	if errors.Is(err, codexsdk.ErrWSBackpressure) {
-		return fmt.Errorf("%w: %w", domain.ErrUpstreamBackpressure, err)
+		return backpressureError{err}
 	}
 	if f := asFatal(err); f != nil {
 		a.reportCredentialEvent(e, srcRev, failureEpoch, f)

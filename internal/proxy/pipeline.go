@@ -239,15 +239,11 @@ type attemptState struct {
 // 致）：
 //   - code：0=连接级/凭据错、4xx、429、5xx（WS 拨号 5xx 归原样——修复性声明）
 //   - handled=true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
-//     已写出无记录），流内 4xx 可回传观测证据，countTokens 传输失败以 code=0
-//     回传出口证据。不再分类、写出或释放；false → respBody/callErr 供骨架分类
-//   - respBody：4xx 透传原文（chat/search 原始 body；WS 归一错误文本——上游
-//     body message，无则空——分通道）；code==0 时亦携带错误文本（WS 纯文本
-//     经骨架"直取原文"回退落盘，防 gjson 提取吃空）
-//   - callErr：连接级/凭据错（code==0）或 WS 拨号 4xx（dialErr 全文——分
-//     通道：SDK 文本不进 respBody，帧面与落盘面解耦）时非 nil；Warn 由
-//     attempt 内部代发（Warn 文案两版本保留不统一——循环不代发）。
-//     **code==0 必须带 callErr**：typed retry matrix 的网络判据就是
+//     已写出无记录），流内 4xx 可用 code + callErr 回传观测证据，countTokens 传输失败
+//     以 code=0 + callErr 回传出口证据。不再分类、写出或释放；false → 供骨架分类。
+//   - respBody：可公开的上游拒绝内容（HTTP 原体、WS 拨号仅上游 message）或明确的协议拒绝。
+//   - callErr：内部原因链，供分类和诊断，不能冒充拒绝体；Warn 由 attempt 内部代发。
+//     **handled=false 且 code==0 必须带 callErr**：typed retry matrix 的网络判据就是
 //     `code==0 && callErr != nil`（retryOutcomeForAttempt），缺它 = 不迁移。
 type upstreamAttempt interface {
 	call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, body []byte, st attemptState) (code int, respBody []byte, hdr http.Header, handled bool, callErr error)
@@ -261,21 +257,17 @@ type upstreamAttempt interface {
 // 「上游事实」在接口上各有一个方法，HTTP/WS 各自实现；新增 sink 只需内嵌
 // `httpSink`（拿 HTTP 语义的默认实现）并覆盖真正不同的那一两个方法。
 //
-// 方法面刻意**按事实**而不是按骨架里的分支切：`writeUpstreamMessage` 同时承担
-// 「4xx 命中规则自定义文案」与「耗尽时最后一跳的错误文本」——这两处今天的写出
-// 逐字节相同，分成两个方法只会给每个 sink 增加一份无差别的实现。
+// writeUpstreamMessage 只接收规则文案或固定句，不接收诊断文本。
 type pipelineSink interface {
 	// 4xx 确定性拒绝；status 是规则输出，upstream/cause 是当跳原归因。
-	writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error)
+	writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error, key string)
 	writePrecheckRejected(w http.ResponseWriter, st attemptState) // 缺价 402 本地拒绝（骨架 precheck 失败收尾；http writeErr / ws 错误帧）
 	// writeUpstreamMessage 上游/规则文案（status 保留上游码：http upstream_error
 	// 形状 / ws 错误帧；gemini 走 google 信封）。
 	writeUpstreamMessage(w http.ResponseWriter, st attemptState, status int, msg string)
 	// writeExhaustedBody 耗尽收尾：最后一跳的上游错误体（http 原样透传、
 	// gemini 归一封套；ws 错误帧取体文本）。
-	writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte)
-	// writeExhaustedGeneric 耗尽收尾兜底：既无上游体、也无任何错误文本。
-	writeExhaustedGeneric(w http.ResponseWriter, st attemptState, status int)
+	writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte, key string)
 }
 
 // passthroughStatus 统一公式 status=ResponseCode!=nil?*ResponseCode:upstream
@@ -321,11 +313,9 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 // precheckPrice(开关) → attempt.call → 分类（429 MarkResult / 5xx、0
 // MarkResult / 4xx finish+透传）→ Release → attempted 防呆 → 尾部计划推进
 // （最后一轮不预选——防并发槽泄漏）→ 耗尽记录（et 分类 + recordLog + 防呆释
-// 放）→ sink.writeExhausted{Body,Generic}。任一终态（handled/4xx/499/预检失败）已收尾，
+// 放）→ sink 写出公开拒绝或文案。任一终态（handled/4xx/499/预检失败）已收尾，
 // 返回即请求结束。format 用于记录（客户端协议——WS 现状 sel.Format 与
 // format 恒等，统一用 format）。precheck=false 跳过价格预检（不计费的 countTokens）。
-// 记录（recordRejected/buildLog/finish/recordLog/MarkResult）参数逐字段与三份
-// 原内联管线一致（行为契约：状态码/错误帧/Retry-After/固定文案逐字节不变）。
 func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
 	lastSel := sel
 	var (
@@ -460,9 +450,9 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			// 前置交接唯一解包点：零业务帧 + wire 已提交，后续只看原错误。
 			callErr = unwrapPreDelivery(callErr, st)
 			latency = time.Since(callStart)
-			// 每跳独立，只剥 SDK 调用失败交接的最外一层，原错误交给全部既有处置。
+			// 每跳独立，只剥本次尝试交接的最外一层，原错误交给全部既有处置。
 			advice = sdkbridge.RetryAdvice{}
-			if failure, ok := callErr.(*codexRetryFailure); ok {
+			if failure, ok := callErr.(*attemptRetryFailure); ok {
 				callErr, advice = failure.error, failure.advice
 			}
 			evidence, _ = callErr.(*codex403Failure)
@@ -491,12 +481,16 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
 		openDispatch = nil
 		lastCode, lastErr, lastHdr, lastBody, lastOrdinal = code, callErr, hdr, respBody, attempt.Ordinal
+		// 耗尽只保留本跳可公开的拒绝体，分类和观测仍用原始输入。
+		if code == 0 || failure.AccountFatal {
+			lastBody = nil
+		}
 		var terminate bool
 		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, &plan, failure, respBody, hdr, callErr, st, sink)
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		p.recordFailedDispatch(r.Context(), failure, reqID, format, callErr, lastErrMsg, latency, upstreamKeyOf(sel))
+		p.recordFailedDispatch(r.Context(), failure, reqID, format, callErr, lastErrMsg, latency)
 		if terminate {
 			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
 				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport, evidence.facts)
@@ -623,7 +617,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			et = domain.Err4xx
 			commit = CommitUpstreamResponded
 		}
-		msg := domain.TruncateErrMsg(callErr.Error())
+		msg := diagnosticText(callErr.Error(), upstreamKeyOf(sel))
 		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, et, usageTuple{}, start)), commit)
 		if msg != "" {
 			l.ErrorMessage = &msg
@@ -632,15 +626,23 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		p.recordAttemptLog(sel, l) // 槽由循环释放（随后可能换号）
 		return msg, false, limit
 	}
-	if code == http.StatusTooManyRequests {
-		// 429：上游 body message（既有语义；域内截断 500）。WS 拨号 429 的
-		// 错误文本经 respBody 传递（可能为 SDK 纯文本）——提取为空时直取
-		// 原文（与 code==0 分支同款防丢失；chat/search 上游错误体恒 JSON
-		// message 键，该回退零影响）。
-		lastErrMsg = domain.TruncateErrMsg(upstreamErrMsg(respBody))
-		if lastErrMsg == "" && len(respBody) > 0 {
-			lastErrMsg = domain.TruncateErrMsg(string(respBody))
+	// 私有诊断：连接错误或空体取原始原因；429/5xx 优先上游 message，
+	// 其余 4xx 仍按原体匹配规则。WS 的纯文本 message 也走原文回退。
+	if callErr != nil && (code == 0 || len(respBody) == 0) {
+		lastErrMsg = callErr.Error()
+	} else {
+		if code == http.StatusTooManyRequests || code >= 500 || code == 0 {
+			lastErrMsg = upstreamErrMsg(respBody)
 		}
+		if lastErrMsg == "" {
+			lastErrMsg = string(respBody)
+		}
+	}
+	lastErrMsg = diagnosticText(lastErrMsg, upstreamKeyOf(sel))
+	if code == 0 {
+		lastErrMsg = withEgressNote(lastErrMsg, sel)
+	}
+	if code == http.StatusTooManyRequests {
 		// 429 分支统一走 Classify（规则表 = 单一决策源）：seed-429 恒命中
 		// （punish=true → 恒投递，现状等价）；规则删改后按声明裁定投递。
 		// Model 口径 = 最终请求模型 sel.Model（映射后，与上游实际模型一致）。
@@ -657,29 +659,6 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 				cooldownFloorValue(quotaCooldownFloorOf(callErr)))
 		}
 	} else if code >= 500 || code == 0 {
-		// 客户端取消已在函数开头拦下（code==0 && r.Context().Err() != nil）。
-		// 5xx：上游 body message（既有语义）。连接级/凭据错（code==0）：
-		// err.Error() 全文填 last_error 与耗尽记录（域内截断 500）——Warn
-		// 由 attempt 内部代发（文案两版本保留不统一，循环不代发）。
-		// code==0 时 callErr 恒非 nil（HTTP 面 caller 直接透传传输错误；WS 面
-		// 拨号/首帧失败把 dialErr 回传——M3 修掉了旧的"吐成 nil"），它是
-		// not_sent+network ⇒ CanRetry 的判据，也是本条 last_error 的首选文案。
-		lastErrMsg = upstreamErrMsg(respBody)
-		if code == 0 && callErr != nil {
-			lastErrMsg = domain.TruncateErrMsg(callErr.Error())
-		} else if lastErrMsg != "" {
-			lastErrMsg = domain.TruncateErrMsg(lastErrMsg)
-		} else if len(respBody) > 0 {
-			lastErrMsg = domain.TruncateErrMsg(string(respBody))
-		}
-		if code == 0 {
-			// 出口注解（spec §5.1）：网络级失败已经在上面按既有写法归一，这里只
-			// 追加脱敏的出口标识（`proxy_id=7 socks5://h:p`）——代理链路失败
-			// （拒连/握手或认证失败/CONNECT 407/目标不可达/errNilEgressClient）
-			// 全部走这同一条 network 路，不新增 kind、不新增 error_type。
-			// 直连（ProxyID == nil）恒为 no-op：零代理部署的 message 不变。
-			lastErrMsg = withEgressNote(lastErrMsg, sel)
-		}
 		// 5xx/0 分支统一走 Classify（seed-5xx/seed-network/seed-timeout 按 kind
 		// 命中）。防呆 b：分支不拆 ≠ 恒传 Kind5xx——事件 kind 按单点分流 helper
 		// 计算（5xx → Kind5xx；code==0 → network 或 timeout，见下），否则 code==0
@@ -708,18 +687,12 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 	} else {
 		// 4xx 确定性错误（统一公式 status=ResponseCode!=nil?*ResponseCode:code, msg=CustomMessage!=nil?*CustomMessage:respBody）
 		l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, domain.Err4xx, usageTuple{}, start))
-		em := domain.TruncateErrMsg(string(respBody))
-		if em == "" && callErr != nil {
-			em = domain.TruncateErrMsg(callErr.Error())
-		}
-		if em != "" {
-			l.ErrorMessage = &em
-		}
+		l.ErrorMessage = optionalMessage(lastErrMsg)
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
 		p.finish(sel, l)
 		then, punish := p.sched.Classify(rule.Event{
 			AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code,
-			Model: sel.Model, ErrorMessage: em,
+			Model: sel.Model, ErrorMessage: lastErrMsg,
 		})
 		status := passthroughStatus(then, code)
 		// 已提交 wire 的响应头已定型（Spec §5.4）：透传 Retry-After 类头只在
@@ -727,20 +700,15 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		if !st.deliveredCommitted() {
 			applyPassthroughHeader(w, then, hdr, status, time.Time{})
 		}
-		// 代理日志保留原文 em，响应与 sanitize 同源 via rule.UnifiedMessage。
-		// 分派靠 sink 方法（不是 `sink.(*wsSink)` 断言，spec §4 S1.4）：命中自定义
-		// 文案走 `writeUpstreamMessage`（HTTP upstream_error / WS 错误帧），未命中
-		// 走 `writeUpstreamRejection`（HTTP 原文透传 / WS 错误帧）——两条都在 sink 里。
-		if msg, isCustom := rule.UnifiedMessage(then, string(respBody)); isCustom {
+		if msg, isCustom := rule.UnifiedMessage(then, ""); isCustom {
 			sink.writeUpstreamMessage(w, st, status, msg)
 		} else {
-			sink.writeUpstreamRejection(w, st, status, respBody, code, callErr)
+			sink.writeUpstreamRejection(w, st, status, respBody, code, callErr, upstreamKeyOf(sel))
 		}
 		if punish {
-			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
+			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, lastErrMsg, sel.Model)
 		}
-		// 与上面 err 行同文案（以前返回空串，terminate=true 时无人读）。
-		return em, true, limit
+		return lastErrMsg, true, limit
 	}
 	return lastErrMsg, false, limit
 }
@@ -792,9 +760,8 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 	if !st.deliveredCommitted() {
 		applyPassthroughHeader(w, then, lastHdr, status, notBefore)
 	}
-	// 交付事实：耗尽行一律发生在首字节前——上游给了状态 ⇒ upstream_responded
-	// （「发了没答」）；连状态都没有（连接级失败）⇒ not_sent（「没发」）。两者都
-	// 不可计费，但事故复盘含义不同（§5.2）。
+	// 耗尽时均未向下游交付业务内容，不计费。上游给了状态 ⇒ upstream_responded，
+	// 否则通常记 not_sent。两者都不能证明上游未收到请求或网关未向客户端写出错误。
 	//
 	// 例外（spec sse-predelivery-failover §5.3）：零状态 + 前置交接形态已经把
 	// wire 提交过（仅网关心跳，零业务帧）⇒ 归因与 forward.go 的已提交真值表同值
@@ -805,66 +772,52 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 	}
 	l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, lastCode, et, usageTuple{}, start)), commit)
 	l.AttemptOrdinal = attemptOrdinalPtr(lastOrdinal)
-	// 归因文本（§3.2）：timeout 落可读结论（「上游在预算内未产出」），不把传输层
-	// 内部文案写进用户可见列；其余类别沿用 lastErrMsg（network 行含出口注解）。
+	// 超时用固定结论；其余复用分类时已脱敏的诊断，保留完整的出口注解。
 	if et == domain.ErrTimeout {
 		l.ErrorMessage = userFacingFailureMessage(et, lastErr)
-	} else if lastErrMsg != "" {
-		l.ErrorMessage = &lastErrMsg
-	}
-	// 日志面脱敏（spec custom-request-patch §8）：耗尽行文本来自最后一次 attempt
-	// 的上游/传输错误，用 lastSel 的当次 key 做精确替换（recordLog 无 sel，故在
-	// 唯一构造点做；attempt_logs 行另在 recordFailedDispatch 内脱敏）。
-	l.ErrorMessage = redactLogKey(l.ErrorMessage, lastSel.UpstreamKey)
-	p.recordLog(l)
-	// 统一写出：via rule.UnifiedMessage，同 sanitize 同源；HTTP 信封 / WS 错误帧
-	// 的分派在 sink 里（spec §4 S1.4：接口方法取代 4 处 `sink.(*wsSink)` 断言）。
-	// 代理日志保留原文 lastErrMsg（边界）。三分支的语义：规则自定义文案 > 最后一跳
-	// 的上游错误体 > 该跳的错误文本 > 无（兜底）。前两支在 HTTP 侧形状不同
-	// （upstream_error vs 原文透传），第三支与第一支同形（`writeUpstreamMessage`），
-	// 第四支走 gateway_error 兜底——因此接口上正好三个方法。
-	if msg, isCustom := rule.UnifiedMessage(then, string(lastBody)); isCustom {
-		sink.writeUpstreamMessage(w, st, status, msg)
-	} else if len(lastBody) > 0 {
-		sink.writeExhaustedBody(w, st, status, lastBody)
-	} else if lastErrMsg != "" {
-		sink.writeUpstreamMessage(w, st, status, lastErrMsg)
 	} else {
-		sink.writeExhaustedGeneric(w, st, status)
+		l.ErrorMessage = optionalMessage(lastErrMsg)
 	}
+	p.recordLog(l)
+	// 公开面只接受规则文案或本跳可公开的拒绝。兜底取原码，不读私有诊断。
+	msg, custom := rule.UnifiedMessage(then, "")
+	if !custom {
+		if len(lastBody) > 0 {
+			sink.writeExhaustedBody(w, st, status, lastBody, upstreamKeyOf(lastSel))
+			return
+		}
+		msg = "upstream rejected request"
+		if lastCode == 0 {
+			msg = "Upstream request failed"
+		}
+	}
+	sink.writeUpstreamMessage(w, st, status, msg)
 }
 
 // httpSink HTTP 信封收尾（chat/search/gemini countTokens 共用；无状态——w 经方法
-// 参数流入）。**三个实现都按 `st.format` 分派**（gemini → google 信封 + 上游状态码），
+// 参数流入）。按 `st.format` 分派（gemini → google 信封 + 上游状态码），
 // 所以内嵌它的 `geminiCountTokensSink` 只会覆盖真正不同的那个方法。
 //
-// 已提交 wire（`st.deliveredCommitted()`，只有 Responses 流式请求可能为真）时五个
+// 已提交 wire（`st.deliveredCommitted()`，只有 Responses 流式请求可能为真）时四个
 // 方法一律**不** WriteHeader、不写 JSON，改为写**一组** Responses 错误帧
 // （`event: error` + `event: response.failed`，spec sse-predelivery-failover
 // §5.4）：状态码在那时早已发出，再写 JSON 会与 SSE 字节混写。直连 Responses 的
 // 已知输入拒绝按提交态重建；其余维持原错误面。
 type httpSink struct{}
 
-func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error) {
+func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error, key string) {
 	committed := st.deliveredCommitted()
 	var e clientStreamError
 	if status == http.StatusBadRequest && st.stream && st.format == domain.FormatOpenAIResponses && st.routeFormat == st.format {
-		e = responsesInputError(cause, body, upstream, committed)
+		e = responsesInputError(cause, body, upstream, committed, key)
 	}
-	if e.code != "" {
-		if committed {
-			e.writeCommitted(w, st.format)
-		} else {
-			writeJSON(w, status, e.inputEnvelope())
-		}
-		return
+	if e.code == "" {
+		s.writeExhaustedBody(w, st, status, body, key)
+	} else if committed {
+		e.writeCommitted(w, st.format)
+	} else {
+		writeJSON(w, status, e.inputEnvelope())
 	}
-	if committed {
-		writeCommittedStreamError(w, st.format, upstreamErrMsg(body))
-		return
-	}
-	// 4xx 原文透传的唯一 HTTP 落点（gemini 分支改 google 信封、不透 chat 原文）。
-	writePassthrough(w, st.format, status, body, "")
 }
 
 func (s *httpSink) writePrecheckRejected(w http.ResponseWriter, st attemptState) {
@@ -887,25 +840,13 @@ func (s *httpSink) writeUpstreamMessage(w http.ResponseWriter, st attemptState, 
 	writeUpstreamTypeError(w, st.format, status, msg)
 }
 
-// writeExhaustedBody 耗尽面的上游错误体：非 gemini 原样透传（空体兜底
-// upstream_error），gemini 归一封套——与 4xx 分支同一份 `writePassthrough`。
-func (s *httpSink) writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte) {
+// 普通 4xx 拒绝与耗尽共用。只有已提交时重建的 SSE 文案需要脱敏，不改 HTTP 原体。
+func (s *httpSink) writeExhaustedBody(w http.ResponseWriter, st attemptState, status int, body []byte, key string) {
 	if st.deliveredCommitted() {
-		// 已提交面只透文案、不透原始 JSON（§5.4）；取不到 message 用耗尽兜底文案。
-		writeCommittedStreamError(w, st.format, emOr(upstreamErrMsg(body), "all upstream attempts failed"))
+		writeCommittedStreamError(w, st.format, redactPatchKey(upstreamErrMsg(body), key))
 		return
 	}
 	writePassthrough(w, st.format, status, body, "")
-}
-
-// writeExhaustedGeneric 耗尽兜底（既无体也无文本）：`gateway_error` 形状（与上游
-// 事实无关的网关结论，区别于 `writeUpstreamMessage` 的 upstream_error）。
-func (s *httpSink) writeExhaustedGeneric(w http.ResponseWriter, st attemptState, status int) {
-	if st.deliveredCommitted() {
-		writeCommittedStreamError(w, st.format, "all upstream attempts failed")
-		return
-	}
-	writeGatewayTypeError(w, st.format, &formatError{status: status, msg: "all upstream attempts failed"})
 }
 
 // wsSink WS 错误事件帧收尾（WS 无 HTTP 状态码，拒绝语义经事件帧承载；无状态
@@ -916,7 +857,7 @@ func (st attemptState) writeWSError(msg string) {
 	wsWriteError(st.client, msg, st.wsQueued)
 }
 
-func (s *wsSink) writeUpstreamRejection(_ http.ResponseWriter, st attemptState, _ int, body []byte, _ int, _ error) {
+func (s *wsSink) writeUpstreamRejection(_ http.ResponseWriter, st attemptState, _ int, body []byte, _ int, _ error, _ string) {
 	st.writeWSError(emOr(string(body), "upstream rejected request"))
 }
 
@@ -930,12 +871,7 @@ func (s *wsSink) writeUpstreamMessage(_ http.ResponseWriter, st attemptState, _ 
 	st.writeWSError(emOr(msg, "upstream rejected request"))
 }
 
-// writeExhaustedBody 耗尽面的上游错误体：WS 帧只有文本，取体文本（空体回退
-// 耗尽兜底文案——调用点保证 len(body)>0，这里只是让「WS 错误帧必有文案」成立）。
-func (s *wsSink) writeExhaustedBody(_ http.ResponseWriter, st attemptState, _ int, body []byte) {
-	st.writeWSError(emOr(string(body), "all upstream attempts failed"))
-}
-
-func (s *wsSink) writeExhaustedGeneric(_ http.ResponseWriter, st attemptState, _ int) {
-	st.writeWSError("all upstream attempts failed")
+// writeExhaustedBody 只接收非空的上游文案。
+func (s *wsSink) writeExhaustedBody(_ http.ResponseWriter, st attemptState, _ int, body []byte, _ string) {
+	st.writeWSError(string(body))
 }

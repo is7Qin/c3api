@@ -309,6 +309,8 @@ func TestCodexTranslateErrorMapsWSBackpressure(t *testing.T) {
 	mapped := a.translateError(nil, 0, 0, codexsdk.ErrWSBackpressure)
 	require.ErrorIs(t, mapped, domain.ErrUpstreamBackpressure, "领域 sentinel 必须可判")
 	require.ErrorIs(t, mapped, codexsdk.ErrWSBackpressure, "原始 SDK 错误链必须保留")
+	require.EqualError(t, mapped, domain.ErrUpstreamBackpressure.Error()+": "+codexsdk.ErrWSBackpressure.Error())
+	require.Zero(t, ResponsesRetryAdvice(mapped), "背压哨兵本身不是业务提交证据")
 	require.False(t, IsFatal(mapped), "背压不是账号级终止（不得触发摘号/冷却）")
 	require.NotErrorIs(t, mapped, domain.ErrPartitionUnavailable)
 }

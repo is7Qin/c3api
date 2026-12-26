@@ -58,6 +58,62 @@ func requireInputErrorFrames(t *testing.T, body, code, message string) {
 	require.JSONEq(t, fmt.Sprintf(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","created_at":%d,"status":"failed","model":"","output":[],"error":{"code":%q,"message":%s}}}`, created, code, msg), failed.Raw)
 }
 
+func TestStaticFailureProjectionInput(t *testing.T) {
+	raw := strings.Replace(inputStatusReject, "input too long", "invalid "+staticFirstKey, 1)
+	delta, payload := sseData("response.output_text.delta", retryDelta), sseData("error", raw)
+	for _, tc := range []struct {
+		name       string
+		reply      preDeliveryReply
+		wantStatus int
+	}{
+		{"HTTP", preDeliveryReply{400, raw}, 400},
+		{"payload", preDeliveryReply{200, payload}, 400},
+		{"after_delta", preDeliveryReply{200, delta + payload}, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, up := newStaticFailureFixture(t, tc.reply)
+			w := f.serve(contResponsesReq(retryRequest))
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Equal(t, 1, up.attempts())
+			require.Len(t, es, 1)
+			require.Equal(t, 400, es[0].StatusCode)
+			f.sched.FlushRules()
+			require.Empty(t, f.health.throttles())
+			require.NotNil(t, es[0].ErrorMessage)
+			require.Contains(t, *es[0].ErrorMessage, "invalid [redacted]")
+			require.Equal(t, tc.wantStatus, w.Code)
+			if tc.wantStatus == 200 {
+				require.Len(t, us, 1)
+				requireInputErrorFrames(t, w.Body.String(), "context_length_exceeded", "invalid [redacted]")
+				return
+			}
+			require.Empty(t, us)
+			if tc.reply.status == 400 {
+				require.Equal(t, raw, w.Body.String(), "未提交的真实 HTTP 拒绝原样透传")
+			} else {
+				require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"invalid [redacted]"}}`, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestStaticFailureProjectionInputOnce(t *testing.T) {
+	// The key overlaps the replacement itself. Both delivery paths must project it exactly once.
+	const key = "redacted"
+	payload := sseData("error", strings.Replace(inputStatusReject, "input too long", "invalid "+key, 1))
+	up, script := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{200, payload},
+		preDeliveryReply{200, sseData("response.output_text.delta", retryDelta) + payload})
+	acc := contAcc(1, preDeliveryNativeTemplate(up.URL, 1), key, up.URL)
+	p := contProxy(t, domain.FormatOpenAIResponses, []*domain.Account{acc}, nil)
+	before := postResponsesStream(t, p)
+	after := postResponsesStream(t, p)
+	require.Equal(t, []string{"Bearer redacted", "Bearer redacted"}, script.authList())
+	require.Equal(t, 200, after.Code)
+	requireInputErrorFrames(t, after.Body.String(), "context_length_exceeded", "invalid [redacted]")
+	require.Equal(t, 400, before.Code)
+	require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"invalid [redacted]"}}`, before.Body.String())
+}
+
 func TestResponsesInputErrorWS(t *testing.T) {
 	const limits = `{"type":"codex.rate_limits"}`
 	for _, typ := range []credential.Type{credential.TypeCodexPAT, credential.TypeSIWC} {
@@ -167,6 +223,19 @@ func TestResponsesInputErrorWS(t *testing.T) {
 func TestResponsesInputErrorOrigin(t *testing.T) {
 	const raw = `{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"Invalid_Prompt","message":"bad","param":"input"}}`
 	const fatal = `{"type":"error","status":400,"error":{"type":"deactivated_workspace","code":"invalid_prompt","message":"disabled"}}`
+	requireFatalFrames := func(t *testing.T, body string) {
+		t.Helper()
+		require.NotContains(t, body, "disabled")
+		require.NotContains(t, body, "invalid_prompt")
+		require.NotContains(t, body, "deactivated_workspace")
+		require.Equal(t, 1, strings.Count(body, "event: error\n"))
+		require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"))
+		frames := sseFrames(t, body) // 只取合成的 data: 行，原始 WS 的 data: 无空格。
+		require.Len(t, frames, 2)
+		require.JSONEq(t, `{"error":{"type":"server_error","message":"upstream rejected request"}}`, frames[0].Raw)
+		require.Equal(t, "upstream_error", frames[1].Get("response.error.code").Str)
+		require.Equal(t, "upstream rejected request", frames[1].Get("response.error.message").Str)
+	}
 	t.Run("WS event", func(t *testing.T) {
 		up, mock := newCodexWSScriptUpstream(t, raw)
 		_, _, srv := wsFatalProxy(t, up.URL, &captureLogStore{})
@@ -263,20 +332,27 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 				requireInputErrorFrames(t, string(data), "invalid_prompt", "bad")
 				return
 			}
-			frames := sseFrames(t, string(data))
-			require.Len(t, frames, 2)
-			require.False(t, frames[0].Get("error.code").Exists())
-			require.Equal(t, "upstream_error", frames[1].Get("response.error.code").Str)
 			if tc.body == fatal {
 				calls, _, reason := failures.snapshot()
 				require.Equal(t, 1, calls)
 				require.Contains(t, reason, "deactivated_workspace")
+				requireFatalFrames(t, string(data))
+				return
 			}
+			frames := sseFrames(t, string(data))
+			require.Len(t, frames, 2)
+			require.False(t, frames[0].Get("error.code").Exists())
+			require.Equal(t, "upstream_error", frames[1].Get("response.error.code").Str)
 		})
 	}
+	t.Run("fatal with input code", func(t *testing.T) {
+		err := sniffCodexWSDeath([]byte(fatal))
+		require.Error(t, err)
+		require.Empty(t, responsesInputError(err, []byte(fatal), 400, true, ""))
+	})
 	t.Run("unrelated read error", func(t *testing.T) {
 		err := &fakeEnvelope{status: 400, body: raw}
-		require.Empty(t, responsesInputError(err, nil, 400, true))
+		require.Empty(t, responsesInputError(err, nil, 400, true, ""))
 	})
 	t.Run("BPS HTTP", func(t *testing.T) {
 		st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
@@ -285,7 +361,7 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 			&api.Selection{AccountID: 1}, "gpt-4o", bpsTestRawError{body: raw}, nil)
 		require.False(t, handled)
 		require.Equal(t, http.StatusBadRequest, code)
-		(&httpSink{}).writeUpstreamRejection(w, st, 400, body, code, err)
+		(&httpSink{}).writeUpstreamRejection(w, st, 400, body, code, err, "")
 		require.Equal(t, raw, w.Body.String())
 	})
 	t.Run("fatal after delta", func(t *testing.T) {
@@ -298,12 +374,20 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 		require.Equal(t, 1, calls)
 		require.Equal(t, int64(10), account)
 		require.Contains(t, reason, "deactivated_workspace")
-		require.NotContains(t, string(body), "invalid_prompt")
 		require.Equal(t, []string{"response.output_text.delta", "", "response.failed"}, sseTopLevelTypes(string(body)))
-		frames := sseFrames(t, string(body)) // 网关合成的 data: 行，原始 WS 的 data: 无空格。
-		require.Len(t, frames, 2)
-		require.JSONEq(t, `{"error":{"type":"server_error","message":"disabled"}}`, frames[0].Raw)
-		require.Equal(t, "upstream_error", frames[1].Get("response.error.code").Str)
+		requireFatalFrames(t, string(body))
+	})
+	t.Run("fatal after prior heartbeat", func(t *testing.T) {
+		up, u := newPreDeliveryUpstream(t, "/backend-api/codex/responses",
+			preDeliveryReply{status: 200, body: preDeliveryPreludeScript},
+			preDeliveryReply{status: 400, body: fatal})
+		p, _ := preDeliveryCodexProxy(t, up.URL, &captureLogStore{})
+		resp, body := postPreDelivery(t, p, siwcGuardPayload)
+		require.Equal(t, 2, u.attempts())
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+		require.Contains(t, body, ": keepalive")
+		requireFatalFrames(t, body)
 	})
 }
 
@@ -315,7 +399,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			raw := payload.RawJSON()
 			require.False(t, gjson.Get(raw, "error.code").Exists())
 			cause := fmt.Errorf("relay: %w", payload)
-			got := responsesInputError(cause, []byte(raw), 400, false)
+			got := responsesInputError(cause, []byte(raw), 400, false, "")
 			want := prefix + strings.Repeat("界", 500-len(prefix))
 			require.Equal(t, clientStreamError{code: code, message: want}, got)
 			requireInputErrorFrames(t, string(buildErrorFrame(domain.FormatOpenAIResponses, got, true)), code, want)
@@ -323,7 +407,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			w := httptest.NewRecorder()
 			st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
 			status := upstreamStatusOf(cause)
-			(&httpSink{}).writeUpstreamRejection(w, st, status, []byte(raw), status, cause)
+			(&httpSink{}).writeUpstreamRejection(w, st, status, []byte(raw), status, cause, "")
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			require.Contains(t, w.Header().Get("Content-Type"), "application/json")
 			require.JSONEq(t, fmt.Sprintf(`{"error":{"type":"invalid_request_error","code":%q,"message":%q}}`, code, want), w.Body.String())
@@ -365,9 +449,9 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			marked := codexReadHTTPError(body, tc.status, tc.raw)
 			projected := codexResponsesError(t.Context(), marked, codexReadSource(marked))
 			require.ErrorIs(t, projected, marked)
-			require.Equal(t, tc.want, responsesInputError(projected, nil, tc.status, true))
+			require.Equal(t, tc.want, responsesInputError(projected, nil, tc.status, true, ""))
 			cause := fmt.Errorf("wrapped: %w", projected)
-			got := responsesInputError(cause, nil, tc.status, true)
+			got := responsesInputError(cause, nil, tc.status, true, "")
 			require.Equal(t, tc.want, got)
 			if got.code != "" {
 				requireInputErrorFrames(t, string(buildErrorFrame(domain.FormatOpenAIResponses, got, true)), tc.want.code, tc.want.message)
@@ -400,7 +484,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		w := httptest.NewRecorder()
 		st := attemptState{format: tc.format, routeFormat: tc.route, stream: tc.stream}
 		pe := &sserelay.PayloadError{Code: "invalid_prompt", Message: "bad"}
-		(&httpSink{}).writeUpstreamRejection(w, st, 400, []byte(pe.RawJSON()), tc.upstream, pe)
+		(&httpSink{}).writeUpstreamRejection(w, st, 400, []byte(pe.RawJSON()), tc.upstream, pe, "")
 		require.Equal(t, `{"error":{"message":"bad"}}`, w.Body.String())
 	}
 }

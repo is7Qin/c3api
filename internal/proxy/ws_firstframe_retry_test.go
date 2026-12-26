@@ -29,11 +29,12 @@ func wsRetryAttempt() scheduler.Attempt {
 	}
 }
 
-func TestWSFirstFrameWriteFailureReturnNotSentRetryable(t *testing.T) {
+// The zero-status matrix decides eligibility, not whether a business write occurred.
+func TestWSFirstFramePreWriteEligibility(t *testing.T) {
 	a := wsRetryAttempt()
 	require.NoError(t, a.Validate())
 
-	o := retryOutcomeForAttempt(a, 0, errors.New("upstream first frame write failed"), context.Background())
+	o := retryOutcomeForAttempt(a, 0, errors.New("dial failed"), context.Background())
 	require.Equal(t, CommitNotSent, o.Commit)
 	require.False(t, o.Terminal)
 	require.True(t, CanRetry(CallerResponsesWS, o))
@@ -45,8 +46,8 @@ func TestWSFirstFrameWriteFailureReturnNotSentRetryable(t *testing.T) {
 	require.False(t, CanRetry(CallerResponsesWS, o2))
 }
 
-func TestWSFirstFrameFailureRetriesSecondCandidateBarrier(t *testing.T) {
-	// Compiled plan over two accounts: after a first not-sent failure the
+func TestWSFirstFramePreWriteFailureRetriesSecondCandidateBarrier(t *testing.T) {
+	// Compiled plan over two accounts: after a dial failure the
 	// second candidate must still be reservable (failover advances the plan).
 	s := newTestSchedulerForPlan(t)
 	tpl2 := tplForPlan(2)
@@ -60,7 +61,7 @@ func TestWSFirstFrameFailureRetriesSecondCandidateBarrier(t *testing.T) {
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), sel1.AccountID)
-	require.True(t, CanRetry(CallerCategory(a1.CallerCategory), retryOutcomeForAttempt(a1, 0, errors.New("first frame fail"), context.Background())), "first frame not-sent must be retryable")
+	require.True(t, CanRetry(CallerCategory(a1.CallerCategory), retryOutcomeForAttempt(a1, 0, errors.New("dial failed"), context.Background())))
 	sel1.Handle.Release()
 	sel2, _, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err, "second candidate must be available after first not-sent failure")
@@ -68,18 +69,4 @@ func TestWSFirstFrameFailureRetriesSecondCandidateBarrier(t *testing.T) {
 	sel2.HandleOrDetached().Release()
 	_, _, err = s.ReserveAttempt(&plan)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-}
-
-func TestWSFirstFrameAttemptReturnsCallErrPreserved(t *testing.T) {
-	// Ensure the error text path is not erased: code 0 with a callErr is a
-	// not-sent retryable classification.
-	a := wsRetryAttempt()
-	msg := "upstream first frame write failed: broken pipe"
-	o := retryOutcomeForAttempt(a, 0, errors.New(msg), context.Background())
-	require.Equal(t, CommitNotSent, o.Commit)
-	require.False(t, o.Terminal)
-	require.True(t, CanRetry(CallerResponsesWS, o))
-	// Fallback case where callErr nil would be terminal and information erased
-	o2 := retryOutcomeForAttempt(a, 0, nil, context.Background())
-	require.True(t, o2.Terminal, "code 0 with nil callErr must not be retryable - information would be erased")
 }

@@ -345,6 +345,39 @@ func TestUserErrLogsOwnOnly(t *testing.T) {
 	require.Nil(t, body.NextCursor, "仅 1 行 → 无下一页")
 }
 
+// 同一批新旧行，个人接口即使没有规则端口也不得按状态码或 JSON 外观恢复诊断。
+func TestErrLogAudienceWire(t *testing.T) {
+	doAdmin, doUser, store := newSharedRouters(t)
+	token, uid := registerAndGet(t, doUser, "logs@example.com")
+	const diagnostic = `{"error":{"message":"private proxy_id=23"}}`
+	at := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	store.logs = []*domain.UsageLog{
+		{ID: 1, UserID: uid, RequestID: "old", StatusCode: 401, ErrorType: domain.Err4xx, ErrorMessage: new(diagnostic), CreatedAt: at},
+		{ID: 2, UserID: uid, RequestID: "new", StatusCode: 400, ErrorType: domain.Err4xx, ErrorMessage: new(diagnostic), CreatedAt: at, CommitState: new("not_sent")},
+	}
+	const query = "/err_logs?from=2026-08-10T00:00:00Z&to=2026-08-10T23:59:59Z"
+	rec := doUser(http.MethodGet, "/api/user"+query, "", token)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var personal userapi.UserErrLogsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &personal))
+	require.Len(t, personal.Rows, 2)
+	require.NotContains(t, rec.Body.String(), "private proxy_id=23")
+
+	rec = doAdmin(http.MethodGet, "/api/admin"+query, "", "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var admin ErrLogsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &admin))
+	require.Len(t, admin.Rows, 2)
+	for i, view := range personal.Rows {
+		require.Equal(t, admin.Rows[i].ID, view.ID)
+		require.Equal(t, new("upstream rejected request"), view.ErrorMessage)
+		require.Equal(t, new(diagnostic), admin.Rows[i].ErrorMessage)
+		require.Equal(t, admin.Rows[i].CommitState, view.CommitState)
+	}
+	require.Nil(t, personal.Rows[1].CommitState)
+	require.Equal(t, new("not_sent"), personal.Rows[0].CommitState)
+}
+
 // TestAdminUsers 管理面用户 CRUD：创建（email 唯一/格式/密码长度）→
 // 列表 → 更新（role/status/max_concurrency）→ 变更经 fakeUserStatus
 // 快照即时可见。

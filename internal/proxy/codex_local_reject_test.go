@@ -178,13 +178,14 @@ func TestCodexInvalidBodyIsClientError(t *testing.T) {
 		assertCodexLocalRejectLog(t, p, store, rulesBefore, domain.FormatOpenAIResponsesWS, 10, 20)
 	})
 
-	t.Run("ws_first_frame_other_error_still_retryable", func(t *testing.T) {
+	t.Run("ws_first_frame_preserves_cause_not_body", func(t *testing.T) {
 		p, _ := newTestCodexWSProxy(t, credential.TypeCodexPAT, twoPAT(), "http://127.0.0.1:1", nil, &captureLogStore{})
-		code, body, _, handled, callErr := p.codexFirstFrameFailed(nil, "", 0, time.Time{}, nil, "", nil, errors.New("broken pipe"))
-		require.False(t, handled, "其余首帧失败照旧交循环（not-sent 可重试）")
+		cause := errors.New("broken pipe")
+		code, body, _, handled, callErr := p.codexFirstFrameFailed(nil, "", 0, time.Time{}, nil, "", nil, cause)
+		require.False(t, handled)
 		require.Zero(t, code)
-		require.Equal(t, "broken pipe", string(body))
-		require.EqualError(t, callErr, "broken pipe")
+		require.Empty(t, body)
+		require.ErrorIs(t, callErr, cause)
 	})
 
 	t.Run("ws_followup_frame_session_continues", func(t *testing.T) {

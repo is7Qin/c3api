@@ -145,31 +145,29 @@ func toAPIUsageLog(l *domain.UsageLog) UserUsageLog {
 
 // toAPIErrLog 错误明细领域对象 → 用户面契约类型（/api/user/err_logs；
 // UserErrLog 无 AccountID/TemplateID——用户无上游账号拓扑概念；BillingTier
-// 空 = 未计费路径 → null）。行级脱敏（规则引擎已注入时）：平台问题行
-// error_message 按同一策略替换固定文案——管理面恒原文不动（管理员排障）。
+// 空 = 未计费路径 → null）。只对本地准入说明保留原文，上游诊断仅供匹配规则。
 func (h *UserAPI) toAPIErrLog(l *domain.UsageLog) UserErrLog {
 	f := RequestFormat(l.Format)
 	et := ErrorType(l.ErrorType)
 	e := UserErrLog{
-		ID:           &l.ID,
-		RequestID:    &l.RequestID,
-		ClientIP:     &l.ClientIP,
-		GroupID:      &l.GroupID,
-		UserID:       &l.UserID,
-		KeyID:        &l.KeyID,
-		Model:        &l.Model,
-		Format:       &f,
-		StatusCode:   &l.StatusCode,
-		ErrorType:    &et,
-		CommitState:  l.CommitState, // nil = 未知 ⇒ JSON null（不得展示为 not_sent/upstream_responded）
-		ErrorMessage: l.ErrorMessage,
-		LatencyMS:    &l.LatencyMS,
-		CreatedAt:    &l.CreatedAt,
+		ID:          &l.ID,
+		RequestID:   &l.RequestID,
+		ClientIP:    &l.ClientIP,
+		GroupID:     &l.GroupID,
+		UserID:      &l.UserID,
+		KeyID:       &l.KeyID,
+		Model:       &l.Model,
+		Format:      &f,
+		StatusCode:  &l.StatusCode,
+		ErrorType:   &et,
+		CommitState: l.CommitState, // nil = 未知 ⇒ JSON null（不得展示为 not_sent/upstream_responded）
+		LatencyMS:   &l.LatencyMS,
+		CreatedAt:   &l.CreatedAt,
 	}
-	if h.rules != nil {
-		if msg, ok := h.sanitizeErrLog(l); ok {
-			e.ErrorMessage = &msg
-		}
+	if msg, ok := h.sanitizeErrLog(l); ok {
+		e.ErrorMessage = &msg
+	} else {
+		e.ErrorMessage = l.ErrorMessage
 	}
 	if l.BillingTier != "" {
 		e.BillingTier = &l.BillingTier
@@ -177,8 +175,6 @@ func (h *UserAPI) toAPIErrLog(l *domain.UsageLog) UserErrLog {
 	return e
 }
 
-// upstreamRejectedMsg 归一固定文案（与 httpSink.writeUpstreamRejection 空
-// body 分支 / wsSink 错误帧同文案——响应归一与日志脱敏一处定义）。
 const upstreamRejectedMsg = "upstream rejected request"
 
 // errTypeKind error_type → 规则事件类别（行级脱敏全函数映射）：Err4xx→4xx、
@@ -207,54 +203,43 @@ func errTypeKind(et domain.ErrorType) (domain.RuleKind, bool) {
 	return 0, false
 }
 
-// sanitizeErrLog 用户面 err_logs 行级脱敏：行 {kind ← error_type 全函数映射、http_status ← status_code、message ← error_message} 调同一策略（经 ErrLogClassifier 端口）→ 统一公式 msg=CustomMessage!=nil?*CustomMessage:orig（via 本包 unifiedMessage，与 pipeline 响应同源）；代理日志保留原文边界另述。Model 口径 = 最终请求模型（映射后 sel.Model，与 failoverLoop 一致）。返回 (替换后文本, 是否替换)。
+// sanitizeErrLog 为上游故障提供公开文案。只有不参与匹配的本地行返回 false。
+// 日志原文可能包含内部诊断，不能用实时响应的透传规则恢复。
 func (h *UserAPI) sanitizeErrLog(l *domain.UsageLog) (string, bool) {
 	k, ok := errTypeKind(l.ErrorType)
 	if !ok {
 		return "", false
 	}
-	model := l.MappedModel
-	if model == "" {
-		model = l.Model
+	if h.rules != nil {
+		q := ErrLogQuery{
+			AccountID: l.AccountID, TemplateID: l.TemplateID,
+			Model: l.MappedModel, Kind: k,
+		}
+		if q.Model == "" {
+			q.Model = l.Model
+		}
+		if l.GroupID > 0 {
+			q.GroupID = &l.GroupID
+		}
+		// 流内失败也可能没有状态码；此时不能命中带 HTTP 状态条件的规则。
+		if l.StatusCode > 0 {
+			q.HTTPStatus = &l.StatusCode
+		}
+		if l.ErrorMessage != nil {
+			q.ErrorMessage = *l.ErrorMessage
+		}
+		if msg, ok := h.rules.ClassifyErrLog(context.Background(), q); ok {
+			return msg, true
+		}
 	}
-	q := ErrLogQuery{
-		AccountID: l.AccountID, TemplateID: l.TemplateID,
-		Model: model, Kind: k,
+	switch l.ErrorType {
+	case domain.Err4xx:
+		return upstreamRejectedMsg, true
+	case domain.Err429:
+		return "rate limited", true
+	default:
+		return "Upstream request failed", true
 	}
-	if l.GroupID > 0 {
-		q.GroupID = &l.GroupID
-	}
-	// ⚠ 能力边界（spec-stream-failure-truth §3.2，**不是实现缺陷**）：只有
-	// status_code > 0 才设置 HTTPStatus。上游在流内声明失败时**没有** HTTP 状态
-	// （status_code=0 就是「上游答了失败但未给码」的合法值，不是纯网络错误），
-	// 因此 error_type=5xx + status_code=0 在用户面同样是 `Kind5xx + 无状态`
-	// ——**任何带 http_status / http_status_in 条件的规则都不匹配**（engine.go 对
-	// nil 恒不匹配）。需要「过载不惩罚」这类效果应由规则条件表达，而不是让网关
-	// 合成一个上游没给过的码去迁就现成规则。
-	if l.StatusCode > 0 {
-		q.HTTPStatus = &l.StatusCode
-	}
-	if l.ErrorMessage != nil {
-		q.ErrorMessage = *l.ErrorMessage
-	}
-	return h.rules.ClassifyErrLog(context.Background(), q)
-}
-
-// unifiedMessage 统一公式 msg=CustomMessage!=nil?*CustomMessage:upstream。
-//
-// 本包的策略翻译就是终结于这一条公式（ErrLogClassifier 实现方也复用它），而
-// 它同时是 internal/rule.UnifiedMessage 的**同一公式**——所以这里私有实现
-// 一份，避免用户面为一个三行纯函数 import 整个规则引擎。改一处必须改另一处，
-// rule_port_test.go 的 TestUnifiedMessageMatchesRule 把两边钉在一起（任一侧改
-// 公式即红）。
-//
-// ⚠ rule.UnifiedMessage 的第二参数**完全未使用**（上游正文由调用方透传）：
-// 这里同样只要 then——不要"顺手"把它用上，那会与 rule 版分叉。
-func unifiedMessage(then domain.RuleThen) (string, bool) {
-	if then.CustomMessage != nil {
-		return *then.CustomMessage, true
-	}
-	return "", false
 }
 
 // toAPIStatsCapabilities 能力投影 → 用户面包内线缆类型（与

@@ -428,7 +428,7 @@ func TestStreamFailureGatewayVsClientDeadline(t *testing.T) {
 	gwCtx, gwCancel := context.WithTimeoutCause(context.Background(), 0, errGatewayUpstreamTimeout)
 	defer gwCancel()
 	<-gwCtx.Done()
-	f := streamFailureOf(gwCtx, streamExitWriteFailed, cause)
+	f := streamFailureOf(gwCtx, streamExitWriteFailed, cause, "")
 	require.Equal(t, domain.ErrTimeout, f.ET, "网关预算到期 ⇒ timeout（上游在预算内未产出）")
 	require.Equal(t, rule.KindTimeout, f.Kind, "timeout 带独立 kind ⇒ seed-timeout 命中")
 	require.Equal(t, msgUpstreamTimeoutNoOutput, f.Message, "§3.2：落可读文案，不落库内部文本")
@@ -437,19 +437,19 @@ func TestStreamFailureGatewayVsClientDeadline(t *testing.T) {
 	clCtx, clCancel := context.WithTimeout(context.Background(), 0)
 	defer clCancel()
 	<-clCtx.Done()
-	g := streamFailureOf(clCtx, streamExitWriteFailed, cause)
+	g := streamFailureOf(clCtx, streamExitWriteFailed, cause, "")
 	require.Equal(t, domain.ErrAbort, g.ET,
 		"客户端自己的 deadline ⇒ abort（旧实现记 network = 把客户端期限当上游故障）")
 	require.Zero(t, g.Kind, "abort 不投递健康事件")
 	require.NotEqual(t, f.ET, g.ET, "两个 deadline 的类别必须相反")
 
 	// 段 3：无 ctx 期限的真实下行断裂 ⇒ 仍是 abort（0c）。
-	h := streamFailureOf(context.Background(), streamExitWriteFailed, cause)
+	h := streamFailureOf(context.Background(), streamExitWriteFailed, cause, "")
 	require.Equal(t, domain.ErrAbort, h.ET, "序 0c：客户端侧结束")
 	require.Zero(t, h.Kind, "0c 不投递健康事件")
 
 	// 已提交出口回到序 1–5。
-	i := streamFailureOf(context.Background(), streamExitCommitted, &fakeEnvelope{status: http.StatusBadGateway})
+	i := streamFailureOf(context.Background(), streamExitCommitted, &fakeEnvelope{status: http.StatusBadGateway}, "")
 	require.Equal(t, domain.Err5xx, i.ET, "已提交出口回到序 1–5")
 	require.Equal(t, http.StatusBadGateway, i.Status)
 }

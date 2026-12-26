@@ -458,6 +458,37 @@ func TestResponsesExhaustedCommitted(t *testing.T) {
 	}
 }
 
+func TestStaticFailureProjectionAfterHeartbeat(t *testing.T) {
+	prefix := "overload: " + strings.Repeat("界", 480)
+	for _, tc := range []struct {
+		name, code string
+		status     int
+	}{
+		{"input", "Context_Length_Exceeded", 400},
+		{"ordinary", "other", 400},
+		{"exhausted", "other", 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"error":{"code":"` + tc.code + `","message":"` + prefix + staticNextKey + `"}}`
+			f, up := newStaticFailureFixture(t, preDeliveryReply{200, preDeliveryPreludeScript}, preDeliveryReply{tc.status, body})
+			w := f.serve(contResponsesReq(retryRequest))
+			f.drain(t, 2, tc.status)
+			require.Equal(t, []string{"Bearer " + staticFirstKey, "Bearer " + staticNextKey}, up.authList())
+			require.Equal(t, 200, w.Code)
+			wire := w.Body.String()
+			require.Contains(t, wire, ": keepalive")
+			require.NotContains(t, wire, "SYNTHETIC-")
+			frames := sseFrames(t, wire)
+			require.Len(t, frames, 2)
+			require.Equal(t, prefix+"[redacted]", frames[0].Get("error.message").Str)
+			require.Equal(t, prefix+"[redacted]", frames[1].Get("response.error.message").Str)
+			if tc.code == "Context_Length_Exceeded" {
+				requireInputErrorFrames(t, wire, "context_length_exceeded", prefix+"[redacted]")
+			}
+		})
+	}
+}
+
 // --- A7：第二跳 HTTP 4xx（attempt1 已提交） / 402 预检 ---
 
 func TestResponsesCommitted4xx(t *testing.T) {

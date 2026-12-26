@@ -178,7 +178,7 @@ func (a *searchAttempt) call(ctx context.Context, w http.ResponseWriter, r *http
 			logx.String("request_id", reqID),
 			logx.Int64("account_id", sel.AccountID),
 			logx.String("model", sel.Model),
-			logx.Error(callErr))
+			logx.String("error", redactPatchKey(callErr.Error(), upstreamKeyOf(sel))))
 	}
 	return code, respBody, nil, handled, callErr
 }

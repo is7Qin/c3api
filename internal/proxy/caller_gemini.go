@@ -128,6 +128,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 		}
 		base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
 		if err != nil {
+			err = redactStreamPayload(err, upstreamKeyOf(sel))
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交
 			// 写客户端协议的 error 帧。**不新造退出判定**，与 chat 原生车道同源。
 			exit := classifyStreamExit(ctx, out, err, usage, ttft)
@@ -137,7 +138,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
 			}
 			// 已提交 / 写失败：唯一归因只在这里算一次（§3 序 0a–0c + 1–5）。
-			f := streamFailureOf(ctx, exit, err)
+			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写错误帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
@@ -373,7 +374,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 // 「上游错误体原样透传」契约。
 type geminiCountTokensSink struct{ httpSink }
 
-func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte, _ int, _ error) {
+func (s *geminiCountTokensSink) writeUpstreamRejection(w http.ResponseWriter, _ attemptState, code int, body []byte, _ int, _ error, _ string) {
 	// 原样透传的唯一实现：不重新序列化、不改写状态码（`applyPassthroughHeader`
 	// 可能已按规则补 Retry-After——那是骨架的既有语义，与其它格式一致）。
 	w.Header().Set("Content-Type", "application/json")

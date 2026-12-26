@@ -245,14 +245,14 @@ func TestStreamFailureG5bPayloadErrorBeatsCancel(t *testing.T) {
 	cancel()
 	payload := &sserelay.PayloadError{Type: "server_error", Message: inbandOverloadMsg}
 
-	f := streamFailureOf(ctx, streamExitCommitted, payload)
+	f := streamFailureOf(ctx, streamExitCommitted, payload, "")
 	require.Equal(t, domain.Err5xx, f.ET, "序 1 优先：上游已表态 ⇒ 5xx，取消不得覆盖")
 	require.Equal(t, rule.Kind5xx, f.Kind)
 	require.Zero(t, f.Status, "序 1 不合成状态")
 	require.NotNil(t, streamFailureHealth(f), "5xx 必须投递健康事件")
 
 	// 对照组：同一已取消 ctx + 一个纯取消 cause ⇒ 仍然是客户端侧结束（不投递健康）。
-	g := streamFailureOf(ctx, streamExitClientCancel, context.Canceled)
+	g := streamFailureOf(ctx, streamExitClientCancel, context.Canceled, "")
 	require.Equal(t, domain.ErrAbort, g.ET, "真正的客户端取消仍是 abort（未放宽）")
 	require.Nil(t, streamFailureHealth(g))
 }
