@@ -279,6 +279,15 @@ export class ApiClient {
   // 规则测试：不落库、不推进状态机。skipped=true 表示本轮没探（忙），不是 fail。
   runProbeRuleOnce = (id: number, b?: components['schemas']['ProbeRuleRunRequest']) =>
     this.request<components['schemas']['ProbeRuleRunResult']>(`/probe-rules/${id}/run`, { method: 'POST', body: JSON.stringify(b ?? {}) })
+  // —— 会话风控 ——
+  getRiskPolicy = (signal: AbortSignal) => this.request<components['schemas']['RiskPolicy']>('/risk/policy', { signal })
+  updateRiskPolicy = (policy: components['schemas']['RiskPolicy']) =>
+    this.request<components['schemas']['RiskPolicy']>('/risk/policy', { method: 'PUT', body: JSON.stringify(policy) })
+  searchRiskSessions = (filter: components['schemas']['RiskFilter'], signal: AbortSignal) =>
+    this.request<components['schemas']['RiskPage']>('/risk/sessions/search', { method: 'POST', body: JSON.stringify(filter), cache: 'no-store', signal })
+  releaseRiskSession = (id: components['schemas']['RiskRecordID']) =>
+    this.request<void>(`/risk/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' })
+
   // —— 日志 / 统计 ——
   getUsageLogs = (p: UsageLogParams) => this.request<components['schemas']['LogsResponse']>('/usage_logs', { params: toQuery(p) })
   getErrLogs = (p: ErrLogParams) => this.request<components['schemas']['ErrLogsResponse']>('/err_logs', { params: toQuery(p) })

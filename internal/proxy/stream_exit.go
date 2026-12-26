@@ -145,24 +145,27 @@ func selectResponseError(raw []byte, guardCode string, event bool) responseError
 		}
 		return responseErrorSource{code: guardCode}
 	}
-	s.raw = responseErrorObject(raw, "error")
 	if event {
 		switch gjson.GetBytes(raw, "type").Str {
 		case "response.failed":
-			s.raw = responseErrorObject(responseErrorObject(raw, "response"), "error")
+			raw = responseErrorObject(raw, "response")
 		case "error":
-			// 内码缺失、null 或空串时才允许顶层字符串码接管；两层都无码仍选内层。
-			inner := gjson.GetBytes(s.raw, "code")
-			s.code = inner.Str
-			if inner.Type == gjson.Null || inner.Type == gjson.String && inner.Str == "" {
-				if outer := gjson.GetBytes(raw, "code").Str; outer != "" {
-					s.raw, s.code = raw, outer
-				}
-			}
-			return s
+			return selectResponseEnvelope(raw, true)
 		}
 	}
-	s.code = s.field("code")
+	return selectResponseEnvelope(raw, false)
+}
+
+// 已确认的 error 事件才允许顶层字符串码接管；两层都无码仍选内层。
+func selectResponseEnvelope(raw []byte, allowFlat bool) responseErrorSource {
+	s := responseErrorSource{raw: responseErrorObject(raw, "error")}
+	inner := gjson.GetBytes(s.raw, "code")
+	s.code = inner.Str
+	if allowFlat && (inner.Type == gjson.Null || inner.Type == gjson.String && inner.Str == "") {
+		if outer := gjson.GetBytes(raw, "code").Str; outer != "" {
+			s.raw, s.code = raw, outer
+		}
+	}
 	return s
 }
 

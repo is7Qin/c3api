@@ -3121,6 +3121,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/risk/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get this gateway's confirmed session billing policy */
+        get: operations["GetRiskPolicy"];
+        /** Replace the entire session billing policy */
+        put: operations["PutRiskPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risk/sessions/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search current, unexpired sessions (admin only; never put client IDs in URLs) */
+        post: operations["SearchRiskSessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/risk/sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Release one mark by its opaque record ID, not the client session ID */
+        delete: operations["DeleteRiskSession"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ops/workers": {
         parameters: {
             query?: never;
@@ -6766,6 +6818,99 @@ export interface components {
             total_routes: number;
             /** @description 全身份确定性路由序（与发布字节守卫同序） */
             routes: components["schemas"]["RoutingPlanRoute"][];
+        };
+        /** @enum {string} */
+        RiskMode: "off" | "observe" | "enforce";
+        /** @description Observe records cyber_policy rejections without changing charges. Enforce bills cache reads as ordinary input on subsequent requests for all active marks, including observed marks. Client and upstream usage stay unchanged. Off stops marking and charging without clearing records. TTL changes apply only to new or renewed marks. */
+        RiskPolicy: {
+            mode: components["schemas"]["RiskMode"];
+            ttl_hours: number;
+            /** @description Lowering the cap does not evict existing marks. */
+            capacity: number;
+        };
+        /** @description Opaque record identifier, also used as a pagination cursor. */
+        RiskRecordID: string;
+        /** @enum {string} */
+        RiskSource: "session-id" | "x-session-id" | "thread-id" | "prompt_cache_key" | "conversation_id" | "session_id";
+        /** @enum {string} */
+        RiskType: "cyber_policy";
+        /** @description Combine filters with AND. All bounds are inclusive. Omit unused filters; submit an empty object for the first unfiltered page. */
+        RiskFilter: {
+            /** Format: int64 */
+            user_id?: number;
+            /** Format: int64 */
+            key_id?: number;
+            /** Format: int64 */
+            group_id?: number;
+            /** Format: int64 */
+            account_id?: number;
+            /** @description Exact client session ID (at most 256 UTF-8 bytes). */
+            session_id?: string;
+            source?: components["schemas"]["RiskSource"];
+            /** @description Case-sensitive substring (at most 256 UTF-8 bytes). */
+            model?: string;
+            type?: components["schemas"]["RiskType"];
+            mode?: components["schemas"]["RiskMode"];
+            min_count?: number;
+            max_count?: number;
+            /** Format: date-time */
+            first_from?: string;
+            /** Format: date-time */
+            first_to?: string;
+            /** Format: date-time */
+            last_from?: string;
+            /** Format: date-time */
+            last_to?: string;
+            /** Format: date-time */
+            expires_from?: string;
+            /** Format: date-time */
+            expires_to?: string;
+            /** Format: int64 */
+            min_remaining_seconds?: number;
+            /** Format: int64 */
+            max_remaining_seconds?: number;
+            /** @description Page size (default 20). */
+            limit?: number;
+            cursor?: components["schemas"]["RiskRecordID"];
+        };
+        RiskSession: {
+            id: components["schemas"]["RiskRecordID"];
+            /** Format: int64 */
+            user_id: number;
+            /** Format: int64 */
+            key_id: number;
+            /** Format: int64 */
+            group_id: number;
+            /** Format: int64 */
+            account_id: number;
+            /** @description Original client session ID. Sensitive; do not log or use in URLs. */
+            session_id: string;
+            source: components["schemas"]["RiskSource"];
+            model: string;
+            type: components["schemas"]["RiskType"];
+            mode: components["schemas"]["RiskMode"];
+            count: number;
+            /** Format: date-time */
+            first_at: string;
+            /** Format: date-time */
+            last_at: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        RiskPage: {
+            rows: components["schemas"]["RiskSession"][];
+            /** @description All active marks regardless of filters. */
+            total: number;
+            capacity: number;
+            /** @description True when total reaches at least 80% of capacity. */
+            warning: boolean;
+            /**
+             * Format: date-time
+             * @description Server time used to evaluate expiry and remaining whole seconds.
+             */
+            now: string;
+            /** @description Opaque cursor for the next scan window or null at the end. */
+            next_cursor: string | null;
         };
         WorkerStatus: {
             name: string;
@@ -14655,6 +14800,115 @@ export interface operations {
                 };
             };
             default: components["responses"]["Error"];
+        };
+    };
+    GetRiskPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current policy (initially off, 24 hours, 100000 sessions) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskPolicy"];
+                };
+            };
+            401: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    PutRiskPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RiskPolicy"];
+            };
+        };
+        responses: {
+            /** @description Saved policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskPolicy"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    SearchRiskSessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RiskFilter"];
+            };
+        };
+        responses: {
+            /** @description Bounded scan, latest expiry first. Continue even on empty pages until next_cursor is null. */
+            200: {
+                headers: {
+                    "Cache-Control": "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RiskPage"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    DeleteRiskSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["schemas"]["RiskRecordID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Released or already absent */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            /** @description A newer trigger prevented release. Refresh before retrying. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            503: components["responses"]["Error"];
         };
     };
     GetOpsWorkers: {

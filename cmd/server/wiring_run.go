@@ -115,6 +115,8 @@ var workerOrder = []workerSlot{
 	// 同段的周期 Redis 动作（1h，无配置键），紧跟 accConcSync 登记 ⇒ 停机时先于它停。
 	// 不可缺席：store 未装配时 worker 自身 Start 空转（合法装配，不是缺席）。
 	{name: "slotSessions"},
+	// Always reconcile expiry and releases, even when off. Drain after listener stops, before Redis closes.
+	{name: "risk"},
 	{name: "disco"},
 	{name: "listener"},
 	{name: "authSync"},
@@ -404,6 +406,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		"concSync":         concSync,
 		"accConcSync":      accConcSync,
 		"slotSessions":     slotSessions,
+		"risk":             bl.risk,
 		"disco":            disco,
 		"listener":         listener,
 		"authSync":         authSync,
@@ -459,6 +462,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	// service.New 签名（main.go:376-390 注入先例）。
 	h := handler.New(svc, handler.OpsOptions{
 		Workers:   opsWorkers,
+		Risk:      riskAdmin{bl.risk, in.pub},
 		UsageSnap: codexAdapter, // codex 额度快照：handler fan-out 经构造直调（TTL 缓存/有界并发/失败冷却全在适配层）
 		// codex account id 的**在线**补全面（PAT whoami）：与 UsageSnap 是两个关注点
 		// （读快照 ≠ 查 account id），刻意分开注入。离线那一半是纯函数

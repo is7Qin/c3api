@@ -23,7 +23,7 @@ var stageDepsBaseline = map[string]int{
 	"healthDeps":  11,
 	"notifyDeps":  3,
 	"billingDeps": 17,
-	"codexDeps":   23, // +1: bl.inv.Rotation 方法值，SDK 回调不再同步装载调度快照。
+	"codexDeps":   24, // +1: 与管理面和 worker 共享的会话风险引擎。
 }
 
 // TestStageDepsAreNarrow 钉两件事：
@@ -48,31 +48,34 @@ func TestStageDepsAreNarrow(t *testing.T) {
 
 // SDK 回调只能接本地去抖标记；失效链仍接 sched（TestCodexFailureChainWiring）。
 func TestRotationMarkWiring(t *testing.T) {
-	for _, tc := range []struct {
-		file, call string
-		arg        int
-		key, want  string
-	}{
-		{"main.go", "newCodexFace", 0, "rotation", "bl.inv.Rotation"},
-		{"wiring_codex.go", "sdkbridge.NewCodex", 3, "InvalidateSnapshot", "d.rotation"},
-	} {
-		_, f := parseSrcFile(t, tc.file)
-		var matches int
-		for node := range ast.Preorder(f) {
-			call, ok := node.(*ast.CallExpr)
-			if !ok || types.ExprString(call.Fun) != tc.call {
-				continue
-			}
-			matches++
-			require.Greater(t, len(call.Args), tc.arg)
-			lit, ok := call.Args[tc.arg].(*ast.CompositeLit)
-			require.True(t, ok)
-			value := litValue(lit, tc.key)
-			require.NotNil(t, value, "%s.%s", tc.file, tc.key)
-			require.Equal(t, tc.want, types.ExprString(value))
+	requireStageField(t, "main.go", "newCodexFace", 0, "rotation", "bl.inv.Rotation")
+	requireStageField(t, "wiring_codex.go", "sdkbridge.NewCodex", 3, "InvalidateSnapshot", "d.rotation")
+}
+
+// A missing projection would silently disable data-plane enforcement despite a healthy admin worker.
+func TestRiskAssemblyProxy(t *testing.T) {
+	requireStageField(t, "main.go", "newCodexFace", 0, "risk", "bl.risk")
+	requireStageField(t, "wiring_codex.go", "proxy.New", 8, "Risk", "d.risk")
+}
+
+func requireStageField(t *testing.T, file, callee string, arg int, key, want string) {
+	t.Helper()
+	_, f := parseSrcFile(t, file)
+	var matches int
+	for node := range ast.Preorder(f) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || types.ExprString(call.Fun) != callee {
+			continue
 		}
-		require.Equal(t, 1, matches, tc.call)
+		matches++
+		require.Greater(t, len(call.Args), arg)
+		lit, ok := call.Args[arg].(*ast.CompositeLit)
+		require.True(t, ok)
+		value := litValue(lit, key)
+		require.NotNil(t, value, "%s.%s", file, key)
+		require.Equal(t, want, types.ExprString(value))
 	}
+	require.Equal(t, 1, matches, callee)
 }
 
 // stageDepsType 按名字取窄结构类型（未导出类型只能用字符串查，保持表驱动）。

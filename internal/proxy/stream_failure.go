@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
@@ -240,6 +241,8 @@ type streamFailure struct {
 	// 只有耗尽族的码带它（`quotaCooldownFloor` 是唯一判据）；载体是相对时长而不是
 	// 绝对时刻——健康面只有一套时钟（`sink.go` 的 `Throttle(ttl)`）。
 	CooldownFloor *time.Duration
+	// Only a WS claim surviving its write verdict can publish this rejection.
+	riskEvent *risk.Event // timestamp and release watermark only; no frame storage
 }
 
 // upstreamStatusOf 取「这次失败对应的上游状态码」，供**未提交出口**（8 处

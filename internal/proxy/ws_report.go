@@ -290,6 +290,6 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 	} else if outcome.Result != ResultSuccess {
 		l.ErrorMessage = redactLogKey(userFacingFailureMessage(et, cause), upstreamKeyOf(sel))
 	}
-	rd.settle(p, sel, l)
+	rd.settle(ctx, p, sel, l)
 	return nil
 }

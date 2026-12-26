@@ -28,6 +28,7 @@ import (
 	"github.com/is7qin/c3api/internal/proxy"
 	"github.com/is7qin/c3api/internal/quality"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/service"
@@ -92,6 +93,7 @@ type codexDeps struct {
 	svc           *service.Service
 	billHooks     *proxy.BillingHooks
 	rotation      func(accountID int64) // 仅本地失效标记，不持有整个去抖器
+	risk          *risk.Engine
 }
 
 // newCodexFace 装配阶段 5（只依赖 codexDeps）。
@@ -243,6 +245,7 @@ func newCodexFace(d codexDeps) *codexFace {
 		Continuation:  contStore,
 		ContBind:      contBindW,
 		Conversations: convBook,
+		Risk:          d.risk,
 	})
 	f.px = px
 	// attempt_logs 投递面（spec 2026-11-18 retry-observability §3.2）：写点在

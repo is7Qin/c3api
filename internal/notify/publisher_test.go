@@ -13,6 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRiskChange(t *testing.T) {
+	ch, err := Unmarshal([]byte(`{"v":1,"risk":true}`))
+	require.NoError(t, err)
+	require.False(t, ch.IsEmpty())
+	require.JSONEq(t, `{"v":1,"risk":true}`, string(Marshal(ch)))
+	ch.Groups = make([]int64, maxPayloadBytes)
+	require.JSONEq(t, `{"v":1,"risk":true,"templates":true}`, string(Marshal(ch)))
+}
+
 func TestChangeSupplierView(t *testing.T) {
 	ch, err := Unmarshal([]byte(`{"v":1,"supplier_view":true,"future":42}`))
 	require.NoError(t, err)

@@ -191,18 +191,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
 		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
-		// 只有真正排过队的连接已有一个 Reader；先接管它，后续仍走通常的 Read。
+		// 已停泊的连接先接管已有的 Reader；其余消息同步取头再读载荷。
 		pending := pendingWSRead(r.Context())
 		for {
-			var typ websocket.MessageType
-			var f []byte
-			var err error
-			if pending != nil {
-				typ, f, err = pending.read()
-				pending = nil
+			msg := pending
+			if msg == nil {
+				msg = &wsAdmissionRead{client: client}
+				msg.header(r.Context(), p)
 			} else {
-				typ, f, err = client.Read(r.Context())
+				pending = nil
 			}
+			typ, f, err := msg.read()
+			started := msg.started
 			if err != nil {
 				setErr(&clientErr, err)
 				exit()
@@ -239,7 +239,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				create = modelStringEquals(wsClientType(f), "response.create")
 			}
 			if create {
-				err = creates.write(relayCtx, up, typ, f)
+				err = creates.write(relayCtx, up, typ, f, started)
 			} else {
 				err = up.Write(relayCtx, typ, f)
 			}
@@ -675,7 +675,7 @@ func (p *Proxy) relayWSContFail(client *websocket.Conn, up wsRelayTransport, wg 
 			commit := commitStateFor(rd.businessN > 0, false, false)
 			l := withCommit(logWithCtx(logCtx, p.buildRoundLog(rd, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, f.Status, f.ET, rd.usage)), commit)
 			l.ErrorMessage = redactLogKey(f.message(), upstreamKeyOf(sel))
-			rd.settle(p, sel, l)
+			rd.settle(logCtx, p, sel, l)
 		}
 		if pending == 0 {
 			break
