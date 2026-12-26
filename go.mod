@@ -11,7 +11,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-viper/mapstructure/v2 v2.5.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/is7Qin/bps-sdk v0.0.0-20261226065103-f059e6496f8e
 	github.com/is7Qin/codex-sdk v0.0.0-20261226053535-0912247d18fe
 	github.com/jackc/pgx/v5 v5.11.0
