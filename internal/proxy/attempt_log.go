@@ -92,17 +92,8 @@ func optionalMessage(msg string) *string {
 	return &msg
 }
 
-// attemptErrorType 一次失败 dispatch 的 error_type 投影（词表 = domain.Err*）。
-//
-// 与 classifyFailoverAttempt / writeFailoverExhausted 的分类**同词表，但不共用
-// 实现**：那两处按规则事件（rule.Kind）裁定冷却与投递，本函数只做落库列的翻译，
-// 且多一个来自调用方的 clientCancel（取消的权威判据是请求 ctx，不在 code/callErr
-// 里——这里再判一次就成了第二套判定）。
-//
-// 与 writeFailoverExhausted 的关系：耗尽行曾对 fatal/BPS-4xx 沿用默认的 Err5xx，
-// 而同一跳在这里是 Err4xx——同一个 attempt 两张表两种类型。现在那边也按 4xx 区间
-// 判（429 先判），两边对同一跳给出同一结论；分工仍是「本函数翻译落库列，那边裁定
-// 终态行的投递」。
+// attemptErrorType 是失败明细和 writeFailoverExhausted 耗尽行共用的 error_type 投影，
+// 不裁决健康或重试。只有明细传入首字节前断连；已有上游状态不因后续取消而改写。
 func attemptErrorType(code int, callErr error, clientCancel bool) domain.ErrorType {
 	switch {
 	case clientCancel:

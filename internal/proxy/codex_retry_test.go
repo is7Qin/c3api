@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,11 +40,36 @@ const (
 // Run real dispatch and SDK paths, with separate, synchronously drained stores.
 type retryFixture struct {
 	admissionFixture
-	errs   captureLogStore
-	health recordingHealthSink
+	errs       captureLogStore
+	health     retryHealthSink
+	bpsTable   *sdkbridge.BPSClientTable
+	codexTable *sdkbridge.ClientTable
 }
 
-func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool, rules ...domain.Rule) *retryFixture {
+// Both adapters need the scheduler's actual resource generation. An unmanaged
+// client would lose the 426 cooldown between dispatches on the same thread.
+func (f *retryFixture) Accounts() []int64 {
+	ids := append(f.bpsTable.Accounts(), f.codexTable.Accounts()...)
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func (f *retryFixture) ApplyBatch(batch domain.ResourceBatch) {
+	f.bpsTable.ApplyBatch(batch)
+	f.codexTable.ApplyBatch(batch)
+}
+
+type retryHealthSink struct {
+	recordingHealthSink
+	message atomic.Pointer[string]
+}
+
+func (s *retryHealthSink) Throttle(ev rule.Event, th domain.ThrottleAction) error {
+	s.message.Store(new(ev.ErrorMessage))
+	return s.recordingHealthSink.Throttle(ev, th)
+}
+
+func newRetryFixture(t testing.TB, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, seed bool, rules ...domain.Rule) *retryFixture {
 	t.Helper()
 	if !seed && len(rules) == 0 {
 		rules = []domain.Rule{{Name: "fixture", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}}}
@@ -51,7 +77,7 @@ func newRetryFixture(t *testing.T, rt http.RoundTripper, transport domain.CodexR
 	return newRetryFixtureWithProxy(t, rt, transport, n, nil, rules...)
 }
 
-func newRetryFixtureWithProxy(t *testing.T, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, proxy *domain.Proxy, rules ...domain.Rule) *retryFixture {
+func newRetryFixtureWithProxy(t testing.TB, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, proxy *domain.Proxy, rules ...domain.Rule) *retryFixture {
 	t.Helper()
 	require.NotNil(t, rt)
 	f := &retryFixture{}
@@ -72,7 +98,23 @@ func newRetryFixtureWithProxy(t *testing.T, rt http.RoundTripper, transport doma
 	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
 	require.NoError(t, re.Reload(t.Context()))
 	pool := testEgressPool(rt)
-	scfg := scheduler.Config{SyncInterval: time.Hour, Egress: pool}
+	f.bpsTable = sdkbridge.NewBPSClientTable(pool)
+	f.codexTable = sdkbridge.NewClientTable()
+	t.Cleanup(func() {
+		batch := domain.ResourceBatch{Gen: ^uint64(0)}
+		for _, id := range f.codexTable.Accounts() {
+			batch.Directives = append(batch.Directives, domain.AccountResourceDirective{AccountID: id, Action: domain.ResourceDelete})
+		}
+		f.codexTable.ApplyBatch(batch)
+		// The fixture can claim a fallback even when no logger is attached.
+		wsFallbackGate.Range(func(k, _ any) bool {
+			if k.(wsFallbackKey).templateID == tpl.ID {
+				wsFallbackGate.Delete(k)
+			}
+			return true
+		})
+	})
+	scfg := scheduler.Config{SyncInterval: time.Hour, Egress: pool, ClientResources: f, RetireThread: f.codexTable.RetireThread}
 	if proxy != nil {
 		client := *pool.Direct() // preserve the loopback transport for the named egress
 		client.Spec = proxy.EgressSpec()
@@ -87,9 +129,10 @@ func newRetryFixtureWithProxy(t *testing.T, rt http.RoundTripper, transport doma
 	cfg := Config{MaxBodySize: 1 << 20, FailoverAttempts: 3, UpstreamTimeout: 15 * time.Second, UpstreamStreamTimeout: 20 * time.Second, UsageCapture: true, ConcurrencyWaitTimeout: time.Second, MaxWaiting: 4}
 	rec := usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, &f.logs, nil)
 	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, &f.errs, nil)
-	codex := sdkbridge.NewCodex(sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &fakeFailureStore{}, Failer: s}), pool, nil, sdkbridge.RotationDeps{})
+	codex := sdkbridge.NewCodex(sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &fakeFailureStore{}, Failer: s}), pool, f.codexTable, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	f.Proxy = New(cfg, s, rec, nil, auth, nil, nil, errlog, Deps{Codex: codex})
-	f.reload(t)
+	require.NoError(t, s.InvalidateAllSync())
+	publishTestRoutes(t, s)
 	pinWSRoute(f.Proxy, ids...)
 	f.key("ck-1", 1)
 	f.SetAttemptLogs(&f.attempts)
@@ -164,9 +207,10 @@ func retryRefusal(r *http.Request, hint string) *http.Response {
 	return &http.Response{Request: r, StatusCode: 429, Header: h, Body: io.NopCloser(strings.NewReader(retryTurn)), ContentLength: int64(len(retryTurn))}
 }
 
-// Exercise the real SDK upgrade refusal without allowing even a direct connection.
+// Exercise the SDK on the selected line without opening a connection.
 type retryLineTransport struct {
 	ports []string
+	post  func(*http.Request) *http.Response
 }
 
 func (*retryLineTransport) RoundTrip(*http.Request) (*http.Response, error) {
@@ -180,6 +224,9 @@ func (tr *retryLineTransport) CloneWithProxy(proxy func(*http.Request) (*url.URL
 			return nil, err
 		}
 		tr.ports = append(tr.ports, u.Port())
+		if tr.post != nil {
+			return tr.post(r), nil
+		}
 		if len(tr.ports) == 1 {
 			return retryRefusal(r, "2"), nil
 		}
@@ -261,6 +308,382 @@ func TestRetryPreviousEgress(t *testing.T) {
 				row := f.drain(t, tc.want, 429)
 				require.EqualValues(t, tc.want, *row.AttemptOrdinal)
 			})
+		})
+	}
+}
+
+func TestReasoningRecoveryPreviousEgress(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		slots  int
+		change bool
+		ports  []string
+		status int
+	}{
+		{"same line", 1, false, []string{"7007", "7007"}, 200},
+		{"rotated slot", 2, false, []string{"7008"}, 400},
+		{"same ID changed spec", 1, true, []string{"7007"}, 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &retryLineTransport{}
+			f := newRetryFixture(t, tr, domain.CodexResponsesTransportHTTP, 1, true)
+			a := f.accounts[0]
+			a.MaxConcurrency = tc.slots
+			bindEgressLines(a, []*domain.Proxy{
+				{ID: 7, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7007, Enabled: true},
+				{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7008, Enabled: true},
+			})
+			f.reload(t)
+			tr.post = func(r *http.Request) *http.Response {
+				defer r.Body.Close()
+				require.Equal(t, http.MethodPost, r.Method)
+				require.True(t, reasoningShape(readFakeUpstreamBody(r), len(tr.ports) == 2))
+				if len(tr.ports) == 1 {
+					if tc.change {
+						changed := *a.Proxy
+						changed.Port += 10
+						a.Proxy = &changed
+						f.reload(t)
+					}
+					return reasoningReply(r, 400, reasoningRejection)
+				}
+				return reasoningReply(r, 200, sseData("", responsesWSCompletedFrame))
+			}
+			q, flow := wireObserverHarness(t, f.Proxy)
+			w := f.serve(contResponsesReq(reasoningRequest(false)))
+			require.Equal(t, tc.ports, tr.ports)
+			require.Equal(t, tc.status, w.Code)
+			require.Len(t, flow.snapshot(), len(tc.ports))
+			edges := collectFlowRows(q)
+			require.Len(t, edges, len(tc.ports))
+			require.True(t, edges[len(edges)-1].IsTerminal)
+			require.Zero(t, q.GlobalInflight())
+			row := f.drain(t, 1, tc.status)
+			require.Equal(t, 400, f.attempts.snapshot()[0].StatusCode)
+			if tc.status == 400 {
+				require.EqualValues(t, 1, *row.AttemptOrdinal)
+				require.Equal(t, rejectionCode, gjson.GetBytes(w.Body.Bytes(), "error.code").Str)
+			}
+		})
+	}
+}
+
+func TestRecoveryCallEvidence(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	refusal := withRetryAdvice(io.EOF, sdkbridge.RetryAdvice{Unsent: true, NotBefore: now.Add(2 * time.Second)})
+	cause, facts := unwrapRecoveryEvidence(refusal)
+	require.Same(t, io.EOF, cause)
+	require.Equal(t, recoveryEvidence{unsent: true, notBefore: now.Add(2 * time.Second)}, facts)
+	_, stale := unwrapRecoveryEvidence(fmt.Errorf("foreign: %w", refusal))
+	require.Zero(t, stale, "a nested refusal cannot grant replay or a hint")
+	for _, err := range []error{
+		withRetryAdvice(io.EOF, sdkbridge.RetryAdvice{Forbidden: true}),
+		errBPSDispatched, gatewayBudgetError{err: errBPSDispatched},
+	} {
+		_, evidence := unwrapRecoveryEvidence(err)
+		require.True(t, evidence.veto)
+		require.Zero(t, decideRecovery(recoveryInput{outcome: retryBase(CommitUpstreamResponded, ResultFailed, 503, false),
+			remaining: 1, evidence: evidence, now: now}))
+	}
+}
+
+const (
+	rejectionCode   = "invalid_encrypted_content"
+	rejectionErr    = `{"type":"error","status":400,"headers":{"X-Trace":"private-marker"},"error":{"code":"invalid_encrypted_content","type":"invalid_request_error","message":"rejected"}}`
+	rejectionObject = `{"code":"invalid_encrypted_content","message":"private-marker"}`
+	rejectionFailed = `{"type":"response.failed","response":{"id":"private-marker","status":"failed","error":` + rejectionObject + `,"output":[{"type":"web_search_call"}],"usage":{"input_tokens":21,"output_tokens":13}}}`
+)
+
+type rejectionLane struct {
+	dir        domain.ProtocolConvert
+	path, body string
+}
+
+func rejectionLanes(stream bool) []rejectionLane {
+	body := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"input":[{"type":"reasoning","id":"rs_history","summary":[],"encrypted_content":"opaque"},{"role":"user","content":"hi"}]}`, stream)
+	messages := fmt.Sprintf(`{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":%t}`, stream)
+	lanes := []rejectionLane{
+		{"", "/v1/responses", body},
+		{domain.ProtocolConvertChatToResp, "/v1/chat/completions", messages},
+		{domain.ProtocolConvertMessToResp, "/v1/messages", messages},
+	}
+	if stream {
+		return append(lanes, rejectionLane{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:streamGenerateContent?alt=sse", geminiBody},
+			rejectionLane{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:streamGenerateContent", geminiBody})
+	}
+	return append(lanes, rejectionLane{domain.ProtocolConvertGeminiToResp, "/v1beta/models/gpt-4o:generateContent", geminiBody})
+}
+
+func (lane rejectionLane) serve(f *retryFixture) *httptest.ResponseRecorder {
+	if lane.dir != "" {
+		f.key("ck-1", 1, lane.dir)
+	}
+	r := httptest.NewRequest(http.MethodPost, lane.path, strings.NewReader(lane.body))
+	r.Header.Set("Authorization", "Bearer ck-1")
+	return f.serve(r)
+}
+
+const (
+	reasoningRejection = `{"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_private-marker could not be verified."},"echo":"reflected-prompt"}`
+	reasoningHydration = `{"error":{"type":"invalid_request_error","message":"The encrypted content for item rs_private-marker could not be verified. Reason: reasoning hydration failed: Encrypted content could not be decrypted or parsed."}}`
+)
+
+func TestReasoningRejectionRedaction(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+	}{
+		{"post", reasoningRejection, 400},
+		{"post-veto", `{"usage":{},` + reasoningRejection[1:], 400},
+		{"post-hydration", reasoningHydration, 400},
+		{"intercepted", sseData("error", reasoningRejection), 200},
+		{"intercepted-hydration", sseData("response.failed", reasoningHydration), 200},
+		{"aggregate-selected", sseData("response.failed", `{"type":"response.failed","response":`+reasoningRejection+`}`), 200},
+		{"managed-read", `{"type":"error","status":400,` + reasoningRejection[1:], 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetUpstreamRejectGate()
+			t.Cleanup(resetUpstreamRejectGate)
+			// The health sink only receives this action if the rule matched the safe text.
+			policy := domain.Rule{Name: "bounded", Enabled: true, Priority: 1,
+				When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(400), ErrorMessageContains: new("upstream rejected request")},
+				Then: domain.RuleThen{Throttle: &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeOpen, DurationMs: new(int64(1000))}}}
+			transport := domain.CodexResponsesTransportHTTP
+			var rt http.RoundTripper = roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				_ = r.Body.Close()
+				return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			if tc.status == 0 {
+				up, _ := newCodexWSScriptUpstream(t, tc.body)
+				transport, rt = domain.CodexResponsesTransportWS, newFirstFrameGuardTransport(t, up.URL)
+			}
+			f := newRetryFixture(t, rt, transport, 1, true, policy,
+				domain.Rule{Name: "passthrough", Enabled: true, Priority: 2, When: domain.RuleWhen{Kind: new("4xx")}})
+			f.cfg.FailoverAttempts = 1
+			warn := newRejectWarnFixture(t)
+			warn.attach(f.Proxy)
+			body := retryRequest
+			if tc.name == "aggregate-selected" {
+				body = reasoningRequest(false)
+			}
+			w := f.serve(contResponsesReq(body))
+			u, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			f.sched.FlushRules()
+			require.Equal(t, 400, w.Code)
+			require.Equal(t, 1, len(f.attempts.snapshot()))
+			require.Zero(t, len(u))
+			require.Equal(t, 1, len(es))
+			records := warn.records(t)
+			require.Equal(t, 1, len(records))
+			attempt := f.attempts.snapshot()[0]
+			health := f.health.message.Load()
+			require.True(t, es[0].ErrorMessage != nil && attempt.ErrorMessage != nil && health != nil)
+			for _, text := range []string{w.Body.String(), fmt.Sprint(records), *es[0].ErrorMessage, *attempt.ErrorMessage, *health} {
+				leaked := strings.Contains(text, "private-marker") || strings.Contains(text, "reflected-prompt") || strings.Contains(text, "could not be verified")
+				require.False(t, leaked)
+				require.True(t, strings.Contains(text, rejectionCode))
+			}
+			require.Equal(t, 1, f.health.throttleCount())
+		})
+	}
+}
+
+func TestReasoningRejectionIncompletePOST(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, source := range []string{"capped", "read-error", "length-mismatch"} {
+			t.Run(fmt.Sprintf("%s/stream=%t", source, stream), func(t *testing.T) {
+				resetUpstreamRejectGate()
+				t.Cleanup(resetUpstreamRejectGate)
+				var posts, refreshes atomic.Int32
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					posts.Add(1)
+					_ = r.Body.Close()
+					resp := reasoningReply(r, 400, reasoningRejection)
+					switch source {
+					case "capped":
+						return reasoningReply(r, 400, reasoningRejection+strings.Repeat(" ", 1024-len(reasoningRejection))), nil
+					case "read-error":
+						resp.Body = io.NopCloser(io.MultiReader(resp.Body, iotest.ErrReader(io.ErrUnexpectedEOF)))
+					case "length-mismatch":
+						resp.ContentLength++
+					}
+					return resp, nil
+				}), domain.CodexResponsesTransportHTTP, 1, true)
+				if source == "capped" {
+					// Missing expiry on the synthetic refresh activates SIWC's bounded 400 pre-read.
+					prev := http.DefaultClient.Transport
+					t.Cleanup(func() { http.DefaultClient.Transport = prev })
+					http.DefaultClient.Transport = roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						_ = r.Body.Close()
+						if r.URL.String() != siwcTokenEndpointURL {
+							t.Error("unexpected refresh endpoint")
+							return nil, io.ErrUnexpectedEOF
+						}
+						refreshes.Add(1)
+						return reasoningReply(r, 200, `{"access_token":"fixture","refresh_token":"fixture","scope":"openid chatgpt.tokens.use.direct"}`), nil
+					})
+					f.useSIWC(t)
+					f.accounts[0].Ext.CodexOAuthExpiresAt = nil
+					f.reload(t)
+				}
+				warn := newRejectWarnFixture(t)
+				warn.attach(f.Proxy)
+				w := f.serve(contResponsesReq(reasoningRequest(stream)))
+				require.EqualValues(t, 1, posts.Load())
+				if source == "capped" {
+					require.EqualValues(t, 1, refreshes.Load())
+				}
+				require.Equal(t, 400, w.Code)
+				row := f.drain(t, 1, 400)
+				attempt := f.attempts.snapshot()[0]
+				records := warn.records(t)
+				require.Equal(t, 1, len(records))
+				require.True(t, row.ErrorMessage != nil && attempt.ErrorMessage != nil)
+				for _, text := range []string{w.Body.String(), fmt.Sprint(records), *row.ErrorMessage, *attempt.ErrorMessage} {
+					require.False(t, strings.Contains(text, "private-marker") || strings.Contains(text, "reflected-prompt") || strings.Contains(text, "could not be verified"))
+					require.True(t, strings.Contains(text, rejectionCode))
+				}
+			})
+		}
+	}
+}
+
+func TestCodexResponsesRejectionBoundary(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		for _, lane := range rejectionLanes(stream) {
+			for _, tc := range []struct {
+				phase, frame string
+				status       int
+			}{
+				{"post", rejectionErr, 400}, {"post-selected-object", rejectionObject, 400},
+				{"sse-error", rejectionErr, 200}, {"sse-failed", rejectionFailed, 200},
+				{"ws-error", rejectionErr, 0}, {"ws-failed", rejectionFailed, 0},
+			} {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", lane.path, stream, tc.phase), func(t *testing.T) {
+					transport := domain.CodexResponsesTransportHTTP
+					var sent []string
+					var ws *codexWSUpstream
+					var rt http.RoundTripper = roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						sent = append(sent, string(readFakeUpstreamBody(r)))
+						_ = r.Body.Close()
+						raw := tc.frame
+						if tc.status == 200 {
+							raw = sseData(gjson.Get(raw, "type").Str, raw)
+						}
+						return &http.Response{Request: r, StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(raw)), ContentLength: int64(len(raw))}, nil
+					})
+					if tc.status == 0 {
+						up, mock := newCodexWSScriptUpstream(t, tc.frame)
+						ws, rt = mock, newFirstFrameGuardTransport(t, up.URL)
+						transport = domain.CodexResponsesTransportWS
+					}
+					f := newRetryFixture(t, rt, transport, 2, true)
+					w := lane.serve(f)
+					usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					require.Equal(t, 400, w.Code)
+					require.Len(t, f.attempts.snapshot(), 1)
+					require.Empty(t, usage)
+					require.Len(t, errs, 1)
+					require.Equal(t, domain.Err4xx, errs[0].ErrorType)
+					if ws != nil {
+						sent = ws.framesSnapshot()
+					}
+					require.Equal(t, 1, len(sent))
+					require.NotEmpty(t, gjson.Get(sent[0], "input").Array())
+					if lane.dir == "" {
+						require.True(t, gjson.Get(sent[0], `input.#(id=="rs_history").encrypted_content`).Str == "opaque")
+					}
+					attempt := f.attempts.snapshot()[0]
+					require.Equal(t, 400, attempt.StatusCode)
+					require.Equal(t, 400, errs[0].StatusCode)
+					f.sched.FlushRules()
+					require.Empty(t, f.health.throttles())
+					if lane.dir == domain.ProtocolConvertGeminiToResp {
+						require.EqualValues(t, 400, gjson.Get(w.Body.String(), "error.code").Int())
+					} else if tc.status == 400 {
+						require.True(t, w.Body.String() == tc.frame, "actual POST response must be unchanged")
+					} else {
+						require.True(t, gjson.GetBytes(w.Body.Bytes(), "error.code").Str == rejectionCode &&
+							gjson.GetBytes(w.Body.Bytes(), "error.message").Str == "upstream rejected request", "missing bounded event projection")
+					}
+					if tc.status != 400 {
+						require.False(t, strings.Contains(w.Body.String(), "private-marker"), "event metadata in response")
+						for _, msg := range []*string{errs[0].ErrorMessage, attempt.ErrorMessage} {
+							require.True(t, msg != nil && !strings.Contains(*msg, "private-marker"), "event metadata persisted")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestNativeWSInputRejection(t *testing.T) {
+	for _, tc := range []struct{ name, frame string }{
+		{"error/status", rejectionErr},
+		{"error/no-status", `{"type":"error","error":` + rejectionObject + `}`},
+		{"failed/status", `{"type":"response.failed","status":400,"error":` + rejectionObject + `}`},
+		{"failed/no-status", rejectionFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, up := newCodexWSScriptUpstream(t, tc.frame)
+			f := newRetryFixture(t, newFirstFrameGuardTransport(t, srv.URL), domain.CodexResponsesTransportWS, 2, true)
+			_, flow := wireObserverHarness(t, f.Proxy)
+			client, done := f.openWS(t, rejectionLanes(true)[0].body)
+			require.True(t, string(readResponsesWSFrame(t, client)) == tc.frame, "native failure bytes changed")
+			readResponsesWSClose(t, client, websocket.StatusNormalClosure)
+			waitAdmissionWSDone(t, done)
+			usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Equal(t, 1, up.upgradesN())
+			frames := up.framesSnapshot()
+			require.Equal(t, 1, len(frames))
+			require.True(t, gjson.Get(frames[0], `input.#(id=="rs_history").encrypted_content`).Str == "opaque")
+			require.Empty(t, usage)
+			require.Len(t, errs, 1)
+			require.Equal(t, 400, errs[0].StatusCode)
+			require.Equal(t, domain.Err4xx, errs[0].ErrorType)
+			require.Equal(t, "upstream_responded", *errs[0].CommitState)
+			require.Zero(t, errs[0].TotalTokens)
+			require.Zero(t, errs[0].CallCount)
+			require.True(t, errs[0].ErrorMessage != nil && !strings.Contains(*errs[0].ErrorMessage, "private-marker"), "event details persisted")
+			require.Empty(t, f.attempts.snapshot(), "the relay owns the failure")
+			outcomes := flow.snapshot()
+			require.Len(t, outcomes, 1)
+			require.Equal(t, ResultFailed, outcomes[0].Result)
+			f.sched.FlushRules()
+			require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			require.Empty(t, f.health.throttles())
+		})
+	}
+}
+
+// Run the identical success fixture before and after installing the relay hook.
+func BenchmarkCodexResponsesSuccess(b *testing.B) {
+	frames := sseData("", t6RespCreated) + strings.Repeat(sseData("response.output_text.delta", retryDelta), 64) + sseData("", responsesWSCompletedFrame)
+	for _, dir := range []domain.ProtocolConvert{"", domain.ProtocolConvertChatToResp} {
+		path, payload := "/v1/responses", retryRequest
+		if dir != "" {
+			path, payload = "/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
+		}
+		b.Run(path, func(b *testing.B) {
+			f := newRetryFixture(b, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				_ = r.Body.Close()
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(frames))}, nil
+			}), domain.CodexResponsesTransportHTTP, 1, true)
+			if dir != "" {
+				f.key("ck-1", 1, dir)
+			}
+			router := AIRouter(f.Proxy)
+			b.ReportAllocs()
+			for b.Loop() {
+				r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+				r.Header.Set("Authorization", "Bearer ck-1")
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				if w.Code != 200 || !strings.Contains(w.Body.String(), "hello") {
+					b.Fatal("missing successful output")
+				}
+			}
 		})
 	}
 }
@@ -1062,7 +1485,7 @@ func TestCodexRetryWSDialBudget(t *testing.T) {
 					require.EqualValues(t, 2, sel.AccountID)
 					r := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
 					deadline := time.Now().Add(2 * time.Second)
-					st := attemptState{first: []byte(wsRoundCreate), firstTyp: websocket.MessageText, retryDeadline: &deadline, turnRetryUsed: true}
+					st := attemptState{first: []byte(wsRoundCreate), firstTyp: websocket.MessageText, retryDeadline: &deadline, restrictedUsed: true}
 					code, _, _, handled, err := f.wsAttempt.call(r.Context(), nil, r, "test", 10, time.Now(), sel, "gpt-4o", nil, st)
 					require.Error(t, err)
 					require.False(t, handled)

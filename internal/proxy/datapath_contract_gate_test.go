@@ -114,10 +114,13 @@ const (
 	// requestEgressHint 供普通定型和 429 同线复核共用，增加一个 Selection 形参。
 	// risk.go consumes scalar identity and rejection evidence, never a lease.
 	// codex_ws_fallback.go 只接收派发观测和标量，不接触 Selection 或租约。
+	// 失败收尾：lastSel 显式声明和 failoverRule 形参各 +1；仅当前 sel 持有租约，
+	// 删去 panic 再释上跳与不可能执行的零次循环兜底（Release / 句柄各 -2）。
+	// 更正输入：attemptState.acceptsInputCorrection 只读本跳 *api.Selection（106 → 107）。
 	datapathScanFiles     = 75
-	datapathContractSites = 104
-	datapathReleaseSites  = 36
-	datapathHandleCalls   = 48
+	datapathContractSites = 107
+	datapathReleaseSites  = 34
+	datapathHandleCalls   = 46
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

@@ -30,7 +30,6 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/scheduler"
-	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/aiclient"
 	"github.com/is7qin/c3api/pkg/egress"
@@ -243,9 +242,10 @@ func TestMultiEgressRRPrevious(t *testing.T) {
 		d := f.admitFirst(&in)
 		require.True(t, f.promoteFirst(&in, &d))
 		first := d.sel
-		limit := limitDecision{classified: true, previous: scheduler.DispatchedEgress(&d.plan)}
+		previous := scheduler.DispatchedEgress(&d.plan)
+		decision := recoveryDecision{first: recoveryNext, onExhausted: recoveryPrevious, waitBefore: recoveryPrevious}
 		first.HandleOrDetached().Release()
-		next, attempt, local := f.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Now(), sdkbridge.RetryAdvice{Unsent: true}, limit)
+		next, attempt, local := f.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Now(), decision, previous)
 		require.Nil(t, local)
 		require.Nil(t, next, "the second rotating slot maps to a different line")
 		require.Zero(t, attempt)

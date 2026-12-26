@@ -519,11 +519,12 @@ func (p *Proxy) observeDispatchFailure(d *dispatchObservation, outcome AttemptOu
 		}
 		return
 	}
-	// 禁止重试不等于已交付：0/429 即使被 BPS 否决，观测仍须非终态。
-	// 只有可换号的账号级 4xx 才例外于普通 4xx；耗尽时由 foldOwner 封最后一条边。
-	code := int(outcome.HTTPStatus)
-	retryFatal4xx := outcome.AccountFatal && !outcome.Terminal && !hard && code >= 400 && code < 500
-	outcome.Terminal = code != 0 && !retryableHTTPStatus(code) && !retryFatal4xx
+	// Preserve the dispatch projection, not the recovery decision. A missing
+	// transport error cannot make not_sent terminal, and a hard pin removes
+	// the account-fatal exception. foldOwner closes the last real edge.
+	if outcome.HTTPStatus == 0 || (hard && outcome.AccountFatal) {
+		outcome.Terminal = !retryableFailure(int(outcome.HTTPStatus), false)
+	}
 	if err := d.observer.Complete(outcome, nil); err != nil {
 		p.noteObservationRejected(outcome, err)
 	}

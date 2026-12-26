@@ -47,6 +47,12 @@ func (e *bpsAttemptError) Unwrap() error { return e.cause }
 
 var errBPSDispatched = &bpsAttemptError{noRetry: true}
 
+// The gateway budget can wrap this failure. Searching the chain may only veto replay.
+func bpsRetryVeto(err error) bool {
+	e, ok := errors.AsType[*bpsAttemptError](err)
+	return ok && e.noRetry
+}
+
 // Responses 聚合和已开流的读取都可能在 WS 写出后只返回 deadline。
 // 仅否决重放，不推断上游是否收到；开流失败不算读体。
 func withBPSReadVeto(err error, wsRead bool) error {

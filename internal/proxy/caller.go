@@ -471,6 +471,13 @@ func (p *Proxy) resolveContinuationBinding(in *firstRoute, sel *api.Selection, p
 // 本保留不统一，循环不代发）。
 type chatAttempt struct{ p *Proxy }
 
+// A converted Responses request uses the same scope as a direct one. Other
+// accounts on this plan must still receive the original logical input.
+func (st attemptState) acceptsInputCorrection(sel *api.Selection) bool {
+	return st.routeFormat == domain.FormatOpenAIResponses && st.client == nil && sel != nil &&
+		credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
+}
+
 func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
 	// UpstreamCaller.Call 不返回响应头。Codex Responses 的等待提示随调用错误交给
 	// 骨架，未覆写的 429 按剩余秒数向上取整，无有效正等待时间才回退到 1 秒。

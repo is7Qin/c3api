@@ -128,7 +128,18 @@ func retryBase(commit CommitState, result AttemptResult, status AttemptStatus, t
 	}
 }
 
+// Legacy matrix tests project one available dispatch with no special evidence.
+func (*Proxy) shouldRetryWithPlan(ctx context.Context, o AttemptOutcome, hard bool) bool {
+	o.HardContinuation = o.HardContinuation || hard
+	return decideRecovery(recoveryInput{
+		outcome: o, remaining: 1, canceled: ctx != nil && ctx.Err() != nil,
+	}).first != recoveryStop
+}
+
 func TestFailoverPlan_RetryGatingViaMatrix(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.False(t, (&Proxy{}).shouldRetryWithPlan(ctx, retryBase(CommitUpstreamResponded, ResultFailed, 503, false), false))
 	require.True(t, CanRetry(CallerChat, func() AttemptOutcome { o := retryBase(CommitNotSent, ResultFailed, 0, false); return o }()))
 	require.True(t, CanRetry(CallerChat, func() AttemptOutcome {
 		o := retryBase(CommitUpstreamResponded, ResultFailed, 429, false)

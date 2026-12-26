@@ -2,10 +2,149 @@
 package proxy
 
 import (
+	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestRecoveryPolicy(t *testing.T) {
+	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
+	ordinary503 := recoveryInput{outcome: retryBase(CommitUpstreamResponded, ResultFailed, 503, false), remaining: 1, now: now}
+	ordinary429 := ordinary503
+	ordinary429.outcome.HTTPStatus, ordinary429.classified = 429, true
+	unsentNoHint := ordinary429
+	unsentNoHint.evidence.unsent = true
+	unsentFuture := unsentNoHint
+	unsentFuture.evidence.notBefore = now.Add(2 * time.Second)
+	repeated := unsentFuture
+	repeated.restrictedUsed = true
+
+	t.Run("immediate next", func(t *testing.T) {
+		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(ordinary503))
+		ordinary429.evidence.notBefore = now.Add(2 * time.Second)
+		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(ordinary429))
+		fatal := ordinary503
+		fatal.outcome.HTTPStatus, fatal.outcome.AccountFatal = 403, true
+		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(fatal))
+		network := ordinary503
+		network.outcome = retryOutcomeForAttempt(attemptOpt(), 0, io.EOF, t.Context())
+		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(network))
+	})
+	t.Run("delay only on exhaustion", func(t *testing.T) {
+		for _, hint := range []time.Time{{}, now, now.Add(-time.Second)} {
+			in := unsentNoHint
+			in.evidence.notBefore = hint
+			require.Equal(t, recoveryDecision{first: recoveryNext, onExhausted: recoveryPrevious,
+				waitBefore: recoveryPrevious, consumeRestricted: true}, decideRecovery(in))
+		}
+	})
+	t.Run("delay before next", func(t *testing.T) {
+		require.Equal(t, recoveryDecision{first: recoveryNext, onExhausted: recoveryPrevious,
+			waitBefore: recoveryNext, earliest: now.Add(2 * time.Second), consumeRestricted: true}, decideRecovery(unsentFuture))
+		require.Zero(t, decideRecovery(repeated))
+		var got recoveryDecision
+		require.Zero(t, testing.AllocsPerRun(1000, func() { got = decideRecovery(unsentFuture) }))
+		require.Equal(t, recoveryNext, got.first)
+	})
+	t.Run("punishment forbids previous only", func(t *testing.T) {
+		in := unsentFuture
+		in.punish = true
+		require.Equal(t, recoveryDecision{first: recoveryNext, waitBefore: recoveryNext,
+			earliest: now.Add(2 * time.Second), consumeRestricted: true}, decideRecovery(in))
+		in.evidence.notBefore = time.Time{}
+		require.Equal(t, recoveryDecision{first: recoveryNext, consumeRestricted: true}, decideRecovery(in))
+	})
+	for _, tc := range []struct {
+		name   string
+		base   recoveryInput
+		change func(*recoveryInput)
+	}{
+		{"invalid identity", ordinary503, func(in *recoveryInput) { in.outcome.IdentityRevision = 0 }},
+		{"invalid caller", ordinary503, func(in *recoveryInput) { in.outcome.CallerCategory = "" }},
+		{"business frame", ordinary503, func(in *recoveryInput) { in.outcome.BusinessFrameSent = true }},
+		{"ambiguous", ordinary503, func(in *recoveryInput) { in.outcome = outcomeForKind("sent_ambiguous", CallerChat, false) }},
+		{"terminal", ordinary503, func(in *recoveryInput) { in.outcome.Terminal = true }},
+		{"missing error", ordinary503, func(in *recoveryInput) { in.outcome = retryOutcomeForAttempt(attemptOpt(), 0, nil, t.Context()) }},
+		{"hard continuation", ordinary503, func(in *recoveryInput) { in.outcome.HardContinuation = true }},
+		{"cancellation", ordinary503, func(in *recoveryInput) { in.canceled = true }},
+		{"spent budget", unsentFuture, func(in *recoveryInput) { in.remaining = 0 }},
+		{"veto", ordinary503, func(in *recoveryInput) { in.evidence.veto = true }},
+		{"veto over unsent", unsentFuture, func(in *recoveryInput) { in.evidence.veto = true }},
+		{"unclassified", unsentFuture, func(in *recoveryInput) { in.classified = false }},
+		{"invalid hint", unsentFuture, func(in *recoveryInput) { in.evidence.invalidHint = true }},
+		{"conflicting status", unsentFuture, func(in *recoveryInput) { in.outcome.HTTPStatus = 503 }},
+		{"ordinary 4xx", ordinary503, func(in *recoveryInput) { in.outcome = retryBase(CommitUpstreamResponded, ResultFailed, 403, true) }},
+		{"excluded 5xx", ordinary503, func(in *recoveryInput) { in.outcome.HTTPStatus = 501 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change(&tc.base)
+			require.Zero(t, decideRecovery(tc.base))
+		})
+	}
+}
+
+func TestRecoveryRevisedInputPolicy(t *testing.T) {
+	base := recoveryInput{outcome: retryBase(CommitUpstreamResponded, ResultFailed, 400, true), remaining: 1,
+		classified: true, canRevise: true, restrictedUsed: true}
+	var got recoveryDecision
+	require.Zero(t, testing.AllocsPerRun(1000, func() { got = decideRecovery(base) }))
+	require.Equal(t, recoveryDecision{first: recoveryRevised}, got)
+	require.False(t, CanRetry(CallerChat, base.outcome))
+	for _, tc := range []struct {
+		name   string
+		change func(*recoveryInput)
+	}{
+		{"unavailable", func(in *recoveryInput) { in.canRevise = false }},
+		{"repeat", func(in *recoveryInput) { in.correctionUsed = true }},
+		{"committed", func(in *recoveryInput) { in.committed = true }},
+		{"canceled", func(in *recoveryInput) { in.canceled = true }},
+		{"spent", func(in *recoveryInput) { in.remaining = 0 }},
+		{"unclassified", func(in *recoveryInput) { in.classified = false }},
+		{"punitive", func(in *recoveryInput) { in.punish = true }},
+		{"veto", func(in *recoveryInput) { in.evidence.veto = true }},
+		{"unsent", func(in *recoveryInput) { in.evidence.unsent = true }},
+		{"hint", func(in *recoveryInput) { in.evidence.notBefore = time.Unix(1, 0) }},
+		{"invalid hint", func(in *recoveryInput) { in.evidence.invalidHint = true }},
+		{"pin", func(in *recoveryInput) { in.outcome.HardContinuation = true }},
+		{"invalid identity", func(in *recoveryInput) { in.outcome.Ordinal = 0 }},
+		{"not sent", func(in *recoveryInput) { in.outcome.Commit = CommitNotSent }},
+		{"ambiguous", func(in *recoveryInput) { in.outcome.Commit = CommitSentAmbiguous }},
+		{"business frame", func(in *recoveryInput) { in.outcome.BusinessFrameSent = true }},
+		{"other status", func(in *recoveryInput) { in.outcome.HTTPStatus = 403 }},
+		{"local", func(in *recoveryInput) { in.outcome.Result = ResultLocalReject }},
+		{"malformed", func(in *recoveryInput) { in.outcome.IsMalformed = true }},
+		{"fatal", func(in *recoveryInput) { in.outcome.AccountFatal = true }},
+		{"usage", func(in *recoveryInput) { in.outcome.Usage.CallCount = 1 }},
+		{"invalid nonterminal", func(in *recoveryInput) { in.outcome.Terminal = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := base
+			tc.change(&in)
+			require.Zero(t, decideRecovery(in))
+		})
+	}
+	base.correctionUsed = true
+	require.Zero(t, testing.AllocsPerRun(1000, func() { got = decideRecovery(base) }))
+	require.Zero(t, got)
+	// Only a revised transition can project a nonterminal, nonfatal 400.
+	o := base.outcome
+	o.Terminal = false
+	require.Error(t, o.Validate())
+	o.RevisedInput = true
+	require.NoError(t, o.Validate())
+	require.False(t, CanRetry(CallerChat, o))
+	for _, change := range []func(*AttemptOutcome){
+		func(o *AttemptOutcome) { o.AccountFatal = true }, func(o *AttemptOutcome) { o.Terminal = true },
+		func(o *AttemptOutcome) { o.HTTPStatus = 429 }, func(o *AttemptOutcome) { o.HardContinuation = true },
+		func(o *AttemptOutcome) { o.Usage.InputTokens = 1 }, func(o *AttemptOutcome) { o.Commit = CommitNotSent },
+	} {
+		invalid := o
+		change(&invalid)
+		require.Error(t, invalid.Validate())
+	}
+}
 
 func baseOutcome() AttemptOutcome {
 	return AttemptOutcome{
@@ -16,6 +155,30 @@ func baseOutcome() AttemptOutcome {
 		Timing: AttemptTiming{LatencyMS: 10}, Usage: AttemptUsage{},
 		Terminal: false, BusinessFrameSent: false, HardContinuation: false,
 	}
+}
+
+func outcomeForKind(kind string, cat CallerCategory, hard bool) AttemptOutcome {
+	o := baseOutcome()
+	o.CallerCategory, o.HardContinuation, o.Result = cat, hard, ResultFailed
+	switch kind {
+	case "not_sent":
+		o.Commit = CommitNotSent
+	case "429":
+		o.Commit, o.HTTPStatus, o.Terminal = CommitUpstreamResponded, 429, hard
+	case "5xx":
+		o.Commit, o.HTTPStatus = CommitUpstreamResponded, 500
+	case "sent_ambiguous":
+		o.Commit, o.BusinessFrameSent, o.Terminal = CommitSentAmbiguous, true, true
+	case "response_started":
+		o.Commit, o.HTTPStatus, o.BusinessFrameSent, o.Terminal = CommitResponseStarted, 500, true, true
+	case "client_cancel":
+		o.Commit, o.Result, o.Terminal = CommitNotSent, ResultClientCancel, true
+	case "malformed":
+		o.Commit, o.HTTPStatus, o.IsMalformed, o.Terminal = CommitUpstreamResponded, 400, true, true
+	default:
+		o.Result = ResultUnknown
+	}
+	return o
 }
 
 func TestRetryMatrix(t *testing.T) {

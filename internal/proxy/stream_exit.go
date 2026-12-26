@@ -193,6 +193,9 @@ func responsesInputError(cause error, body []byte, status int, committed bool, k
 	if status != http.StatusBadRequest || sdkbridge.IsFatal(cause) {
 		return clientStreamError{}
 	}
+	if rejection, ok := errors.AsType[*codexInputRejection](cause); ok {
+		return rejection.clientStreamError
+	}
 	if event, ok := errors.AsType[*responsesEventFailure](cause); ok {
 		return event.input
 	}

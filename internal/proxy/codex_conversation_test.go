@@ -287,6 +287,136 @@ func TestCodexConversationLocalHitZeroRedis(t *testing.T) {
 	require.Equal(t, u.wire(t, 0).identity(0).threadHdr, u.wire(t, 2).identity(0).threadHdr)
 }
 
+func TestReasoningRecoveryTurnState(t *testing.T) {
+	for _, mode := range []string{"issued", "existing", "owner change", "slot"} {
+		t.Run(mode, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			book := newMiniredisBook(t, mr)
+			o := convTestOpts{accs: []convTestAcc{{id: 10, domain: "shared", maxConc: 1}}, book: book}
+			hdr := convHdr("recovery")
+			if mode == "slot" {
+				hdr = nil
+			}
+			var steps []codexHTTPStep
+			seed := mode == "existing" || mode == "owner change"
+			if seed {
+				steps = append(steps, codexHTTPStep{status: 200, turnState: "prior", events: []string{responsesWSCompletedFrame}})
+			}
+			if mode == "owner change" {
+				o.accs = append(o.accs, convTestAcc{id: 20, domain: "shared"})
+				o.order = []int64{10, 20}
+				steps = append(steps, codexHTTPStep{status: 503, body: `{}`})
+			}
+			i := len(steps)
+			steps = append(steps,
+				codexHTTPStep{status: 200, turnState: "issued", events: []string{`{"type":"error",` + reasoningRejection[1:]}},
+				codexHTTPStep{status: 200, turnState: "later", events: []string{responsesWSCompletedFrame}})
+			up, mock := newCodexHTTPUpstream(t, steps...)
+			p := newConvTestProxy(t, up.URL, o)
+			p.cfg.FailoverAttempts = 3
+			body := reasoningRequest(true)
+			if seed {
+				code, _ := postConv(t, p, "ck-1", body, hdr)
+				require.Equal(t, 200, code)
+			}
+			code, _ := postConv(t, p, "ck-1", body, hdr)
+			require.Equal(t, 200, code)
+			require.Equal(t, i+2, mock.callsN())
+			a, b := mock.body(i), mock.body(i+1)
+			require.True(t, reasoningShape(a, false) && reasoningShape(b, true))
+			require.True(t, mock.auth(i) == mock.auth(i+1))
+			if mode == "slot" {
+				window := gjson.GetBytes(a, "client_metadata.x-codex-window-id").Str
+				require.True(t, window != "" && window == gjson.GetBytes(b, "client_metadata.x-codex-window-id").Str)
+				require.True(t, mock.turnState(i) == "" && mock.turnState(i+1) == "")
+				require.Zero(t, mr.CommandCount())
+				return
+			}
+			turn := gjson.GetBytes(mock.body(0), "client_metadata.turn_id").Str
+			require.True(t, turn != "" && turn == gjson.GetBytes(a, "client_metadata.turn_id").Str && turn == gjson.GetBytes(b, "client_metadata.turn_id").Str)
+			before, after := "", "issued"
+			if mode == "existing" {
+				before, after = "prior", "prior"
+			}
+			if mode == "owner change" {
+				require.True(t, mock.auth(i-1) != mock.auth(i) && mock.turnState(i-1) == "prior")
+			}
+			require.True(t, mock.turnState(i) == before && mock.turnState(i+1) == after)
+			flushBook(t, book)
+			key := sdkbridge.TurnRecordKey("shared", 1, "recovery", []byte(body))
+			require.True(t, key == sdkbridge.TurnRecordKey("shared", 1, "recovery", b))
+			require.True(t, mr.HGet(key, "ts") == after)
+		})
+	}
+}
+
+func TestCodexRejectionTurnState(t *testing.T) {
+	for _, transport := range []domain.CodexResponsesTransport{domain.CodexResponsesTransportHTTP, domain.CodexResponsesTransportWS} {
+		t.Run(transport.Name(), func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			book := newMiniredisBook(t, mr)
+			var url string
+			var sent func(int) (string, string)
+			if transport == domain.CodexResponsesTransportHTTP {
+				up, mock := newCodexHTTPUpstream(t,
+					codexHTTPStep{status: 200, turnState: "first", events: []string{rejectionFailed}},
+					codexHTTPStep{status: 200, turnState: "later", events: []string{rejectionFailed}})
+				url = up.URL
+				sent = func(i int) (string, string) {
+					require.Equal(t, i+1, mock.callsN())
+					return gjson.GetBytes(mock.body(i), "client_metadata.turn_id").Str, mock.turnState(i)
+				}
+			} else {
+				up, mock := newCodexWSScriptUpstream(t, t6RespCreated,
+					`{"type":"response.metadata","response_id":"resp_t6","headers":{"x-codex-turn-state":"first"}}`, rejectionFailed)
+				url = up.URL
+				sent = func(i int) (string, string) {
+					frames := mock.framesSnapshot()
+					require.Equal(t, i+1, len(frames))
+					meta := gjson.Get(frames[i], "client_metadata")
+					return meta.Get("turn_id").Str, meta.Get("x-codex-turn-state").Str
+				}
+			}
+			p := newConvTestProxy(t, url, convTestOpts{accs: []convTestAcc{{id: 10}}, transport: transport, book: book})
+			hdr := convHdr("rejected")
+			code, _ := postConv(t, p, "ck-1", convNewTurn1, hdr)
+			require.Equal(t, 400, code)
+			turn, state := sent(0)
+			require.NotEmpty(t, turn)
+			require.Empty(t, state)
+			flushBook(t, book)
+			before := mr.CommandCount()
+			require.Positive(t, before)
+			for i := 1; i <= 2; i++ {
+				code, _ = postConv(t, p, "ck-1", convFollowUp1, hdr)
+				require.Equal(t, 400, code)
+				next, state := sent(i)
+				require.Equal(t, turn, next)
+				require.Equal(t, "first", state)
+			}
+			require.Equal(t, before, mr.CommandCount())
+			require.Zero(t, p.rec.Pending())
+		})
+	}
+	t.Run("slot", func(t *testing.T) {
+		up, mock := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, turnState: "unused", events: []string{rejectionFailed}})
+		p := newConvTestProxy(t, up.URL, convTestOpts{accs: []convTestAcc{{id: 10, maxConc: 1}}})
+		var window string
+		for i := range 97 { // one more than the largest slot window
+			code, _ := postConv(t, p, "ck-1", convNewTurn1, nil)
+			require.Equal(t, 400, code)
+			require.Empty(t, mock.turnState(i))
+			current := gjson.GetBytes(mock.body(i), "client_metadata.x-codex-window-id").Str
+			if i == 0 {
+				window = current
+				require.NotEmpty(t, window)
+			}
+			require.Equal(t, window, current)
+		}
+		require.Equal(t, 97, mock.callsN())
+	})
+}
+
 // TestCodexConversationFailoverAcrossDomains（C3-16）：首个账号（域 d1）429 → 故障转移
 // 到域 d2 的账号：第二次尝试按当次 sel 重新 Prepare，线程号不同；第二次上游签发的
 // turn-state 只写进 d2 的轮次记录，d1 的轮次记录不被写入 turn-state。

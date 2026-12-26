@@ -7,6 +7,7 @@ package sdkbridge
 import (
 	"errors"
 	"io"
+	"net/http"
 	"time"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
@@ -38,6 +39,20 @@ func ResponsesReadAdvice(body io.ReadCloser, err error, hostReadFailure bool) Re
 		a.Forbidden = true
 	}
 	return a
+}
+
+type ResponsesRejection = codexsdk.ResponsesRejection
+type InputCorrection = codexsdk.InputCorrection
+
+// ResponsesStreamRejection checks the actual source after reading a complete
+// REST event. Earlier data and downstream commitment are the caller's facts.
+func ResponsesStreamRejection(resp *http.Response, event, data []byte) ResponsesRejection {
+	return codexsdk.ResponsesStreamRejection(resp, event, data)
+}
+
+// ResponsesInputRejection keeps native WS classification code-only.
+func ResponsesInputRejection(event, data []byte) (code string, status int) {
+	return codexsdk.ResponsesInputRejection(event, data)
 }
 
 // ResponsesPayloadVeto is for SSE errors decoded outside the SDK.
@@ -131,6 +146,20 @@ func MarkWSReadError(body io.ReadCloser, err error) error {
 		return wsFallbackError{wsReadError{he}}
 	}
 	return wsFrameError{wsReadError{he}}
+}
+
+// ResponsesCallRejection accepts the direct bridge envelope (nil resp) or a
+// managed read. The SDK isolates borrowed errors on lazy HTTP fallback; raw
+// HTTP bodies have no such boundary and can return real prior envelopes.
+func ResponsesCallRejection(resp *http.Response, err error) ResponsesRejection {
+	if resp != nil {
+		if _, managed := codexsdk.ResponsesWSBody(resp.Body); managed {
+			return codexsdk.ResponsesCallRejection(err)
+		}
+	} else if e, ok := err.(*EnvelopeError); ok && e != nil {
+		return codexsdk.ResponsesCallRejection(e.Err)
+	}
+	return ResponsesRejection{}
 }
 
 // ResponsesReadPayload 只借用本次读体直接标记的 SDK 原文；nil 表示无证据。

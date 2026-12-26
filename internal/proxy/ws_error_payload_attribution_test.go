@@ -110,6 +110,21 @@ func TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose(t *testing.T) {
 	require.Lessf(t, until, 15*time.Minute, "下限是 10m 常量而不是被别的档位放大（实际 %s）", until)
 }
 
+func TestWSErrorPayloadAttributionNonCodexInput(t *testing.T) {
+	for _, frame := range []string{`{"type":"error","error":` + rejectionObject + `}`, rejectionFailed} {
+		up, _ := fakeResponsesWSAbnormalClose(t, frame)
+		logs := &captureLogStore{}
+		p, srv := wsHealthProxy(t, up.URL, logs)
+		c := wsDialInbound(t, srv)
+		defer c.CloseNow()
+		require.True(t, string(readResponsesWSFrame(t, c)) == frame, "native failure bytes changed")
+		readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+		row := failureRow(t, drainLogs(t, p, logs))
+		require.Zero(t, row.StatusCode)
+		require.Equal(t, domain.Err5xx, row.ErrorType)
+	}
+}
+
 // TestWSErrorPayloadAttributionCompletedRoundGate（V7）：已完成轮门三臂。
 //   - ① completed 之后错误帧 + 1011 ⇒ 陈旧载荷不覆盖归因（仍走 upstream-closed
 //     分支：上游关闭握手 1000、不 CloseNow）、不冷却；

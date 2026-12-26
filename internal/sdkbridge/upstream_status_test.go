@@ -5,6 +5,7 @@
 package sdkbridge
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,6 +61,39 @@ var upstreamQuotaCodes = []string{
 	"too_many_requests",
 	"insufficient_quota",
 	"billing_hard_limit_reached",
+}
+
+func TestResponsesInputRejection(t *testing.T) {
+	body := []byte(`{"error":{"code":"invalid_encrypted_content"}}`)
+	code, status := ResponsesInputRejection([]byte("error"), body)
+	require.Equal(t, "invalid_encrypted_content", code)
+	require.Equal(t, 400, status)
+	_, ok := UpstreamStatusFrom(code, "")
+	require.False(t, ok, "not a generic status code")
+	_, status = ResponsesInputRejection(nil, body)
+	require.Zero(t, status, "a POST body does not establish an event")
+}
+
+func TestReasoningRejectionSource(t *testing.T) {
+	const body = `{"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_fixture could not be verified."}}`
+	rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		return &http.Response{Request: r, StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	a := NewCodex(nil, testEgressPool(rt), nil, RotationDeps{})
+	_, err := a.StreamBodyPrepared(t.Context(), mustPrepare(t, a, transportTestCred()), a.DirectEgress(),
+		[]byte(`{"model":"gpt-4o","input":"hi"}`), codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
+	r := ResponsesCallRejection(nil, err)
+	require.True(t, r.Status == 400 && r.Correction.Available())
+	resp := &http.Response{Request: &http.Request{Method: http.MethodPost}, StatusCode: 200, Body: http.NoBody}
+	for _, borrowed := range []error{err, errors.Unwrap(err), fmt.Errorf("wrapped: %w", err)} {
+		require.Zero(t, ResponsesCallRejection(resp, borrowed).Status)
+	}
+	require.Zero(t, ResponsesCallRejection(nil, fmt.Errorf("wrapped: %w", err)).Status)
+	require.Zero(t, ResponsesCallRejection(nil, NewEnvelopeError(400, body, &codexsdk.HTTPError{StatusCode: 400, Raw: []byte(body)})).Status)
+	require.True(t, ResponsesStreamRejection(resp, []byte("error"), []byte(body)).Correction.Available())
+	resp.Request.Response = &http.Response{}
+	require.Zero(t, ResponsesStreamRejection(resp, []byte("error"), []byte(body)).Status)
 }
 
 func TestResponsesWSReadMarker(t *testing.T) {

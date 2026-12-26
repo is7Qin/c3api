@@ -67,7 +67,7 @@ var allowedSchedMethods = map[string]string{
 	"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
 	"MarkResult":      "上报尝试结果（健康/规则事件）",
 	// 与 MarkResult 同一条回流（后者是 floor=0 的薄包装），唯一差别是把**相对冷却
-	// 下限**从数据面带进规则事件。调用清单恰 2 处：`pipeline.go` 的未提交 429 与
+	// 下限**从数据面带进规则事件。调用清单恰 2 处：`pipeline.go` 的未提交失败与
 	// `pipeline_observer.go` 的已提交面——配额耗尽族的 10m 下限只能在那里算（判据是
 	// 上游错误载荷，属数据面知识），宿主把下限放进 `HealthEvent` 后经事件交给 sink。
 	// 放行理由：它不新增任何控制面能力——`MarkResult` 的 6 个参数、CAS 与投递路径完全
@@ -261,10 +261,13 @@ func TestControlPlaneSurfaceRepo(t *testing.T) {
 	require.Empty(t, scan.Violations,
 		"数据面→控制面调用面违例（共 %d 条）：\n%s",
 		len(scan.Violations), strings.Join(scan.Violations, "\n"))
-	// 锚点：今天 17 处 .sched = 15 处允许调用（新增一次 ReservePrevious）+ 2 处 nil 判空（newPlan 共用）；4 处 .Ext 全是 nil 判空。
-	// 调用点增删必须同提交更新锚点——否则"门禁扫了个寂寞"永远不会有症状。
+	// pipeline 的 4 处 Classify 合为 failoverRule，3 处健康投递合为 1 处；
+	// 另有 Codex WS 自持的分类/投递及已提交面的投递。调用点增删必须同步更新锚点。
 	require.Equal(t, 1, scan.SchedCalls["ReservePrevious"])
-	require.Equal(t, 17, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
+	require.Equal(t, 2, scan.SchedCalls["Classify"])
+	require.Equal(t, 1, scan.SchedCalls["MarkResult"])
+	require.Equal(t, 2, scan.SchedCalls["MarkResultWithCooldownFloor"])
+	require.Equal(t, 12, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
 	require.Equal(t, 2, scan.SchedNil, "实仓 `p.sched` nil 判空基线漂移")
 	require.Equal(t, 4, scan.ExtRefs, "实仓 `.Ext` 引用基线漂移：确认扫描面没有缩小")
 	require.Equal(t, 4, scan.ExtNil, "实仓 `.Ext` 只许 nil 判空：今天 4 处全在此列")

@@ -425,7 +425,7 @@ func TestBookEgressKey(t *testing.T) {
 		require.True(t, p.promoteFirst(&in, &d))
 		first := d.sel
 		first.HandleOrDetached().Release()
-		next, a, local := p.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Time{}, sdkbridge.RetryAdvice{}, limitDecision{})
+		next, a, local := p.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Time{}, recoveryDecision{first: recoveryNext}, domain.EgressPin{})
 		require.Nil(t, local)
 		require.NotNil(t, next)
 		next.HandleOrDetached().Release()

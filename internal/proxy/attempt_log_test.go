@@ -130,6 +130,105 @@ func chatOnce(p *Proxy, key string) *httptest.ResponseRecorder {
 	return rec
 }
 
+type recoveryWriter struct {
+	*httptest.ResponseRecorder
+	firstWrite func()
+}
+
+func (w recoveryWriter) WriteHeader(code int) {
+	w.firstWrite()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w recoveryWriter) Write(b []byte) (int, error) {
+	w.firstWrite()
+	return w.ResponseRecorder.Write(b)
+}
+
+func TestRecoveryFinalization(t *testing.T) {
+	t.Run("immediate rejection", func(t *testing.T) {
+		sink := &captureAttemptSink{}
+		p, us, es := attemptLogProxy(t, scriptedChatUpstream(t, 400).URL, 2, sink)
+		rec, tap := wireObserverHarness(t, p)
+		failedRowsAtFirstWrite := -1
+		w := recoveryWriter{httptest.NewRecorder(), sync.OnceFunc(func() {
+			failedRowsAtFirstWrite = len(sink.snapshot())
+		})}
+		p.HandleChat(w, chatReq("ck-1"))
+		usage, errs := drainSurface(t, p, us, es)
+		attempts, obs, edges := sink.snapshot(), tap.snapshot(), collectFlowRows(rec)
+		require.Equal(t, 400, w.Code)
+		require.Equal(t, `{"error":{"message":"boom"}}`, w.Body.String())
+		require.Equal(t, 1, failedRowsAtFirstWrite) // single immediate rejection
+		require.Len(t, attempts, 1)
+		require.Len(t, errs, 1)
+		require.Empty(t, usage)
+		require.Equal(t, attempts[0].ErrorMessage, errs[0].ErrorMessage)
+		require.Equal(t, new(int16(1)), errs[0].AttemptOrdinal)
+		require.Len(t, obs, 1)
+		require.Equal(t, AttemptID(attempts[0].RequestID+":1"), obs[0].ID)
+		require.Len(t, edges, 1)
+		require.True(t, edges[0].IsTerminal)
+		require.Zero(t, rec.GlobalInflight())
+		require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+	})
+
+	t.Run("custom rule", func(t *testing.T) {
+		p := newTestProxyRules(t, scriptedChatUpstream(t, 400).URL, domain.FormatOpenAIChat, domain.Rule{
+			Name: "reject", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(400)},
+			Then: domain.RuleThen{ResponseCode: new(409), CustomMessage: new("custom rejection"), FailAccount: true},
+		})
+		sink := &captureAttemptSink{}
+		p.SetAttemptLogs(sink)
+		var healthAtFirstWrite uint64
+		w := recoveryWriter{httptest.NewRecorder(), sync.OnceFunc(func() {
+			healthAtFirstWrite = p.sched.RuleEventsSubmitted()
+		})}
+		p.HandleChat(w, chatReq("ck-1"))
+		require.Equal(t, 409, w.Code)
+		require.JSONEq(t, `{"error":{"type":"upstream_error","message":"custom rejection"}}`, w.Body.String())
+		require.EqualValues(t, 1, healthAtFirstWrite)
+		require.EqualValues(t, 1, p.sched.RuleEventsSubmitted())
+		attempts := sink.snapshot()
+		require.Len(t, attempts, 1)
+		require.Equal(t, 400, attempts[0].StatusCode)
+		require.Equal(t, new(`{"error":{"message":"boom"}}`), attempts[0].ErrorMessage)
+	})
+
+	for _, status := range []int{429, 503} {
+		t.Run(fmt.Sprintf("%d then success", status), func(t *testing.T) {
+			sink := &captureAttemptSink{}
+			p, us, es := attemptLogProxy(t, scriptedChatUpstream(t, status, 200).URL, 2, sink)
+			prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}}
+			p.bill = &BillingHooks{Resolver: prices, Balances: reloadBalances(t, map[int64]int64{1: 10})}
+			p.cfg.BillingCapture = true
+			rec, tap := wireObserverHarness(t, p)
+			require.Equal(t, 200, chatOnce(p, "ck-1").Code)
+			usage, errs := drainSurface(t, p, us, es)
+			attempts, obs, edges := sink.snapshot(), tap.snapshot(), collectFlowRows(rec)
+			require.Len(t, attempts, 1)
+			require.Equal(t, status, attempts[0].StatusCode)
+			require.EqualValues(t, 1, attempts[0].Ordinal)
+			require.Empty(t, errs)
+			require.Len(t, usage, 1)
+			require.Equal(t, attempts[0].RequestID, usage[0].RequestID)
+			require.EqualValues(t, 8, usage[0].TotalTokens)
+			require.Equal(t, 3, prices.call, "two prechecks, one settlement")
+			require.Len(t, obs, 2)
+			require.Equal(t, AttemptID(usage[0].RequestID+":1"), obs[0].ID)
+			require.Equal(t, AttemptID(usage[0].RequestID+":2"), obs[1].ID)
+			require.Equal(t, &obs[0].ID, obs[1].PreviousAttemptID)
+			require.Len(t, edges, 2)
+			require.False(t, edges[0].IsTerminal)
+			require.True(t, edges[1].IsTerminal)
+			require.Equal(t, "failover", edges[1].TransitionReason)
+			require.Equal(t, "success", edges[1].Outcome)
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+		})
+	}
+}
+
 // TestAttemptLogsOneRowPerFailedDispatch S2 验收 4：3 次尝试（2 失败 + 1 成功）
 // ⇒ attempt_logs 恰好 2 行、ordinal 1/2（序号来自 scheduler.Attempt，不是循环里
 // 自己数的第几次）。
@@ -256,6 +355,30 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		require.Equal(t, statusClientClosedRequest, errRows[0].StatusCode)
 		require.NotNil(t, errRows[0].AttemptOrdinal, "取消产出点必须填 ordinal")
 		require.EqualValues(t, 1, *errRows[0].AttemptOrdinal)
+	})
+
+	t.Run("cancel with a real 503 at handoff", func(t *testing.T) {
+		sink := &captureAttemptSink{}
+		p, usageStore, errStore := attemptLogProxy(t, "https://cont.invalid", 2, sink)
+		const format = domain.FormatOpenAIChat
+		sel, plan, attempt, err := p.selectWithPlan(10, format, "gpt-4o", scheduler.AttemptPlanIdentity{RequestID: "handoff", UserID: 1}, scheduler.Execution{})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		r := chatReq("ck-1").WithContext(ctx)
+		ctx = context.WithValue(ctx, ctxKeyReqMeta{}, &reqMeta{format: format, meta: projectKey(activeKey(1, 1, 10))})
+		cancel()
+		// Supply the loop's real status directly: a canceled SDK dial returns status zero instead.
+		p.failoverLoopWithPlan(ctx, httptest.NewRecorder(), r, format, "handoff", 10, time.Now(), "gpt-4o", nil,
+			sel, plan, attempt, attemptState{}, rejectedPipelineAttempt{code: 503}, &httpSink{}, false)
+		rows := sink.snapshot()
+		require.Len(t, rows, 1)
+		require.Equal(t, 503, rows[0].StatusCode)
+		require.Equal(t, "5xx", rows[0].Outcome)
+		used, errs := drainSurface(t, p, usageStore, errStore)
+		require.Empty(t, used)
+		require.Len(t, errs, 1)
+		require.Equal(t, 499, errs[0].StatusCode)
+		require.Nil(t, errs[0].AttemptOrdinal)
 	})
 
 	t.Run("4xx 空响应体 ⇒ error_message NULL", func(t *testing.T) {
@@ -463,6 +586,10 @@ func TestAttemptLogsNoRetryObservations(t *testing.T) {
 	}{
 		{"ordinary 403", 403, nil, false, false, true},
 		{"hard fatal 403", 403, &codexsdk.RefreshOAuthError{}, true, true, true},
+		{"hard fatal 429", 429, &codexsdk.RefreshOAuthError{}, true, true, false},
+		{"fatal 501", 501, &codexsdk.RefreshOAuthError{}, false, true, true},
+		{"missing transport error", 0, nil, false, false, false},
+		{"local size rejection", 0, codexsdk.ErrWSMessageTooLarge, false, false, false},
 		{"dispatched 403", 403, errBPSDispatched, false, false, true},
 		{"dispatched 0", 0, errBPSDispatched, false, false, false},
 		{"dispatched 429", 429, errBPSDispatched, false, false, false},
@@ -479,11 +606,20 @@ func TestAttemptLogsNoRetryObservations(t *testing.T) {
 			p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 				domain.FormatOpenAIChat, "no-retry", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt,
 				attemptState{hardContinuation: tc.hard}, fatalPipelineAttempt{code: tc.code, err: tc.err}, &httpSink{}, false)
-			used, _ := drainSurface(t, p, usageStore, errStore)
+			used, errs := drainSurface(t, p, usageStore, errStore)
 			require.Empty(t, used)
 			require.Len(t, sink.snapshot(), 1)
+			if tc.fatal {
+				require.Len(t, errs, 2, "fatal audit plus exhaustion")
+			} else {
+				require.Len(t, errs, 1)
+			}
+			for _, row := range errs {
+				require.Equal(t, new(int16(attempt.Ordinal)), row.AttemptOrdinal)
+			}
 			obs, rows := tap.snapshot(), collectFlowRows(rec)
 			require.Len(t, obs, 1)
+			require.Equal(t, AttemptID(attempt.AttemptID), obs[0].ID)
 			require.NoError(t, obs[0].Validate())
 			require.EqualValues(t, tc.code, obs[0].HTTPStatus)
 			require.Equal(t, tc.terminal, obs[0].Terminal)
@@ -496,8 +632,8 @@ func TestAttemptLogsNoRetryObservations(t *testing.T) {
 	}
 }
 
-// TestAttemptLogsErrorTypeProjection error_type 投影词表（与 classify 同词表、
-// 不共用实现）：429 / 4xx / 5xx / 零状态两分 / 客户端取消。
+// TestAttemptLogsErrorTypeProjection 明细与耗尽行共用的 error_type 投影：
+// 429 / 4xx / 5xx / 零状态两分 / 客户端取消。
 func TestAttemptLogsErrorTypeProjection(t *testing.T) {
 	require.Equal(t, domain.Err429, attemptErrorType(http.StatusTooManyRequests, nil, false))
 	require.Equal(t, domain.Err4xx, attemptErrorType(http.StatusUnauthorized, nil, false))

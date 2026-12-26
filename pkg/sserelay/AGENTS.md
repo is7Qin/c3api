@@ -10,6 +10,10 @@
 | `output.go` | `Output` / `NewOutput` / `OutputOptions` / `SetSSEHeaders` / `FlushWriter` |
 | `payload.go` | `PayloadError`（`Type`/`Message`/`Code`） / `AsPayloadError` |
 
+## 帧回调顺序
+
+`Config.BeforeEvent` 可选，组帧后、`FailOnErrorPayload` / `Mapper` / `OnEvent` / `HoldPrelude` 之前调用。返回错误立即终止：不消费该帧、不释放暂存、不补 `Terminal`。nil 或放行不改变旧顺序，Mapper drop 仍调用 `OnEvent`。所有回调只在调用期间借用切片；EOF 残帧也会到达回调，完整性与协议判据归调用方。
+
 ## 前导帧暂存（`Config.HoldPrelude`，spec `sse-predelivery-failover`）
 
 `HoldPrelude func(Event) bool` 是**通用**缝：本层不解析协议语义，判据由调用方闭包提供
@@ -18,8 +22,8 @@
 钉 `AllocsPerRun == 0`）。
 
 - **调用点**：`flushFrame` 内 `OnEvent` 之后、写缓冲之前（`relay.emit`）。参数视图同
-  `OnEvent`。**Mapper drop 帧（`out == nil`）不暂存、不写出、也不调判据**（只有 `OnEvent`
-  对 drop 帧触发）。暂存的是 **Mapper 之后**的字节（`out`）。
+  `OnEvent`。**Mapper drop 帧（`out == nil`）不暂存、不写出、也不调判据**，仍触发 `OnEvent`。
+  暂存的是 **Mapper 之后**的字节（`out`）。
 - **暂存必须 copy**：`frame` / Mapper 返回值生命周期仅限本帧（根 `AGENTS.md` 反模式 #8）；
   `hold.stage` 用 `append([]byte(nil), out...)` 取独立副本，释放时才写出。
 - **释放时机只有一处**：首个返回 false 的帧（含终态帧）⇒ 先按到达顺序写出暂存、再写当前

@@ -1,6 +1,78 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package proxy
 
+import (
+	"net/http"
+	"time"
+)
+
+type recoveryTarget uint8
+
+const (
+	recoveryStop recoveryTarget = iota
+	recoveryNext
+	recoveryPrevious
+	recoveryRevised // Previous with a changed input, never a replay
+)
+
+// Only an explicit unsent refusal can allow the same input on Previous.
+// A missing upstream status is not such evidence.
+type recoveryEvidence struct {
+	notBefore                 time.Time
+	unsent, veto, invalidHint bool
+}
+
+type recoveryInput struct {
+	outcome                   AttemptOutcome
+	evidence                  recoveryEvidence
+	now                       time.Time
+	remaining                 int
+	classified, punish        bool // original rejection rule verdict
+	restrictedUsed            bool
+	canRevise, correctionUsed bool
+	canceled, committed       bool
+}
+
+type recoveryDecision struct {
+	first, onExhausted, waitBefore recoveryTarget
+	consumeRestricted              bool
+	earliest                       time.Time // zero with a wait target selects the default delay
+}
+
+func decideRecovery(in recoveryInput) recoveryDecision {
+	if in.remaining <= 0 || in.canceled || in.evidence.veto {
+		return recoveryDecision{}
+	}
+	if in.canRevise {
+		// Validate the original terminal 400. Only an actual change can
+		// turn it into a nonterminal observation; never fall back to Next.
+		o := in.outcome
+		if !in.correctionUsed && !in.committed && in.classified && !in.punish && in.evidence == (recoveryEvidence{}) &&
+			o.Terminal && o.inputCorrectionSource() && o.Validate() == nil {
+			return recoveryDecision{first: recoveryRevised}
+		}
+		return recoveryDecision{}
+	}
+	if !CanRetry(in.outcome.CallerCategory, in.outcome) {
+		return recoveryDecision{}
+	}
+	d := recoveryDecision{first: recoveryNext}
+	if !in.evidence.unsent {
+		return d // Ordinary hints are for the final response only.
+	}
+	if in.outcome.HTTPStatus != http.StatusTooManyRequests || !in.classified || in.evidence.invalidHint || in.restrictedUsed {
+		return recoveryDecision{}
+	}
+	d.consumeRestricted = true
+	if !in.punish {
+		d.onExhausted, d.waitBefore = recoveryPrevious, recoveryPrevious
+	}
+	if in.evidence.notBefore.After(in.now) {
+		d.waitBefore, d.earliest = recoveryNext, in.evidence.notBefore
+	}
+	return d
+}
+
 // IsRetryable5xx 是 5xx 换号重试的白名单（唯一事实源）：只收明确的瞬时/
 // 网关侧故障。
 //
@@ -26,151 +98,20 @@ func IsRetryable5xx(status AttemptStatus) bool {
 	return false
 }
 
-func CanRetry(cat CallerCategory, o AttemptOutcome) bool {
-	if !cat.Valid() {
-		return false
-	}
-	if err := o.Validate(); err != nil {
-		return false
-	}
-	if o.Terminal {
-		return false
-	}
-	if o.Result == ResultLocalReject || o.Result == ResultReservationReject || o.Result == ResultUnknown {
-		return false
-	}
-	if o.Result == ResultClientCancel {
-		return false
-	}
-	if o.IsMalformed {
-		return false
-	}
-	if o.HasPossiblyWrittenBytes() {
-		return false
-	}
-	switch o.Commit {
-	case CommitSentAmbiguous, CommitResponseStarted:
-		return false
-	}
-	// 账号级终止（凭据作废 / 账号停用）：账号已被摘除，同样的请求换个账号通常
-	// 就能成——让一次账号侧死亡变成用户可见失败没有意义。前提与前一条相同是
-	// "零交付"：上面已挡掉 sent_ambiguous / response_started 与
-	// HasPossiblyWrittenBytes，这里再挡 business frame 与 hard continuation
-	// （绑定账号的续接换个账号无解）。
-	if o.AccountFatal {
-		if o.BusinessFrameSent || o.HardContinuation {
-			return false
-		}
-		return o.Commit == CommitNotSent || o.Commit == CommitUpstreamResponded
-	}
-	// Explicit pre-response 429: must be upstream_responded, ordinary non-hard
-	if o.HTTPStatus == 429 && o.Commit == CommitUpstreamResponded {
-		if o.HardContinuation {
-			return false
-		}
-		return true
-	}
-	// Retryable upstream 5xx: the upstream answered with a transient/gateway
-	// failure before a single business byte was written, so a different account
-	// can still serve the request. Every non-idempotent prerequisite is already
-	// excluded at the top of this function (Terminal / ResultLocalReject /
-	// ResultReservationReject / ResultUnknown / ResultClientCancel / IsMalformed /
-	// HasPossiblyWrittenBytes / Commit ∈ {sent_ambiguous, response_started}).
-	if IsRetryable5xx(o.HTTPStatus) {
-		if o.Commit != CommitUpstreamResponded {
-			return false
-		}
-		if o.BusinessFrameSent {
-			return false
-		}
-		if o.HardContinuation {
-			return false
-		}
-		return true
-	}
-	// 5xx never retry: fallback for the 5xx codes outside the retryable set
-	// (501/505 are permanently incompatible; the rest are deterministic or
-	// resource rejections no account switch can fix).
-	if o.HTTPStatus >= 500 && o.HTTPStatus <= 599 {
-		return false
-	}
-	// network not_sent may retry — never for a hard continuation: the bound
-	// account is the only valid target, another account cannot resolve the
-	// referenced response.
-	if o.HTTPStatus == 0 && o.Commit == CommitNotSent && !o.BusinessFrameSent && o.Result == ResultFailed && !o.IsMalformed && !o.HardContinuation {
-		return true
-	}
-	return false
+// Also used by the observation projection; foldOwner closes exhausted chains.
+func retryableHTTPStatus(code int) bool {
+	return code == http.StatusTooManyRequests || IsRetryable5xx(AttemptStatus(code))
 }
 
-func outcomeForKind(kind string, cat CallerCategory, hard bool) AttemptOutcome {
-	base := AttemptOutcome{
-		ID:                "attempt-1",
-		RouteClassID:      "rc1",
-		QualityClassID:    "qc1",
-		Fingerprint:       "fp1",
-		TemplateID:        1,
-		AccountID:         1,
-		RequestedModel:    "gpt-4o",
-		MappedModel:       "gpt-4o",
-		CallerCategory:    cat,
-		OperationTag:      "chat_completions",
-		Ordinal:           1,
-		IdentityRevision:  1, // synthetic placeholder K; not part of the continuation (I,K) comparison (see AttemptOutcome.IdentityRevision)
-		Lane:              LanePrimary,
-		Generation:        1,
-		HardContinuation:  hard,
-		BusinessFrameSent: false,
-		Terminal:          false,
-	}
-	switch kind {
-	case "not_sent":
-		base.Commit = CommitNotSent
-		base.Result = ResultFailed
-		base.HTTPStatus = 0
-		base.BusinessFrameSent = false
-		base.Terminal = false
-	case "429":
-		base.Commit = CommitUpstreamResponded
-		base.Result = ResultFailed
-		base.HTTPStatus = 429
-		base.BusinessFrameSent = false
-		// Terminal explicit per hard/ordinary
-		if hard {
-			base.Terminal = true
-		} else {
-			base.Terminal = false
-		}
-	case "5xx":
-		base.Commit = CommitUpstreamResponded
-		base.Result = ResultFailed
-		base.HTTPStatus = 500
-		// 零业务字节的 5xx 可换号（Terminal 不短路）；已写字节的 5xx 由矩阵
-		// 前置的 HasPossiblyWrittenBytes / BusinessFrameSent 挡住，仍是终态。
-		base.Terminal = false
-	case "sent_ambiguous":
-		base.Commit = CommitSentAmbiguous
-		base.Result = ResultFailed
-		base.HTTPStatus = 0
-		base.BusinessFrameSent = true
-		base.Terminal = true
-	case "response_started":
-		base.Commit = CommitResponseStarted
-		base.Result = ResultFailed
-		base.HTTPStatus = 500
-		base.BusinessFrameSent = true
-		base.Terminal = true
-	case "client_cancel":
-		base.Commit = CommitNotSent
-		base.Result = ResultClientCancel
-		base.HTTPStatus = 0
-		base.Terminal = true
-	case "malformed":
-		base.Commit = CommitUpstreamResponded
-		base.Result = ResultFailed
-		base.HTTPStatus = 400
-		base.IsMalformed = true
-		base.Terminal = true
-	}
-	return base
+func retryableFailure(code int, accountFatal bool) bool {
+	return accountFatal || code == 0 || retryableHTTPStatus(code)
+}
+
+// CanRetry is dispatch eligibility, not permission to reserve. Validate checks
+// the canonical identity and that status zero is not_sent, HTTP failures are
+// upstream_responded. A revised-input 400 is never eligible for ordinary replay.
+func CanRetry(cat CallerCategory, o AttemptOutcome) bool {
+	return cat.Valid() && o.Result == ResultFailed && !o.Terminal && !o.IsMalformed &&
+		!o.HardContinuation && !o.BusinessFrameSent && !o.HasPossiblyWrittenBytes() &&
+		retryableFailure(int(o.HTTPStatus), o.AccountFatal) && o.Validate() == nil
 }

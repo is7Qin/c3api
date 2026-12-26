@@ -211,6 +211,19 @@ type codex403Failure struct {
 func (e *codex403Failure) Error() string { return e.err.Error() }
 func (e *codex403Failure) Unwrap() error { return e.err }
 
+// Keep only the SDK's fixed code in newly intercepted errors. This marker is
+// local to Codex, not an extension to the generic payload/status table.
+type codexInputRejection struct {
+	*sdkbridge.EnvelopeError
+	clientStreamError
+}
+
+func newCodexInputRejection(r sdkbridge.ResponsesRejection) error {
+	e := clientStreamError{code: r.Code, message: "upstream rejected request"}
+	body, _ := json.Marshal(e.inputEnvelope())
+	return &codexInputRejection{sdkbridge.NewEnvelopeError(r.Status, string(body), nil), e}
+}
+
 // Only the failing SDK boundary can establish event provenance. The selected
 // object is for diagnostics; the envelope alone feeds rules and persistence.
 type responsesEventFailure struct {
@@ -228,6 +241,16 @@ func (s responseErrorSource) withDiagnostics(err error) error {
 		return &responsesEventFailure{EnvelopeError: env, source: s}
 	}
 	return err
+}
+
+// Read advice and any correction from the direct bridge handoff before
+// narrowing an event to its selected diagnostic or exposing an HTTP body.
+func codexCallFailure(ctx context.Context, err error) (error, sdkbridge.RetryAdvice, sdkbridge.InputCorrection) {
+	advice := sdkbridge.ResponsesRetryAdvice(err)
+	if r := sdkbridge.ResponsesCallRejection(nil, err); r.Status != 0 {
+		return newCodexInputRejection(r), advice, r.Correction
+	}
+	return codexCallError(ctx, err), advice, sdkbridge.InputCorrection{}
 }
 
 func codexCallError(ctx context.Context, err error) error {
@@ -338,7 +361,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
-		err = codexCallError(ctx, err)
+		err, advice, correction := codexCallFailure(ctx, err)
 		code, rb := statusOf(err), upstreamBody(err)
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
 		err = markGatewayBudget(ctx, err)
@@ -346,7 +369,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTNonstream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, withRetryAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
+		return code, rb, false, withCodexCorrection(ctx, nil, err, advice, correction)
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
@@ -447,7 +470,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
-		err = codexCallError(ctx, err)
+		err, advice, correction := codexCallFailure(ctx, err)
 		code, rb := streamUpstreamStatus(statusOf(err)), upstreamBody(err)
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
 		err = markGatewayBudget(ctx, err)
@@ -455,7 +478,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
 				entry: sdkbridge.RESTStream, transport: transport, facts: prep.Dial403Facts(err, cred)}
 		}
-		return code, rb, false, withRetryAdvice(err, sdkbridge.ResponsesRetryAdvice(err))
+		return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 	}
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {
@@ -465,17 +488,22 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 	defer out.Release()
-	// One attempt-local capture shared by the relay callbacks. Only the veto
-	// survives an error declaration; selectors never become status or message.
+	// One capture for both callbacks: only scalar classification facts cross
+	// the mapper, never the pooled event bytes.
 	var sample struct {
 		it, ot, cr, cc int64
 		ttft           *int64
 		counts         respStreamCounts
+		correction     *sdkbridge.InputCorrection // keep the success capture in its existing size class
+		frame          responsesFrameInfo
+		verifiedReject bool // this relay event or managed read, even without a correction
+		seenData       bool // includes held and mapper-dropped data, even [DONE]
 		usageTaken     bool
 		terminalSeen   bool // direct only; conversion uses mapper.Done
 		sawContent     bool
 		veto           bool
 	}
+	direct := plan.mapper == nil
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
 	backend := sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend
@@ -498,20 +526,36 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		Output:   out,
 		Mapper:   plan.mapper,
 		Terminal: plan.finish,
-		// 流内错误载荷 = 本流失败（spec-inband-error-truth §3-3）：**仅直连**
-		// （plan.mapper == nil）。转换子车道（mapper != nil）的协议收尾依赖该帧
-		// 产出 closeOpenBlocks + event: error，吞帧会让客户端停在半截内容块
-		// （§6-9 本轮不接）。
-		FailOnErrorPayload:  plan.mapper == nil,
+		BeforeEvent: func(ev sserelay.Event) error {
+			info := classifyResponsesFrame(ev)
+			sample.frame = info
+			if !(info.ErrorEvent || info.FailedEvent) || !endsWithBlankLine(ev.Raw) {
+				return nil
+			}
+			if rejection := sdkbridge.ResponsesStreamRejection(resp, ev.Event, ev.Data); rejection.Status != 0 {
+				// Keep an earlier accepted terminal buffered in this same read.
+				// Output cannot see the relay's still-held prelude.
+				if err := out.DrainFlush(); err != nil {
+					return err
+				}
+				sample.verifiedReject = true
+				if rejection.Correction.Available() {
+					sample.correction = new(rejection.Correction)
+				}
+				return newCodexInputRejection(rejection)
+			}
+			return nil
+		},
+		// 其余流内错误仍只在直连时消费；转换车道交给原 mapper。
+		FailOnErrorPayload:  direct,
 		OnLargeErrorPayload: observeError,
 		HoldPrelude:         holdPrelude,
 		OnEvent: func(ev sserelay.Event) {
-			// 帧分类唯一一次（spec §4.10）：计数/终态/usage 嗅探三消费者共享同
-			// 一事实（旧实现每帧 counters 2 次 + 终态 1 次 + usage 嗅探 1 次全扫）。
-			info := classifyResponsesFrame(ev)
+			sample.seenData = sample.seenData || len(ev.Data) != 0
+			info := sample.frame
 			// OnEvent sees the original source after Mapper, even for dropped frames.
 			if info.ErrorEvent {
-				if plan.mapper != nil {
+				if !direct {
 					observeError(ev.Data)
 				} else if p.risk.CanObserve() {
 					p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
@@ -521,10 +565,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
 			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
-			counts.onFrame(info.Kind, ev.Data)
+			sample.counts.onFrame(info.Kind, ev.Data)
 			// 终态观察（F1，仅直连）：转换车道的客户端终态由 plan.finish /
 			// mapper 自产，上游帧协议的终态嗅探在那里不适用。
-			if plan.mapper == nil && info.Terminal {
+			if direct && info.Terminal {
 				sample.terminalSeen = true
 			}
 			// 交付事实（§3 D1）：车道只累积事实，不解释 kind 语义。
@@ -593,7 +637,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// spec ws-close-truth §3 D2/D3）。**必须早于 StepIdentity**：否则截断仍推进
 	// 身份/退休。转换子车道由 plan.finish 自己保证终态（Finish 对不支持的方向返回
 	// nil，无终态即该方向既有语义）。
-	if !clientTerminalSeen && plan.mapper == nil {
+	if !clientTerminalSeen && direct {
 		if t := p.truncationOf(err, sawContent); t != nil {
 			err = t
 		}
@@ -610,7 +654,18 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err != nil {
 		readErr := err
 		var source responseErrorSource
-		if transport == domain.CodexResponsesTransportWS {
+		var correction sdkbridge.InputCorrection
+		if sample.verifiedReject {
+			if sample.correction != nil {
+				correction = *sample.correction
+			}
+		} else if r := sdkbridge.ResponsesCallRejection(resp, err); r.Status != 0 {
+			// A managed read may have consumed the event or a lazy fallback POST.
+			// Neither the diagnostic observer nor the health path may see its raw error.
+			sample.verifiedReject = true
+			err, correction = newCodexInputRejection(r), r.Correction
+			readErr = err
+		} else if transport == domain.CodexResponsesTransportWS {
 			readErr = sdkbridge.MarkWSReadError(resp.Body, err)
 			source = codexReadSource(readErr)
 			err = codexResponsesError(ctx, readErr, source)
@@ -655,7 +710,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 			// body 保留上游拒绝内容；空体时 pipeline 从 cause 取私有诊断，不作为公开文案。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			return upstreamStatusOf(err), upstreamBody(err), false, withRetryAdvice(markGatewayBudget(ctx, err), advice)
+			if sample.seenData {
+				correction = sdkbridge.InputCorrection{}
+			}
+			return upstreamStatusOf(err), upstreamBody(err), false, withCodexCorrection(ctx, delivery, markGatewayBudget(ctx, err), advice, correction)
 		}
 		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 		// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
@@ -682,6 +740,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if out.Committed() {
 			if plan.logFormat == domain.FormatOpenAIResponses { // 上游恒为 Responses，客户端同协议才是直连。
 				writeResponsesStreamError(out, err, f.Status, clientTerminalSeen)
+			} else if rejection, ok := err.(*codexInputRejection); ok && plan.logFormat == domain.FormatAnthropic {
+				stops := plan.conversion.CloseOpenBlocks()
+				_ = out.WriteError(append(stops, buildErrorFrame(plan.logFormat, rejection.clientStreamError, false)...))
 			} else {
 				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
 			}
@@ -701,6 +762,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		l.TTFTMS = ttft
 		l.ErrorMessage = f.message()
 		p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+		// Only this exchange can attest the bounded scalars. A plain HTTP
+		// reader can return a previous codexInputRejection verbatim.
+		if rejection, ok := readErr.(*codexInputRejection); ok && sample.verifiedReject {
+			readErr = &sserelay.PayloadError{Code: rejection.code, Message: rejection.message}
+		}
 		return f.handled(readErr)
 	}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
@@ -735,9 +801,7 @@ type codexRespBody interface {
 }
 
 // codexDirectOutput 直连非流式渲染：合成体原样透传。
-type codexDirectOutput struct {
-	w http.ResponseWriter
-}
+type codexDirectOutput struct{ w http.ResponseWriter }
 
 func (o *codexDirectOutput) Body(raw []byte) error {
 	o.w.Header().Set("Content-Type", "application/json")
@@ -794,7 +858,8 @@ func (o *codexConvertedOutput) LogFormat() domain.RequestFormat {
 // codexStreamPlan 描述 codex responses 流式下行：直连 verbatim 或经协议转换适配
 // 后写入 sserelay 统一 relay（完整帧转发/保活/采样）。
 type codexStreamPlan struct {
-	ws *sdkbridge.ResponsesWSAttempt // conversion only; stored with the mapper
+	ws         *sdkbridge.ResponsesWSAttempt // conversion only; stored with the mapper
+	conversion *protoconv.StreamMapper       // mapper-owned block state for committed errors
 	// mapper sserelay 逐帧转换器；nil = 直连 verbatim（上游原始 SSE 字节含
 	// event:/[DONE] 原样透传）。
 	mapper func(sserelay.Event) ([]byte, bool)
@@ -835,6 +900,7 @@ func codexConvertedStreamPlan(dir domain.ProtocolConvert, clientModel string) co
 	a.convertedStreamMapper = convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(dir), client: dir.Client(), clientModel: clientModel}
 	return codexStreamPlan{
 		ws:           &a.ws,
+		conversion:   a.StreamMapper,
 		mapper:       a.mapCodexEvent,
 		finish:       a.finish,
 		terminalDone: a.Done,

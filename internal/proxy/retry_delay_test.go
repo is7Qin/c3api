@@ -19,6 +19,30 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 )
 
+func TestRecoveryWaitKeepsEarlierDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const format = domain.FormatOpenAIChat
+		f := newAdmissionRoute(t, format)
+		f.cfg.UpstreamTimeout = 15 * time.Second
+		start := time.Now()
+		r := chatReq("ck-1")
+		ctx, rm, _, ok := f.guardPipeline(httptest.NewRecorder(), r, format, "prior", start, true)
+		require.True(t, ok)
+		defer f.inflight.Add(-1)
+		defer rm.releaseGate()
+		sel, plan, _, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "prior", UserID: 1}, scheduler.Execution{})
+		require.NoError(t, err)
+		sel.Handle.Release()
+		prior := start.Add(4 * time.Second)
+		st := attemptState{retryDeadline: &prior}
+		ok, local := f.waitRetry(ctx, r, &st, "gpt-4o", scheduler.PreviousTarget(&plan), start, start.Add(2*time.Second))
+		require.Nil(t, local)
+		require.True(t, ok)
+		require.Equal(t, prior, *st.retryDeadline)
+		requireGateDepth(t, f.Proxy, 0, 0)
+	})
+}
+
 func TestCodexRetryDeadline(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, tc := range []struct {
@@ -39,6 +63,7 @@ func TestCodexRetryDeadline(t *testing.T) {
 			{"expired", "Fri, 01 Jan 1999 00:00:00 GMT", "1", 1, 2, false, []int64{1, 1}, 5 * time.Second},
 			{"zero", "0", "1", 1, 2, false, []int64{1, 1}, 5 * time.Second},
 			{"hint single", "2", "19", 1, 2, false, []int64{1, 1}, 2 * time.Second},
+			{"hint punished single", "2", "1", 1, 2, true, []int64{1}, 2 * time.Second},
 			{"hint before failover", "2", "19", 3, 3, true, []int64{1, 2}, 2 * time.Second},
 			{"stop after one delay", "2", "1", 3, 3, false, []int64{1, 2}, 2 * time.Second},
 			{"invalid", "-2", "1", 2, 3, false, []int64{1}, 0},
@@ -92,8 +117,10 @@ func TestCodexRetryDeadline(t *testing.T) {
 						require.Zero(t, elapsed)
 					} else {
 						require.GreaterOrEqual(t, elapsed, tc.wait)
-						require.LessOrEqual(t, elapsed, tc.wait+time.Second)
-						require.Equal(t, deadlines[0], deadlines[1])
+						require.Less(t, elapsed, tc.wait+time.Second)
+						if len(deadlines) > 1 {
+							require.Equal(t, deadlines[0], deadlines[1])
+						}
 					}
 					for i, row := range f.attempts.snapshot() {
 						require.Equal(t, tc.want[i], row.AccountID)
@@ -211,6 +238,14 @@ func TestCodexRetryReadmission(t *testing.T) {
 				w := <-result
 				require.EqualValues(t, 1, calls.Load())
 				row := f.drain(t, attempts, want)
+				edges := collectFlowRows(q)
+				require.Len(t, edges, attempts)
+				for i, edge := range edges {
+					require.EqualValues(t, i+1, edge.Ordinal)
+					require.Equal(t, i == attempts-1, edge.IsTerminal)
+				}
+				require.Zero(t, q.GlobalInflight())
+				require.Zero(t, rejectedOf(NewDispatchObserverStats(f.Proxy)))
 				switch action {
 				case "prepare":
 					require.Equal(t, 502, w.Code)
@@ -257,8 +292,17 @@ func TestCodexRetryBudgetBeforePrice(t *testing.T) {
 					f.cfg.UpstreamTimeout, f.cfg.UpstreamStreamTimeout = 4*time.Second, 4*time.Second
 					prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}, failFrom: 3}
 					f.bill = &BillingHooks{Resolver: prices}
+					q, tap := wireObserverHarness(t, f.Proxy)
 					w := f.serve(contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","input":"fixture","stream":%t}`, stream)))
 					require.Equal(t, 2, calls)
+					obs, edges := tap.snapshot(), collectFlowRows(q)
+					require.Len(t, obs, 2)
+					require.Equal(t, &obs[0].ID, obs[1].PreviousAttemptID)
+					require.Len(t, edges, 2)
+					require.False(t, edges[0].IsTerminal)
+					require.True(t, edges[1].IsTerminal)
+					require.Zero(t, q.GlobalInflight())
+					require.Zero(t, rejectedOf(NewDispatchObserverStats(f.Proxy)))
 					if expire {
 						require.Equal(t, 2, prices.call)
 						require.Equal(t, 502, w.Code)
@@ -324,6 +368,95 @@ type retryInterrupt struct {
 func (s retryInterrupt) Enqueue(row *domain.AttemptLog) {
 	s.captureAttemptSink.Enqueue(row)
 	s.stop()
+}
+
+func TestRecoveryOrdinaryRetryPeer(t *testing.T) {
+	const format = domain.FormatOpenAIChat
+	f := newAdmissionRoute(t, format, format)
+	f.cfg.FailoverAttempts = 2
+	sel, plan, first, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "peer", UserID: 1}, scheduler.Execution{})
+	require.NoError(t, err)
+	sel.Handle.Release()
+	closed := make(chan struct{})
+	close(closed)
+	rm := &reqMeta{wait: &admissionWait{peer: closed}}
+	r := chatReq("ck-1")
+	ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
+	d := recoveryDecision{first: recoveryNext}
+	next, _, local := f.reserveRetry(ctx, r, &plan, &attemptState{}, "gpt-4o", time.Now(), d, domain.EgressPin{})
+	if next != nil {
+		next.Handle.Release()
+		t.Fatal("disconnected peer advanced the plan")
+	}
+	require.Same(t, errAdmissionCancelled, local)
+	current, ok := plan.CurrentAttempt()
+	require.True(t, ok)
+	require.Equal(t, first, current)
+	// A queued message header is not a peer disconnect on immediate failover.
+	rm.wait.peer = nil
+	rm.wait.ws.done = closed
+	next, attempt, local := f.reserveRetry(ctx, r, &plan, &attemptState{}, "gpt-4o", time.Now(), d, domain.EgressPin{})
+	require.Nil(t, local)
+	require.NotNil(t, next)
+	next.Handle.Release()
+	require.EqualValues(t, 2, attempt.Ordinal)
+}
+
+// The upstream 503 is an attempt fact. A disconnected client or shutdown
+// ends the request locally, even if it occurs after a new reservation.
+func TestRecoveryOrdinaryRetryInterrupted(t *testing.T) {
+	for _, stage := range []string{"enqueue", "precheck"} {
+		for _, status := range []int{499, 503} {
+			t.Run(fmt.Sprintf("%s/%d", stage, status), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				calls := 0
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{Request: r, StatusCode: 503, Header: http.Header{}, Body: http.NoBody}, nil
+				}), domain.CodexResponsesTransportHTTP, 2, true)
+				stop := cancel
+				if status == 503 {
+					stop = f.StopAdmission
+				}
+				q, tap := wireObserverHarness(t, f.Proxy)
+				prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}}
+				f.bill = &BillingHooks{Resolver: prices, Balances: reloadBalances(t, map[int64]int64{1: 10})}
+				wantPrices := 1
+				switch stage {
+				case "enqueue":
+					f.SetAttemptLogs(retryInterrupt{&f.attempts, stop})
+				case "precheck":
+					f.bill.Resolver = retryPriceInterrupt{prices, stop}
+					wantPrices = 2
+				}
+				w := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+				require.Equal(t, wantPrices, prices.call)
+				require.Equal(t, 1, calls)
+				row := f.drain(t, 1, status)
+				require.Nil(t, row.AttemptOrdinal)
+				require.Zero(t, row.AccountID)
+				if status == 499 {
+					require.Equal(t, domain.ErrAbort, row.ErrorType)
+					require.Zero(t, w.Body.Len())
+				} else {
+					require.Equal(t, status, w.Code)
+					require.Equal(t, "1", w.Header().Get("Retry-After"))
+				}
+				attempt := f.attempts.snapshot()[0]
+				require.Equal(t, 503, attempt.StatusCode)
+				require.Equal(t, string(domain.Err5xx), attempt.ErrorType)
+				require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+				obs, edges := tap.snapshot(), collectFlowRows(q)
+				require.Len(t, obs, 1)
+				require.EqualValues(t, 503, obs[0].HTTPStatus)
+				require.Equal(t, ResultFailed, obs[0].Result)
+				require.Len(t, edges, 1)
+				require.True(t, edges[0].IsTerminal)
+				require.Zero(t, q.GlobalInflight())
+			})
+		}
+	}
 }
 
 func TestCodexRetryInterruptedAfterRefusal(t *testing.T) {
