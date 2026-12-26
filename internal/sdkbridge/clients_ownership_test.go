@@ -423,8 +423,15 @@ func TestApplyBatchDropsAccountsOutsideUniverse(t *testing.T) {
 	// 零值批次 = 该能力未装配（没有指令）⇒ 不得回收任何资源。
 	a.clients.ApplyBatch(domain.ResourceBatch{})
 	require.NotNil(t, a.clients.Get(cred.AccountID), "nil = 未装配该能力 ⇒ 不得回收")
-	applyUniverse(t, a.clients, 3, map[int64]*egress.Client{})
+	require.Nil(t, a.clients.Get(7), "账号 7 仅有直连授权，尚未创建 Auth")
+	// 空全集同时撤销上批冷账号 7 的授权和迟到的账号 42 条目。
+	a.clients.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{
+		{AccountID: 7, Action: domain.ResourceDelete},
+		{AccountID: cred.AccountID, Action: domain.ResourceDelete},
+	}})
 	require.Nil(t, a.clients.Get(cred.AccountID), "空集合 = 没有任何账号 ⇒ 全部回收")
+	cold := &domain.AccountCredential{AccountID: 7, PATKey: "pat-7", ResourceGeneration: 1}
+	requireCodexDrain(t, a, mustPrepare(t, a, cold), a.DirectEgress())
 }
 
 // TestRequestPathNeverPrunesBuckets 请求路径**不回收**资源（M3 的判据）：同账号连续

@@ -4,13 +4,6 @@
 
 package sdkbridge
 
-// 测试侧的**配置控制器**：把「账号全集 → 当前出口」翻译成资源指令再交给表执行。
-//
-// 生产里这段是 scheduler.accountRuntime.resourceBatch——传输资源表**不认识**账号
-// 全集、"直连恒保留"这类策略（§3.3b-1），所以用例里必须自己给出策略，而不是让表
-// 替它决定。这个 helper 与生产实现同形（保留键 = 当前出口 + 直连；表里持有但全集
-// 没有的账号点名删除），只是没有真实账号行可取。
-
 import (
 	"testing"
 
@@ -34,13 +27,14 @@ func retainFrom(cred domain.AccountCredential, primarySince, othersSince uint64,
 	return d
 }
 
-// applyUniverse 模拟一个配置批次的全部资源指令（policy 在调用侧，表只执行）。
+// applyUniverse 仅按表中已有的 Auth 条目推导删除，不跟踪上批全集。
+// 撤销冷账号的授权时，用例须显式下发 ResourceDelete。
 func applyUniverse(t *testing.T, table *ClientTable, gen uint64, universe map[int64]*egress.Client) {
 	t.Helper()
 	table.ApplyBatch(resourceBatch(gen, universe, table.Accounts()))
 }
 
-// resourceBatch 与 scheduler.accountRuntime.resourceBatch 同形（见其注释）。
+// resourceBatch 仅用于单出口用例，删除范围限于 held 中不在 universe 的账号。
 func resourceBatch(gen uint64, universe map[int64]*egress.Client, held []int64) domain.ResourceBatch {
 	directives := make([]domain.AccountResourceDirective, 0, len(universe)+len(held))
 	for id, eg := range universe {
