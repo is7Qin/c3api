@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -853,6 +854,50 @@ func TestRiskSettlementWSIdentity(t *testing.T) {
 	settle(false) // even a warmed identity cannot substitute for a confirmed start
 	r.ws.started = time.Now().UnixNano()
 	settle(true)
+}
+
+func TestRiskSettlementWSExpiry(t *testing.T) {
+	s, _ := newWSRoundSession(t, credential.TypeCodexPAT, 4)
+	p := s.p
+	p.risk, p.bill = newGatewayRisk(t, "enforce"), riskHooks(t)
+	p.risk.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "session-id"})
+	riskReady(t, p.risk, "ws")
+	page, err := p.risk.Search(t.Context(), domain.RiskFilter{})
+	require.NoError(t, err)
+	require.Len(t, page.Rows, 1)
+	expires := page.Rows[0].ExpiresAt
+	sel, err := p.sched.Select(10, domain.FormatOpenAIResponsesWS, "gpt-4o")
+	require.NoError(t, err)
+	defer sel.HandleOrDetached().Release()
+	rm := wsEntry(riskWSCreate, nil)
+	rm.meta = activeKey(1, 1, 10)
+	// Only the settling reader advances in virtual time. The worker stays on
+	// real time, so the mark is still present without a release or purge.
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
+		<-time.After(time.Until(expires.Add(-time.Microsecond)))
+		r := newRound("ws", time.Now())
+		reply := func(id string) {
+			require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted(id))))
+		}
+		create := func() {
+			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, []byte(riskWSCreate), time.Now().UnixNano()))
+		}
+		reply("warm")
+		require.NotZero(t, r.ws.creates.identity)
+		create()
+		<-time.After(time.Microsecond)
+		reply("at-expiry") // create preceded expiry; settlement did not
+		<-time.After(time.Microsecond)
+		create()
+		reply("after-expiry")
+	})
+	rows, errs := s.drain(t)
+	require.Empty(t, errs)
+	require.Len(t, rows, 3)
+	for i, marked := range []bool{true, false, false} {
+		checkRiskSplit(t, roundRowOf(t, rows, i+1), marked)
+	}
 }
 
 func TestRiskWSTiming(t *testing.T) {
