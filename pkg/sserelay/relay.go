@@ -21,7 +21,7 @@ import (
 )
 
 // Event 是一次 SSE 事件的旁路视图。
-// Raw/Event/Data 均指向 relay 内部复用的缓冲，仅在本次 OnEvent 回调期间有效；
+// Raw/Event/Data 均指向 relay 内部复用的缓冲，仅在当前回调期间有效；
 // 消费方不得跨帧保留这些切片（下一帧会复用同一批缓冲）。
 type Event struct {
 	Raw   []byte // 完整原始帧（含结尾空行）
@@ -86,13 +86,16 @@ func (e Event) EventName() []byte {
 // 的各切片仅在回调内有效（见 Event 注释），不得跨帧保留。存在 Mapper 时
 // OnEvent 始终见原始帧（转换不使用量提取失真）。
 //
-// 顺序（定案）：组帧 → Mapper（变换，可得 drop）→ OnEvent（原始 Event，
+// 顺序：组帧 → BeforeEvent → 载荷检查 → Mapper（变换，可得 drop）→ OnEvent（原始 Event，
 // 无论是否 drop 都触发）→ 写出（drop 则不写）。全部 relay 调用点（含
 // converted）在此统一采集 TTFT/usage/图像计数/轮次钩子与续接入队。
 type OnEvent func(Event)
 
 type Config struct {
 	FlushBytes int // 缓冲达到该值立即 flush；0 时默认 4096
+	// BeforeEvent 在载荷检查和 Mapper 前只读查看原帧（含 EOF 残帧）。返回错误
+	// 即停止，不观察或写出该帧、不释放暂存、不调 Terminal。不得保留 Event 内的切片。
+	BeforeEvent func(Event) error
 	// OnEvent 唯一写出前采样回调（取代旧 post-write Observer 语义）。
 	OnEvent OnEvent
 	// Mapper 可选的逐帧转换器（协议转换）：nil = 原样转发（热路径零开销，
@@ -109,7 +112,7 @@ type Config struct {
 	// 调用点在 OnEvent 之后、写缓冲之前；参数视图同 OnEvent。**暂存的是 Mapper
 	// 之后的字节**（`out`）并 **copy 出池化/复用缓冲**（Event/Mapper 返回切片
 	// 生命周期仅本帧）。Mapper drop 帧（`out == nil`）既不暂存也不写出、也不调用
-	// 本回调（只有 OnEvent 对 drop 帧触发）。
+	// 本回调（仍然触发 OnEvent）。
 	//
 	// 纯注释帧（不含 data 且不含 event 字段，判据见 holdComment）即使判据为 true
 	// 也不暂存、不原样转发，改为调用 Output.Heartbeat()：只置 Committed、不计业务
@@ -493,7 +496,12 @@ func (r *relay) run() error {
 	)
 	flushFrame := func() error {
 		raw := Event{Raw: frame.Bytes(), Event: event, Data: data}
-		// 失败出口（spec-inband-error-truth §3-2，**最顶部、Mapper 之前**）：
+		if r.cfg.BeforeEvent != nil {
+			if err := r.cfg.BeforeEvent(raw); err != nil {
+				return err
+			}
+		}
+		// 失败出口（spec-inband-error-truth §3-2，Mapper 之前）：
 		// 上游在流内声明失败 ⇒ 本流失败。命中即返回：该帧不写出（未提交时由
 		// pipeline 写真实状态码；已提交时既有 writeClientStreamError 补 SSE
 		// error）、不走 Mapper、不触发 OnEvent。此处**不** frame.Reset()——

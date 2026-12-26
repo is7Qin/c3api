@@ -6,7 +6,9 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,15 +16,19 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -55,6 +61,517 @@ func requireInputErrorFrames(t *testing.T, body, code, message string) {
 	created := failed.Get("response.created_at").Int()
 	require.Positive(t, created)
 	require.JSONEq(t, fmt.Sprintf(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","created_at":%d,"status":"failed","model":"","output":[],"error":{"code":%q,"message":%s}}}`, created, code, msg), failed.Raw)
+}
+
+func rejectionSSE(t *testing.T, frames string, rules ...domain.Rule) (*retryFixture, *int) {
+	t.Helper()
+	posts := 0
+	f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		posts++
+		_ = r.Body.Close()
+		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, ContentLength: -1,
+			Body: io.NopCloser(iotest.DataErrReader(strings.NewReader(frames)))}, nil
+	}), domain.CodexResponsesTransportHTTP, 2, true, rules...)
+	return f, &posts
+}
+
+func TestReasoningRejectionHandoff(t *testing.T) {
+	event := sseData("error", reasoningRejection)
+	for _, tc := range []struct {
+		name, raw string
+		status    int
+		want      bool
+	}{
+		{"post", reasoningRejection, 400, true},
+		{"aggregate", event, 200, true},
+		{"guard", event, 200, true},
+		{"event", event, 200, true},
+		{"ws-read", `{"type":"error","status":400,` + reasoningRejection[1:], 0, true},
+		{"ws-event", `{"type":"response.failed",` + reasoningHydration[1:], 0, true},
+		{"lazy-post", reasoningRejection, 400, true},
+		{"lazy-event", event, 200, true},
+		{"converted", sseData("response.failed", reasoningHydration), 200, true},
+		{"held", sseData("", t6RespCreated) + event, 200, false},
+		{"dropped", sseData("", "[DONE]") + event, 200, false},
+		{"dropped-veto", sseData("error", retryTurn) + event, 200, false},
+		{"post-hint", reasoningRejection, 400, false},
+		{"deadline", reasoningRejection, 400, false},
+		{"cancel", reasoningRejection, 400, false},
+		{"prior-commit", event, 200, false},
+		{"prior-commit-post", reasoningRejection, 400, false},
+		{"heartbeat", ": ping\n\n" + event, 200, false},
+		{"post-veto", `{"output":[{}],` + reasoningRejection[1:], 400, false},
+		{"code-only", sseData("", rejectionErr), 200, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := domain.CodexResponsesTransportHTTP
+			var local http.RoundTripper
+			if tc.status == 0 {
+				up, _ := newCodexWSScriptUpstream(t, tc.raw)
+				transport, local = domain.CodexResponsesTransportWS, newFirstFrameGuardTransport(t, up.URL)
+			} else if strings.HasPrefix(tc.name, "lazy-") {
+				up, _ := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+				transport, local = domain.CodexResponsesTransportWS, newFirstFrameGuardTransport(t, up.URL)
+			}
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodPost && local != nil {
+					return local.RoundTrip(r)
+				}
+				_ = r.Body.Close()
+				h := http.Header{}
+				switch tc.name {
+				case "post-hint":
+					h.Set("Retry-After", "12")
+				case "deadline":
+					cancel(errGatewayUpstreamTimeout)
+				case "cancel":
+					cancel(nil)
+				}
+				return &http.Response{Request: r, StatusCode: tc.status, Header: h, Body: io.NopCloser(strings.NewReader(tc.raw))}, nil
+			}), transport, 1, true)
+			f.cfg.FailoverAttempts = 1
+			if tc.name == "guard" {
+				f.useSIWC(t)
+			}
+			sel, _ := f.hold(t, domain.FormatOpenAIResponses)
+			stream := tc.name != "aggregate"
+			body := []byte(strings.Replace(rejectionLanes(stream)[0].body, "rs_history", "rs_private-marker", 1))
+			w, r := httptest.NewRecorder(), contResponsesReq(string(body))
+			var code int
+			var rb []byte
+			var handled bool
+			var err error
+			if tc.name == "cancel" {
+				r = r.WithContext(ctx)
+			}
+			if tc.name == "converted" || strings.HasPrefix(tc.name, "dropped") {
+				code, rb, handled, err = f.callConvertedCodexResponses(ctx, w, r, "handoff", 10, time.Now(), sel, body, stream, domain.ProtocolConvertChatToResp)
+			} else {
+				delivery := &streamDelivery{committed: strings.HasPrefix(tc.name, "prior-commit")}
+				code, rb, handled, err = f.callCodexResponses(ctx, w, r, "handoff", 10, time.Now(), sel, body, stream, delivery)
+			}
+			if tc.name == "cancel" {
+				require.True(t, errors.Is(err, context.Canceled) && code == 0 && rb == nil)
+				return
+			}
+			if tc.name == "heartbeat" {
+				require.True(t, handled && err == nil)
+				require.Equal(t, 200, w.Code)
+				require.False(t, strings.Contains(w.Body.String(), "private-marker"))
+				return
+			}
+			require.False(t, handled)
+			require.Equal(t, 400, code)
+			outer, handed := err.(*codexRetryFailure)
+			require.Equal(t, tc.want, handed && outer.correction.Available())
+			if tc.want {
+				revised, changed := outer.correction.Apply(body)
+				require.True(t, changed && !gjson.GetBytes(revised, "input.0.encrypted_content").Exists())
+			}
+			cause, facts := unwrapRecoveryEvidence(err)
+			require.False(t, facts.unsent)
+			require.Equal(t, tc.name == "post-hint", !facts.notBefore.IsZero())
+			require.Equal(t, tc.name == "dropped-veto", facts.veto)
+			if tc.name == "deadline" {
+				require.True(t, errors.Is(cause, errGatewayUpstreamTimeout))
+				cause = errors.Unwrap(cause)
+			}
+			_, projected := cause.(*codexInputRejection)
+			require.True(t, projected && errors.Unwrap(cause) == nil, "raw upstream errors cannot cross the handoff")
+			require.False(t, strings.Contains(string(rb), "private-marker"))
+		})
+	}
+}
+
+func TestReasoningRejectionBorrowedHandoff(t *testing.T) {
+	// Even a genuine previous handoff returned directly by an HTTP body is
+	// just a read error here. Only its safe diagnostic may reach the owner.
+	var prior error
+	for _, status := range []int{400, 200} {
+		f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			var src io.Reader = strings.NewReader(reasoningRejection)
+			if prior != nil {
+				src = iotest.ErrReader(prior)
+			}
+			return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, Body: io.NopCloser(src)}, nil
+		}), domain.CodexResponsesTransportHTTP, 1, true)
+		f.cfg.FailoverAttempts = 1
+		sel, _ := f.hold(t, domain.FormatOpenAIResponses)
+		code, _, handled, err := f.callCodexResponses(t.Context(), httptest.NewRecorder(), contResponsesReq(retryRequest), "read", 10, time.Now(), sel, []byte(retryRequest), true, nil)
+		require.True(t, !handled && code == 400)
+		outer, ok := err.(*codexRetryFailure)
+		require.Equal(t, prior == nil, ok && outer.correction.Available())
+		cause, _ := unwrapRecoveryEvidence(err)
+		_, stale := cause.(*codexRetryFailure)
+		require.False(t, stale)
+		prior = err
+	}
+}
+
+func TestCodexResponsesRejectionFraming(t *testing.T) {
+	const obj = `{"error":{"code":"invalid_encrypted_content"}}`
+	for _, tc := range []struct {
+		name, frames  string
+		status, posts int
+	}{
+		{"named only", sseData("error", obj), 400, 1},
+		{"failed name only", sseData("response.failed", obj), 400, 1},
+		{"multiline", "event: error\r\ndata: {\r\n: comment\r\ndata: \"error\":{\"code\":\"invalid_encrypted_content\"}}\r\n\r\n", 400, 1},
+		{"escaped key", sseData("", strings.Replace(rejectionFailed, `"type"`, `"ty\u0070e"`, 1)), 400, 1},
+		{"escaped value", sseData("", strings.Replace(rejectionFailed, `response.failed`, `response.fa\u0069led`, 1)), 400, 1},
+		{"escaped both", sseData("", `{"ty\u0070e":"er\u0072or","error":{"code":"invalid_encrypted_content"}}`), 400, 1},
+		{"large", sseData("", strings.Replace(rejectionErr, "rejected", strings.Repeat("private-marker", 512), 1)), 400, 1},
+		{"held created", sseData("", t6RespCreated) + sseData("", rejectionFailed), 400, 1},
+		{"truncated", strings.TrimSuffix(sseData("", rejectionFailed), "\n"), 502, 2},
+		{"truncated name", strings.TrimSpace(sseData("error", obj)), 502, 2},
+		{"partial JSON", sseData("error", strings.TrimSuffix(obj, "}")), 502, 2},
+		{"conflicting event", sseData("error", rejectionFailed), 502, 2},
+		{"reset", sseData("response.created", t6RespCreated) + sseData("", obj), 502, 2},
+		{"wrong status", sseData("", strings.Replace(rejectionFailed, `"failed"`, `"completed"`, 1)), 200, 1},
+		{"ordinary failed", sseData("", inputFailed), 200, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, sends := rejectionSSE(t, tc.frames)
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, tc.status, w.Code)
+			require.Equal(t, tc.posts, *sends)
+			switch tc.status {
+			case 400:
+				row := f.drain(t, 1, 400)
+				require.True(t, row.ErrorMessage != nil && !strings.Contains(*row.ErrorMessage, "private-marker"))
+				require.Equal(t, rejectionCode, gjson.GetBytes(w.Body.Bytes(), "error.code").Str)
+				require.False(t, strings.Contains(w.Body.String(), "private-marker") || strings.Contains(w.Body.String(), "resp_t6"))
+			case 502:
+				f.drain(t, 2, 0)
+			case 200:
+				f.drain(t, 0, 200)
+				require.True(t, w.Body.String() == tc.frames)
+			}
+		})
+	}
+}
+
+func TestCodexResponsesRejectionDelivery(t *testing.T) {
+	const tool = `{"type":"response.output_item.done","item":{"type":"web_search_call","id":"search"}}`
+	created, reject := sseData("", t6RespCreated), sseData("", rejectionFailed)
+	for _, tc := range []struct {
+		name, prior string
+		usage       int
+		calls       int64
+	}{
+		{"heartbeat", created + ": ping\n\n", 0, 0},
+		{"held exhausted", strings.Repeat(created, 65), 1, 0},
+		{"delta", created + sseData("", respTermDelta), 1, 0},
+		{"tool", sseData("", tool), 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, sends := rejectionSSE(t, tc.prior+reject+reject+sseData("", respTermDone))
+			w := f.serve(contResponsesReq(retryRequest))
+			u, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Equal(t, 1, *sends)
+			require.Empty(t, f.attempts.snapshot())
+			require.Equal(t, 200, w.Code)
+			require.False(t, strings.Contains(w.Body.String(), "private-marker"))
+			requireInputErrorFrames(t, w.Body.String(), rejectionCode, "upstream rejected request")
+			require.Len(t, u, tc.usage)
+			require.Len(t, es, 1)
+			require.Equal(t, 400, es[0].StatusCode)
+			require.Equal(t, domain.Err4xx, es[0].ErrorType)
+			require.Zero(t, es[0].TotalTokens)
+			require.Equal(t, tc.calls, es[0].CallCount)
+			if tc.usage == 0 {
+				requireCommitState(t, es[0], CommitUpstreamResponded)
+				require.NotContains(t, w.Body.String(), "response.created")
+			} else {
+				requireCommitState(t, es[0], CommitSentAmbiguous)
+				require.Equal(t, es[0].RequestID, u[0].RequestID)
+			}
+		})
+	}
+	t.Run("prior completion wins", func(t *testing.T) {
+		prior := sseData("", retryDelta) + sseData("", respTermDone)
+		f, sends := rejectionSSE(t, prior+reject)
+		w := f.serve(contResponsesReq(retryRequest))
+		require.Equal(t, 1, *sends)
+		require.True(t, w.Body.String() == prior, "retain buffered success, not the late failure")
+		row := f.drain(t, 0, 200)
+		require.EqualValues(t, 5, row.OutputTokens)
+	})
+	t.Run("write failed first", func(t *testing.T) {
+		f, sends := rejectionSSE(t, sseData("", retryDelta)+reject)
+		w := &frameFailWriter{header: http.Header{}, failFrom: 1}
+		AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+		require.Equal(t, 1, *sends)
+		require.Equal(t, 1, w.writes)
+		_, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+		require.Len(t, es, 1)
+		require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+	})
+	t.Run("client canceled first", func(t *testing.T) {
+		f, sends := rejectionSSE(t, sseData("", retryDelta)+reject)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w := recoveryWriter{httptest.NewRecorder(), cancel}
+		AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest).WithContext(ctx))
+		require.Equal(t, 1, *sends)
+		require.Equal(t, sseData("", retryDelta), w.Body.String())
+		_, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+		require.Len(t, es, 1)
+		require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+	})
+	t.Run("custom rule", func(t *testing.T) {
+		f, sends := rejectionSSE(t, reject, domain.Rule{Name: "input", Enabled: true, Priority: 1,
+			When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(400)},
+			Then: domain.RuleThen{ResponseCode: new(422), CustomMessage: new("custom rejection"),
+				Throttle: &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeOpen, DurationMs: new(int64(1000))}}})
+		w := f.serve(contResponsesReq(retryRequest))
+		require.Equal(t, 1, *sends)
+		require.Equal(t, 422, w.Code)
+		require.Equal(t, "custom rejection", gjson.GetBytes(w.Body.Bytes(), "error.message").Str)
+		f.drain(t, 1, 400)
+		f.sched.FlushRules()
+		require.Equal(t, 1, f.health.throttleCount())
+	})
+}
+
+func TestCodexRejectionAfterOutput(t *testing.T) {
+	for _, lane := range rejectionLanes(true) {
+		for _, transport := range []domain.CodexResponsesTransport{domain.CodexResponsesTransportHTTP, domain.CodexResponsesTransportWS} {
+			for _, last := range []string{rejectionFailed, rejectionErr, strings.Replace(rejectionErr, `"status":400,`, "", 1)} {
+				t.Run(lane.path+"/"+transport.Name()+"/"+gjson.Get(last, "type").Str+gjson.Get(last, "status").Raw, func(t *testing.T) {
+					var f *retryFixture
+					var ws *codexWSUpstream
+					var posts *int
+					if transport == domain.CodexResponsesTransportHTTP {
+						f, posts = rejectionSSE(t, sseData("", t6RespCreated)+sseData("", respTermDelta)+sseData("", last))
+					} else {
+						up, mock := newCodexWSScriptUpstream(t, t6RespCreated, respTermDelta, last)
+						ws = mock
+						f = newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), transport, 2, true)
+					}
+					w := lane.serve(f)
+					u, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					if ws != nil {
+						require.Equal(t, 1, len(ws.framesSnapshot()))
+					} else {
+						require.Equal(t, 1, *posts)
+					}
+					require.Equal(t, 200, w.Code)
+					body := w.Body.String()
+					require.False(t, strings.Contains(body, "private-marker"))
+					switch lane.dir {
+					case "":
+						requireInputErrorFrames(t, body, rejectionCode, "upstream rejected request")
+					case domain.ProtocolConvertMessToResp:
+						require.Equal(t, []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "error"}, sseTopLevelTypes(body))
+					case domain.ProtocolConvertChatToResp:
+						require.Equal(t, 1, strings.Count(body, `"error":`))
+						require.NotContains(t, body, `"finish_reason":"stop"`)
+					case domain.ProtocolConvertGeminiToResp:
+						if strings.Contains(lane.path, "alt=sse") {
+							frames := sseFrames(t, body)
+							require.Len(t, frames, 2)
+							require.EqualValues(t, 400, frames[1].Get("error.code").Int())
+						} else {
+							require.True(t, gjson.Valid(body))
+							require.EqualValues(t, 2, gjson.Get(body, "#").Int())
+							require.EqualValues(t, 400, gjson.Get(body, "1.error.code").Int())
+						}
+					}
+					require.Len(t, u, 1)
+					require.Len(t, es, 1)
+					require.Equal(t, domain.Err4xx, es[0].ErrorType)
+					require.Equal(t, 400, es[0].StatusCode)
+					require.Zero(t, u[0].TotalTokens)
+					require.Zero(t, u[0].CallCount)
+					requireCommitState(t, es[0], CommitSentAmbiguous)
+					require.Empty(t, f.attempts.snapshot())
+				})
+			}
+		}
+	}
+}
+
+func (f *retryFixture) useSIWC(t *testing.T) {
+	t.Helper()
+	for _, a := range f.accounts {
+		a.Template.CredentialType = credential.TypeSIWC
+		a.Ext = siwcGuardExt(a.ID, "at", "rt")
+	}
+	f.reload(t)
+}
+
+func TestCodexRejectionCarriers(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		request := fmt.Sprintf(`{"model":"gpt-4o","input":"hi","stream":%t}`, stream)
+		t.Run(fmt.Sprintf("503/stream=%t", stream), func(t *testing.T) {
+			posts := 0
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				posts++
+				_ = r.Body.Close()
+				return &http.Response{Request: r, StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(rejectionErr))}, nil
+			}), domain.CodexResponsesTransportHTTP, 2, true)
+			w := f.serve(contResponsesReq(request))
+			require.Equal(t, 502, w.Code)
+			require.Equal(t, 2, posts)
+			f.drain(t, 2, 503)
+		})
+		for _, phase := range []string{"426", "1009", "1009-sse"} {
+			t.Run(fmt.Sprintf("%s/stream=%t", phase, stream), func(t *testing.T) {
+				up, ws := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+				local := newFirstFrameGuardTransport(t, up.URL)
+				upgrades, posts := 0, 0
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPost {
+						upgrades++
+						if phase == "426" {
+							return &http.Response{Request: r, StatusCode: 426, Header: http.Header{}, Body: http.NoBody}, nil
+						}
+						return local.RoundTrip(r)
+					}
+					posts++
+					_ = r.Body.Close()
+					status, raw := 400, rejectionErr
+					if phase == "1009-sse" {
+						status, raw = 200, sseData("", rejectionFailed)
+					}
+					return &http.Response{Request: r, StatusCode: status, Header: http.Header{}, ContentLength: int64(len(raw)), Body: io.NopCloser(strings.NewReader(raw))}, nil
+				}), domain.CodexResponsesTransportWS, 2, true)
+				w := f.serve(contResponsesReq(request))
+				require.Equal(t, 400, w.Code)
+				require.Equal(t, 1, upgrades)
+				require.Equal(t, 1, posts)
+				creates := 1
+				if phase == "426" {
+					creates = 0
+				}
+				require.Equal(t, creates, len(ws.framesSnapshot()))
+				if phase == "1009-sse" {
+					require.False(t, strings.Contains(w.Body.String(), "private-marker"))
+				} else {
+					require.True(t, w.Body.String() == rejectionErr, "real fallback POST changed")
+				}
+				f.drain(t, 1, 400)
+			})
+		}
+		for _, transport := range []domain.CodexResponsesTransport{domain.CodexResponsesTransportHTTP, domain.CodexResponsesTransportWS} {
+			t.Run(fmt.Sprintf("SIWC/%s/stream=%t", transport.Name(), stream), func(t *testing.T) {
+				var rt http.RoundTripper
+				var sends func() int
+				if transport == domain.CodexResponsesTransportHTTP {
+					up, mock := newCodexRawSSEUpstream(t, sseData("response.failed", rejectionFailed))
+					rt, sends = newFirstFrameGuardTransport(t, up.URL), mock.callsN
+				} else {
+					up, mock := newCodexWSScriptUpstream(t, rejectionFailed)
+					rt = newFirstFrameGuardTransport(t, up.URL)
+					sends = func() int { return len(mock.framesSnapshot()) }
+				}
+				f := newRetryFixture(t, rt, transport, 2, true)
+				f.useSIWC(t)
+				w := f.serve(contResponsesReq(request))
+				require.Equal(t, 400, w.Code)
+				require.Equal(t, 1, sends())
+				require.False(t, strings.Contains(w.Body.String(), "private-marker"))
+				row := f.drain(t, 1, 400)
+				require.True(t, row.ErrorMessage != nil && !strings.Contains(*row.ErrorMessage, "private-marker"))
+			})
+		}
+	}
+}
+
+func TestCodexRejectionScope(t *testing.T) {
+	t.Run("stale guard", func(t *testing.T) {
+		const declaration = `{"type":"error","error":{"code":"invalid_encrypted_content","message":"old"}}`
+		prev, _ := rejectionSSE(t, sseData("error", declaration))
+		prev.useSIWC(t)
+		_, prior := prev.streamFailure(t, domain.CodexResponsesTransportHTTP)
+		require.Equal(t, 400, statusOf(prior))
+		f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+			_ = r.Body.Close()
+			return nil, fmt.Errorf("transport: %w", prior)
+		}), domain.CodexResponsesTransportHTTP, 2, true)
+		w := f.serve(contResponsesReq(retryRequest))
+		require.True(t, w.Body.String() == declaration, "wrapped external errors retain their old handling, not a new input projection")
+		f.drain(t, 1, 400)
+
+		up, ws := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+		local := newFirstFrameGuardTransport(t, up.URL)
+		f = newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodPost {
+				return local.RoundTrip(r)
+			}
+			_ = r.Body.Close()
+			return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(iotest.ErrReader(prior))}, nil
+		}), domain.CodexResponsesTransportWS, 2, true)
+		w = f.serve(contResponsesReq(retryRequest))
+		require.Equal(t, 1, len(ws.framesSnapshot()))
+		require.True(t, w.Body.String() == declaration, "a fallback body read cannot supply a current guard error")
+		f.drain(t, 1, 400)
+	})
+	frames := sseData("response.failed", rejectionFailed)
+	for _, lane := range []string{"static", "bps", "redirect", "missing-request", "lazy-redirect", "lazy-missing-request", "lazy-non-post"} {
+		t.Run(lane, func(t *testing.T) {
+			sends := 0
+			transport := domain.CodexResponsesTransportHTTP
+			var local http.RoundTripper
+			var ws *codexWSUpstream
+			if strings.HasPrefix(lane, "lazy-") {
+				up, mock := newCodexWSCloseUpstream(t, websocket.StatusMessageTooBig)
+				transport, local, ws = domain.CodexResponsesTransportWS, newFirstFrameGuardTransport(t, up.URL), mock
+			}
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if local != nil && r.Method != http.MethodPost {
+					return local.RoundTrip(r)
+				}
+				sends++
+				_ = r.Body.Close()
+				switch strings.TrimPrefix(lane, "lazy-") {
+				case "redirect":
+					r.Response = &http.Response{}
+				case "missing-request":
+					r = nil
+				case "non-post":
+					r = r.Clone(r.Context())
+					r.Method = http.MethodGet
+				}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(frames))}, nil
+			})
+			f := newRetryFixture(t, rt, transport, 2, true)
+			switch lane {
+			case "static":
+				f.staticSecond(t, rt)
+				pinWSRoute(f.Proxy, 2)
+			case "bps":
+				account := "upstream-bps"
+				_, f.accounts[1] = preDeliveryBPSAccount(2, &domain.AccountExt{
+					AccountID: 2, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON),
+					CodexAccountID: &account, CodexOAuthToken: new(preDeliveryBPSJWT(account)), CodexOAuthRefreshToken: new("rt-bps"),
+				})
+				f.reload(t)
+				rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr(), ContextTimeoutEnabled: true})
+				t.Cleanup(func() { _ = rdb.Close() })
+				f.bps = sdkbridge.NewBPS(rdb)
+				t.Cleanup(func() { _ = f.bps.Close() })
+				pinWSRoute(f.Proxy, 2)
+			}
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 1, sends)
+			if ws != nil {
+				require.Equal(t, 1, len(ws.framesSnapshot()))
+			}
+			require.Equal(t, 200, w.Code)
+			require.Equal(t, []string{"response.failed"}, sseTopLevelTypes(w.Body.String()))
+			require.Equal(t, rejectionCode, sseFrames(t, w.Body.String())[0].Get("response.error.code").Str)
+			row := f.drain(t, 0, 200)
+			if lane == "bps" || lane == "static" {
+				require.EqualValues(t, 2, row.AccountID)
+			}
+		})
+	}
 }
 
 func TestResponsesInputErrorWS(t *testing.T) {

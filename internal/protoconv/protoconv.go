@@ -608,6 +608,10 @@ func (m *StreamMapper) thinkID(index int64) string {
 	return "rs_" + m.id + "_" + fmt.Sprint(index)
 }
 
+// CloseOpenBlocks closes outstanding Messages blocks before an out-of-band
+// error, without manufacturing the successful terminal produced by Finish.
+func (m *StreamMapper) CloseOpenBlocks() []byte { return m.closeOpenBlocks() }
+
 // closeOpenBlocks 关闭仍打开的内容块（resp→mess 兜底：上游可能不发
 // output_item.done / output_text.done / function_call_arguments.done，或流被截断
 // 时由 Finish 收尾）。**按 index 升序遍历全部已 start 且未 stop 的块**

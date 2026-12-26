@@ -107,6 +107,9 @@ func responsesInputError(cause error, body []byte, status int, committed bool) c
 	if status != http.StatusBadRequest {
 		return clientStreamError{}
 	}
+	if rejection, ok := errors.AsType[*codexInputRejection](cause); ok {
+		return rejection.clientStreamError
+	}
 	var code, message string
 	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
 		code, message = pe.Code, pe.Message

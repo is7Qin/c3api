@@ -211,6 +211,15 @@ type AttemptOutcome struct {
 	// 不是请求本身有问题：换个账号这条请求通常就能成。与 Terminal 正交——
 	// 已向客户端交付过字节时它仍然终态（不能撤回已发出的响应）。
 	AccountFatal bool
+	// RevisedInput marks the rejected dispatch whose input was changed for
+	// Previous. It never permits replay of that dispatch's original body.
+	RevisedInput bool
+}
+
+func (o AttemptOutcome) inputCorrectionSource() bool {
+	return o.Result == ResultFailed && o.HTTPStatus == 400 && o.Commit == CommitUpstreamResponded &&
+		!o.AccountFatal && !o.HardContinuation && !o.IsMalformed && !o.BusinessFrameSent &&
+		o.Usage == (AttemptUsage{}) && o.Timing.TTFTMS == nil
 }
 
 func (o AttemptOutcome) IsDispatched() bool {
@@ -366,6 +375,9 @@ func (o AttemptOutcome) Validate() error {
 	if o.AccountFatal && o.Result != ResultFailed {
 		return fmt.Errorf("account_fatal requires ResultFailed")
 	}
+	if o.RevisedInput && (o.Terminal || !o.inputCorrectionSource()) {
+		return fmt.Errorf("revised input requires a nonterminal input rejection")
+	}
 	// Timing / usage
 	if o.Timing.LatencyMS < 0 {
 		return fmt.Errorf("LatencyMS must be >=0")
@@ -437,7 +449,7 @@ func (o AttemptOutcome) Validate() error {
 			// 普通 4xx（参数/权限/模型不对）仍是确定性拒绝：同参数换号只会把一次
 			// 拒绝放大成 N 次调用，必须终态。upstream_responded 已由上面的
 			// BusinessFrameSent 一致性检查钉死为「零业务字节」。
-			if !o.Terminal && !o.AccountFatal {
+			if !o.Terminal && !o.AccountFatal && !o.RevisedInput {
 				return fmt.Errorf("4xx must be terminal")
 			}
 		case o.HTTPStatus >= 500 && o.HTTPStatus <= 599:

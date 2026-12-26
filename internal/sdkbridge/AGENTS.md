@@ -219,6 +219,7 @@
   文案：StreamBodyOnce/SearchOnce 为 `response exceeds 2 MiB`，
   GenerateImageOnce 为 `response exceeds 8 MiB`。body 由 SDK 读取/关闭；调用方
   cap transport 保证对应上限（2 MiB / 8 MiB）。
+- **Codex Responses 输入拒绝**：REST 读到完整候选帧后才调 `ResponsesStreamRejection(resp, event, data)`，SDK 认实际来源（含惰性回退）。`ResponsesCallRejection(resp, err)` 只接本次调用直接返回的信封（`resp=nil`）或 SDK 管理的 WS 读错（含实际回退 POST）；普通 HTTP 读错、旧错误链和公开正文不证明来源。`ResponsesRejection` / `InputCorrection` 是 SDK 值别名。聚合、守卫、已消费事件和精确命名的 POST 拒绝只投影固定码、状态和安全文案；有无修正能力不改变脱敏，普通 POST 及升级仍保留原语义。网关另否决此前已有数据（含暂存和映射丢弃）或客户端已提交的修正，能力本身不是重发许可。原生 WS 仍只调 `ResponsesInputRejection(event, data)` 按码分类；普通 WS 读错用 `MarkWSReadError`，转换错误沿用 `ResponsesWSAttempt` 区分 HTTP 回退。
 - **上游错误码 → HTTP 等价状态**（`upstream_status.go`，spec
   `inband-input-error-kind` + `siwc-quota-error-semantics` + `upstream-failure-faces`）：
   `UpstreamStatusFrom(code, typ string) (int, bool)` 是「上游错误载荷 → HTTP 等价状态」的

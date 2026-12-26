@@ -47,6 +47,12 @@ func (e *bpsAttemptError) Unwrap() error { return e.cause }
 
 var errBPSDispatched = &bpsAttemptError{noRetry: true}
 
+// The gateway budget can wrap this failure. Searching the chain may only veto replay.
+func bpsRetryVeto(err error) bool {
+	e, ok := errors.AsType[*bpsAttemptError](err)
+	return ok && e.noRetry
+}
+
 func bpsErrorResponse(err error) (int, error) {
 	failure := sdkbridge.ClassifyBPSFailure(err)
 	status := failure.Status

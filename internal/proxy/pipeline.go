@@ -219,12 +219,12 @@ type attemptState struct {
 	// forcedTier 命中分组级 service_tier 强制覆盖时的线上（wire）值（空 = 无）：
 	// 首帧预处理点（prepareWSFirstFrame）统一注入，拨号与 relay 用同一份字节。
 	forcedTier string
-	// 仅退避成功后分配，后续派发共用同一期限。布尔位紧排，按值传递的大小不变。
-	retryDeadline *time.Time
-	turnRetryUsed bool // 已因未提交的业务轮拒绝推进过一次，含无需等待的普通换号
-	stream        bool // 流式标志（读请求阶段提取，恒定）
-	stripTier     bool
-	wsQueued      bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
+	// 仅退避或更正输入后分配，后续派发共用同一期限。布尔位紧排，按值传递的大小不变。
+	retryDeadline  *time.Time
+	restrictedUsed bool // 已用过未提交拒绝的恢复机会，包括不等待的换号
+	stream         bool // 流式标志（读请求阶段提取，恒定）
+	stripTier      bool
+	wsQueued       bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
 	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool
@@ -316,29 +316,22 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 	}
 }
 
-// failoverLoopWithPlan 共享 failover 骨架（plan-only：入口选号必经
-// admitFirst，尾部推进必经 plan.ReserveAttempt——无计划即无第二次派生）：
-// precheckPrice(开关) → attempt.call → 分类（429 MarkResult / 5xx、0
-// MarkResult / 4xx finish+透传）→ Release → attempted 防呆 → 尾部计划推进
-// （最后一轮不预选——防并发槽泄漏）→ 耗尽记录（et 分类 + recordLog + 防呆释
-// 放）→ sink.writeExhausted{Body,Generic}。任一终态（handled/4xx/499/预检失败）已收尾，
-// 返回即请求结束。format 用于记录（客户端协议——WS 现状 sel.Format 与
-// format 恒等，统一用 format）。precheck=false 跳过价格预检（不计费的 countTokens）。
-// 记录（recordRejected/buildLog/finish/recordLog/MarkResult）参数逐字段与三份
-// 原内联管线一致（行为契约：状态码/错误帧/Retry-After/固定文案逐字节不变）。
+// failoverLoopWithPlan owns each dispatched failure: classify and decide before
+// applying health, observing, recording and finally writing or advancing the plan.
+// Only sel owns a live lease. lastSel identifies the last real dispatch even if
+// a later reservation expires before dispatch. countTokens skips price checks.
 func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
-	lastSel := sel
 	var (
-		lastCode   int
-		lastErr    error  // 最后一次实际尝试的错误（耗尽路径类别/kind 判定用）
-		lastErrMsg string // 最后一次实际尝试的错误文本（耗尽路径 ErrorMessage 用）
-		lastHdr    http.Header
-		lastBody   []byte
-		advice     sdkbridge.RetryAdvice
-		limit      limitDecision
-		// lastOrdinal 最后一次实际尝试的序号（耗尽行的 err_logs.attempt_ordinal；
-		// 0 = 一次 dispatch 都没发生——Ordinal 恒 > 0，见 api.Attempt.Validate）。
-		lastOrdinal uint8
+		last          attemptDisposition
+		d             recoveryDecision
+		lastSel       *api.Selection
+		lastOrdinal   uint8
+		lastErr       error
+		lastHdr       http.Header
+		lastBody      []byte
+		lastNotBefore time.Time
+		last403       *codex403Failure
+		revised       []byte // non-nil also consumes this operation's one input change
 	)
 	// Fold-at-source ownership: this loop is the SOLE producer. One
 	// request-local stash per plan-backed dispatched request, only when the
@@ -360,9 +353,6 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			if sel != nil {
 				sel.HandleOrDetached().Release()
 			}
-			if lastSel != nil && lastSel != sel {
-				lastSel.HandleOrDetached().Release()
-			}
 			panic(rc)
 		}
 	}()
@@ -379,17 +369,9 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		}
 		openDispatch.abandon()
 	}()
-	// 防呆（spec：failover_attempts=0 直构绕过 validate 下限）：循环零次执行时
-	// 首次 Select 已占并发槽，耗尽路径按此标志补 Release——N>=1 恒 true，不双释放。
-	attempted := false
 	maxAttempts := p.normalizedAttempts()
-	dispatched := 0
-	if sel != nil {
-		dispatched = 1
-	}
 	dispatchCtx := r.Context()
-	for dispatched <= maxAttempts && dispatched > 0 {
-		attempted = true
+	for dispatched := 1; dispatched <= maxAttempts; dispatched++ {
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
 		// mappedFor 推断（不触达 Selection 身份方法），其余格式直取
 		// Selection.LogMappedModel（implicit 留空）。终态日志只记录 explicit
@@ -401,7 +383,10 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 无映射用上游目标。images 格式查统一价格快照 image 分量（跳过 chat
 		// 价预检——纯 image 价模型无 token 行，chat 预检会先行 402 误杀，
 		// "image 分量定生死"轮不到执行）；其余格式照旧。
-		if precheck && p.failoverPrecheckPrice(w, r, format, reqID, groupID, start, reqModel, mapped, sel, st, sink) {
+		if precheck && p.failoverPrecheckPrice(r.Context(), format, reqID, groupID, start, reqModel, mapped, sel) {
+			sel.HandleOrDetached().Release()
+			sel = nil
+			sink.writePrecheckRejected(w, st)
 			return
 		}
 		// Dispatch ownership: exactly one owner-created AttemptContext + observer
@@ -409,9 +394,10 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// once — by the caller (handled=true terminal) or by the loop here
 		// (handled=false classification). openDispatch tracks the unfinished one
 		// for the deferred owner cleanup.
-		if st.turnRetryUsed {
+		if dispatched > 1 {
 			if ok, local := p.retryReady(r.Context(), st.retryDeadline); !ok {
 				sel.HandleOrDetached().Release()
+				sel = nil
 				if local != nil {
 					p.rejectRetry(w, r, st, reqID, reqModel, start, local)
 					return
@@ -429,31 +415,28 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 				dispatchCtx, cancelRetry = retryCtx, cancel
 			}
 		}
-		lastSel = sel
 		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow)
 		openDispatch = dispatch
 		// 上游耗时（attempt_logs.latency_ms）：只量真实 dispatch 的两端。成功路径
 		// 只多一次 clock gettime（time.Since 留在 handled 判定之后——成功那跳连
 		// 这行都不执行），零分配零写入（配对基准见 attempt_log_test.go）。
+		input := body
+		if revised != nil && st.acceptsInputCorrection(sel) {
+			input = revised
+		}
 		callStart := time.Now()
-		code, respBody, hdr, handled, callErr := upstream.call(callCtx, w, r, reqID, groupID, start, sel, reqModel, body, st)
-		// 前置交接解包（spec sse-predelivery-failover §5.2 分支 3）：车道用
-		// preDeliveryFailure 回传「零业务帧 + wire 已提交」的失败事实。**唯一**
-		// 解包点：committed 记进 per-request 交付态，其后分类/落库/日志只看原错误
-		// （包装器不得进入 classifyFailoverAttempt / attempt_logs / 规则引擎）。
-		callErr = unwrapPreDelivery(callErr, st)
+		code, respBody, hdr, handled, callErr := upstream.call(callCtx, w, r, reqID, groupID, start, sel, reqModel, input, st)
 		if handled {
-			return // attempt 已处理完毕（成功/客户端断开/流中止已记录；本地拒绝已写出无记录）
+			return // caller 已处理完毕并持有收尾责任。
 		}
 		latency := time.Since(callStart)
-		// 每跳独立，只剥 SDK 调用失败交接的最外一层，原错误交给全部既有处置。
-		advice = sdkbridge.RetryAdvice{}
-		if failure, ok := callErr.(*codexRetryFailure); ok {
-			callErr, advice = failure.error, failure.advice
-		}
-		evidence, _ := callErr.(*codex403Failure)
-		if evidence != nil {
-			callErr = evidence.err
+		// Wire commitment survives failover. Submission evidence belongs only to this call.
+		correction := currentCorrection(callErr)
+		callErr = unwrapPreDelivery(callErr, st)
+		callErr, advice := unwrapRecoveryEvidence(callErr)
+		last403, _ = callErr.(*codex403Failure)
+		if last403 != nil {
+			callErr = last403.err
 		}
 		// The loop owns the shared HTTP budget across providers, including
 		// preparation and stream opens that return only the transport error.
@@ -469,41 +452,62 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// `up_code`/`up_type`/`up_param` 四个上游自由文本字段脱敏）。
 		if sel != nil {
 			p.observeUpstreamReject(reqID, format, st.routeFormat,
-				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, body, respBody)
+				sel.AccountID, sel.TemplateID, upstreamKeyOf(sel), attempt.Lane, code, input, respBody)
 		}
-		// 只走一次 SDK 判据；观测用副本投影终态，不反向影响重试和分类。
-		// A shared upstream deadline is not a client disconnect. Keep the ingress
-		// context as the source of cancellation for both observation and audit.
+		// Keep the real dispatch separate from the client-facing classification.
+		// Only the ingress context can establish a disconnect, not the shared budget.
 		failure := retryOutcomeForAttempt(attempt, code, callErr, r.Context())
+		last = p.classifyFailoverAttempt(r.Context(), sel, failure, respBody, callErr)
+		advice.veto = advice.veto || last.face == localRejection
+		in := recoveryInput{
+			outcome: failure, remaining: maxAttempts - dispatched, evidence: advice,
+			classified: last.kind == rule.Kind429 || last.face == upstreamRejection, punish: last.punish,
+			canRevise: correction.Available() && st.acceptsInputCorrection(sel), correctionUsed: revised != nil,
+			restrictedUsed: st.restrictedUsed, committed: st.deliveredCommitted(),
+			canceled: r.Context().Err() != nil, now: time.Now(),
+		}
+		if in.canRevise {
+			in.outcome = withCarriedUsage(failure, dispatch)
+		}
+		in.outcome.HardContinuation = st.hardContinuation
+		d = decideRecovery(in)
+		if d.first == recoveryRevised {
+			revised, failure.RevisedInput = correction.Apply(body)
+			failure.Terminal = !failure.RevisedInput
+			st.retained += cap(revised)
+		}
+
+		if last.punish {
+			p.sched.MarkResultWithCooldownFloor(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model, last.cooldownFloor)
+		}
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
 		openDispatch = nil
-		lastCode, lastErr, lastHdr, lastBody, lastOrdinal = code, callErr, hdr, respBody, attempt.Ordinal
-		var terminate bool
-		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, failure, respBody, hdr, callErr, st, sink)
-		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
-		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
-		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		p.recordFailedDispatch(r.Context(), failure, reqID, format, callErr, lastErrMsg, latency, upstreamKeyOf(sel))
-		if terminate {
-			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
-				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport, evidence.facts)
-			}
+		p.recordFailedDispatch(r.Context(), failure, reqID, format, callErr, last.message, latency, upstreamKeyOf(sel))
+
+		if last.face == accountFatalAudit {
+			l := p.failoverAttemptLog(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, start, attempt.Ordinal, last)
+			p.recordAttemptLog(sel, l) // Separate audit; the loop still owns the lease.
+		}
+		lastSel, lastOrdinal = sel, attempt.Ordinal
+		lastErr, lastHdr, lastBody, lastNotBefore = callErr, hdr, respBody, advice.notBefore
+		sel = nil
+		lastSel.HandleOrDetached().Release()
+		// Only a genuine retry path can be superseded by a late interruption.
+		if in.canceled && (last.face == onExhaustion || last.face == accountFatalAudit || in.canRevise) {
+			p.rejectRetry(w, r, st, reqID, reqModel, start, errAdmissionCancelled)
 			return
 		}
-		// plan-aware retry gating: committed/ambiguous/client-cancel/hard-continuation
-		// do not migrate. The typed retry matrix consumes the canonical attempt
-		// identity; without a plan there is no failover lane at all.
-		sel.HandleOrDetached().Release()
-		if !p.shouldRetryWithPlan(r.Context(), failure, st.hardContinuation) || dispatched >= maxAttempts {
+		if d.first == recoveryStop || d.first == recoveryRevised && !failure.RevisedInput {
 			break
 		}
-		if advice.Unsent && limit.classified && !st.turnRetryUsed {
-			// The only possible delay. A classified 429 needs its body and hint
-			// on exhaustion, not the SDK error chain and its extra raw copies.
+		if d.consumeRestricted {
+			// Even immediate migration consumes the opportunity. During a delay
+			// keep the refusal body and hint, not the original SDK error chain.
+			st.restrictedUsed = true
 			lastErr = nil
 			st.retained += cap(lastBody)
 		}
-		nextSel, nextAttempt, local := p.reserveRetry(r, &plan, &st, reqModel, callStart, advice, limit)
+		nextSel, nextAttempt, local := p.reserveRetry(r, &plan, &st, reqModel, callStart, d)
 		if local != nil {
 			p.rejectRetry(w, r, st, reqID, reqModel, start, local)
 			return
@@ -512,257 +516,183 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			break
 		}
 		sel, attempt = nextSel, nextAttempt
-		dispatched++
 	}
-	if !attempted {
-		lastSel.HandleOrDetached().Release()
+	if last.face != onExhaustion && last.face != accountFatalAudit {
+		// A no-op or denied Previous can end recovery without another dispatch check.
+		if d.first == recoveryRevised {
+			if e := p.admissionInterrupted(r.Context(), nil); e != nil {
+				p.rejectRetry(w, r, st, reqID, reqModel, start, e)
+				return
+			}
+		}
+		// No successor: settle the real rejection, not the failed reservation.
+		// The lease has already been returned. Never reclassify for rendering.
+		l := p.failoverAttemptLog(r.Context(), reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, start, lastOrdinal, last)
+		p.recordAttemptLog(lastSel, l)
+		last.writeRejection(w, st, sink, lastHdr, lastBody, lastErr)
+		if last403 != nil && last.status == http.StatusForbidden {
+			p.codex.ObserveResponses403(last403.prep, lastErr, reqID, last403.rowXID, last403.entry, last403.transport, last403.facts)
+		}
+		return
 	}
-	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink, limit, advice.NotBefore)
+	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, last, lastErr, lastHdr, lastBody, st, sink, lastNotBefore)
 }
 
-// failoverPrecheckPrice 缺价预检阶段（failoverLoopWithPlan 提取）：命中即
-// recordRejected + sel.Release + sink.writePrecheckRejected，返回 true（调用方直接
-// return）；未命中返回 false。记录/释放/写出时机与现状逐字一致。
-func (p *Proxy) failoverPrecheckPrice(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, st attemptState, sink pipelineSink) bool {
+// A price rejection is local: no dispatch identity, observation or attempt log.
+func (p *Proxy) failoverPrecheckPrice(ctx context.Context, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection) bool {
 	// search 不用请求模型或映射身份计价，与 applyFunctionBilling 同为固定键、空档位。
 	priceModel, tier := domain.CodexSearchModel, ""
 	if format != domain.FormatOpenAISearch {
 		priceModel = sel.PriceModel(reqModel)
-		if rm, ok := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasTier {
+		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasTier {
 			tier = rm.tier.String()
 		}
 	}
 	if err := p.precheckPrice(format, groupID, priceModel, tier); err != nil {
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, err.Error())
-		sel.HandleOrDetached().Release()
-		sink.writePrecheckRejected(w, st)
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, err.Error())
 		return true
 	}
 	return false
 }
 
-// The 429 health action, replay eligibility and response use one rule decision,
-// even if the rule table changes during the delay.
-type limitDecision struct {
-	then               domain.RuleThen
-	classified, punish bool
+// The disposition describes the failure, not permission to dispatch. Only
+// ordinary 429 keeps the same rule verdict for health, recovery and exhaustion.
+type attemptDisposition struct {
+	status        int
+	message       string
+	then          domain.RuleThen
+	kind          rule.Kind
+	cooldownFloor time.Duration
+	punish        bool
+	face          failureFace
 }
 
-// classifyFailoverAttempt 单次失败分类阶段（failoverLoopWithPlan 提取）：
-// 429 → TruncateErrMsg + Classify/MarkResult；5xx/0 → 分类文本 + Classify/
-// MarkResult（首字节前客户端断连记 499 后 terminate）；4xx → finish + 透传 +
-// Classify/MarkResult 后 terminate。返回最后的错误文本与是否终止（terminate=true
-// 调用方直接 return）。错误分类/冷却/日志字段/时机逐字一致。
-//
-// failure 带本跳计划身份和 SDK 判定，Ordinal 给 err_logs 的 attempt_ordinal 填值
-// （S3 的 (request_id, attempt_ordinal) 去重锚）。**只有本函数里的三处产出点与
-// writeFailoverExhausted 填值**，其余（recordRejected / record / codex 本地拒绝 /
-// caller 侧 handled=true 终态）一律 NULL——它们没有 attempt 语义。
-func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool, limit limitDecision) {
+type failureFace uint8
+
+const (
+	onExhaustion failureFace = iota
+	accountFatalAudit
+	upstreamRejection
+	localRejection
+	clientDisconnected
+)
+
+// classifyFailoverAttempt reads the rule snapshot but never writes, records,
+// marks health or releases the selection. The raw observation stays unchanged.
+func (p *Proxy) classifyFailoverAttempt(ctx context.Context, sel *api.Selection, failure AttemptOutcome, respBody []byte, callErr error) attemptDisposition {
 	code := int(failure.HTTPStatus)
-	// 首字节前客户端断连（分类正确性，用户实证：模型思考期取消常见）：
-	// r.Context() 已取消 → SDK 返回 context.Canceled（statusOf=0）。这是
-	// 客户端行为，非上游错误——不 failover、不 MarkResult/冷却（否则
-	// 无辜账号冷却 + failover 空转 + error_type 误记 network）；记
-	// 499（nginx "client closed request" 约定）+ ErrAbort，立即返回。
-	// tokens 必然 0 → cost=0 不计费；客户端已断，不写 HTTP 响应。
-	// 流式路径的流中止/首字节后断连由 caller 内部分类（handled=true），
-	// 到不了这里——本分支只覆盖 SDK 请求阶段（首字节前）的断连。
-	// WS 修复性声明（gate Minor 2c）：WS 拨号/首帧转发阶段断连同样归
-	// 此分支（现状记连接级错误冷却无辜账号——统一 499 语义不冷却）。
-	if code == 0 && r.Context().Err() != nil {
-		// 交付事实（唯一折算入口）：首字节前客户端断连——一帧业务帧都没写、
-		// 也没有写失败，clientCancel=true ⇒ not_sent（用户裁定：零业务帧不可计费）。
-		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, statusClientClosedRequest, domain.ErrAbort, usageTuple{}, start)), commitStateFor(false, false, true))
-		msg := "client closed request before upstream response"
-		l.ErrorMessage = &msg
-		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.finish(sel, l)
-		// 返回同一文本：调用方的 attempt_logs 行必须与这行 err_logs 同文案
-		// （terminate=true 时这个返回值以前是空的，没有人读过它）。
-		return msg, true, limit
-	}
-	// SDK WS 单帧上限拒绝（发送前拦截 / 首 text 前 close 1009）：上游给的是
-	// 请求级确定性错误，不是账号/网络故障（换号、重试必然同结果）。映射为 400
-	// 走下方 4xx 分支：不冷却、不换号；客户端收到 400 语义错误。上游没有 HTTP
-	// 状态码，这里的 400 是请求级分类而不是上游响应码原样透传。
-	if sdkbridge.IsWSMessageTooLarge(callErr) {
-		code = http.StatusBadRequest
-		respBody = []byte("request too large")
-		callErr = nil
-	}
-	// 账号级终止（凭据永久失效 / 账号停用 / 工作区停用）：SDK 已在错误边界上判死，
-	// 并通过统一回调把账号摘除（failed_at + failure_source + 快照 disabled）。
-	//
-	// 这里只落**这一跳**的账，**不写客户端**：零业务字节 ⇒ 这条请求换个账号还能
-	// 成。旧实现把它当终态直接回错误帧，等于让一次账号侧死亡变成用户可见失败。
-	// 换不换由 typed retry matrix 裁决（hard continuation / 已交付字节仍然终态）。
-	if callErr != nil && failure.AccountFatal {
-		et := domain.ErrNetwork
-		commit := CommitNotSent
-		if code >= 400 && code < 500 {
-			et = domain.Err4xx
-			commit = CommitUpstreamResponded
-		}
-		msg := domain.TruncateErrMsg(callErr.Error())
-		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, et, usageTuple{}, start)), commit)
-		if msg != "" {
-			l.ErrorMessage = &msg
-		}
-		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.recordAttemptLog(sel, l) // 槽由循环释放（随后可能换号）
-		return msg, false, limit
-	}
-	if code == http.StatusTooManyRequests {
-		// 429：上游 body message（既有语义；域内截断 500）。WS 拨号 429 的
-		// 错误文本经 respBody 传递（可能为 SDK 纯文本）——提取为空时直取
-		// 原文（与 code==0 分支同款防丢失；chat/search 上游错误体恒 JSON
-		// message 键，该回退零影响）。
-		lastErrMsg = domain.TruncateErrMsg(upstreamErrMsg(respBody))
-		if lastErrMsg == "" && len(respBody) > 0 {
-			lastErrMsg = domain.TruncateErrMsg(string(respBody))
-		}
-		// 429 分支统一走 Classify（规则表 = 单一决策源）：seed-429 恒命中
-		// （punish=true → 恒投递，现状等价）；规则删改后按声明裁定投递。
-		// Model 口径 = 最终请求模型 sel.Model（映射后，与上游实际模型一致）。
-		limit.classified = true
-		limit.then, limit.punish = p.sched.Classify(rule.Event{
-			AccountID: sel.AccountID, Kind: rule.Kind429, HTTPStatus: &code,
-			Model: sel.Model, ErrorMessage: lastErrMsg,
-		})
-		if limit.punish {
-			// 相对冷却下限随事件走（耗尽族 ⇒ 10m，见 `quotaCooldownFloorOf`）：本分支
-			// 只负责把"这次的码是什么"翻译成下限，是否真正延长冷却由规则命中后的
-			// typed sink 决定（规则说不罚 ⇒ 这里也什么都没发生）。
-			p.sched.MarkResultWithCooldownFloor(sel.AccountID, rule.Kind429, nil, code, lastErrMsg, sel.Model,
-				cooldownFloorValue(quotaCooldownFloorOf(callErr)))
-		}
-	} else if code >= 500 || code == 0 {
-		// 客户端取消已在函数开头拦下（code==0 && r.Context().Err() != nil）。
-		// 5xx：上游 body message（既有语义）。连接级/凭据错（code==0）：
-		// err.Error() 全文填 last_error 与耗尽记录（域内截断 500）——Warn
-		// 由 attempt 内部代发（文案两版本保留不统一，循环不代发）。
-		// code==0 时 callErr 恒非 nil（HTTP 面 caller 直接透传传输错误；WS 面
-		// 拨号/首帧失败把 dialErr 回传——M3 修掉了旧的"吐成 nil"），它是
-		// not_sent+network ⇒ CanRetry 的判据，也是本条 last_error 的首选文案。
-		lastErrMsg = upstreamErrMsg(respBody)
+	d := attemptDisposition{status: code}
+	switch {
+	case dispatchClientCancel(ctx, code):
+		return attemptDisposition{face: clientDisconnected, status: statusClientClosedRequest,
+			message: "client closed request before upstream response"}
+	case sdkbridge.IsWSMessageTooLarge(callErr):
+		// This is a request-level 400, not a new upstream HTTP status.
+		d = attemptDisposition{face: localRejection, status: http.StatusBadRequest,
+			message: "request too large", kind: rule.Kind4xx}
+	case failure.AccountFatal && callErr != nil:
+		// The SDK has already handled the account. Even a fatal 429 skips
+		// ordinary health classification, but still gets its own audit row.
+		return attemptDisposition{face: accountFatalAudit, status: code, message: domain.TruncateErrMsg(callErr.Error())}
+	case code == 0 || code == http.StatusTooManyRequests || code >= 500:
 		if code == 0 && callErr != nil {
-			lastErrMsg = domain.TruncateErrMsg(callErr.Error())
-		} else if lastErrMsg != "" {
-			lastErrMsg = domain.TruncateErrMsg(lastErrMsg)
-		} else if len(respBody) > 0 {
-			lastErrMsg = domain.TruncateErrMsg(string(respBody))
-		}
-		if code == 0 {
-			// 出口注解（spec §5.1）：网络级失败已经在上面按既有写法归一，这里只
-			// 追加脱敏的出口标识（`proxy_id=7 socks5://h:p`）——代理链路失败
-			// （拒连/握手或认证失败/CONNECT 407/目标不可达/errNilEgressClient）
-			// 全部走这同一条 network 路，不新增 kind、不新增 error_type。
-			// 直连（ProxyID == nil）恒为 no-op：零代理部署的 message 不变。
-			lastErrMsg = withEgressNote(lastErrMsg, sel)
-		}
-		// 5xx/0 分支统一走 Classify（seed-5xx/seed-network/seed-timeout 按 kind
-		// 命中）。防呆 b：分支不拆 ≠ 恒传 Kind5xx——事件 kind 按单点分流 helper
-		// 计算（5xx → Kind5xx；code==0 → network 或 timeout，见下），否则 code==0
-		// 事件不命中连接级种子 → 不投递 → 冷却整体失效。
-		kind := scheduler.RuleKindOf(code)
-		if code == 0 {
-			// 零状态再分两类（§3 归因表）：网关预算到期 = 上游在预算内未产出
-			// ⇒ timeout（seed-timeout 10m）；其余零状态 = 传输层断开 ⇒ network
-			// （seed-network 5s）。旧实现一律 network，把「零产出」罚成 5s。
-			_, kind = zeroStatusFailureClass(callErr)
-		}
-		var hp *int
-		if code > 0 {
-			hp = &code
-		}
-		_, punish := p.sched.Classify(rule.Event{
-			AccountID: sel.AccountID, Kind: kind, HTTPStatus: hp,
-			Model: sel.Model, ErrorMessage: lastErrMsg,
-		})
-		if punish {
-			p.sched.MarkResult(sel.AccountID, kind, nil, code, lastErrMsg, sel.Model)
-		}
-	} else {
-		// 4xx 确定性错误（统一公式 status=ResponseCode!=nil?*ResponseCode:code, msg=CustomMessage!=nil?*CustomMessage:respBody）
-		l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, domain.Err4xx, usageTuple{}, start))
-		em := domain.TruncateErrMsg(string(respBody))
-		if em == "" && callErr != nil {
-			em = domain.TruncateErrMsg(callErr.Error())
-		}
-		if em != "" {
-			l.ErrorMessage = &em
-		}
-		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
-		p.finish(sel, l)
-		then, punish := p.sched.Classify(rule.Event{
-			AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code,
-			Model: sel.Model, ErrorMessage: em,
-		})
-		status := passthroughStatus(then, code)
-		// 已提交 wire 的响应头已定型（Spec §5.4）：透传 Retry-After 类头只在
-		// 未提交时才有意义，已提交分支的错误面改由 sink 写 SSE 错误组。
-		if !st.deliveredCommitted() {
-			applyPassthroughHeader(w, then, hdr, status, time.Time{})
-		}
-		// 代理日志保留原文 em，响应与 sanitize 同源 via rule.UnifiedMessage。
-		// 分派靠 sink 方法（不是 `sink.(*wsSink)` 断言，spec §4 S1.4）：命中自定义
-		// 文案走 `writeUpstreamMessage`（HTTP upstream_error / WS 错误帧），未命中
-		// 走 `writeUpstreamRejection`（HTTP 原文透传 / WS 错误帧）——两条都在 sink 里。
-		if msg, isCustom := rule.UnifiedMessage(then, string(respBody)); isCustom {
-			sink.writeUpstreamMessage(w, st, status, msg)
+			d.message = callErr.Error()
 		} else {
-			sink.writeUpstreamRejection(w, st, status, respBody, code, callErr)
+			d.message = upstreamErrMsg(respBody)
+			if d.message == "" {
+				d.message = string(respBody) // WS may supply plain text.
+			}
 		}
-		if punish {
-			p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
+		d.message = domain.TruncateErrMsg(d.message)
+		d.kind = failoverRuleKind(code, callErr)
+		if code == 0 {
+			d.message = withEgressNote(d.message, sel)
 		}
-		// 与上面 err 行同文案（以前返回空串，terminate=true 时无人读）。
-		return em, true, limit
+	default:
+		// Immediate rejection rules match the full rejection body, not just
+		// error.message. A custom client message must not replace the audit text.
+		d.face, d.kind = upstreamRejection, rule.Kind4xx
+		d.message = domain.TruncateErrMsg(string(respBody))
+		if d.message == "" && callErr != nil {
+			d.message = domain.TruncateErrMsg(callErr.Error())
+		}
 	}
-	return lastErrMsg, false, limit
+	d.then, d.punish = p.failoverRule(sel, d.kind, d.status, d.message)
+	if d.punish && d.kind == rule.Kind429 {
+		d.cooldownFloor = cooldownFloorValue(quotaCooldownFloorOf(callErr))
+	}
+	return d
 }
 
-// writeFailoverExhausted 按最后一次尝试收尾。普通 429 复用本跳的规则决议，
-// 其余失败在此分类。未提交且规则未覆写的 429 优先返回本跳 SDK 提示的剩余秒数，
-// 向上取整。记录错误后由 sink 分流写出。
-//
-// lastOrdinal 是最后一次实际尝试的序号（0 = 循环一次 dispatch 都没发——
-// 该情况下耗尽行的 attempt_ordinal 保持 NULL）。
-func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, lastCode int, lastErr error, lastErrMsg string, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, limit limitDecision, notBefore time.Time) {
-	et := domain.Err5xx
-	// 无标签 switch：429 必须排在 4xx 之前（429 也是 4xx 区间），
-	// 顺序错会把限流记成普通 4xx。
-	switch {
-	case lastCode == http.StatusTooManyRequests:
-		et = domain.Err429
-	case lastCode >= 400 && lastCode < 500:
-		// fatal / BPS 账号级的 4xx 会不重试直接走到耗尽。classify 给同一跳记的是
-		// Err4xx，这里若沿用默认的 Err5xx，同一个 attempt 会在 attempt_logs 与
-		// err_logs 里出现两种 error_type（S3 的链会自相矛盾）。
-		et = domain.Err4xx
-	case lastCode == 0:
-		// 零状态：网关预算到期 ⇒ timeout（上游零产出）；其余 ⇒ network（§3.1）。
-		// lastErr 携带 markGatewayBudget 打的标记（非流式/未提交路径都经过它）。
-		et, _ = zeroStatusFailureClass(lastErr)
+func failoverRuleKind(status int, cause error) rule.Kind {
+	if status == 0 {
+		_, kind := zeroStatusFailureClass(cause)
+		return kind
 	}
-	// 普通 429 复用本跳分类。账号终态会提前返回，即使状态恰为 429 也仍需走原耗尽规则。
-	then := limit.then
-	if !limit.classified {
-		kind := scheduler.RuleKindOf(lastCode)
-		if lastCode == http.StatusTooManyRequests {
-			kind = rule.Kind429
-		} else if lastCode >= 400 && lastCode < 500 {
-			kind = rule.Kind4xx
-		} else if lastCode == 0 {
-			// 与上面 et 同源：零状态再分 timeout / network。
-			_, kind = zeroStatusFailureClass(lastErr)
+	if status >= 400 && status < 500 {
+		return failureFromStatus(status).Kind // includes 429
+	}
+	return scheduler.RuleKindOf(status)
+}
+
+func (p *Proxy) failoverRule(sel *api.Selection, kind rule.Kind, status int, message string) (domain.RuleThen, bool) {
+	ev := rule.Event{AccountID: sel.AccountID, Model: sel.Model, Kind: kind, ErrorMessage: message}
+	if status != 0 {
+		ev.HTTPStatus = &status
+	}
+	return p.sched.Classify(ev)
+}
+
+// Only immediate rejections, disconnects and the separate fatal audit get an
+// attempt-level err_logs row. An ordinary rejection keeps a NULL commit state.
+func (p *Proxy) failoverAttemptLog(ctx context.Context, reqID string, groupID, accountID int64, reqModel, mapped string, format domain.RequestFormat, start time.Time, ordinal uint8, d attemptDisposition) *domain.UsageLog {
+	et := domain.Err4xx
+	var commit *string
+	switch d.face {
+	case clientDisconnected:
+		et, commit = domain.ErrAbort, commitStateOf(commitStateFor(false, false, true))
+	case accountFatalAudit:
+		if d.status >= 400 && d.status < 500 {
+			commit = commitStateOf(CommitUpstreamResponded)
+		} else {
+			et, commit = domain.ErrNetwork, commitStateOf(CommitNotSent)
 		}
-		var hp *int
-		if lastCode != 0 {
-			hp = &lastCode
+	}
+	l := logWithCtx(ctx, p.buildLog(reqID, groupID, accountID, reqModel, mapped, format, d.status, et, usageTuple{}, start))
+	l.CommitState, l.AttemptOrdinal, l.ErrorMessage = commit, attemptOrdinalPtr(ordinal), optionalMessage(d.message)
+	return l
+}
+
+func (d attemptDisposition) writeRejection(w http.ResponseWriter, st attemptState, sink pipelineSink, hdr http.Header, body []byte, cause error) {
+	if d.face == clientDisconnected {
+		return
+	}
+	if d.face == localRejection {
+		body, cause = []byte(d.message), nil
+	}
+	status := passthroughStatus(d.then, d.status)
+	if !st.deliveredCommitted() {
+		applyPassthroughHeader(w, d.then, hdr, status, time.Time{})
+	}
+	if msg, custom := rule.UnifiedMessage(d.then, string(body)); custom {
+		sink.writeUpstreamMessage(w, st, status, msg)
+	} else {
+		sink.writeUpstreamRejection(w, st, status, body, d.status, cause)
+	}
+}
+
+// writeFailoverExhausted renders only the last real dispatch. A fresh lookup
+// here is response-only: it cannot change health or the recovery action.
+func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, last attemptDisposition, lastErr error, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, notBefore time.Time) {
+	lastCode, lastErrMsg := last.status, last.message
+	et := attemptErrorType(lastCode, lastErr, false)
+	then := last.then
+	if last.kind != rule.Kind429 {
+		kind := last.kind
+		if last.face == accountFatalAudit {
+			kind = failoverRuleKind(lastCode, lastErr)
 		}
-		then, _ = p.sched.Classify(rule.Event{AccountID: lastSel.AccountID, Kind: kind, HTTPStatus: hp, Model: lastSel.Model, ErrorMessage: lastErrMsg})
+		then, _ = p.failoverRule(lastSel, kind, lastCode, lastErrMsg)
 	}
 	status := passthroughStatus(then, lastCode)
 	// 已提交 wire（零业务帧交接后仍失败）：头/状态都不可再改，错误面归 sink

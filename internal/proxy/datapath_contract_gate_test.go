@@ -110,10 +110,13 @@ const (
 	// media.go 仅检查入站请求结构，不触碰 Selection 或租约。
 	// files_admission.go、files.go 和 files_upload.go 复用 firstDispatch 和现有租约释放点。
 	// retry_delay.go 只借用请求、计划和等待额度，租约释放仍在 dispatch 骨架。
+	// 失败收尾：lastSel 显式声明和 failoverRule 形参各 +1；仅当前 sel 持有租约，
+	// 删去 panic 再释上跳与不可能执行的零次循环兜底（Release / 句柄各 -2）。
+	// 更正输入：attemptState.acceptsInputCorrection 只读本跳 *api.Selection（104 → 105）。
 	datapathScanFiles     = 73
-	datapathContractSites = 102
-	datapathReleaseSites  = 35
-	datapathHandleCalls   = 47
+	datapathContractSites = 105
+	datapathReleaseSites  = 33
+	datapathHandleCalls   = 45
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

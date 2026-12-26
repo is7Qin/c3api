@@ -15,16 +15,55 @@ import (
 // preparation, after a WS dial, or during relay cannot supply replay advice.
 type codexRetryFailure struct {
 	error
-	advice sdkbridge.RetryAdvice
+	evidence   recoveryEvidence
+	correction sdkbridge.InputCorrection // executor only, never an unsent grant
 }
 
 func (e *codexRetryFailure) Unwrap() error { return e.error }
 
+// Only an uncommitted, direct rejection without conflicting advice can
+// carry a correction. The envelope itself stays safe even when vetoed.
+func withCodexCorrection(ctx context.Context, delivery *streamDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection) error {
+	if _, direct := err.(*codexInputRejection); direct && c.Available() && a == (sdkbridge.RetryAdvice{}) && ctx.Err() == nil && !delivery.isCommitted() {
+		return &codexRetryFailure{error: err, correction: c}
+	}
+	return withCodexAdvice(err, a)
+}
+
 func withCodexAdvice(err error, a sdkbridge.RetryAdvice) error {
+	// A borrowed reader may return a prior handoff verbatim. Strip that
+	// request-local wrapper before the current call gets classified.
+	for {
+		f, ok := err.(*codexRetryFailure)
+		if !ok {
+			break
+		}
+		err = f.error
+	}
 	if a == (sdkbridge.RetryAdvice{}) {
 		return err
 	}
-	return &codexRetryFailure{err, a}
+	return &codexRetryFailure{error: err, evidence: recoveryEvidence{
+		unsent: a.Unsent, veto: a.Forbidden, invalidHint: a.InvalidHint, notBefore: a.NotBefore,
+	}}
+}
+
+// Capture before unwrapPreDelivery: an error-chain match is not a handoff.
+func currentCorrection(err error) sdkbridge.InputCorrection {
+	if f, ok := err.(*codexRetryFailure); ok {
+		return f.correction
+	}
+	return sdkbridge.InputCorrection{}
+}
+
+// Only the current call's outer handoff can prove non-submission or supply a hint.
+func unwrapRecoveryEvidence(err error) (error, recoveryEvidence) {
+	var evidence recoveryEvidence
+	if f, ok := err.(*codexRetryFailure); ok {
+		err, evidence = f.error, f.evidence
+	}
+	evidence.veto = evidence.veto || bpsRetryVeto(err)
+	return err, evidence
 }
 
 // WS keeps the original request context for the first frame and relay.
@@ -63,6 +102,24 @@ func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time) (bool, *for
 	return time.Now().Before(*deadline), nil
 }
 
+// A delay and an input change share the earliest absolute dispatch budget.
+func (p *Proxy) retryLimit(ctx context.Context, st *attemptState, started time.Time) time.Time {
+	budget := p.cfg.UpstreamTimeout
+	if st.client != nil {
+		budget = wsDialTimeout
+	} else if st.stream {
+		budget = p.cfg.UpstreamStreamTimeout
+	}
+	deadline := started.Add(budget)
+	if d := st.retryDeadline; d != nil && d.Before(deadline) {
+		deadline = *d
+	}
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return deadline
+}
+
 // Wait exactly once, outside the account lease, with the original user and
 // key permits. The queue ticket accounts for capacity only. No slot watches
 // or grants are involved and the ordinary admission timeout is independent.
@@ -72,16 +129,7 @@ func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, targe
 	if rm == nil || p.waiting == nil || st.deliveredCommitted() {
 		return false, nil
 	}
-	budget := p.cfg.UpstreamTimeout
-	if st.client != nil {
-		budget = wsDialTimeout
-	} else if st.stream {
-		budget = p.cfg.UpstreamStreamTimeout
-	}
-	deadline := started.Add(budget)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
+	deadline := p.retryLimit(ctx, st, started)
 	now := time.Now()
 	if earliest.IsZero() {
 		earliest = now.Add(5 * time.Second)
@@ -119,8 +167,18 @@ func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, targe
 	case <-next:
 	case <-timer.C:
 	}
-	if ok, e := p.retryReady(ctx, &deadline); !ok {
+	return p.refreshRetry(r, st, model, deadline)
+}
+
+// Revalidate locally after a wait or changed input. Keep the ingress permits
+// and frozen payer; ordinary immediate retries do not pass through here.
+func (p *Proxy) refreshRetry(r *http.Request, st *attemptState, model string, deadline time.Time) (bool, *formatError) {
+	if ok, e := p.retryReady(r.Context(), &deadline); !ok {
 		return false, e
+	}
+	rm, _ := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta)
+	if rm == nil {
+		return false, nil
 	}
 	if _, e := p.refreshGate(r, rm, &model); e != nil {
 		return false, e

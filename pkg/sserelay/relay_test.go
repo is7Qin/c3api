@@ -33,6 +33,56 @@ func relayStream(w http.ResponseWriter, src string, cfg Config) error {
 	return Relay(context.Background(), w, strings.NewReader(src), cfg)
 }
 
+func TestRelayBeforeEvent(t *testing.T) {
+	stop := errors.New("stop")
+	for _, mode := range []string{"nil", "observe", "reject"} {
+		t.Run(mode, func(t *testing.T) {
+			var order []string
+			cfg := Config{
+				FailOnErrorPayload: true,
+				Mapper: func(ev Event) ([]byte, bool) {
+					order = append(order, "map")
+					return ev.Raw, string(ev.Data) == "drop"
+				},
+				OnEvent: func(Event) { order = append(order, "observe") },
+				HoldPrelude: func(ev Event) bool {
+					order = append(order, "hold")
+					return string(ev.Data) == "first"
+				},
+				Terminal: func() []byte { order = append(order, "finish"); return []byte("end") },
+			}
+			if mode != "nil" {
+				cfg.BeforeEvent = func(ev Event) error {
+					order = append(order, "before")
+					if string(ev.Event) == "error" {
+						return stop
+					}
+					return nil
+				}
+			}
+			last := "data: last\n\n"
+			if mode == "reject" {
+				last = "event: error\ndata: {\"error\":{\"message\":\"bad\"}}\n\n"
+			}
+			w := httptest.NewRecorder()
+			err := relayStream(w, "data: first\n\ndata: drop\n\n"+last, cfg)
+			if mode == "reject" {
+				require.ErrorIs(t, err, stop)
+				require.Empty(t, w.Body.String())
+				require.Equal(t, []string{"before", "map", "observe", "hold", "before", "map", "observe", "before"}, order)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "data: first\n\n"+last+"end", w.Body.String())
+			want := "map observe hold map observe map observe hold finish"
+			if mode == "observe" {
+				want = strings.ReplaceAll(want, "map", "before map")
+			}
+			require.Equal(t, want, strings.Join(order, " "))
+		})
+	}
+}
+
 func TestRelayPreservesRawBytes(t *testing.T) {
 	src := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +

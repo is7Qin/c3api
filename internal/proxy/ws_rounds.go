@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
@@ -691,8 +692,22 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 	if !current && fallback == nil {
 		return false
 	}
-	failure := streamFailure{ET: domain.ErrAbort}
-	if kind != respFrameCancelled {
+	// Only an owned Codex declaration can supply a rejection. The SDK needs
+	// the whole message, not just response.error; retain only its fixed code.
+	codex := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
+	var code string
+	var status int
+	if codex && (kind == respFrameError || kind == respFrameFailed) {
+		code, status = sdkbridge.ResponsesInputRejection(nil, f)
+	}
+	var failure streamFailure
+	switch {
+	case kind == respFrameCancelled:
+		failure.ET = domain.ErrAbort
+	case status != 0:
+		failure = failureFromStatus(status)
+		failure.Message = code
+	default:
 		if pe == nil {
 			if len(event.failure) != 0 && event.failure[0] == '{' {
 				f = event.failure // response.failed carries its declaration in response.error
@@ -704,8 +719,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 	// An anonymous error can be ambiguous for the first round but terminal
 	// for its provisional replacement. Decide per receiver, not per frame.
 	holdLegacy := func(rd *round) bool {
-		if rd.index != 1 || pe == nil || failure.Status != 0 || kind == respFrameFailed || kind == respFrameRejected ||
-			credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+		if rd.index != 1 || pe == nil || failure.Status != 0 || kind == respFrameFailed || kind == respFrameRejected || codex {
 			return false
 		}
 		rd.ws.legacy = pe

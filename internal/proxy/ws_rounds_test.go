@@ -124,7 +124,7 @@ func (s *wsRoundSession) create(t *testing.T) {
 func (s *wsRoundSession) reply(t *testing.T, frame string) {
 	t.Helper()
 	require.NoError(t, s.peer.Write(t.Context(), websocket.MessageText, []byte(frame)))
-	require.Equal(t, frame, string(readResponsesWSFrame(t, s.client)))
+	require.True(t, frame == string(readResponsesWSFrame(t, s.client)), "native WS frame changed")
 }
 
 func (s *wsRoundSession) waitIdleFailure(t *testing.T) {
@@ -308,6 +308,61 @@ func TestWSRoundOutcomes(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestWSRoundInputRejection(t *testing.T) {
+	t.Run("visible create with outstanding successor", func(t *testing.T) {
+		s := startWSRounds(t, credential.TypeCodexPAT)
+		s.reply(t, string(roundWireCreated("private-marker")))
+		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(wsRoundCreate)))
+		require.Equal(t, "response.create", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "type").Str)
+		s.reply(t, rejectionFailed)
+		s.waitIdleFailure(t)
+		ri, ok := s.p.sched.Runtime(10)
+		require.True(t, ok && ri.Concurrency == 1, "round failure released the connection lease")
+		require.Empty(t, s.flow.snapshot())
+		s.reply(t, rejectionFailed) // duplicate cannot take the successor's ticket
+		s.reply(t, string(roundWireCompleted("b", 3, 2)))
+		s.reply(t, rejectionFailed) // stale after success
+		usage, errs := s.finish(t, ResultSuccess)
+		require.Len(t, errs, 1)
+		require.Equal(t, 400, errs[0].StatusCode)
+		require.Equal(t, "sent_ambiguous", *errs[0].CommitState)
+		require.Len(t, usage, 2)
+		first := roundRowOf(t, usage, 1)
+		require.Equal(t, errs[0].RequestID, first.RequestID)
+		require.Zero(t, first.TotalTokens)
+		require.Zero(t, first.CallCount)
+		second := roundRowOf(t, usage, 2)
+		require.Equal(t, first.RequestID+"#r2", second.RequestID)
+		require.EqualValues(t, 5, second.TotalTokens)
+		require.Equal(t, domain.ErrNone, second.ErrorType)
+		require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+	})
+	t.Run("SIWC pending write and interrupt", func(t *testing.T) {
+		s, release := startWSRacedWrite(t, true)
+		s.reply(t, rejectionFailed)
+		require.Zero(t, s.p.errlog.Queued())
+		require.Zero(t, s.p.sched.RuleEventsSubmitted())
+		close(release)
+		s.waitIdleFailure(t)
+		const next = `{"model":"gpt-4o","previous_response_id":"a","input":[]}`
+		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(next)))
+		require.Equal(t, "a", gjson.GetBytes(readResponsesWSFrame(t, s.peer), "previous_response_id").Str)
+		s.reply(t, string(roundWireCreated("c")))
+		const interrupt = `{"type":"response.interrupt","response_id":"c","mode":"discard_partial_items"}`
+		require.NoError(t, s.client.Write(t.Context(), websocket.MessageText, []byte(interrupt)))
+		require.True(t, string(readResponsesWSFrame(t, s.peer)) == interrupt)
+		s.reply(t, `{"type":"response.interrupt.failed","response_id":"c","error":`+rejectionObject+`}`)
+		s.reply(t, string(roundWireCompleted("c", 8, 5)))
+		usage, errs := s.finish(t, ResultSuccess)
+		require.Len(t, usage, 2)
+		require.Len(t, errs, 1)
+		require.Equal(t, roundRowOf(t, usage, 1).RequestID+"#r2", errs[0].RequestID)
+		require.Equal(t, 400, errs[0].StatusCode)
+		require.EqualValues(t, 13, roundRowOf(t, usage, 3).TotalTokens)
+		require.EqualValues(t, 1, s.p.sched.RuleEventsSubmitted())
+	})
 }
 
 func TestWSRoundCorrelation(t *testing.T) {
@@ -1321,6 +1376,7 @@ func TestWSRoundFailures(t *testing.T) {
 		{`{"type":"error","status":600}`, 0, domain.Err5xx},
 		{`{"type":"error","status":399}`, 0, domain.Err5xx},
 		{`{"type":"error","error":{"type":"invalid_request_error"}}`, 0, domain.Err5xx},
+		{`{"type":"response.failed","status":422,"response":{"error":` + rejectionObject + `}}`, 422, domain.Err4xx},
 		{`{"type":"response.rejected","response":{"id":"reject"},"status":400}`, 400, domain.Err4xx},
 	}
 	for i, tc := range cases {
@@ -1336,8 +1392,8 @@ func TestWSRoundFailures(t *testing.T) {
 	require.Len(t, e, len(cases)+1)
 	for i, tc := range cases {
 		row := roundRowOf(t, e, i+1)
-		require.Equal(t, tc.status, row.StatusCode, tc.frame)
-		require.Equal(t, tc.et, row.ErrorType, tc.frame)
+		require.Equal(t, tc.status, row.StatusCode, "round %d", i+1)
+		require.Equal(t, tc.et, row.ErrorType, "round %d", i+1)
 		require.Zero(t, row.TotalTokens)
 	}
 	require.Equal(t, 499, roundRowOf(t, e, len(cases)+1).StatusCode)
