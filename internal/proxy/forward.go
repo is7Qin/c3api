@@ -905,9 +905,8 @@ func (p *Proxy) enqueueErrLog(l *domain.UsageLog) {
 	}
 }
 
-// ctxKeyReqMeta 是请求元数据的 context 键（handleFormat 写入；日志归属读取）。
-// 单键单值（GC 削减 原 meta/tier 两次 WithValue+WithContext 合并为一次）：
-// 携带鉴权 KeyMeta 与归一化 service_tier；hasTier 保持非计费路径 BillingTier
+// ctxKeyReqMeta 由 guardPipeline 在入口 ctx 绑定一次，不写回传输请求。
+// 同一个 reqMeta 携带鉴权 KeyMeta 与归一化 service_tier；hasTier 保持非计费路径 BillingTier
 // 空语义（计费全关不写入 hasTier → 日志 BillingTier 恒空）。
 type ctxKeyReqMeta struct{}
 

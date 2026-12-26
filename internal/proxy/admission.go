@@ -252,7 +252,7 @@ func (w *admissionWait) park(ctx context.Context, rm *reqMeta, peer <-chan struc
 }
 
 // 升级后由 WS 入口写事件帧并传 nil writer；499 永远只落一条拒绝记录。
-func (p *Proxy) rejectAdmission(w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID, model string, start time.Time, e *formatError) {
+func (p *Proxy) rejectAdmission(ctx context.Context, w http.ResponseWriter, rm *reqMeta, reqID, model string, start time.Time, e *formatError) {
 	kind := domain.Err5xx
 	switch e {
 	case errInvalidKey, errGroupNotEntitled:
@@ -270,5 +270,5 @@ func (p *Proxy) rejectAdmission(w http.ResponseWriter, r *http.Request, rm *reqM
 		}
 		writeGatewayTypeError(w, rm.format, e)
 	}
-	p.recordRejected(r.Context(), reqID, rm.meta.GroupID, 0, model, "", rm.format, e.status, kind, 0, usageTuple{}, start, e.msg)
+	p.recordRejected(ctx, reqID, rm.meta.GroupID, 0, model, "", rm.format, e.status, kind, 0, usageTuple{}, start, e.msg)
 }

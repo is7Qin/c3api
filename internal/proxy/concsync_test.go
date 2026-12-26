@@ -285,7 +285,7 @@ func TestAdmissionConcGateClampedReceiver(t *testing.T) {
 	p.cfg.LowBalanceConcCap, p.cfg.LowBalanceConcThresholdMilli = 5, 10
 	p.bill = &BillingHooks{Balances: reloadBalances(t, map[int64]int64{1: 1})}
 	p.SetInstancesProvider(fakeInstances(3))
-	_, holder := holdAdmissionGate(t, p, "ck-1")
+	_, _, holder := holdAdmissionGate(t, p, "ck-1")
 	require.Equal(t, 5, holder.meta.UserMaxConc)
 	w := NewConcSyncWorker(p.auth, c, "a", nil)
 	require.NoError(t, c.HSet(t.Context(), concUserPrefix+"1", "b", "4 "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
@@ -375,7 +375,7 @@ func TestAdmissionConcGateWake(t *testing.T) {
 				if tc.name == "omitted_after_zero" {
 					p.auth.Upsert("other", activeKeyWithMax(2, 2, 1))
 					holdAdmissionGate(t, p, "other")
-					_, x := holdAdmissionGate(t, p, "ck-1")
+					_, _, x := holdAdmissionGate(t, p, "ck-1")
 					w.tick(t.Context())
 					x.releaseGate()
 					w.tick(t.Context())
@@ -628,8 +628,8 @@ func TestAdmissionConcGateReleaseBudget(t *testing.T) {
 				user, key = 0, 4
 			}
 			p := admissionGateProxy(t, user, key)
-			_, a := holdAdmissionGate(t, p, "ck-1")
-			_, b := holdAdmissionGate(t, p, "ck-1")
+			_, _, a := holdAdmissionGate(t, p, "ck-1")
+			_, _, b := holdAdmissionGate(t, p, "ck-1")
 			holdAdmissionGate(t, p, "ck-1")
 			holdAdmissionGate(t, p, "ck-1")
 			w := NewConcSyncWorker(p.auth, c, "a", nil)

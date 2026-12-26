@@ -123,7 +123,7 @@ func newOrgGuardFixture(t *testing.T, freeMultiplier bool) orgGuardFixture {
 }
 
 // guard 单次真 guardPipeline（Authorization: Bearer ck-1）。
-func (f orgGuardFixture) guard(t *testing.T, format domain.RequestFormat) (int, string, *reqMeta, *http.Request, bool) {
+func (f orgGuardFixture) guard(t *testing.T, format domain.RequestFormat) (int, string, *reqMeta, context.Context, bool) {
 	t.Helper()
 	w := httptest.NewRecorder()
 	path := "/v1/chat/completions"
@@ -132,14 +132,14 @@ func (f orgGuardFixture) guard(t *testing.T, format domain.RequestFormat) (int, 
 	}
 	req := httptest.NewRequest(http.MethodPost, path, nil)
 	req.Header.Set("Authorization", "Bearer ck-1")
-	r, rm, level, ok := f.p.guardPipeline(w, req, format, "r", time.Now(), format != domain.FormatOpenAISearch)
+	ctx, rm, level, ok := f.p.guardPipeline(w, req, format, "r", time.Now(), format != domain.FormatOpenAISearch)
 	if ok {
 		t.Cleanup(func() {
 			f.p.auth.Release(rm.meta, level)
 			f.p.inflight.Add(-1)
 		})
 	}
-	return w.Code, w.Body.String(), rm, r, ok
+	return w.Code, w.Body.String(), rm, ctx, ok
 }
 
 // TestPGGuardPipelineOrgPayer402 组织拒付 ⇒ 402（不静默走个人付款）。
@@ -183,7 +183,7 @@ func TestPGGuardPipelineOrgPayerFreeMultiplier200(t *testing.T) {
 			require.Zero(t, f.p.bill.Balances.EffectiveMultiplier(f.userID, f.group.ID),
 				"夹具：该用户在该组的有效倍率必须是 0（免费）")
 
-			code, body, rm, r, ok := f.guard(t, c.format)
+			code, body, rm, ingress, ok := f.guard(t, c.format)
 			require.True(t, ok, "倍率 0 ⇒ 免费放行（K3：无视组织拒付；code=%d body=%s）", code, body)
 			require.Equal(t, http.StatusOK, code, "未写出错误 ⇒ 默认 200（body=%s）", body)
 			require.NotNil(t, rm)
@@ -200,7 +200,7 @@ func TestPGGuardPipelineOrgPayerFreeMultiplier200(t *testing.T) {
 				"gpt-4o":                {Mode: domain.PriceModeToken, InputPerM: new(int64(1_000_000))},
 				domain.CodexSearchModel: {Mode: domain.PriceModeCall, PricePerCall: new(int64(123))},
 			}
-			row := logWithCtx(r.Context(), p.buildLog("r", f.group.ID, 0, c.model, "", c.format,
+			row := logWithCtx(ingress, p.buildLog("r", f.group.ID, 0, c.model, "", c.format,
 				http.StatusOK, domain.ErrNone, c.usage, time.Now()))
 			p.recordAttemptLog(&api.Selection{}, row)
 			require.NoError(t, p.rec.Close(ctx))

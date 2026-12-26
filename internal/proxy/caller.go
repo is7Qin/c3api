@@ -71,6 +71,7 @@ func newReqID() string {
 // 透传记录）、handled 短路与耗尽 record。凭据值经 aiclient 格式方法传入
 // （头名 aiclient 内组装，正交延续）。
 //
+// ctx 携带准入元数据、派发观测和本跳预算；r 是原始传输请求，只从 r.Context() 判客户端断连。
 // 语义：
 //   - handled == true → 请求已处理完毕（成功/客户端断开/流中止已记录；本地拒绝
 //     已写出无记录），不可转移。仅已归因的流内 4xx 可携带 code + 本跳读错
@@ -136,8 +137,8 @@ type formatParams struct {
 }
 
 // handleFormat 通用转发入口（openai-chat/openai-responses/anthropic/openai-
-// images 四格式共用——从原 HandleXxx 提取）：guardPipeline（鉴权 → reqMeta ctx
-// 注入 → quota → 余额预检 → 两级并发门禁 → 限流，见 pipeline.go）→ 读体 →
+// images 四格式共用——从原 HandleXxx 提取）：guardPipeline（绑定 reqMeta → 鉴权 →
+// 组资格 → quota → 余额预检 → 两级并发门禁 → 限流，见 pipeline.go）→ 读体 →
 // json.Valid + scanRequestFields 单遍查重和提取顶层字段 → 选号 →
 // failoverLoop（chatAttempt + httpSink，precheck=true）→ 耗尽记录写出。差异段
 // 留本文件：读请求阶段（multipart 分支/JSON 字段/tier 策略）与 convertedRoute
@@ -154,7 +155,7 @@ func (p *Proxy) handleFormat(format domain.RequestFormat, w http.ResponseWriter,
 func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, _, ok := p.guardPipeline(w, r, format, reqID, start, true)
+	ctx, rm, _, ok := p.guardPipeline(w, r, format, reqID, start, true)
 	if !ok {
 		return
 	}
@@ -164,7 +165,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
-	reqModel, stream, body, messages, ok := p.readAndParseFormatBody(format, fp, w, r, rm, reqID, groupID, start)
+	reqModel, stream, body, messages, ok := p.readAndParseFormatBody(ctx, format, fp, w, r, rm, reqID, groupID, start)
 	if !ok {
 		return
 	}
@@ -188,7 +189,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		route.caller = p.imagesCallerFor(r)
 	}
 
-	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
+	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(body))
 	in.prevID, in.protocol = contPrevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	var err error
@@ -276,7 +277,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 					return
 				}
 				writeErr(w, errServiceTierRejected)
-				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+				p.recordRejected(ctx, reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}
@@ -306,14 +307,14 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	if format == domain.FormatOpenAIResponses && stream {
 		st.delivery = &streamDelivery{}
 	}
-	p.failoverLoopWithPlan(w, r, format, reqID, groupID, start, reqModel, route.body, d.sel, d.plan, d.attempt,
+	p.failoverLoopWithPlan(ctx, w, r, format, reqID, groupID, start, reqModel, route.body, d.sel, d.plan, d.attempt,
 		st,
 		p.chatAttempt, p.httpSink, true)
 }
 
 // readAndParseFormatBody 读请求体并解析格式差异段（multipart / JSON 校验、查重、取值及 tier 策略）。
 // 仅 Chat 可随 body 借用原始 messages 数组。okParsed=false 表示已写出错误响应。
-func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body, messages []byte, okParsed bool) {
+func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body, messages []byte, okParsed bool) {
 	rm.ingressHeaders = r.Header
 	if p.risk != nil && p.bill != nil && p.bill.Resolver != nil && format != domain.FormatOpenAIImages {
 		rm.billingRisk, rm.requestStart = p.risk, start.UnixNano()
@@ -404,8 +405,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 		// strip → 转发体删该字段；reject → 直接 400（记 ErrBilling，不转发）。
 		// 命中强制且最终可能落在 responses → 策略延迟到路由定稿后（阶段 B 由强制
 		// 覆盖，或最终非 responses 时按客户端档位落地三态）。
-		// 归一化 tier 补入已入 ctx 的 reqMeta（GC 削减 免第二次 WithValue+
-		// WithContext；非计费路径 hasTier=false → BillingTier 恒空）。
+		// 归一化 tier 原地补入 reqMeta（非计费路径 hasTier=false → BillingTier 恒空）。
 		if p.bill != nil {
 			rm.tier = tier
 			rm.hasTier = true
@@ -414,7 +414,7 @@ func (p *Proxy) readAndParseFormatBody(format domain.RequestFormat, fp formatPar
 					rm.forceDefer = true
 				} else if p.appliedTierPolicy(rm) == billing.TierPolicyReject {
 					writeErr(w, errServiceTierRejected)
-					p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+					p.recordRejected(ctx, reqID, groupID, 0, reqModel, "", format, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 					return
 				}
 			}
@@ -496,7 +496,7 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)
 	case credential.ChannelBPS:
 		if st.format != domain.FormatOpenAIResponses || st.routeFormat != domain.FormatOpenAIResponses {
-			a.p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, reqModel, st.format, st.delivery)
+			a.p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, st.format, st.delivery)
 			return 0, nil, nil, true, nil
 		}
 		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)

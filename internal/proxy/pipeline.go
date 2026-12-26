@@ -20,11 +20,8 @@ import (
 	"github.com/is7qin/c3api/internal/sdkbridge"
 )
 
-// --- 转发管线骨架（三份内联管线合一） ---
-// handleFormat / HandleSearch / HandleResponsesWS 三份内联管线（鉴权 → reqMeta
-// ctx 注入 → quota → 余额预检/低余额钳制 → 两级门禁 → 限流 → 选号 → failover 循环 → 耗尽
-// 记录）同构复制，骨架收敛**逐字一致段**（guard 六段 + 循环分类 + 耗尽记录）；
-// 差异点收口成两个窄接口：
+// REST、search、Responses WS、Gemini countTokens 与 Files 共用入口准入。
+// 除 Files 外还共用 failover 循环（分类 + 耗尽记录），差异点收口成两个窄接口：
 //   - upstreamAttempt：单次上游尝试（chat/search/WS 各自实现——分流/拨号/
 //     relay/错误文本来源/Warn 文案等差异留在各自文件，不强行统一）
 //   - pipelineSink：循环收尾写出（httpSink: HTTP 信封；wsSink: WS 错误事件帧）
@@ -67,28 +64,22 @@ func precheckError(payerOK bool, mult int) *formatError {
 	return errInsufficientBalance
 }
 
-// guardPipeline 鉴权 → reqMeta ctx 注入 → **组资格** → quota → 余额预检/低余额钳制(可选) → 两级并发
+// guardPipeline 绑定 reqMeta → 鉴权 → **组资格** → quota → 余额预检/低余额钳制(可选) → 两级并发
 // 门禁 → 限流；任一失败已写响应并记录，返回 ok=false（失败路径 inflight 减量
 // 由内部完成——等价现状各失败分支 return 时 defer 已生效；401/403/429/402 无并发
 // 槽占用，限流失败已回滚门禁）。precheckBalance=false 仅跳过个人可花预检
 // （search 仍判组织拒付）；cap>0 时 search 仍读快照做低余额钳制。成功返回
-// (r, rm, level, true)：
-//   - r 已注入 reqMeta ctx（user_id/key_id 日志归属；rm 指针直接返回——chat/WS
-//     后续 tier 注入用，免从 ctx 重取）
+// (ctx, rm, level, true)：
+//   - ctx 只在入口绑定一次 rm，随准入、派发和日志传递；r 保留原始传输上下文，
+//     不复制、不改写。另返回同一个 rm 供入口补 tier、移交门禁。
 //   - level 兼容旧门禁调用；转发入口只 defer 可变的 rm 所有权（等待会归还再获取）：
 //     defer p.inflight.Add(-1)
 //     defer rm.releaseGate()
 //     先释门禁后减 inflight——与现状 defer LIFO 同序；WS 场景释放延到 relay
 //     会话结束——门禁覆盖整个长会话（同现状语义）。
-func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, start time.Time, precheckBalance bool) (guarded *http.Request, owner *reqMeta, level int, accepted bool) {
+func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, start time.Time, precheckBalance bool) (ctx context.Context, owner *reqMeta, level int, accepted bool) {
 	p.inflight.Add(1) // 优雅停机等在途归零（main waitForInflight 轮询 Inflight()）
-	// reqMeta 创建 + ctx 注入整体提前到鉴权前（方案）：401 及全部拒绝
-	// 路径（401/429/402/限流）ctx 统一带 rm → recordRejected 行自动带 client_ip
-	// （不变量：拒绝行恒有 client_ip）。rm 初始化只填 clientIP（clientIP 提取
-	// 只读 RemoteAddr/请求头，鉴权前安全执行）；鉴权成功后原地补 meta。
-	// Authenticate(r) 只读 Header 不碰 ctx，WithValue 不改 header 无干扰；成功
-	// 路径分配不变（原本就有一个 rm），错误路径多一个 reqMeta 堆分配（非热
-	// 路径，可接受）。
+	// 鉴权前提取 clientIP，确保 401 和其它拒绝行都能由 logWithCtx 盖章。
 	rm := &reqMeta{clientIP: clientIP(r, p.cfg.BehindCDN), format: format}
 	// 只有成功移交后才由入口 defer 释放；失败或重验 panic 不能泄漏在途名额。
 	defer func() {
@@ -97,20 +88,17 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 			p.inflight.Add(-1)
 		}
 	}()
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, rm))
+	ctx = context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
 	meta, snap, ok := p.auth.authenticate(r, false)
 	if !ok {
 		writeGatewayTypeError(w, format, errInvalidKey)
 		// 401 鉴权失败转 recordRejected（无效 key 洪水残留向量——
 		// 401 也进 err_logs 错误审计，不再走 usage_logs 明细路径）。
-		p.recordRejected(r.Context(), reqID, 0, 0, "", "", format, http.StatusUnauthorized, domain.ErrAuth, 0, usageTuple{}, start, errInvalidKey.msg)
+		p.recordRejected(ctx, reqID, 0, 0, "", "", format, http.StatusUnauthorized, domain.ErrAuth, 0, usageTuple{}, start, errInvalidKey.msg)
 		return nil, nil, 0, false
 	}
 	groupID := meta.GroupID
-	// 请求元数据入 context（user_id/key_id 日志归属；不改变 Call/buildLog 签名）。
-	// 单键单值 + 指针原地补 tier（GC 削减 计费路径免第二次 WithValue+
-	// WithContext；rm 指针只在请求 goroutine 内被读取/改写，logWithCtx 全程同
-	// goroutine 同步访问——无跨 goroutine 竞态）。
+	// 原地补齐身份，后续 tier、付款决议也写回同一个 rm。
 	rm.meta = meta
 
 	// 组资格硬生效（鉴权后、quota 前；一次 bool 读 + 一个分支，零 DB/零分配/
@@ -123,7 +111,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// （那是公共契约）。
 	if !meta.GroupEntitled {
 		writeGatewayTypeError(w, format, errGroupNotEntitled)
-		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusForbidden, domain.ErrAuth, 0, usageTuple{}, start, errGroupNotEntitled.msg)
+		p.recordRejected(ctx, reqID, groupID, 0, "", "", format, http.StatusForbidden, domain.ErrAuth, 0, usageTuple{}, start, errGroupNotEntitled.msg)
 		return nil, nil, 0, false
 	}
 
@@ -131,7 +119,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 	// 未设置额度 key 短路零成本；预算耗尽 → gate 内 DB 复核认领后再判定）
 	if p.cfg.BillingCapture && meta.HasQuota && p.auth.QuotaExhausted(meta) {
 		writeGatewayTypeError(w, format, errQuotaExhausted)
-		p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
+		p.recordRejected(ctx, reqID, groupID, 0, "", "", format, http.StatusTooManyRequests, domain.Err429, 0, usageTuple{}, start, errQuotaExhausted.msg)
 		return nil, nil, 0, false
 	}
 	// 可花预检 + 付款主体决议 + 低余额用户级并发钳制（计费；无槽位问题）：快照读
@@ -174,7 +162,7 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		if needMult {
 			if e := precheckError(payerOK, p.bill.Balances.EffectiveMultiplier(meta.UserID, groupID)); e != nil {
 				writeGatewayTypeError(w, format, e)
-				p.recordRejected(r.Context(), reqID, groupID, 0, "", "", format, e.status, domain.ErrBilling, 0, usageTuple{}, start, e.msg)
+				p.recordRejected(ctx, reqID, groupID, 0, "", "", format, e.status, domain.ErrBilling, 0, usageTuple{}, start, e.msg)
 				return nil, nil, 0, false
 			}
 		}
@@ -191,14 +179,14 @@ func (p *Proxy) guardPipeline(w http.ResponseWriter, r *http.Request, format dom
 		}
 		e := errInvalidKey
 		if retired || blocked.counter != nil {
-			e = p.waitGate(r, rm, nil, 0, nil, snap, blocked)
+			e = p.waitGate(ctx, r, rm, nil, 0, nil, snap, blocked)
 		}
 		if e != nil {
-			p.rejectAdmission(w, r, rm, reqID, "", start, e)
+			p.rejectAdmission(ctx, w, rm, reqID, "", start, e)
 			return nil, nil, 0, false
 		}
 	}
-	return r, rm, rm.held.level(), true
+	return ctx, rm, rm.held.level(), true
 }
 
 // attemptState 单次尝试的格式差异输入（各格式只用自己字段，未用字段零值）。
@@ -316,7 +304,7 @@ func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr htt
 // 放）→ sink 写出公开拒绝或文案。任一终态（handled/4xx/499/预检失败）已收尾，
 // 返回即请求结束。format 用于记录（客户端协议——WS 现状 sel.Format 与
 // format 恒等，统一用 format）。precheck=false 跳过价格预检（不计费的 countTokens）。
-func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
+func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, body []byte, sel *api.Selection, plan scheduler.AttemptPlan, attempt api.Attempt, st attemptState, upstream upstreamAttempt, sink pipelineSink, precheck bool) {
 	lastSel := sel
 	var (
 		lastCode   int
@@ -384,7 +372,8 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	if sel != nil {
 		dispatched = 1
 	}
-	dispatchCtx := r.Context()
+	// Only dispatch inherits the shared retry budget. Admission and failure attribution use ingress.
+	dispatchCtx := ctx
 	for dispatched <= maxAttempts && dispatched > 0 {
 		attempted = true
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
@@ -398,7 +387,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 无映射用上游目标。images 格式查统一价格快照 image 分量（跳过 chat
 		// 价预检——纯 image 价模型无 token 行，chat 预检会先行 402 误杀，
 		// "image 分量定生死"轮不到执行）；其余格式照旧。
-		if precheck && p.failoverPrecheckPrice(w, r, format, reqID, groupID, start, reqModel, mapped, sel, st, sink) {
+		if precheck && p.failoverPrecheckPrice(ctx, w, format, reqID, groupID, start, reqModel, mapped, sel, st, sink) {
 			return
 		}
 		// Dispatch ownership: exactly one owner-created AttemptContext + observer
@@ -407,10 +396,10 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// (handled=false classification). openDispatch tracks the unfinished one
 		// for the deferred owner cleanup.
 		if st.turnRetryUsed {
-			if ok, local := p.retryReady(r.Context(), st.retryDeadline); !ok {
+			if ok, local := p.retryReady(ctx, st.retryDeadline); !ok {
 				sel.HandleOrDetached().Release()
 				if local != nil {
-					p.rejectRetry(w, r, st, reqID, reqModel, start, local)
+					p.rejectRetry(ctx, w, st, reqID, reqModel, start, local)
 					return
 				}
 				break
@@ -422,7 +411,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 					p.wsConns.promote(st.client)
 				}
 			} else if cancelRetry == nil {
-				retryCtx, cancel := context.WithDeadlineCause(r.Context(), *deadline, errGatewayUpstreamTimeout)
+				retryCtx, cancel := context.WithDeadlineCause(ctx, *deadline, errGatewayUpstreamTimeout)
 				dispatchCtx, cancelRetry = retryCtx, cancel
 			}
 		}
@@ -473,7 +462,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// 只走一次 SDK 判据；观测用副本投影终态，不反向影响重试和分类。
 		// A shared upstream deadline is not a client disconnect. Keep the ingress
 		// context as the source of cancellation for both observation and audit.
-		failure := retryOutcomeForAttempt(attempt, code, callErr, r.Context())
+		failure := retryOutcomeForAttempt(attempt, code, callErr, ctx)
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
 		openDispatch = nil
 		lastCode, lastErr, lastHdr, lastBody, lastOrdinal = code, callErr, hdr, respBody, attempt.Ordinal
@@ -482,11 +471,11 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			lastBody = nil
 		}
 		var terminate bool
-		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(w, r, format, reqID, groupID, start, reqModel, mapped, sel, failure, respBody, hdr, callErr, st, sink)
+		lastErrMsg, terminate, limit = p.classifyFailoverAttempt(ctx, w, format, reqID, groupID, start, reqModel, mapped, sel, failure, respBody, hdr, callErr, st, sink)
 		// attempt_logs 写点（唯一）：classify 之后、terminate 之前——这样落库的
 		// error_message 就是 classify 写进 err_logs/耗尽行的同一条文本（单一来源），
 		// 而终止分支（取消/fatal/4xx）也照样留下尝试明细。
-		p.recordFailedDispatch(r.Context(), failure, reqID, format, callErr, lastErrMsg, latency)
+		p.recordFailedDispatch(ctx, failure, reqID, format, callErr, lastErrMsg, latency)
 		if terminate {
 			if evidence != nil && code == http.StatusForbidden && !failure.AccountFatal {
 				p.codex.ObserveResponses403(evidence.prep, callErr, reqID, evidence.rowXID, evidence.entry, evidence.transport, evidence.facts)
@@ -499,7 +488,7 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 		// identity; without a plan there is no failover lane at all.
 		sel.HandleOrDetached().Release()
 		fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
-		if !p.shouldRetryWithPlan(r.Context(), failure, st.hardContinuation) || dispatched >= maxAttempts {
+		if !p.shouldRetryWithPlan(ctx, failure, st.hardContinuation) || dispatched >= maxAttempts {
 			break
 		}
 		if advice.Unsent && limit.classified && !st.turnRetryUsed {
@@ -508,9 +497,9 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 			lastErr = nil
 			st.retained += cap(lastBody)
 		}
-		nextSel, nextAttempt, local := p.reserveRetry(r, &plan, &st, reqModel, callStart, advice, limit)
+		nextSel, nextAttempt, local := p.reserveRetry(ctx, r, &plan, &st, reqModel, callStart, advice, limit)
 		if local != nil {
-			p.rejectRetry(w, r, st, reqID, reqModel, start, local)
+			p.rejectRetry(ctx, w, st, reqID, reqModel, start, local)
 			return
 		}
 		if nextSel == nil {
@@ -522,23 +511,23 @@ func (p *Proxy) failoverLoopWithPlan(w http.ResponseWriter, r *http.Request, for
 	if !attempted {
 		lastSel.HandleOrDetached().Release()
 	}
-	p.writeFailoverExhausted(w, r, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink, limit, advice.NotBefore)
+	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastCode, lastErr, lastErrMsg, lastHdr, lastBody, st, sink, limit, advice.NotBefore)
 }
 
 // failoverPrecheckPrice 缺价预检阶段（failoverLoopWithPlan 提取）：命中即
 // recordRejected + sel.Release + sink.writePrecheckRejected，返回 true（调用方直接
 // return）；未命中返回 false。记录/释放/写出时机与现状逐字一致。
-func (p *Proxy) failoverPrecheckPrice(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, st attemptState, sink pipelineSink) bool {
+func (p *Proxy) failoverPrecheckPrice(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, st attemptState, sink pipelineSink) bool {
 	// search 不用请求模型或映射身份计价，与 applyFunctionBilling 同为固定键、空档位。
 	priceModel, tier := domain.CodexSearchModel, ""
 	if format != domain.FormatOpenAISearch {
 		priceModel = sel.PriceModel(reqModel)
-		if rm, ok := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasTier {
+		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok && rm.hasTier {
 			tier = rm.tier.String()
 		}
 	}
 	if err := p.precheckPrice(format, groupID, priceModel, tier); err != nil {
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, err.Error())
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, mapped, format, http.StatusPaymentRequired, domain.ErrBilling, 0, usageTuple{}, start, err.Error())
 		sel.HandleOrDetached().Release()
 		sink.writePrecheckRejected(w, st)
 		return true
@@ -563,10 +552,10 @@ type limitDecision struct {
 // （S3 的 (request_id, attempt_ordinal) 去重锚）。**只有本函数里的三处产出点与
 // writeFailoverExhausted 填值**，其余（recordRejected / record / codex 本地拒绝 /
 // caller 侧 handled=true 终态）一律 NULL——它们没有 attempt 语义。
-func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool, limit limitDecision) {
+func (p *Proxy) classifyFailoverAttempt(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel, mapped string, sel *api.Selection, failure AttemptOutcome, respBody []byte, hdr http.Header, callErr error, st attemptState, sink pipelineSink) (lastErrMsg string, terminate bool, limit limitDecision) {
 	code := int(failure.HTTPStatus)
 	// 首字节前客户端断连（分类正确性，用户实证：模型思考期取消常见）：
-	// r.Context() 已取消 → SDK 返回 context.Canceled（statusOf=0）。这是
+	// 入口 ctx 已取消 → SDK 返回 context.Canceled（statusOf=0）。这是
 	// 客户端行为，非上游错误——不 failover、不 MarkResult/冷却（否则
 	// 无辜账号冷却 + failover 空转 + error_type 误记 network）；记
 	// 499（nginx "client closed request" 约定）+ ErrAbort，立即返回。
@@ -575,10 +564,10 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 	// 到不了这里——本分支只覆盖 SDK 请求阶段（首字节前）的断连。
 	// WS 修复性声明（gate Minor 2c）：WS 拨号/首帧转发阶段断连同样归
 	// 此分支（现状记连接级错误冷却无辜账号——统一 499 语义不冷却）。
-	if code == 0 && r.Context().Err() != nil {
+	if code == 0 && ctx.Err() != nil {
 		// 交付事实（唯一折算入口）：首字节前客户端断连——一帧业务帧都没写、
 		// 也没有写失败，clientCancel=true ⇒ not_sent（用户裁定：零业务帧不可计费）。
-		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, statusClientClosedRequest, domain.ErrAbort, usageTuple{}, start)), commitStateFor(false, false, true))
+		l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, statusClientClosedRequest, domain.ErrAbort, usageTuple{}, start)), commitStateFor(false, false, true))
 		msg := "client closed request before upstream response"
 		l.ErrorMessage = &msg
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
@@ -610,7 +599,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 			commit = CommitUpstreamResponded
 		}
 		msg := diagnosticText(callErr.Error(), upstreamKeyOf(sel))
-		l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, et, usageTuple{}, start)), commit)
+		l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, et, usageTuple{}, start)), commit)
 		if msg != "" {
 			l.ErrorMessage = &msg
 		}
@@ -675,7 +664,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 		}
 	} else {
 		// 4xx 确定性错误（统一公式 status=ResponseCode!=nil?*ResponseCode:code, msg=CustomMessage!=nil?*CustomMessage:respBody）
-		l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, domain.Err4xx, usageTuple{}, start))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, mapped, format, code, domain.Err4xx, usageTuple{}, start))
 		l.ErrorMessage = optionalMessage(lastErrMsg)
 		l.AttemptOrdinal = attemptOrdinalPtr(failure.Ordinal)
 		p.finish(sel, l)
@@ -708,7 +697,7 @@ func (p *Proxy) classifyFailoverAttempt(w http.ResponseWriter, r *http.Request, 
 //
 // lastOrdinal 是最后一次实际尝试的序号（0 = 循环一次 dispatch 都没发——
 // 该情况下耗尽行的 attempt_ordinal 保持 NULL）。
-func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, lastCode int, lastErr error, lastErrMsg string, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, limit limitDecision, notBefore time.Time) {
+func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, lastCode int, lastErr error, lastErrMsg string, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, limit limitDecision, notBefore time.Time) {
 	et := domain.Err5xx
 	// 无标签 switch：429 必须排在 4xx 之前（429 也是 4xx 区间），
 	// 顺序错会把限流记成普通 4xx。
@@ -759,7 +748,7 @@ func (p *Proxy) writeFailoverExhausted(w http.ResponseWriter, r *http.Request, f
 	if lastCode != 0 || st.deliveredCommitted() {
 		commit = CommitUpstreamResponded
 	}
-	l := withCommit(logWithCtx(r.Context(), p.buildLog(reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, lastCode, et, usageTuple{}, start)), commit)
+	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, lastCode, et, usageTuple{}, start)), commit)
 	l.AttemptOrdinal = attemptOrdinalPtr(lastOrdinal)
 	// 超时用固定结论；其余复用分类时已脱敏的诊断，保留完整的出口注解。
 	if et == domain.ErrTimeout {

@@ -86,7 +86,7 @@ func admitTestBinding(t *testing.T, p *Proxy, plan scheduler.AttemptPlan, sel *a
 	if p.cont == nil {
 		_, p.cont, _ = contFixture(t)
 	}
-	in := firstRoute{r: contResponsesReq(admissionFollowUp), identity: plan.Identity(),
+	in := firstRoute{ctx: t.Context(), r: contResponsesReq(admissionFollowUp), identity: plan.Identity(),
 		ref: scheduler.RouteRefFor(10, string(sel.Format), a.RequestedModel), prevID: a.AttemptID, protocol: contProtocolREST}
 	status, err := p.cont.CreateOrRefresh(t.Context(), 1, 10, domain.RouteClassIDVal(pipelineID(a.RouteClassID)), contProtocolREST, in.prevID, b.AccountID, b.Fingerprint, b.IdentityRevision)
 	require.NoError(t, err)

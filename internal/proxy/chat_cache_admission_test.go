@@ -29,9 +29,9 @@ func chatCacheRoute(t *testing.T, p *Proxy, raw string, headers map[string]strin
 	t.Helper()
 	r, _ := entryRequest(raw, headers)
 	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
-	model, _, body, messages, ok := p.readAndParseFormatBody(rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 10, time.Now())
+	model, _, body, messages, ok := p.readAndParseFormatBody(r.Context(), rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 10, time.Now())
 	require.True(t, ok)
-	in := p.firstRoute(r, rm, "req", model, cap(body))
+	in := p.firstRoute(r.Context(), r, rm, "req", model, cap(body))
 	var err error
 	in.media, err = inspectMedia(body, rm.format, p.filesEnabled())
 	require.NoError(t, err)

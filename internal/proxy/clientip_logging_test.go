@@ -205,7 +205,7 @@ func newTestProxyClientIPBilling(t *testing.T, upstream string, bal *billing.Bal
 
 // 402 余额预检拒绝行（spec 测试节"全部拒绝路径 429/402/限流"显式断言补齐）：
 // behind_cdn=on + 余额不足（快照负）→ 402 + err_logs 行带 client_ip——precheck
-// 分支与 401/429 同构（rm 已创建 + ctx 注入，recordRejected(r.Context()) 恒带）。
+// 分支与 401/429 同构（rm 已在入口 ctx 绑定，recordRejected 用同一 ctx）。
 func TestProxyClientIPRejectedRow402BalancePrecheck(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()

@@ -117,7 +117,7 @@ func TestAdmissionWSNoNewAllocs(t *testing.T) {
 		s.Handle.Release()
 	})
 	got := testing.AllocsPerRun(500, func() {
-		in := f.firstRoute(r, rm, "req-ws", "gpt-4o", 512)
+		in := f.firstRoute(r.Context(), r, rm, "req-ws", "gpt-4o", 512)
 		in.client, in.protocol = c, contProtocolWS
 		d := f.admitFirst(&in)
 		defer d.release()

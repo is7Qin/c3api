@@ -110,7 +110,7 @@ func TestChatCacheIngressParity(t *testing.T) {
 	} {
 		r, _ := entryRequest(tc.raw, nil)
 		w := httptest.NewRecorder()
-		_, _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, w, r, &reqMeta{}, "rid", 1, time.Time{})
+		_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIChat, formatParams{}, w, r, &reqMeta{}, "rid", 1, time.Time{})
 		require.False(t, ok)
 		require.Equal(t, http.StatusBadRequest, w.Code)
 		require.Contains(t, w.Body.String(), tc.reason)
@@ -118,7 +118,7 @@ func TestChatCacheIngressParity(t *testing.T) {
 	p.bill = &BillingHooks{TierPolicy: func(billing.Tier) billing.TierPolicyMode { return billing.TierPolicyStrip }}
 	r, _ := entryRequest(`{"service_tier":"pr\u0069ority","model":"\u006d","service_tier":false,"stream":true}`, nil)
 	rm := &reqMeta{}
-	model, stream, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
+	model, stream, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
 	require.True(t, ok)
 	require.Equal(t, "m", model)
 	require.True(t, stream)
@@ -147,7 +147,7 @@ func TestChatCacheMessageBorrow(t *testing.T) {
 		if format == domain.FormatGemini {
 			fp.Model = "m"
 		}
-		_, _, body, messages, ok := p.readAndParseFormatBody(format, fp, httptest.NewRecorder(), r, &reqMeta{}, "rid", 1, time.Time{})
+		_, _, body, messages, ok := p.readAndParseFormatBody(r.Context(), format, fp, httptest.NewRecorder(), r, &reqMeta{}, "rid", 1, time.Time{})
 		require.True(t, ok)
 		if format == domain.FormatOpenAIChat {
 			require.Equal(t, msgs, string(messages))
@@ -181,7 +181,7 @@ func TestChatCacheMessageBorrow(t *testing.T) {
 	w, rm := httptest.NewRecorder(), &reqMeta{}
 	n := testing.AllocsPerRun(500, func() {
 		_, _ = rd.Seek(0, 0)
-		_, _, _, got, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, w, r, rm, "rid", 1, time.Time{})
+		_, _, _, got, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIChat, formatParams{}, w, r, rm, "rid", 1, time.Time{})
 		if !ok || string(got) != msgs {
 			t.Fatal("expected borrowed Chat messages")
 		}

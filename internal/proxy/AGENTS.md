@@ -232,6 +232,10 @@
   的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
 - `pipeline.go`：`guardPipeline`（鉴权→组资格→quota→可花预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
+  REST、WS、search、countTokens、Files 共用 `guardPipeline`：鉴权前一次绑定 `reqMeta`，
+  返回入口 ctx 和同一个元数据指针，不改写或复制原请求。准入、续接、重试检查和失败日志用入口 ctx；
+  派发观测、SDK 和各层预算从它向下派生。`r.Context()` 仅保留传输状态，不能从中取日志归属；
+  唯一例外是 `wsAttempt.call` 按跳用 `r.WithContext(ctx)` 适配 WS 拨号和中继。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
   `clientStreamError.writeCommitted`；见下面「前置交接」条）。
@@ -298,7 +302,7 @@
   入队；未消费则转交，不另加位。混合版本的远端归零可能仍需等字段过期；视图变旧本身不发信号，故同步故障时即使
   新请求可以放行，老请求仍可能超时。
 - WS 升级后拒绝写错误事件帧，不再写 HTTP。只有真正排队才由 `admission_ws.go` 启动**一个**受监督的
-  `client.Reader(r.Context())`：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
+  `client.Reader(ctx)`（入口 ctx，不带等待期限）：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
   client-loop 按原类型和 `responsesWSClientReadLimit`（`MaxBodySize` 限于 16–64 MiB）消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
   交接时不取消读、不并发 `Read`、不使用 `CloseRead`。已启动 Reader 时，准入拒绝或 relay 前失败
   （含拨号、缺价、SDK 本地拒绝）发错误帧后 `CloseNow` 再等待读者退出，不做会读完载荷的关闭握手；
@@ -957,7 +961,7 @@
       耗尽/终态/本地拒绝落）——以 `err_logs` 统计错误率的看板看不到「已恢复的失败尝试」，
       需知悉。
     - **TTFT 口径**：零语义交付失败的 err 行 `TTFTMS` 为 **NULL**（`writeFailoverExhausted`
-      用 `r.Context()` 建行，不带 `ctxKeyTTFT{}`）；TTFT 事实仍进派发观测
+      用入口 ctx 建行，不带 `ctxKeyTTFT{}`）；TTFT 事实仍进派发观测
       `AttemptTiming.TTFTMS`（`carryStreamUsage`，见 `codex_responses_http_test.go` 的
       `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）。已交付形态的失败行照旧带 TTFT。
     - **客户端面变化（已声明）**：零语义交付的流失败不再补 SSE 错误帧（客户端也看不到截断

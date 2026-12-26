@@ -114,7 +114,7 @@ func TestBPSContinuationPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(src), "bpsSkipsContinuation(d.sel)")
 	require.NotContains(t, string(src), "bpsStripContinuation")
-	in := firstRoute{r: contResponsesReq(admissionFollowUp), prevID: "resp_prev"}
+	in := firstRoute{ctx: t.Context(), r: contResponsesReq(admissionFollowUp), prevID: "resp_prev"}
 	d := firstDispatch{sel: &api.Selection{SkipContinuation: true}}
 	(&Proxy{}).admitContinuation(&in, &d)
 	require.Nil(t, d.local, "must skip lookup even with no store")

@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/testsupport/racetest"
 	"github.com/is7qin/c3api/internal/usage"
 )
 
@@ -32,13 +33,14 @@ func admissionGateProxy(tb testing.TB, user, key int) *Proxy {
 	return New(cfg, nil, nil, nil, a, nil, nil, nil, Deps{})
 }
 
-func holdAdmissionGate(t *testing.T, p *Proxy, raw string) (*http.Request, *reqMeta) {
+func holdAdmissionGate(t *testing.T, p *Proxy, raw string) (context.Context, *http.Request, *reqMeta) {
 	t.Helper()
 	w := httptest.NewRecorder()
-	r, rm, _, ok := p.guardPipeline(w, chatReq(raw), domain.FormatOpenAIChat, "r", time.Now(), true)
+	r := chatReq(raw)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIChat, "r", time.Now(), true)
 	require.True(t, ok, w.Body.String())
 	t.Cleanup(func() { rm.releaseGate(); p.inflight.Add(-1) })
-	return r, rm
+	return ctx, r, rm
 }
 
 func requireGateDepth(t *testing.T, p *Proxy, waiters, size int) {
@@ -47,6 +49,37 @@ func requireGateDepth(t *testing.T, p *Proxy, waiters, size int) {
 	n, b := p.waiting.Depth()
 	require.Equal(t, waiters, n)
 	require.Equal(t, size, b)
+}
+
+func TestAdmissionOwnerNoRequestCopy(t *testing.T) {
+	p := admissionGateProxy(t, 10, 10)
+	transport, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w, r := httptest.NewRecorder(), chatReq("ck-1").WithContext(transport)
+	var ctx context.Context
+	var rm *reqMeta
+	allocs := testing.AllocsPerRun(1000, func() {
+		var ok bool
+		ctx, rm, _, ok = p.guardPipeline(w, r, domain.FormatOpenAIChat, "r", time.Now(), true)
+		if !ok {
+			t.Fatal("guardPipeline rejected uncontended request")
+		}
+		rm.releaseGate()
+		p.inflight.Add(-1)
+	})
+	require.Same(t, transport, r.Context())
+	require.Nil(t, r.Context().Value(ctxKeyReqMeta{}))
+	require.Same(t, rm, ctx.Value(ctxKeyReqMeta{}))
+	require.NoError(t, ctx.Err())
+	cancel()
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Zero(t, p.Inflight())
+	require.Zero(t, p.auth.InFlightUsers()[1])
+	require.Zero(t, p.auth.gate.store.Load().keys[1].Load())
+	if !racetest.Enabled {
+		// One reqMeta and its context binding, no request copy or second binding.
+		require.LessOrEqual(t, allocs, float64(2))
+	}
 }
 
 func TestAdmissionGateWaitBeforeBody(t *testing.T) {
@@ -61,7 +94,7 @@ func TestAdmissionGateWaitBeforeBody(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := admissionGateProxy(t, tc.user, tc.key)
-				_, first := holdAdmissionGate(t, p, "ck-1")
+				_, _, first := holdAdmissionGate(t, p, "ck-1")
 				second := first.meta
 				second.KeyID = 2
 				p.auth.Upsert("ck-2", second)
@@ -79,7 +112,7 @@ func TestAdmissionGateWaitBeforeBody(t *testing.T) {
 				require.Contains(t, third.Body.String(), "concurrency limit exceeded")
 				require.Equal(t, "1", third.Header().Get("Retry-After"))
 				require.Equal(t, int64(1), p.admission.full.Load())
-				_, other := holdAdmissionGate(t, p, "other")
+				_, _, other := holdAdmissionGate(t, p, "other")
 				other.releaseGate()
 				requireGateDepth(t, p, 1, 0)
 				require.Equal(t, int64(1), p.auth.InFlightUsers()[1])
@@ -113,7 +146,7 @@ func TestAdmissionGateUnlimitedAndDisabled(t *testing.T) {
 		m := activeKey(4, 4, 10)
 		m.UserMaxConc = 1
 		g.auth.Upsert("ck-4", m)
-		_, first := holdAdmissionGate(t, g, "ck-4")
+		_, _, first := holdAdmissionGate(t, g, "ck-4")
 		w := chatOnce(g, "ck-4")
 		require.Equal(t, 429, w.Code)
 		require.Empty(t, w.Header().Get("Retry-After"))
@@ -134,7 +167,7 @@ func TestAdmissionGateAbort(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				p := admissionGateProxy(t, 1, 1)
-				_, first := holdAdmissionGate(t, p, "ck-1")
+				_, _, first := holdAdmissionGate(t, p, "ck-1")
 				us, es, attempts := &captureLogStore{}, &captureLogStore{}, &captureAttemptSink{}
 				p.cfg.UsageCapture = true
 				p.rec = usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, us, nil)
@@ -198,7 +231,7 @@ func TestAdmissionGateRevalidate(t *testing.T) {
 				p.auth.Upsert("ck-1", m)
 				reader := &fakeQuotaReader{}
 				p.auth.gate.setReclaimer(reader)
-				_, first := holdAdmissionGate(t, p, "ck-1")
+				_, _, first := holdAdmissionGate(t, p, "ck-1")
 				w := httptest.NewRecorder()
 				go p.HandleChat(w, chatReq("ck-1"))
 				requireGateDepth(t, p, 1, 0)
@@ -266,13 +299,13 @@ func TestAdmissionGateRotationDuringQuotaReclaim(t *testing.T) {
 func TestAdmissionGateReleaseGap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 1, 1)
-		_, first := holdAdmissionGate(t, p, "ck-1")
+		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		rm := &reqMeta{meta: first.meta}
 		snap := p.auth.gate.store.Load()
 		_, blocked := p.auth.gate.take(snap, &rm.meta, true)
 		require.NotNil(t, blocked.counter)
 		first.releaseGate() // after the failed acquire, before subscribing
-		require.Nil(t, p.waitGate(chatReq("ck-1"), rm, nil, 0, nil, snap, blocked))
+		require.Nil(t, p.waitGate(t.Context(), chatReq("ck-1"), rm, nil, 0, nil, snap, blocked))
 		defer rm.releaseGate()
 		requireGateDepth(t, p, 0, 0)
 		require.Equal(t, int64(1), p.auth.InFlightUsers()[1])
@@ -287,7 +320,7 @@ func (f gateOnN) ClusterInstances() int { f(); return 1 }
 func TestAdmissionGatePanicDuringReacquire(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 0, 1)
-		_, first := holdAdmissionGate(t, p, "ck-1")
+		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		panicked := make(chan any, 1)
 		go func() {
 			defer func() { panicked <- recover() }()
@@ -306,7 +339,7 @@ func TestAdmissionGatePanicDuringReacquire(t *testing.T) {
 func TestAdmissionGatePublicationDuringResume(t *testing.T) {
 	for _, rotate := range []bool{false, true} {
 		p := admissionGateProxy(t, 1, 1)
-		r, rm := holdAdmissionGate(t, p, "ck-1")
+		ctx, r, rm := holdAdmissionGate(t, p, "ck-1")
 		rm.releaseGate()
 		p.auth.gate.SetInstancesProvider(gateOnN(func() {
 			p.auth.gate.SetInstancesProvider(nil)
@@ -317,7 +350,7 @@ func TestAdmissionGatePublicationDuringResume(t *testing.T) {
 				require.NoError(t, p.auth.Reload(t.Context()))
 			}
 		}))
-		e := p.resumeGate(r, rm, "m", 1, nil, false)
+		e := p.resumeGate(ctx, r, rm, "m", 1, nil, false)
 		if rotate {
 			require.Same(t, errInvalidKey, e, "the old raw is revoked even if the ID is reused")
 			require.Zero(t, p.auth.InFlightUsers()[1])
@@ -346,23 +379,23 @@ func TestAdmissionGateLegacyLateAcquire(t *testing.T) {
 func TestAdmissionGateTransferAccountGrant(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 1, 1)
-		r, rm := holdAdmissionGate(t, p, "ck-1")
+		ctx, r, rm := holdAdmissionGate(t, p, "ck-1")
 		w := p.startWait(rm)
 		defer w.finish()
 		target := admission.Target{Signal: &admission.Signal{}, ID: 7, Limit: 4}
 		w.begin(rm, 42).Watch(target)
 		out := make(chan *formatError, 1)
 		go func() {
-			_, e := w.park(r.Context(), rm, nil, time.Time{}, errTooMany, &p.admission.account)
+			_, e := w.park(ctx, rm, nil, time.Time{}, errTooMany, &p.admission.account)
 			if e == nil {
-				e = p.resumeGate(r, rm, "m", 42, nil, false)
+				e = p.resumeGate(ctx, r, rm, "m", 42, nil, false)
 			}
 			out <- e
 		}()
 		requireGateDepth(t, p, 1, 42)
 		require.Zero(t, p.auth.InFlightUsers()[1])
 		require.Zero(t, p.auth.gate.store.Load().keys[1].Load())
-		_, other := holdAdmissionGate(t, p, "ck-1")
+		_, _, other := holdAdmissionGate(t, p, "ck-1")
 		next := p.waiting.Begin(3, 3, 1, 1, 0)
 		next.Watch(target)
 		<-time.After(750 * time.Millisecond)
@@ -388,24 +421,24 @@ func TestAdmissionGateTransferAccountGrant(t *testing.T) {
 func TestAdmissionGateGraceAtTotal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 1, 1)
-		r, rm := holdAdmissionGate(t, p, "ck-1")
+		ctx, r, rm := holdAdmissionGate(t, p, "ck-1")
 		w := p.startWait(rm)
 		defer w.finish()
 		w.begin(rm, 64).Watch(admission.Target{Signal: &admission.Signal{}, ID: 7, Limit: 1})
-		spill, e := w.park(r.Context(), rm, nil, time.Now().Add(3*time.Second), errTooMany, &p.admission.account)
+		spill, e := w.park(ctx, rm, nil, time.Now().Add(3*time.Second), errTooMany, &p.admission.account)
 		require.True(t, spill)
 		require.Nil(t, e)
 		require.Zero(t, p.admission.timeout.Load())
 		requireGateDepth(t, p, 0, 0)
-		require.Nil(t, p.resumeGate(r, rm, "m", 64, nil, false), "one immediate normal scan remains possible")
-		_, e = w.check(r.Context(), nil, time.Time{}, errTooMany)
+		require.Nil(t, p.resumeGate(ctx, r, rm, "m", 64, nil, false), "one immediate normal scan remains possible")
+		_, e = w.check(ctx, nil, time.Time{}, errTooMany)
 		require.Same(t, errTooMany, e, "no general wait budget remains")
 	})
 }
 
 func TestAdmissionGateRollbackSignal(t *testing.T) {
 	p := admissionGateProxy(t, 2, 1)
-	_, first := holdAdmissionGate(t, p, "ck-1")
+	_, _, first := holdAdmissionGate(t, p, "ck-1")
 	s := p.auth.gate.store.Load()
 	user := p.waiting.Begin(2, 2, 1, 1, 0)
 	user.Watch(admission.Target{Signal: &s.users[1].availability})
@@ -434,7 +467,7 @@ func testAdmissionGateWakeHandoff(t *testing.T, keyLimit int) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 5, keyLimit)
 		defer p.StopAdmission()
-		_, holder := holdAdmissionGate(t, p, "ck-1") // one key slot already taken
+		_, _, holder := holdAdmissionGate(t, p, "ck-1") // one key slot already taken
 		m := holder.meta
 		m.KeyID, m.UserMaxConc = 2, 4
 		p.auth.Upsert("ck-2", m)
@@ -442,8 +475,8 @@ func testAdmissionGateWakeHandoff(t *testing.T, keyLimit int) {
 		p.auth.Upsert("ck-3", m)
 		m.KeyID, m.KeyMaxConc = 4, 0
 		p.auth.Upsert("other", m)
-		_, x := holdAdmissionGate(t, p, "other")
-		_, y := holdAdmissionGate(t, p, "other")
+		_, _, x := holdAdmissionGate(t, p, "other")
+		_, _, y := holdAdmissionGate(t, p, "other")
 		for range 2 {
 			holdAdmissionGate(t, p, "other")
 		}
@@ -493,7 +526,7 @@ func testAdmissionGateWakeHandoff(t *testing.T, keyLimit int) {
 func TestAdmissionGatePassUnusedWake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 3, 0)
-		_, first := holdAdmissionGate(t, p, "ck-1")
+		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		holdAdmissionGate(t, p, "ck-1")
 		holdAdmissionGate(t, p, "ck-1")
 		m := first.meta
@@ -524,7 +557,7 @@ func TestAdmissionGateClampedWakeHandoff(t *testing.T) {
 			p.cfg.LowBalanceConcCap, p.cfg.LowBalanceConcThresholdMilli = tc.clamp, 10
 			bal := reloadBalances(t, map[int64]int64{1: 100})
 			p.bill = &BillingHooks{Balances: bal}
-			_, first := holdAdmissionGate(t, p, "ck-1")
+			_, _, first := holdAdmissionGate(t, p, "ck-1")
 			for i := 1; i < tc.limit; i++ {
 				holdAdmissionGate(t, p, "ck-1")
 			}
@@ -560,7 +593,7 @@ func TestAdmissionGateDifferentLimitWakeHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := admissionGateProxy(t, 5, 0)
 		defer p.StopAdmission()
-		_, first := holdAdmissionGate(t, p, "ck-1")
+		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		for range 4 {
 			holdAdmissionGate(t, p, "ck-1")
 		}
@@ -594,14 +627,15 @@ func TestAdmissionGateGeminiPolicyAfterBody(t *testing.T) {
 			m.UserMaxConc, m.KeyMaxConc = 1, 1
 			m.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertGeminiToChat}
 			p.auth.Upsert("ck-1", m)
-			r, rm, _, ok := p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), domain.FormatGemini, "g", time.Now(), true)
+			r := chatReq("ck-1")
+			ctx, rm, _, ok := p.guardPipeline(httptest.NewRecorder(), r, domain.FormatGemini, "g", time.Now(), true)
 			require.True(t, ok)
 			defer p.inflight.Add(-1)
 			defer rm.releaseGate()
 			rm.releaseGate()
 			m.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertGeminiToResp}
 			p.auth.Upsert("ck-1", m)
-			e := p.resumeGate(r, rm, "m", 32, nil, action == "countTokens")
+			e := p.resumeGate(ctx, r, rm, "m", 32, nil, action == "countTokens")
 			if action != "countTokens" {
 				require.Same(t, errAdmissionChanged, e)
 				return
@@ -611,7 +645,7 @@ func TestAdmissionGateGeminiPolicyAfterBody(t *testing.T) {
 			rm.releaseGate()
 			m.GroupEntitled = false
 			p.auth.Upsert("ck-1", m)
-			require.Same(t, errGroupNotEntitled, p.resumeGate(r, rm, "m", 32, nil, action == "countTokens"))
+			require.Same(t, errGroupNotEntitled, p.resumeGate(ctx, r, rm, "m", 32, nil, action == "countTokens"))
 			require.Zero(t, p.auth.InFlightUsers()[1])
 		})
 	}
@@ -626,7 +660,7 @@ func TestAdmissionGateFreezeAndRefresh(t *testing.T) {
 		bal := billing.NewBalances(loader, nil)
 		require.NoError(t, bal.Reload(t.Context()))
 		p.bill = &BillingHooks{Balances: bal}
-		_, first := holdAdmissionGate(t, p, "ck-1")
+		_, _, first := holdAdmissionGate(t, p, "ck-1")
 		var rm *reqMeta
 		go func() {
 			_, rm, _, _ = p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), domain.FormatOpenAIChat, "r", time.Now(), true)
@@ -654,11 +688,12 @@ func TestAdmissionGateAfterBody(t *testing.T) {
 	for _, peerClose := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			p := admissionGateProxy(t, 1, 1)
-			_, first := holdAdmissionGate(t, p, "ck-1")
-			var r *http.Request
+			_, _, first := holdAdmissionGate(t, p, "ck-1")
+			r := chatReq("ck-1")
+			var ctx context.Context
 			var rm *reqMeta
 			go func() {
-				r, rm, _, _ = p.guardPipeline(httptest.NewRecorder(), chatReq("ck-1"), domain.FormatOpenAIChat, "r", time.Now(), true)
+				ctx, rm, _, _ = p.guardPipeline(httptest.NewRecorder(), r, domain.FormatOpenAIChat, "r", time.Now(), true)
 			}()
 			requireGateDepth(t, p, 1, 0)
 			<-time.After(750 * time.Millisecond) // synctest 虚拟时间，前半段已花 750ms。
@@ -668,14 +703,14 @@ func TestAdmissionGateAfterBody(t *testing.T) {
 			defer p.inflight.Add(-1)
 			defer rm.releaseGate()
 			<-time.After(5 * time.Second) // 模拟成功准入后的读体，不得耗掉剩余预算。
-			require.NoError(t, r.Context().Err())
+			require.NoError(t, ctx.Err())
 			rm.releaseGate()
 			rm.releaseGate()
 			holdAdmissionGate(t, p, "ck-1")
 			peer := make(chan struct{})
 			out := make(chan *formatError, 1)
 			start := time.Now()
-			go func() { out <- p.resumeGate(r, rm, "gpt-4o", 1024, peer, false) }()
+			go func() { out <- p.resumeGate(ctx, r, rm, "gpt-4o", 1024, peer, false) }()
 			requireGateDepth(t, p, 1, 1024)
 			if peerClose {
 				close(peer)
@@ -705,9 +740,9 @@ func TestAdmissionGatePolicyAfterBody(t *testing.T) {
 			p.auth.Upsert("ck-1", m)
 			policy := billing.TierPolicyStrip
 			p.bill = &BillingHooks{Balances: reloadBalances(t, map[int64]int64{1: 10}), TierPolicy: func(billing.Tier) billing.TierPolicyMode { return policy }}
-			r, rm := holdAdmissionGate(t, p, "ck-1")
+			ctx, r, rm := holdAdmissionGate(t, p, "ck-1")
 			r.Body = io.NopCloser(bytes.NewBufferString(`{"model":"m","service_tier":"flex"}`))
-			model, _, body, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "r", 10, time.Now())
+			model, _, body, _, ok := p.readAndParseFormatBody(ctx, domain.FormatOpenAIChat, formatParams{}, httptest.NewRecorder(), r, rm, "r", 10, time.Now())
 			require.True(t, ok)
 			rm.releaseGate()
 			switch tc {
@@ -722,7 +757,7 @@ func TestAdmissionGatePolicyAfterBody(t *testing.T) {
 				policy = billing.TierPolicyPassthrough
 			}
 			p.auth.Upsert("ck-1", m)
-			err := p.resumeGate(r, rm, model, cap(body), nil, false)
+			err := p.resumeGate(ctx, r, rm, model, cap(body), nil, false)
 			if tc == "equivalent" {
 				require.Nil(t, err)
 				require.Equal(t, int64(1), p.auth.InFlightUsers()[1])

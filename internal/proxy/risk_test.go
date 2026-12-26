@@ -640,7 +640,7 @@ func riskBillingCtx(t testing.TB, p *Proxy, body string, start time.Time) (*reqM
 	t.Helper()
 	r, _ := entryRequest(body, nil)
 	rm := &reqMeta{meta: activeKey(1, 1, 10)}
-	_, _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "request", 10, start)
+	_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "request", 10, start)
 	require.True(t, ok)
 	return rm, context.WithValue(t.Context(), ctxKeyReqMeta{}, rm)
 }

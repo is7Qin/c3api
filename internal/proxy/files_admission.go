@@ -75,7 +75,7 @@ func (p *Proxy) lookupFiles(ctx context.Context, rm *reqMeta, ids []string) ([]c
 // Compare full records on promotion: even a reuse of the same ID and account
 // after expiry must not silently authorize a different upload.
 func (p *Proxy) resolveFiles(in *firstRoute) *formatError {
-	recs, e := p.lookupFiles(in.r.Context(), in.rm, in.media.files)
+	recs, e := p.lookupFiles(in.ctx, in.rm, in.media.files)
 	if e != nil {
 		return e
 	}
@@ -122,7 +122,7 @@ func (p *Proxy) prepareFiles(in *firstRoute, d *firstDispatch) *formatError {
 	b := &in.files[0].Binding
 	class := plan.CanonicalClass()
 	var e *formatError
-	d.binding, e = p.fileContinuation(in.r.Context(), in.rm, in.protocol, in.media.previous, class, *b)
+	d.binding, e = p.fileContinuation(in.ctx, in.rm, in.protocol, in.media.previous, class, *b)
 	if e != nil {
 		return e
 	}
@@ -150,14 +150,14 @@ func (p *Proxy) checkWSFiles(ctx context.Context, media mediaInput) *formatError
 
 // Caller owns guardPipeline's Responses gate. Success returns a promoted lease:
 // defer d.release() and dispatch exactly once. On failure only d.local is set.
-func (p *Proxy) admitFileResource(r *http.Request, rm *reqMeta, reqID string, rec *continuation.FileRecord) firstDispatch {
+func (p *Proxy) admitFileResource(ctx context.Context, r *http.Request, rm *reqMeta, reqID string, rec *continuation.FileRecord) firstDispatch {
 	if !p.filesEnabled() {
 		return firstDispatch{local: errFileNotFound}
 	}
 	if rm.format != domain.FormatOpenAIResponses {
 		return firstDispatch{local: errFileUnavailable}
 	}
-	in := p.firstRoute(r, rm, reqID, p.cfg.FilesModel, 0)
+	in := p.firstRoute(ctx, r, rm, reqID, p.cfg.FilesModel, 0)
 	in.nonInference = true
 	if rec != nil {
 		in.media.files = []string{rec.ID}

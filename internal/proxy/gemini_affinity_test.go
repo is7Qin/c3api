@@ -36,7 +36,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 				r, _ := entryRequest(body, nil)
 				r.Header = tc.header
 				rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatGemini}
-				model, gotStream, raw, messages, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, httptest.NewRecorder(), r, rm, "rid", 10, time.Time{})
+				model, gotStream, raw, messages, ok := p.readAndParseFormatBody(r.Context(), domain.FormatGemini, fp, httptest.NewRecorder(), r, rm, "rid", 10, time.Time{})
 				require.True(t, ok)
 				require.Nil(t, messages)
 				require.Equal(t, fp.Model, model)
@@ -50,7 +50,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 					require.Zero(t, rm.AffinityHash)
 				}
 				require.False(t, rm.hasConv)
-				in := p.firstRoute(r, rm, "rid", model, cap(raw))
+				in := p.firstRoute(r.Context(), r, rm, "rid", model, cap(raw))
 				require.Equal(t, rm.HasAffinity, in.execution.HasAffinity)
 				require.Equal(t, rm.AffinityHash, in.execution.AffinityHash)
 				require.False(t, in.execution.Conversation)
@@ -59,7 +59,7 @@ func TestGeminiHeaderAffinity(t *testing.T) {
 		t.Run(geminiAction(stream)+"/malformed", func(t *testing.T) {
 			r, _ := entryRequest(`{`, convHdr("s"))
 			w, rm := httptest.NewRecorder(), &reqMeta{}
-			_, _, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{})
+			_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{})
 			require.False(t, ok)
 			require.Equal(t, http.StatusBadRequest, w.Code)
 			require.False(t, rm.HasAffinity)
@@ -77,7 +77,7 @@ func TestGeminiHeaderAffinityAllocs(t *testing.T) {
 		w, rm := httptest.NewRecorder(), &reqMeta{}
 		allocs := testing.AllocsPerRun(200, func() {
 			_, _ = rd.Seek(0, 0)
-			if _, _, _, _, ok := p.readAndParseFormatBody(domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{}); !ok {
+			if _, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatGemini, fp, w, r, rm, "rid", 10, time.Time{}); !ok {
 				panic("Gemini entry rejected")
 			}
 		})

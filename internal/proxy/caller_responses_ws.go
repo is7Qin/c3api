@@ -83,7 +83,7 @@ func responsesWSClientReadLimit(maxBodySize int64) int64 {
 func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
 	if !ok {
 		return
 	}
@@ -117,14 +117,14 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首个请求帧：升级后客户端发 response.create（模型/输入都在这帧）。
 	// 读帧超时防挂死；超时/断开 → 记 499 abort（无上游接触、无账号槽占用）。
-	firstCtx, firstCancel := context.WithTimeout(r.Context(), responsesWSFirstFrameTimeout)
+	firstCtx, firstCancel := context.WithTimeout(ctx, responsesWSFirstFrameTimeout)
 	firstTyp, first, err := client.Read(firstCtx)
 	firstCancel()
 	if err != nil {
 		// 交付事实：首帧都没收到 ⇒ 一帧未写。历史行为把这条 abort 行计入放行侧
 		// （§5.2「沿用今天 abort 对同状态的口径」）——保持 sent_ambiguous，不改变
 		// 既有分表成员资格（tokens 恒 0 ⇒ cost 0，不动钱）。
-		p.record(r.Context(), reqID, groupID, 0, "", "", domain.FormatOpenAIResponsesWS, statusClientClosedRequest, domain.ErrAbort, CommitSentAmbiguous, 0, usageTuple{}, start)
+		p.record(ctx, reqID, groupID, 0, "", "", domain.FormatOpenAIResponsesWS, statusClientClosedRequest, domain.ErrAbort, CommitSentAmbiguous, 0, usageTuple{}, start)
 		return
 	}
 	// 首帧必须是合法 JSON：扫描器（duplicateTopLevelKey）与 gjson 都以 json.Valid
@@ -181,18 +181,18 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				stripTier = true // 标记：调用方预处理点（wsAttempt）删除该字段
 			case billing.TierPolicyReject:
 				wsWriteError(client, errServiceTierRejected.msg, false)
-				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+				p.recordRejected(ctx, reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}
 	}
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
-	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
+	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(first))
 	in.prevID, in.protocol, in.client = contPrevID, contProtocolWS, client
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
-		_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, err.Error())
+		_ = writeCodexInvalidBodyFrameMessage(ctx, client, err.Error())
 		wsCloseAfterError(client, false)
 		return
 	}
@@ -208,7 +208,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
-			_ = writeWSLocalError(r.Context(), client, d.local.status, d.local.msg)
+			_ = writeWSLocalError(ctx, client, d.local.status, d.local.msg)
 			wsCloseAfterError(client, queued)
 			return
 		}
@@ -229,7 +229,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 静态车道的 4xx 拒绝与耗尽文案由循环经 wsSink 写出（WS 无 HTTP 状态或 Retry-After）。
 	// Codex 拨号只有未集成（501）、本地拒绝和非判死、非 429 的 4xx 由
 	// handleCodexDialError 收尾；账号级终止交回循环判定能否换号。
-	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
+	p.failoverLoopWithPlan(ctx, w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
 		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
 			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
 		p.wsAttempt, p.wsSink, true)
@@ -328,7 +328,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSWS(st.client, r, reqID, groupID, start, sel, reqModel)
+			p.rejectBPSWS(ctx, st.client, reqID, groupID, start, sel, reqModel)
 			return 0, nil, nil, true, nil
 		}
 		cred := sel.HandleOrDetached().Credential()

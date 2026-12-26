@@ -66,8 +66,7 @@ func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time) (bool, *for
 // Wait exactly once, outside the account lease, with the original user and
 // key permits. The queue ticket accounts for capacity only. No slot watches
 // or grants are involved and the ordinary admission timeout is independent.
-func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, target admission.Target, started, earliest time.Time) (bool, *formatError) {
-	ctx := r.Context()
+func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState, model string, target admission.Target, started, earliest time.Time) (bool, *formatError) {
 	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
 	if rm == nil || p.waiting == nil || st.deliveredCommitted() {
 		return false, nil
@@ -129,7 +128,7 @@ func (p *Proxy) waitRetry(r *http.Request, st *attemptState, model string, targe
 	return true, nil
 }
 
-func (p *Proxy) rejectRetry(w http.ResponseWriter, r *http.Request, st attemptState, reqID, model string, start time.Time, e *formatError) {
+func (p *Proxy) rejectRetry(ctx context.Context, w http.ResponseWriter, st attemptState, reqID, model string, start time.Time, e *formatError) {
 	if st.client != nil {
 		w = nil
 		if e != errAdmissionCancelled {
@@ -141,5 +140,5 @@ func (p *Proxy) rejectRetry(w http.ResponseWriter, r *http.Request, st attemptSt
 		}
 		w = nil
 	}
-	p.rejectAdmission(w, r, r.Context().Value(ctxKeyReqMeta{}).(*reqMeta), reqID, model, start, e)
+	p.rejectAdmission(ctx, w, ctx.Value(ctxKeyReqMeta{}).(*reqMeta), reqID, model, start, e)
 }

@@ -105,7 +105,7 @@ func emitSearchOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Atte
 func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAISearch, reqID, start, false)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAISearch, reqID, start, false)
 	if !ok {
 		return
 	}
@@ -137,7 +137,7 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 
 	// 选号：search 自己的路由桶（openai-search 格式——候选由模板的格式能力门
 	// 给出；独立选号无会话绑定）。
-	in := p.firstRoute(r, rm, reqID, reqModel, cap(body))
+	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(body))
 	d := p.admitFirst(&in)
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(w, &in, &d, start)
@@ -146,7 +146,7 @@ func (p *Proxy) HandleSearch(w http.ResponseWriter, r *http.Request) {
 	defer leaseGuard(d.sel)
 
 	// 共享骨架在每次派发前检查固定按次价溢出；缺价仍由 applyFunctionBilling 兜底。
-	p.failoverLoopWithPlan(w, r, domain.FormatOpenAISearch, reqID, groupID, start, reqModel, body, d.sel, d.plan, d.attempt,
+	p.failoverLoopWithPlan(ctx, w, r, domain.FormatOpenAISearch, reqID, groupID, start, reqModel, body, d.sel, d.plan, d.attempt,
 		attemptState{}, p.searchAttempt, p.httpSink, true)
 }
 
@@ -205,7 +205,7 @@ func (p *Proxy) callCodexSearch(ctx context.Context, w http.ResponseWriter, r *h
 		o.Usage = AttemptUsage{CallCount: 0}
 		emitSearchOutcome(ctx, p, sel, o, rule.Kind5xx, errCodexSearchNotIntegrated.msg)
 		sel.HandleOrDetached().Release()
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, mappedFor(reqModel, sel.Model), domain.FormatOpenAISearch, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexSearchNotIntegrated.msg)
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, mappedFor(reqModel, sel.Model), domain.FormatOpenAISearch, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexSearchNotIntegrated.msg)
 		writeErr(w, errCodexSearchNotIntegrated)
 		return 0, nil, true, nil
 	}

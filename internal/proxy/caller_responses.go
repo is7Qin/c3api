@@ -48,7 +48,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	var prepared *sdkbridge.BPSPrepared
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		var err error
@@ -57,7 +57,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			if ctx.Err() != nil {
 				return 0, nil, false, ctx.Err()
 			}
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		defer prepared.Close()

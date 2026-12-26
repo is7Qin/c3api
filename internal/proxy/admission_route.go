@@ -2,6 +2,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 // firstRoute is request-local. Only REST format handlers enable a fallback;
 // search, countTokens and WS have exactly one route. No ticket retains this input.
 type firstRoute struct {
+	ctx              context.Context // ingress metadata and client cancellation, never an attempt deadline
 	r                *http.Request
 	rm               *reqMeta
 	ref              api.RouteRef
@@ -53,8 +55,8 @@ func (in *firstRoute) applyChatPrefix(plan *scheduler.AttemptPlan) {
 	}
 }
 
-func (p *Proxy) firstRoute(r *http.Request, rm *reqMeta, reqID, model string, size int) firstRoute {
-	return firstRoute{r: r, rm: rm, size: size,
+func (p *Proxy) firstRoute(ctx context.Context, r *http.Request, rm *reqMeta, reqID, model string, size int) firstRoute {
+	return firstRoute{ctx: ctx, r: r, rm: rm, size: size,
 		ref:      scheduler.RouteRefFor(rm.meta.GroupID, string(rm.format), model),
 		identity: api.AttemptPlanIdentity{RequestID: reqID, UserID: rm.meta.UserID},
 		execution: scheduler.Execution{ApplyModelMapping: rm.format != domain.FormatOpenAISearch,
@@ -102,9 +104,9 @@ func (d *firstDispatch) checkWait(in *firstRoute) bool {
 	}
 	var e *formatError
 	if !a.enforceDeadline() {
-		e = a.p.admissionInterrupted(in.r.Context(), a.peer)
+		e = a.p.admissionInterrupted(in.ctx, a.peer)
 	} else {
-		_, e = a.check(in.r.Context(), a.peer, time.Time{}, errTooMany)
+		_, e = a.check(in.ctx, a.peer, time.Time{}, errTooMany)
 	}
 	if e == nil {
 		return true
@@ -135,7 +137,7 @@ func (p *Proxy) admitFirst(in *firstRoute) (d firstDispatch) {
 			in.direct.Scope.Mode = domain.TemplateNative
 		}
 		if len(in.media.files) > 0 || native && in.nonInference { // managed reference or Files operation
-			if d.local = p.admissionInterrupted(in.r.Context(), nil); d.local != nil {
+			if d.local = p.admissionInterrupted(in.ctx, nil); d.local != nil {
 				return
 			}
 			if in.direct.Scope.Mode != domain.TemplateNative {
@@ -293,7 +295,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			d.finishWait()
 		}
 	}()
-	ctx := in.r.Context()
+	ctx := in.ctx
 	var grace time.Time
 	var immediate bool
 	for first.Busy {
@@ -350,7 +352,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			if !a.delayed && !grace.IsZero() {
 				a.delayed, a.delayedLane = true, d.conversion
 			}
-			if e = p.resumeGate(in.r, in.rm, in.ref.Model, in.size, a.peer, in.nonInference); e != nil {
+			if e = p.resumeGate(ctx, in.r, in.rm, in.ref.Model, in.size, a.peer, in.nonInference); e != nil {
 				d.local = e
 				return
 			}
@@ -397,7 +399,7 @@ func (p *Proxy) admitContinuation(in *firstRoute, d *firstDispatch) {
 	if !d.checkWait(in) {
 		return
 	}
-	d.binding, d.local = p.resolveContinuationBinding(in.r.Context(), in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, d.sel, &d.plan, d.attempt)
+	d.binding, d.local = p.resolveContinuationBinding(in.ctx, in.identity.UserID, in.ref.GroupID, in.protocol, in.prevID, d.sel, &d.plan, d.attempt)
 	if !d.checkWait(in) || d.binding == nil {
 		return
 	}
@@ -458,12 +460,12 @@ func (p *Proxy) releaseForLocalError(w http.ResponseWriter, in *firstRoute, d *f
 // WS uses a nil writer and emits its own event. Keep the existing continuation
 // audit attribution separate from capacity, revocation and shutdown rejections.
 func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispatch, start time.Time) {
-	r, rm, reqID, model := in.r, in.rm, in.identity.RequestID, in.ref.Model
+	ctx, rm, reqID, model := in.ctx, in.rm, in.identity.RequestID, in.ref.Model
 	e := d.local
 	switch e {
 	case nil:
 		p.handleSelectError(w, d.err, rm.format, d.rejected)
-		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
+		p.recordRejected(ctx, reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
 	case errFileNotFound, errFileStale, errFileUnavailable:
 		if w != nil {
 			writeErr(w, e)
@@ -480,9 +482,9 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 		if w != nil {
 			writeErr(w, e)
 		}
-		p.recordRejected(r.Context(), reqID, rm.meta.GroupID, id, model, "", rm.format, e.status, domain.Err4xx, 0, usageTuple{}, start, e.msg)
+		p.recordRejected(ctx, reqID, rm.meta.GroupID, id, model, "", rm.format, e.status, domain.Err4xx, 0, usageTuple{}, start, e.msg)
 	default:
 		p.admission.busyRejection(e, d.rejected)
-		p.rejectAdmission(w, r, rm, reqID, model, start, e)
+		p.rejectAdmission(ctx, w, rm, reqID, model, start, e)
 	}
 }
