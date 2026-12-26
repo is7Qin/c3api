@@ -209,8 +209,8 @@ func TestMultiEgressRRDispatch(t *testing.T) {
 	up := newEgressFaceUpstream(t)
 	p := newEgressPathProxy(t, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, "", false)
 	lines := installTestEgresses(t, p)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
-	in := p.firstRoute(chatReq("ck-1"), rm, "discard", "gpt-4o", 0)
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat}
+	in := p.firstRoute(t.Context(), chatReq("ck-1"), rm, "discard", "gpt-4o", 0)
 	d := p.admitFirst(&in)
 	require.NoError(t, d.err)
 	require.NotNil(t, d.sel)
@@ -236,15 +236,16 @@ func TestMultiEgressRRPrevious(t *testing.T) {
 		a.ProxyID, a.AdditionalProxyIDs = &a.Proxy.ID, []int64{8}
 		a.AdditionalProxies = []*domain.Proxy{{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7008, Enabled: true}}
 		f.reload(t)
-		rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
-		r := contResponsesReq(retryRequest).WithContext(context.WithValue(t.Context(), ctxKeyReqMeta{}, rm))
-		in := f.firstRoute(r, rm, "retry", "gpt-4o", 0)
+		rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
+		r := contResponsesReq(retryRequest)
+		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
+		in := f.firstRoute(ctx, r, rm, "retry", "gpt-4o", 0)
 		d := f.admitFirst(&in)
 		require.True(t, f.promoteFirst(&in, &d))
 		first := d.sel
 		limit := limitDecision{classified: true, previous: scheduler.DispatchedEgress(&d.plan)}
 		first.HandleOrDetached().Release()
-		next, attempt, local := f.reserveRetry(r, &d.plan, &attemptState{}, "gpt-4o", time.Now(), sdkbridge.RetryAdvice{Unsent: true}, limit)
+		next, attempt, local := f.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Now(), sdkbridge.RetryAdvice{Unsent: true}, limit)
 		require.Nil(t, local)
 		require.Nil(t, next, "the second rotating slot maps to a different line")
 		require.Zero(t, attempt)

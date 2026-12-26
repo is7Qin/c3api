@@ -467,6 +467,7 @@ func TestImagesStreamDirectBilling(t *testing.T) {
 	l := store.logs[0]
 	require.Equal(t, domain.FormatOpenAIImages, l.Format)
 	require.Equal(t, domain.ErrNone, l.ErrorType)
+	require.NotNil(t, l.TTFTMS, "图片直通按上游首帧计时")
 	require.Equal(t, int64(2), l.CallCount, "count = completed 帧数累积（partial/DONE 不计）")
 	require.Equal(t, int64(2000), l.InputTokens, "usage 取末个 completed 帧（覆盖语义）")
 	require.Equal(t, int64(8000), l.OutputTokens)
@@ -496,12 +497,19 @@ func TestImagesCodexNotIntegrated501(t *testing.T) {
 	store := &captureLogStore{}
 	p := newTestProxyTplTimeoutLogs(t, tpl, 1, true, 30*time.Second, store, nil)
 
+	meta := activeKey(7, 23, 10)
+	meta.UserMaxConc, meta.KeyMaxConc = 1, 1
+	p.auth.Upsert("ck-7", meta)
 	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"gpt-image-1","prompt":"x"}`))
-	req.Header.Set("Authorization", "Bearer ck-1")
+	req.Header.Set("Authorization", "Bearer ck-7")
+	req.RemoteAddr = "192.0.2.7:9000"
 	rec := httptest.NewRecorder()
 	p.HandleImagesGenerations(rec, req)
 
 	require.Equal(t, http.StatusNotImplemented, rec.Code, "codex 未接入必须显式 501：body=%s", rec.Body.String())
+	require.Zero(t, p.Inflight())
+	require.Zero(t, p.auth.InFlightUsers()[23])
+	require.Zero(t, p.auth.gate.store.Load().keys[7].Load())
 	require.Contains(t, rec.Body.String(), "adapter not wired", "501 文案 = 装配缺失")
 	require.Zero(t, hits.Load(), "未接入不得转发上游")
 	require.NoError(t, p.rec.Close(context.Background()))
@@ -511,6 +519,10 @@ func TestImagesCodexNotIntegrated501(t *testing.T) {
 	defer store.mu.Unlock()
 	require.Len(t, store.logs, 1, "501 拒绝必须记一条 err_logs")
 	l := store.logs[0]
+	require.Equal(t, int64(1), l.AccountID)
+	require.Equal(t, int64(7), l.KeyID)
+	require.Equal(t, int64(23), l.UserID)
+	require.Equal(t, "192.0.2.7", l.ClientIP)
 	require.Equal(t, domain.ErrBilling, l.ErrorType, "post-Select 拒绝 error_type=billing（与 402 缺价预检同型）")
 	require.Equal(t, http.StatusNotImplemented, l.StatusCode)
 	require.Equal(t, domain.FormatOpenAIImages, l.Format)

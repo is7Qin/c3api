@@ -639,7 +639,7 @@ func TestToolCountClampPerAttempt(t *testing.T) {
 				usageTuple{tools: tc.tools}, time.Now())
 			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount, "每类钳到 10_000")
 			require.Equal(t, domain.MaxToolCallCountPerAttempt, l.ToolCalls.WebSearch)
-			p.applyBilling(l)
+			p.applyBilling(t.Context(), l, 0, nil)
 			require.Equal(t, int64(1e11), l.Cost, "10_000 × 1e7 单位 = 1e11")
 		})
 	}
@@ -656,7 +656,7 @@ func TestAnthropicToolCountClamped(t *testing.T) {
 	l := p.buildLog("r1", 1, 2, "gpt-4o", "", domain.FormatAnthropic, 200, domain.ErrNone,
 		usageTuple{tools: domain.ToolCallCounts{WebSearch: 1e12}}, time.Now())
 	require.Equal(t, domain.MaxToolCallCountPerAttempt, l.CallCount)
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Equal(t, int64(1e11), l.Cost)
 }
 

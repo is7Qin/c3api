@@ -168,7 +168,7 @@ func newRoundBillingEnv(t *testing.T, ft wsRelayTransport, first []byte, logPath
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 归属注入（生产由 guardPipeline 写入）：logWithCtx 靠它盖 user_id/key_id，
 		// 没有它 DeductQuota(keyID=0) 恒 no-op（额度面就观测不到了）。
-		rm := &reqMeta{meta: quotaKey}
+		rm := &reqMeta{meta: projectKey(quotaKey)}
 		r = r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, rm))
 		client, aerr := websocket.Accept(w, r, &websocket.AcceptOptions{
 			CompressionMode: websocket.CompressionContextTakeover,

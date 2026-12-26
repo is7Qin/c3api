@@ -136,7 +136,7 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 	p.observeDispatchOutcome(r.Context(), out, nil)
 	l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, code, domain.Err4xx, usageTuple{}, start))
 	l.ErrorMessage = optionalMessage(em)
-	p.finish(sel, l)
+	p.finish(r.Context(), start, sel, l)
 	then, punish := p.sched.Classify(rule.Event{AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code, Model: sel.Model, ErrorMessage: em})
 	if punish {
 		p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)

@@ -40,6 +40,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/risk"
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
@@ -152,7 +153,7 @@ func (r *round) roll(now time.Time) {
 		r.ws.last = r.ws.active
 	}
 	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
-	r.ws.lifecycleID, r.ws.unsolicited, r.ws.riskStale, r.ws.started = false, false, false, 0
+	r.ws.lifecycleID, r.ws.unsolicited, r.ws.riskExcluded, r.ws.started = false, false, false, 0
 	r.index++
 	r.StartedAt = now
 	r.state = RoundOpen
@@ -216,7 +217,7 @@ func (r *round) observeWSTerminal(p *Proxy, event *wsLifecycle, sel *api.Selecti
 // 持久累加进 keys.quota_used，重复结算 = 配额被重复消耗（钱只扣一次，但限流
 // 误伤）。成本 = 一次 bool 判断。
 //
-// 顺序与既有 finish 同序（applyBilling → Record → DeductQuota → AddQuota）：
+// WS 保持逐轮顺序（applyBilling → Record → DeductQuota → AddQuota），与 HTTP 的先扣后记不同：
 // Record 只入内存队列，DeductQuota 紧随其后做内存准入扣减——不新增时序语义。
 // **永不 Release**：Selection 租约是连接级的，release 只在连接收尾的 defer 调
 // 一次（§6.4；release 本身已是 CAS 幂等，故不新增 guard）。
@@ -228,11 +229,12 @@ func (r *round) settle(ctx context.Context, p *Proxy, sel *api.Selection, l *dom
 	// ACK 或首次下行写失败时，已观测到工具计数也不代表本轮已交付。
 	billable := logBillable(l)
 	if billable {
-		if l.CacheReadTokens > 0 && !r.ws.unsolicited && !r.ws.riskStale && p.risk != nil && p.bill != nil && p.bill.Resolver != nil {
-			rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
-			l.BillCacheAsInput = rm.riskMatch(p.risk, r.ws.started)
+		var started int64
+		var memo *risk.Identity
+		if !r.ws.unsolicited && !r.ws.riskExcluded && r.ws.creates != nil {
+			started, memo = r.ws.started, &r.ws.creates.identity
 		}
-		p.applyBilling(l)
+		p.applyBilling(ctx, l, started, memo)
 	}
 	if p.cfg.UsageCapture {
 		// WS 错误在生成 ErrorMessage 时脱敏（截断前），这里不再处理已截断的文本。
@@ -267,7 +269,7 @@ func (r *round) usageSnapshot() usageTuple {
 //   - started 传 r.StartedAt ⇒ LatencyMS = 本轮到结算的耗时（不是连接总时长）；
 //   - CreatedAt 覆盖为轮起点（buildLog 默认落库时刻——单轮车道保持该默认，
 //     多轮车道的 created_at 必须是轮起点，见 createdAt 注释）；
-//   - TTFTMS 取本轮首帧耗时（buildLog 不设该列；ctx 里那份是连接级的）。
+//   - TTFTMS 取本轮首帧耗时，无首帧则 nil；不跨轮继承。
 //
 // u 形参**保留**（调用点零改动：round.go/ws_report.go/ws_relay.go/round_test.go
 // 仍传 r.usage/rd.usage；token 分量由实参给），函数体内只用 round.counts 覆盖

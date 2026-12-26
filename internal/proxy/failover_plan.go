@@ -112,7 +112,7 @@ func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection,
 // the dispatch budget. Only an unsent turn's positive hint gates all further
 // reservations. Other 429 hints affect the final HTTP response only.
 // A nil selection with no local rejection keeps the last upstream failure.
-func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *attemptState, model string, started time.Time, a sdkbridge.RetryAdvice, limit limitDecision) (next *api.Selection, attempt api.Attempt, local *formatError) {
+func (p *Proxy) reserveRetry(ctx context.Context, r *http.Request, plan *scheduler.AttemptPlan, st *attemptState, model string, started time.Time, a sdkbridge.RetryAdvice, limit limitDecision) (next *api.Selection, attempt api.Attempt, local *formatError) {
 	if a.Forbidden || a.Unsent && (!limit.classified || a.InvalidHint || st.turnRetryUsed) {
 		return nil, api.Attempt{}, nil
 	}
@@ -126,7 +126,7 @@ func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *a
 	// An expired shared budget leaves the last dispatch authoritative. Do not
 	// reserve a candidate whose price check could replace that failure.
 	if st.turnRetryUsed {
-		if ok, e := p.retryReady(r.Context(), st.retryDeadline); !ok {
+		if ok, e := p.retryReady(ctx, st.retryDeadline); !ok {
 			return nil, api.Attempt{}, e
 		}
 	}
@@ -139,7 +139,7 @@ func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *a
 		}
 	}
 	if next == nil {
-		if ok, local := p.waitRetry(r, st, model, scheduler.PreviousTarget(plan), started, earliest); !ok {
+		if ok, local := p.waitRetry(ctx, r, st, model, scheduler.PreviousTarget(plan), started, earliest); !ok {
 			return nil, api.Attempt{}, local
 		}
 		if !earliest.IsZero() {
@@ -153,15 +153,15 @@ func (p *Proxy) reserveRetry(r *http.Request, plan *scheduler.AttemptPlan, st *a
 	}
 	if next != nil {
 		// 换号即换一份 SDK 派生结果，包含从多出口换到单出口的情况。
-		if rm, ok := r.Context().Value(ctxKeyReqMeta{}).(*reqMeta); ok {
+		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
 			rm.bookKey = sdkbridge.BookKey{}
 		}
 		if repeat {
-			if scheduler.SamePreviousEgress(plan, limit.previous, requestEgressHint(r, plan, next)) {
+			if scheduler.SamePreviousEgress(plan, limit.previous, requestEgressHint(ctx, plan, next)) {
 				return next, attempt, nil
 			}
 			// No new attempt: exhaust the original 429 with its own body and hint.
-		} else if local = p.finalizeEgress(r, plan, next); local == nil {
+		} else if local = p.finalizeEgress(ctx, plan, next); local == nil {
 			return next, attempt, nil
 		}
 		next.HandleOrDetached().Release()

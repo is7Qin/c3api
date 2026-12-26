@@ -61,6 +61,33 @@ func newAdmissionRoute(t *testing.T, formats ...domain.RequestFormat) *admission
 	return f
 }
 
+type admissionOwnerCaller struct {
+	UpstreamCaller
+	req *http.Request
+	ctx context.Context
+}
+
+func (c *admissionOwnerCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, group int64,
+	start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
+	c.req, c.ctx = r, ctx
+	return c.UpstreamCaller.Call(ctx, w, r, id, group, start, sel, cred, body, stream)
+}
+
+func TestAdmissionOwnerDispatch(t *testing.T) {
+	f := newAdmissionRoute(t, domain.FormatOpenAIChat)
+	caller := &admissionOwnerCaller{UpstreamCaller: f.callers[domain.FormatOpenAIChat]}
+	f.callers[domain.FormatOpenAIChat] = caller
+	r, w := chatReq("ck-1"), httptest.NewRecorder()
+	f.HandleChat(w, r)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Same(t, r, caller.req, "dispatch must not replace the transport request")
+	require.Nil(t, r.Context().Value(ctxKeyReqMeta{}))
+	require.NotNil(t, dispatchFromContext(caller.ctx))
+	rm, _ := caller.ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
+	require.NotNil(t, rm)
+	require.EqualValues(t, 1, rm.meta.KeyID)
+}
+
 func (f *admissionFixture) key(raw string, id int64, converts ...domain.ProtocolConvert) {
 	m := activeKey(id, id, 10)
 	m.UserMaxConc, m.KeyMaxConc = 1, 1
@@ -169,8 +196,8 @@ func TestNoAccountReasons(t *testing.T) {
 	}
 	t.Run("no scan evidence", func(t *testing.T) {
 		f := newAdmissionRoute(t, chat)
-		r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
-		in := f.firstRoute(r, rm, "no-plan", "gpt-4o", 0)
+		ctx, r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+		in := f.firstRoute(ctx, r, rm, "no-plan", "gpt-4o", 0)
 		for _, tc := range []struct {
 			err    error
 			status int
@@ -361,7 +388,7 @@ func TestAdmissionRouteTransfersBackToGate(t *testing.T) {
 		w := httptest.NewRecorder()
 		go f.HandleChat(w, chatReq("ck-1"))
 		size := f.parked(t)
-		_, gate := holdAdmissionGate(t, f.Proxy, "ck-1")
+		_, _, gate := holdAdmissionGate(t, f.Proxy, "ck-1")
 		a.Handle.Release()
 		requireGateDepth(t, f.Proxy, 1, size)
 		require.EqualValues(t, 1, f.admission.user.Load())
@@ -504,8 +531,8 @@ func TestConvertedResponsesHeldNativeNeverWatched(t *testing.T) {
 	f.replaceWithBPS(t, 1)
 	_, a := f.hold(t, domain.FormatOpenAIResponses)
 	require.EqualValues(t, 1, a.AccountID, "native Responses can reserve BPS")
-	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
-	in := f.firstRoute(r, rm, "converted", "gpt-4o", 32)
+	ctx, r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+	in := f.firstRoute(ctx, r, rm, "converted", "gpt-4o", 32)
 	in.fallback = domain.ProtocolConvertChatToResp
 	q := f.waiting.Begin(1, 1, 1, 1, 32)
 	require.NotNil(t, q)
@@ -659,8 +686,8 @@ func TestAdmissionRouteConvertedFallback(t *testing.T) {
 
 func TestAdmissionRoutePeerObserverOnlyOnPark(t *testing.T) {
 	f := newAdmissionRoute(t, domain.FormatOpenAIChat)
-	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
-	in := f.firstRoute(r, rm, "queued", "gpt-4o", 512)
+	ctx, r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+	in := f.firstRoute(ctx, r, rm, "queued", "gpt-4o", 512)
 	in.client = dialPatchWS(t, newPatchWSUpstream(t, &patchWSHooks{}), nil)
 	defer rm.closeWS(in.client)
 	ready := f.admitFirst(&in)
@@ -824,9 +851,9 @@ func TestAdmissionContinuationModelLessPin(t *testing.T) {
 		f.reload(t)
 		f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(format), "gpt-4o"), nil)
 		_, bound := f.hold(t, format)
-		r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+		ctx, r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
 		rm.format = format
-		in := f.firstRoute(r, rm, "req", "", 32)
+		in := f.firstRoute(ctx, r, rm, "req", "", 32)
 		in.ref.RouteClassID = bound.RouteClassID
 		in.pin = &scheduler.AdmissionPin{AccountID: bound.AccountID, Fingerprint: bound.CandidateFingerprint, IdentityRevision: bound.IdentityRevision}
 		d := f.admitFirst(&in)
@@ -994,7 +1021,7 @@ func TestAdmissionAffinityGraceNeverRenews(t *testing.T) {
 		go func() { f.HandleChat(w, stickyChat("ck-1")); close(done) }()
 		size := f.parked(t)
 		<-time.After(100 * time.Millisecond)
-		_, gate := holdAdmissionGate(t, f.Proxy, "ck-1")
+		_, _, gate := holdAdmissionGate(t, f.Proxy, "ck-1")
 		a.Handle.Release()
 		requireGateDepth(t, f.Proxy, 1, size)
 		f.hold(t, domain.FormatOpenAIChat) // another request wins the account before gate promotion
@@ -1014,8 +1041,8 @@ func TestAdmissionAffinityDoesNotSerializeSlots(t *testing.T) {
 	f.accounts[0].MaxConcurrency = 2
 	f.reload(t)
 	publishAdmissionAffinity(f.Proxy, domain.FormatOpenAIResponses, 1)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses, HasAffinity: true, AffinityHash: 42}
-	in := f.firstRoute(contResponsesReq(`{}`), rm, "a", "gpt-4o", 2)
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses, HasAffinity: true, AffinityHash: 42}
+	in := f.firstRoute(t.Context(), contResponsesReq(`{}`), rm, "a", "gpt-4o", 2)
 	a := f.admitFirst(&in)
 	require.NotNil(t, a.sel)
 	defer a.release()
@@ -1035,7 +1062,7 @@ func admissionBench(tb testing.TB, affinity bool) (direct, enabled func()) {
 	p.cfg.AffinityWaitTimeout, p.cfg.ConcurrencyWaitTimeout = 150*time.Millisecond, 2*time.Second
 	p.waiting = admission.New(8)
 	publishAdmissionAffinity(p, domain.FormatOpenAIChat, 1)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat, HasAffinity: affinity, AffinityHash: 42}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat, HasAffinity: affinity, AffinityHash: 42}
 	r := chatReq("ck-1")
 	const id = "0123456789abcdef0123456789abcdef"
 	direct = func() {
@@ -1046,7 +1073,7 @@ func admissionBench(tb testing.TB, affinity bool) (direct, enabled func()) {
 		s.Handle.Release()
 	}
 	enabled = func() {
-		in := p.firstRoute(r, rm, id, "gpt-4o", 512)
+		in := p.firstRoute(r.Context(), r, rm, id, "gpt-4o", 512)
 		d := p.admitFirst(&in)
 		if d.sel == nil {
 			panic("admission failed")

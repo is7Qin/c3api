@@ -123,9 +123,6 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 		// gemini 上游没有缓存写（cc）/宿主工具（calls/tools）信号：显式零值。
 		u := usageTuple{it: it, ot: ot, cr: cr, cc: 0, cc1h: 0, calls: 0, tools: domain.ToolCallCounts{}}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
 		if err != nil {
 			err = redactStreamPayload(err, upstreamKeyOf(sel))
@@ -411,7 +408,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 			logx.String("gemini_action", geminiActionCountTokens),
 			logx.String("gemini_lane", geminiLane(true)))
 	}
-	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatGemini, reqID, start, true)
 	if !ok {
 		return
 	}
@@ -439,7 +436,7 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	// 生成可用写死动作的模板，计数则必须展开 {action}，否则会把计数发成生成。
-	in := p.firstRoute(r, rm, reqID, model, cap(body))
+	in := p.firstRoute(ctx, r, rm, reqID, model, cap(body))
 	in.direct.Required = domain.TransportDynamicAction
 	in.nonInference = true
 	d := p.admitFirst(&in)
@@ -472,6 +469,6 @@ func (p *Proxy) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) 
 	// 分支）。照抄 search 的零值 `attemptState{}` 会让耗尽面退回 chat 形状
 	// （`{"error":{"message","type"}}`）——search 能照抄是因为它的客户端面就是
 	// OpenAI 形状，gemini 不是。
-	p.failoverLoopWithPlan(w, r, domain.FormatGemini, reqID, groupID, start, model, body, d.sel, d.plan, d.attempt,
+	p.failoverLoopWithPlan(ctx, w, r, domain.FormatGemini, reqID, groupID, start, model, body, d.sel, d.plan, d.attempt,
 		attemptState{format: domain.FormatGemini}, &geminiCountTokensAttempt{p: p}, &geminiCountTokensSink{}, false)
 }

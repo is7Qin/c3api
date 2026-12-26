@@ -120,9 +120,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 	// 之后不再变 ⇒ 语义正好是"产生首字节那条腿的传输"。转换车道绕过本函数
 	// （直接调 core），因此天然不写头。
 	w.Header().Set(headerUpstreamTransport, sel.CodexResponsesTransport.Name())
-	// 客户端请求模型（日志口径）：gjson 顶层提取（与 typed 流式路径同款，
-	// 1 次分配；codex 分支无完整 params 解析）。
-	reqModel := gjson.GetBytes(body, "model").String()
+	reqModel, _ := directRequestModel(ctx, body)
 	if p.codex == nil {
 		// 适配层未装配（SetCodex 未调用）：显式 501（防 nil 误走凭据缺失 502）。
 		o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, usageTuple{}, nil))
@@ -133,7 +131,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 		o.BusinessFrameSent = false
 		emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: errCodexResponsesNotIntegrated.msg})
 		sel.HandleOrDetached().Release()
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexResponsesNotIntegrated.msg)
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexResponsesNotIntegrated.msg)
 		if delivery.isCommitted() {
 			// 已提交 wire（§5.4 / §13 B1）：记录面不变，错误面只写一组 Responses 错误帧。
 			writeCommittedStreamError(w, domain.FormatOpenAIResponses, errCodexResponsesNotIntegrated.msg)
@@ -281,6 +279,15 @@ func codexResponsesError(ctx context.Context, err error, source responseErrorSou
 	return err
 }
 
+// Both dispatched lanes supply the current wire model (after conversion, if
+// any). Standalone core calls can supply a logging name unrelated to the body.
+func setCodexModel(ctx context.Context, body []byte, current, target string) ([]byte, error) {
+	if dispatchFromContext(ctx) == nil {
+		return setModel(body, target)
+	}
+	return setKnownModel(body, current, target)
+}
+
 // nonstreamCodexResponses 直连 codex resp 非流式（薄封装 core：注入直连 output——
 // 合成体原样透传、日志口径 openai-responses）。直连路径逐字节不变。
 func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte) (int, []byte, bool, error) {
@@ -296,7 +303,7 @@ func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWrit
 // ——本层不读也不回写。
 // 日志 Format 由 out.LogFormat() 自报。
 func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, out codexRespBody) (int, []byte, bool, error) {
-	streamBody, err := setModel(body, sel.Model)
+	streamBody, err := setCodexModel(ctx, body, reqModel, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -365,7 +372,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 	o.BusinessFrameSent = true
 	o.Terminal = true
 	emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.KindOK})
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), out.LogFormat(), http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), out.LogFormat(), http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
 	return http.StatusOK, nil, true, nil
 }
 
@@ -405,7 +412,7 @@ func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbrid
 func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery *streamDelivery) (int, []byte, bool, error) {
 	ctx, cancel := p.streamBudgetCtx(ctx)
 	defer cancel()
-	streamBody, err := setModel(body, sel.Model)
+	streamBody, err := setCodexModel(ctx, body, reqModel, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -471,14 +478,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
-	streamCtx := ctx // immutable: the post-relay TTFT context must not escape into callbacks
 	backend := sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend
 	observeError := func(data []byte) {
 		if backend {
 			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
 		}
 		if p.risk.CanObserve() {
-			p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
+			p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
 		}
 	}
 	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
@@ -508,11 +514,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				if plan.mapper != nil {
 					observeError(ev.Data)
 				} else if p.risk.CanObserve() {
-					p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
+					p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
 				}
 			} else if (info.Rejected || info.Terminal && !info.usageTerminal()) && p.risk.CanObserve() {
 				// Raw source bytes survive a mapping/drop only for this callback.
-				p.riskHTTPCode(streamCtx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
+				p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskTerminalFrame))
 			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
 			counts.onFrame(info.Kind, ev.Data)
@@ -599,9 +605,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		sel.HandleOrDetached().StepIdentity()
 	}
 	ttft := sample.ttft
-	if ttft != nil {
-		ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-	}
 	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
@@ -635,7 +638,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			o.BusinessFrameSent = true
 			o.Terminal = true
 			emitCodexOutcome(ctx, p, sel, o, nil)
-			p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start)), commitStateFor(framesSent, writeFailed, true)))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start))
+			l.TTFTMS = ttft
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
 			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
@@ -671,7 +676,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if f.ET == domain.ErrAbort {
 			// 0c 客户端侧结束（下行写不进去）：abort 行 + 不投递健康事件。
 			// clientCancel 由归因派生（序 0c ⇒ abort）。
-			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
+			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
 			return 0, nil, true, nil
 		}
 		if out.Committed() {
@@ -693,8 +698,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		o.Terminal = true
 		emitCodexOutcome(ctx, p, sel, o, timeoutHealth(f, framesSent))
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
+		l.TTFTMS = ttft
 		l.ErrorMessage = f.message()
-		p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+		p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 		return f.handled(readErr)
 	}
 	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
@@ -704,7 +710,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	o.BusinessFrameSent = true
 	o.Terminal = true
 	emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.KindOK})
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrNone, ut, start)), CommitResponseStarted))
+	l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrNone, ut, start))
+	l.TTFTMS = ttft
+	p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 	return http.StatusOK, nil, true, nil
 }
 

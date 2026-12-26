@@ -313,14 +313,13 @@ func (p *Proxy) SetInstancesProvider(inst InstancesProvider) {
 	p.auth.SetInstancesProvider(inst)
 }
 
-// finish 收尾：释放并发槽 + 额度扣减（后扣模型，usage 已知）+ 计费计算 +
-// 记录用量（凡持有并发槽的路径必调）。无额度 key 无内存计数器 → 扣减
-// no-op（恒 0）。落库路由统一走 routeLog（分表原则：不计费不入 usage_logs）。
-func (p *Proxy) finish(sel *api.Selection, l *domain.UsageLog) {
+// finish 先释放并发槽，再计价、扣配额和记录用量。start 始终是准入前的请求起点，
+// 不随重试更新；ctx 和起点只同步借用，不写入待入队行。
+func (p *Proxy) finish(ctx context.Context, start time.Time, sel *api.Selection, l *domain.UsageLog) {
 	if sel != nil {
 		sel.HandleOrDetached().Release()
 	}
-	p.recordAttemptLog(sel, l)
+	p.recordAttemptLog(ctx, start, sel, l)
 }
 
 // recordAttemptLog 落账（计费 + 供应商盖章 + 入库），**不动并发槽**。
@@ -328,9 +327,9 @@ func (p *Proxy) finish(sel *api.Selection, l *domain.UsageLog) {
 // 拆出来的唯一理由：账号级终止的失败行要落，但请求还要换号继续——槽必须由
 // 故障转移循环在重试前统一释放（finish 会在这里就 Release，导致循环的
 // "release exactly once before retry" 变成双释放）。
-func (p *Proxy) recordAttemptLog(sel *api.Selection, l *domain.UsageLog) {
+func (p *Proxy) recordAttemptLog(ctx context.Context, start time.Time, sel *api.Selection, l *domain.UsageLog) {
 	if l != nil {
-		p.applyBilling(l)
+		p.applyBilling(ctx, l, start.UnixNano(), nil)
 		if p.cfg.BillingCapture {
 			delta := p.auth.DeductQuota(l.KeyID, l.Cost)
 			if delta > 0 && p.rec != nil {
@@ -359,9 +358,7 @@ func pricingPromptTokens(l *domain.UsageLog) int64 {
 }
 
 // applyBilling 计费计算（统一 PriceEntry/variants 解析，零 DB）。
-func (p *Proxy) applyBilling(l *domain.UsageLog) {
-	marked := l.BillCacheAsInput
-	l.BillCacheAsInput = false
+func (p *Proxy) applyBilling(ctx context.Context, l *domain.UsageLog, started int64, memo *risk.Identity) {
 	if p.bill == nil || p.bill.Resolver == nil {
 		return
 	}
@@ -392,7 +389,7 @@ func (p *Proxy) applyBilling(l *domain.UsageLog) {
 	}
 	// Tier selection uses gross prompt tokens, invariant under the split. Only
 	// the billable row changes, before price snapshots, costs and quota.
-	if marked && l.CacheReadTokens > 0 && logBillable(l) {
+	if l.CacheReadTokens > 0 && logBillable(l) && p.riskMatch(ctx, l.KeyID, started, memo) {
 		if l.InputTokens > math.MaxInt64-l.CacheReadTokens {
 			p.billingOverflow(l)
 			return
@@ -762,8 +759,7 @@ func (p *Proxy) recordRejected(ctx context.Context, reqID string, groupID, accou
 		m := domain.TruncateErrMsg(msg)
 		l.ErrorMessage = &m
 	}
-	l.BillCacheAsInput = false // Local rejects do not pass through applyBilling.
-	p.enqueueRejectedErr(l)    // 明细（err_logs 普通队列：风暴采样丢弃面）
+	p.enqueueRejectedErr(l) // 明细（err_logs 普通队列：风暴采样丢弃面）
 }
 
 // enqueueRejectedErr 拒绝行投递（架构审查：拒绝类行走普通队列——风暴采样
@@ -781,7 +777,6 @@ func (p *Proxy) recordLog(l *domain.UsageLog) {
 	if !p.cfg.UsageCapture {
 		return
 	}
-	l.BillCacheAsInput = false // No pricing on this path.
 	p.routeLog(l)
 }
 
@@ -905,19 +900,28 @@ func (p *Proxy) enqueueErrLog(l *domain.UsageLog) {
 	}
 }
 
-// ctxKeyReqMeta 是请求元数据的 context 键（handleFormat 写入；日志归属读取）。
-// 单键单值（GC 削减 原 meta/tier 两次 WithValue+WithContext 合并为一次）：
-// 携带鉴权 KeyMeta 与归一化 service_tier；hasTier 保持非计费路径 BillingTier
-// 空语义（计费全关不写入 hasTier → 日志 BillingTier 恒空）。
+// ctxKeyReqMeta 由 guardPipeline 在入口 ctx 绑定一次，不写回传输请求。
+// 同一个 reqMeta 携带归属与归一化 service_tier；hasTier 保持非计费路径 BillingTier 空语义。
 type ctxKeyReqMeta struct{}
 
-// ctxKeyTTFT 是 TTFT 采集的 context 键（caller 流式首 chunk 写入；日志读取——
-// 先例 ctxKeyReqMeta）。值 *int64（首 token 时间毫秒）；仅流式首帧到达后写入，
-// 非流式/失败/无首 token 路径无值 → 日志 TTFTMS 恒 nil（NULL 落库）。
-type ctxKeyTTFT struct{}
+// admittedKey 只保留鉴权后仍要用的事实。状态、组资格和额度每次用当次完整 KeyMeta 校验。
+type admittedKey struct {
+	KeyID, UserID, GroupID  int64
+	UserMaxConc, KeyMaxConc int
+	ProtocolConverts        []domain.ProtocolConvert
+	ServiceTierForce        *domain.ServiceTierForceMatcher
+}
+
+func projectKey(m domain.KeyMeta) admittedKey {
+	return admittedKey{
+		KeyID: m.KeyID, UserID: m.UserID, GroupID: m.GroupID,
+		UserMaxConc: m.UserMaxConc, KeyMaxConc: m.KeyMaxConc,
+		ProtocolConverts: m.ProtocolConverts, ServiceTierForce: m.ServiceTierForce,
+	}
+}
 
 type reqMeta struct {
-	meta         domain.KeyMeta
+	meta         admittedKey
 	held         gatePermits          // 当前持有的实际计数器；等待期间为空。
 	wait         *admissionWait       // 只在首次受阻时创建；读体期间暂停预算。
 	format       domain.RequestFormat // 重验时只比较本客户端的有效转换方向。
@@ -930,12 +934,10 @@ type reqMeta struct {
 	// （logWithCtx 的 payer_kind/payer_id），结算侧永不重解析。
 	payerID int64
 	// 分组级 service_tier 强制覆盖决议（读请求阶段记录，与计费装配无关）：
-	// forceTier/forceWire = 命中后的计费档位与线上值；forceHit = 是否命中；
+	// forceTier = 命中后的归一化档位，TierAuto 表示未命中，不注入 wire。
 	// forceDefer = 命中且最终可能落在 responses 且全局策略非空 —— policy 延迟到
 	// 路由定稿后执行（零值 = 未命中/非延迟，语义与现状一致）。
 	forceTier   billing.Tier
-	forceWire   string
-	forceHit    bool
 	forceDefer  bool
 	hasTier     bool
 	freeOnly    bool // guardPipeline 仅靠免费倍率放行；与 payerID 一起冻结，含 WS 后续轮。
@@ -958,9 +960,9 @@ type reqMeta struct {
 	// unlike convHeader. Body aliases reuse convBody, not the whole JSON.
 	ingressHeaders http.Header
 	bodyKey        uint8 // frameAffinityKeys index, valid only when convBody is present
+	headerKey      uint8 // selected sessionHeaders index + 1; zero means no header
+	plainModel     bool  // direct REST model is a validated, non-empty, unescaped string
 	riskObserved   bool
-	billingRisk    *risk.Engine // HTTP only; WS settles each confirmed round separately.
-	requestStart   int64        // Unix nanoseconds, before guard/admission
 }
 
 // payerKindOrg 是 usage_logs.payer_kind 的**唯一非 NULL 值**（spec 2026-12-12
@@ -975,8 +977,7 @@ const payerKindOrg = domain.PayerKindOrg
 // logWithCtx 从 ctx 读请求元数据填日志归属（user_id/key_id；context 传递
 // ——不改变 Call/buildLog 签名；无 KeyMeta 的路径保持 0）+ 客户端 IP
 // （client_ip——guardPipeline 入口提取，全部日志路径恒带）+ service_tier
-// 归一化值填 BillingTier（计费启用路径；无 tier 的路径保持空）+ TTFT（流式
-// 首 chunk 采集；非流式/失败路径无值 → nil）+ **付款主体出生快照**
+// 归一化值填 BillingTier（计费启用路径；无 tier 的路径保持空）+ **付款主体出生快照**
 // （payer_kind/payer_id，K2：唯一写点）。rm 为指针（handleFormat 原地补
 // tier，单次 context 写入；全程请求 goroutine 内同步访问）。
 func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
@@ -985,9 +986,6 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 		l.KeyID = rm.meta.KeyID
 		l.ClientIP = rm.clientIP
 		l.FreeOnly = rm.freeOnly
-		if l.CacheReadTokens > 0 && !rm.riskObserved && rm.billingRisk != nil {
-			l.BillCacheAsInput = rm.riskMatch(rm.billingRisk, rm.requestStart)
-		}
 		if rm.hasTier {
 			l.BillingTier = rm.tier.String()
 		}
@@ -1003,9 +1001,6 @@ func logWithCtx(ctx context.Context, l *domain.UsageLog) *domain.UsageLog {
 			l.PayerKind = &kind
 			l.PayerID = &id
 		}
-	}
-	if ttft, ok := ctx.Value(ctxKeyTTFT{}).(*int64); ok {
-		l.TTFTMS = ttft
 	}
 	return l
 }
@@ -1141,7 +1136,7 @@ type usageTuple struct {
 //
 // commit 是本次尝试的交付事实（§5.2：计费资格由它决定，不再由 error_type
 // 决定）：写过业务帧的失败照常计费（sent_ambiguous），一帧未写出的失败不计费。
-func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, u usageTuple, commit CommitState, err error) {
+func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, u usageTuple, ttft *int64, commit CommitState, err error) {
 	// 日志面脱敏（spec custom-request-patch §8「落库/打日志前」）：上游在流内错误
 	// 载荷（sserelay.PayloadError.Message）里回显的账号 key 不得进进程日志。
 	// 只在中止路径（罕见）且命中时改字段形态；其余保持 logx.Error(err) 原样。
@@ -1151,11 +1146,12 @@ func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int
 	}
 	p.log.Warn("upstream stream aborted", logx.String("request_id", reqID), warnErr)
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, 200, domain.ErrAbort, u, start)), commit)
+	l.TTFTMS = ttft
 	// 中止行必须留因（§3.2）：abort 落可读结论，**不**落库内部文案（用户实证：
 	// 该列出现 `failed to get reader: failed to read frame header: EOF`）。原始
 	// error 仍在上一行的进程日志里（Warn，含完整错误链），不在用户可见字段。
 	l.ErrorMessage = userFacingFailureMessage(domain.ErrAbort, err)
-	p.finish(sel, l)
+	p.finish(ctx, start, sel, l)
 }
 
 // handleSelectError 选号失败写出（format 是**客户端**协议：gemini 走 google
@@ -1385,8 +1381,8 @@ var (
 // 顶层重复的 `model`/`stream` 不在这里判——那一条在 <b>handleFormat 入口</b>
 // 统一拒（caller.go 的 JSON 分支），覆盖流式与非流式、原生与转换；此处再判一遍
 // 只会让每请求多扫一份 body。
-func validateNonStreamBody(body []byte) error {
-	if !isJSONObjectRoot(body) || gjson.GetBytes(body, "model").Type != gjson.String {
+func validateNonStreamBody(body []byte, validated bool) error {
+	if !validated && (!isJSONObjectRoot(body) || gjson.GetBytes(body, "model").Type != gjson.String) {
 		return errBodyModelString
 	}
 	return nil
@@ -1407,26 +1403,56 @@ func duplicateTopLevelKey(body []byte, keys []string) string {
 // scanUniqueTopLevelKeys 同时按需收集原始值切片（不跨帧持有），避免 WS 校验模型再扫一遍。
 // keys 至多 64 个（uint64 位图）。只定位顶层字段，不代替入口或 SDK 的 JSON 校验。
 func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string {
-	dup, _ := scanTopLevelFields(body, keys, values, nil, false, nil)
+	dup, _ := scanTopLevelFields(body, keys, values, nil, false)
 	return dup
 }
 
-// scanRequestFields 在 json.Valid 后遍历顶层。敏感键按逻辑名称查重（位图上限 64），
-// 六个入口值按裸键首现取原片。即使值已齐也要扫到对象结束，以免漏掉尾部重复。
-// chat 只允许从 true 变 false：遇转义键名、重复身份键或不明确的 messages 即放弃借用。
-// bps 单独收集逻辑名称 conversation_id、session_id，不能改变六个裸键的语义。
-func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool, bps *[2][]byte) (dup string, messages []byte) {
-	if vals != nil {
-		*vals = [6][]byte{}
-	}
-	if bps != nil {
-		*bps = [2][]byte{}
-	}
-	return scanTopLevelFields(body, sensitive, nil, vals, chat, bps)
+// Only Chat borrows messages. Responses REST selects the BPS identity from
+// decoded aliases separately from the literal fields used for affinity.
+type ingressHints struct {
+	messages []byte
+	bps      [2][]byte
+	previous previousResponseField
 }
 
-// Unique keys use decoded names. The six REST fields keep their first literal spelling.
-func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]byte, chat bool, bps *[2][]byte) (dup string, messages []byte) {
+// Offsets refer only to the original body. Materialize an owned ID after
+// validation and before admission, never retaining the body through a wait.
+type previousResponseField struct {
+	start, end int
+	ambiguous  bool
+}
+
+func (f previousResponseField) materialize(body []byte) (string, bool) {
+	if f.end == 0 || f.ambiguous {
+		return "", f.ambiguous
+	}
+	return gjson.ParseBytes(body[f.start:f.end]).String(), false
+}
+
+type ingressProjection struct {
+	vals     *[6][]byte
+	bps      *[2][]byte
+	previous *previousResponseField
+	ws       bool
+}
+
+func scanRequestFields(body []byte, format domain.RequestFormat, vals *[6][]byte) (dup string, hints ingressHints) {
+	*vals = [6][]byte{}
+	fields := ingressProjection{vals: vals, ws: format == domain.FormatOpenAIResponsesWS}
+	if fields.ws || format == domain.FormatOpenAIResponses {
+		fields.previous = &hints.previous
+	}
+	if format == domain.FormatOpenAIResponses {
+		fields.bps = &hints.bps
+	}
+	dup, hints.messages = scanTopLevelFields(body, sensitiveBodyKeys, nil, &fields, format == domain.FormatOpenAIChat)
+	return dup, hints
+}
+
+// Unique keys use decoded names. The six REST fields keep their first literal
+// spelling; WS uses decoded names. A repeated predecessor is a routing fact,
+// not an entry rejection. Keep scanning for duplicate model and stream.
+func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ingressProjection, chat bool) (dup string, messages []byte) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return "", nil
@@ -1487,7 +1513,12 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 				}
 			}
 			i = valEnd
-			if vals == nil {
+			if fields == nil {
+				continue
+			}
+			if prev := fields.previous; prev != nil && (string(name) == "previous_response_id" || escaped && modelStringEquals(rawName, "previous_response_id")) {
+				prev.ambiguous = prev.end != 0 // null and empty count as present
+				prev.start, prev.end = j, valEnd
 				continue
 			}
 			if chat && escaped {
@@ -1503,26 +1534,27 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 			}
 			for ki, k := range requestAffinityKeys {
 				if escaped {
-					if bps == nil || ki < 4 || !modelStringEquals(rawName, string(k)) {
+					decoded := fields.ws || fields.bps != nil && ki >= 4
+					if !decoded || !modelStringEquals(rawName, string(k)) {
 						continue
 					}
 				} else if !bytes.Equal(name, k) {
 					continue
 				}
-				if bps != nil && ki >= 4 { // conversation_id / session_id
+				if bps := fields.bps; bps != nil && ki >= 4 { // conversation_id / session_id
 					if bps[ki-4] != nil {
-						// 任一逻辑键重复就放弃整个体来源，不能退回较宽的会话。
+						// Either logical duplicate invalidates the entire BPS body source.
 						*bps = [2][]byte{}
-						bps = nil
+						fields.bps = nil
 					} else {
 						bps[ki-4] = body[j:valEnd]
 					}
+					if escaped {
+						break // REST affinity and Codex use literal keys only.
+					}
 				}
-				if escaped {
-					break // 旧亲和与会话簿仍只看裸键。
-				}
-				if vals[ki] == nil {
-					vals[ki] = body[j:valEnd]
+				if fields.vals[ki] == nil {
+					fields.vals[ki] = body[j:valEnd]
 				} else if ki >= 3 { // prompt_cache_key / conversation_id / session_id
 					chat = false
 				}
@@ -1532,6 +1564,17 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 			return "", nil
 		}
 	}
+}
+
+// Only direct text callers use this shortcut. REST's parser preserves some
+// escapes, so noncanonical models and standalone calls still read the wire.
+func directRequestModel(ctx context.Context, body []byte) (model string, validated bool) {
+	if rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); rm != nil && rm.plainModel {
+		if d := dispatchFromContext(ctx); d != nil && d.base.RequestedModel != "" {
+			return d.base.RequestedModel, true
+		}
+	}
+	return gjson.GetBytes(body, "model").String(), false
 }
 
 // setModel 把原始请求体里的 "model" 字段改写为调度器选定的上游模型名
@@ -1545,7 +1588,11 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 // 补字段，与 map 版本一致。等价性核对见分析报告：sel.Model 非空时 null/数字
 // 恒走改写，行为不变）。
 func setModel(body []byte, model string) ([]byte, error) {
-	if gjson.GetBytes(body, "model").String() == model {
+	return setKnownModel(body, gjson.GetBytes(body, "model").String(), model)
+}
+
+func setKnownModel(body []byte, current, model string) ([]byte, error) {
+	if current == model {
 		return body, nil
 	}
 	if !isJSONObjectRoot(body) {

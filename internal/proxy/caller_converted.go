@@ -311,9 +311,6 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
 			err = gw.closeArrayIfNeeded(out)
 		}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		if target == domain.FormatGemini {
 			sampled.it, sampled.ot, sampled.cr = gusage.tuple()
 		} else if target == domain.FormatAnthropic {
@@ -370,10 +367,11 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			}
 			p.observeDispatchOutcome(ctx, outcome, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, logStatusForFailure(f), f.ET, u, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
-			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return 0, nil, true, nil
 		}
 		usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
@@ -382,7 +380,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, outcome, health)
 		// 成功出口复用同一元组（total 由 buildLog 按分量合成，见上）。
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start))
+		l.TTFTMS = ttft
+		p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
 
@@ -393,7 +393,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// 客户端原始体里的重复 model 键由转换器按 last-wins 收敛成单键，随后必然经过
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
 	// 不存在「路由看首个、上游执行末个」的分叉；原生格式则在校验里直接拒掉重复键。
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, false); err != nil {
 		// 客户端协议感知的错误信封（gemini → google 信封；其余与 BASE 逐字节
 		// 相同）——spec gemini-to-resp §5.6 的 T1 遗留①。
 		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+err.Error())
@@ -497,7 +497,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			if ferr := p.contBind(ctx, contProtocolREST, id, groupID); ferr != nil {
 				outcome := mergeDispatchBase(ctx, convertedOutcome(reqID, sel, reqModel, opTag, AttemptTiming{LatencyMS: time.Since(start).Milliseconds()}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}, ResultFailed, AttemptStatus(ferr.status), CommitUpstreamResponded, false, true, false))
 				p.observeDispatchOutcome(ctx, outcome, nil)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, u, start)), outcome.Commit))
+				p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, ferr.status, domain.ErrAbort, u, start)), outcome.Commit))
 				writeErr(w, ferr)
 				return ferr.status, nil, true, nil
 			}
@@ -512,7 +512,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, outcome, health)
 	// 计费落账与日志由 p.finish 统一收口。
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, 200, domain.ErrNone, u, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 
@@ -536,7 +536,7 @@ func (p *Proxy) callConvertedCodexResponses(ctx context.Context, w http.Response
 		o.BusinessFrameSent = false
 		emitCodexOutcome(ctx, p, sel, o, &AttemptHealthEvent{Kind: rule.Kind5xx, ErrorMessage: errCodexResponsesNotIntegrated.msg})
 		sel.HandleOrDetached().Release()
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexResponsesNotIntegrated.msg)
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, http.StatusNotImplemented, domain.ErrBilling, 0, usageTuple{}, start, errCodexResponsesNotIntegrated.msg)
 		writeErr(w, errCodexResponsesNotIntegrated)
 		return 0, nil, true, nil
 	}

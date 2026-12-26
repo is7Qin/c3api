@@ -443,6 +443,7 @@ func TestResponsesExhaustedCommitted(t *testing.T) {
 	require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
 		"已提交零业务帧失败 ⇒ usage 零行；rows=%+v", rows)
 	row := inbandErrRow(t, rows)
+	require.Nil(t, row.TTFTMS, "末跳也观察到前导帧，但零语义交付的耗尽行不记 TTFT")
 	require.Equal(t, domain.ErrNetwork, row.ErrorType, "末跳是 in-band 未知码载荷 ⇒ network")
 	require.Zero(t, row.StatusCode)
 	requireCommitState(t, row, CommitUpstreamResponded)
@@ -584,6 +585,7 @@ func TestResponsesCommitted4xx(t *testing.T) {
 			preDeliveryReply{status: http.StatusServiceUnavailable, body: upstreamOverload})
 		store := &captureLogStore{}
 		p, sink := preDeliveryCodexProxy(t, up.URL, store)
+		_, flow := wireObserverHarness(t, p)
 		resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
 
 		require.Equal(t, 2, u.attempts(), "第一跳前导期失败 ⇒ 换到第二跳；第二跳 5xx 耗尽（无第三候选）")
@@ -608,6 +610,11 @@ func TestResponsesCommitted4xx(t *testing.T) {
 		require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
 			"零语义交付耗尽 ⇒ usage 0 行；rows=%+v", rows)
 		row := inbandErrRow(t, rows)
+		attempts := flow.snapshot()
+		require.Len(t, attempts, 2)
+		require.NotNil(t, attempts[0].Timing.TTFTMS, "已丢弃的前导帧仍计入首跳派发观测")
+		require.Nil(t, attempts[1].Timing.TTFTMS, "末跳 HTTP 503 没有首帧")
+		require.Nil(t, row.TTFTMS, "耗尽行不得继承首跳 TTFT")
 		require.Equal(t, domain.Err5xx, row.ErrorType, "末跳 HTTP 503 ⇒ 5xx")
 		require.Equal(t, http.StatusServiceUnavailable, row.StatusCode)
 		requireCommitState(t, row, CommitUpstreamResponded)

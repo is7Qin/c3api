@@ -83,7 +83,7 @@ func responsesWSClientReadLimit(maxBodySize int64) int64 {
 func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	reqID := newReqID()
-	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponsesWS, reqID, start, true)
 	if !ok {
 		return
 	}
@@ -117,17 +117,17 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首个请求帧：升级后客户端发 response.create（模型/输入都在这帧）。
 	// 读帧超时防挂死；超时/断开 → 记 499 abort（无上游接触、无账号槽占用）。
-	firstCtx, firstCancel := context.WithTimeout(r.Context(), responsesWSFirstFrameTimeout)
+	firstCtx, firstCancel := context.WithTimeout(ctx, responsesWSFirstFrameTimeout)
 	firstTyp, first, err := client.Read(firstCtx)
 	firstCancel()
 	if err != nil {
 		// 交付事实：首帧都没收到 ⇒ 一帧未写。历史行为把这条 abort 行计入放行侧
 		// （§5.2「沿用今天 abort 对同状态的口径」）——保持 sent_ambiguous，不改变
 		// 既有分表成员资格（tokens 恒 0 ⇒ cost 0，不动钱）。
-		p.record(r.Context(), reqID, groupID, 0, "", "", domain.FormatOpenAIResponsesWS, statusClientClosedRequest, domain.ErrAbort, CommitSentAmbiguous, 0, usageTuple{}, start)
+		p.record(ctx, reqID, groupID, 0, "", "", domain.FormatOpenAIResponsesWS, statusClientClosedRequest, domain.ErrAbort, CommitSentAmbiguous, 0, usageTuple{}, start)
 		return
 	}
-	// 首帧必须是合法 JSON：扫描器（duplicateTopLevelKey）与 gjson 都以 json.Valid
+	// 首帧必须是合法 JSON：扫描器（scanRequestFields）与 gjson 都以 json.Valid
 	// 为前置假设，畸形帧在这里直接拒（同 HTTP 入口语义：400 无记录），否则
 	// 「结构非法」会退化成「model 提取为空 → 路由 fail-closed」，错误面更模糊。
 	if !json.Valid(first) {
@@ -138,20 +138,20 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 路由与改写按首个取值、上游多按末个生效，重复键会让「批准 A、执行 B」。此处
 	// 是选号与拨号**之前**的最后一个无副作用窗口：没有账号槽、没有上游消费、没有
 	// 计费行，拒绝只需一个错误帧（与 service_tier 类型错误同轨，无记录）。
-	if k := duplicateTopLevelKey(first, sensitiveBodyKeys); k != "" {
+	var vals [6][]byte
+	k, hints := scanRequestFields(first, domain.FormatOpenAIResponsesWS, &vals)
+	if k != "" {
 		wsWriteError(client, "invalid request body: duplicate "+k+" key", false)
 		return
 	}
-	reqModel := gjson.GetBytes(first, "model").String()
+	reqModel := gjson.ParseBytes(vals[1]).String()
 	// 粘性键与对话标识（spec §5.1）：升级请求头 + 首帧；首帧的体值原始切片由
 	// 亲和取值同时给出（同一组键、同一顺序），零新增分配。
-	rm.setWSEntryIdentity(r.Header, first)
+	rm.setEntryIdentity(r.Header, vals[3:], domain.FormatOpenAIResponsesWS)
 
 	// 硬续接（WS 面，Codex/BPS 除外）：首帧 previous_response_id 在计划就绪后解析绑定并钉选
 	// 账号（route class 取计划规范身份，与 create 侧绑定键同源）；解析失败
 	// fail-closed（错误帧承载，无 HTTP 码），零上游拨号。
-	contPrevID, prevAmbiguous := firstPreviousResponseID(first)
-
 	// service_tier 归一化 + 转发策略（首帧读后、Select 前——与 HTTP
 	// handleFormat 的 strip/reject 同位置，均先于选号；codex 分流在后，首帧
 	// 字节在共享点不被改写——strip 标记于此处、执行于 wsAttempt 首帧预处理
@@ -163,17 +163,17 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	//
 	// 分组级强制覆盖决议在计费块之外（billing 关闭也注入）：命中时跳过全局
 	// strip/reject 并以强制档位记录计费；首帧定档由 prepareWSFirstFrame 执行。
-	rm.forceTier, rm.forceWire, rm.forceHit = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
+	rm.forceTier = resolveForcedTier(rm.meta.ServiceTierForce, reqModel)
 	var stripTier bool
 	if p.bill != nil {
-		tier, err := extractTier(first)
+		tier, err := extractTier(vals[2])
 		if err != nil {
 			wsWriteError(client, "invalid request body: "+err.Error(), false)
 			return
 		}
 		rm.tier = tier
 		rm.hasTier = true
-		if rm.forceHit {
+		if rm.forceTier != billing.TierAuto {
 			rm.tier = rm.forceTier
 		} else if (tier == billing.TierPriority || tier == billing.TierFlex || tier == billing.TierFast || tier == billing.TierUltrafast) && p.bill.TierPolicy != nil {
 			switch p.appliedTierPolicy(rm) {
@@ -181,22 +181,22 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 				stripTier = true // 标记：调用方预处理点（wsAttempt）删除该字段
 			case billing.TierPolicyReject:
 				wsWriteError(client, errServiceTierRejected.msg, false)
-				p.recordRejected(r.Context(), reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
+				p.recordRejected(ctx, reqID, groupID, 0, reqModel, "", domain.FormatOpenAIResponsesWS, http.StatusBadRequest, domain.ErrBilling, 0, usageTuple{}, start, errServiceTierRejected.msg)
 				return
 			}
 		}
 	}
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
-	in := p.firstRoute(r, rm, reqID, reqModel, cap(first))
-	in.prevID, in.prevAmbiguous = contPrevID, prevAmbiguous
+	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(first))
 	in.protocol, in.client = contProtocolWS, client
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
-		_ = writeCodexInvalidBodyFrameMessage(r.Context(), client, err.Error())
+		_ = writeCodexInvalidBodyFrameMessage(ctx, client, err.Error())
 		wsCloseAfterError(client, false)
 		return
 	}
+	in.prevID, in.prevAmbiguous = hints.previous.materialize(first)
 	d := p.admitFirst(&in)
 	defer d.release()
 	if d.err == nil && d.local == nil {
@@ -209,7 +209,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if d.local == errContAmbiguous || d.local == errMediaUnsupported || d.local == errFileHeaders || (len(in.media.files) > 0 && d.local != nil) {
-			_ = writeWSLocalError(r.Context(), client, d.local.status, d.local.msg)
+			_ = writeWSLocalError(ctx, client, d.local.status, d.local.msg)
 			wsCloseAfterError(client, queued)
 			return
 		}
@@ -230,8 +230,8 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 静态车道的 4xx 拒绝与耗尽文案由循环经 wsSink 写出（WS 无 HTTP 状态或 Retry-After）。
 	// Codex 拨号只有未集成（501）、本地拒绝和非判死、非 429 的 4xx 由
 	// handleCodexDialError 收尾；账号级终止交回循环判定能否换号。
-	p.failoverLoopWithPlan(w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
-		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forceWire,
+	p.failoverLoopWithPlan(ctx, w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
+		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forcedWire(),
 			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
 		p.wsAttempt, p.wsSink, true)
 }
@@ -329,7 +329,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSWS(st.client, r, reqID, groupID, start, sel, reqModel)
+			p.rejectBPSWS(ctx, st.client, reqID, groupID, start, sel, reqModel)
 			return 0, nil, nil, true, nil
 		}
 		cred := sel.HandleOrDetached().Credential()

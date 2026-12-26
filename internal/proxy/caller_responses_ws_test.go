@@ -998,7 +998,8 @@ func TestResponsesWSBillingTierFast(t *testing.T) {
 // TestResponsesWSBillingTierAuto 无 service_tier：BillingTier="auto"（与 HTTP
 // 一致，billing_test.go:148 钉死同款语义），Cost 按基础价 120。
 func TestResponsesWSBillingTierAuto(t *testing.T) {
-	up := fakeResponsesWS(t, &fakeWSHooks{frameLimit: 1})
+	hooks := &fakeWSHooks{frameLimit: 1}
+	up := fakeResponsesWS(t, hooks)
 	defer up.Close()
 	store := &captureLogStore{}
 	p, srv := wsTestProxyBilling(t, up.URL, &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricingEntry()}, variants: map[string][]*domain.PriceVariant{"gpt-4o": proxyPricingVariants()}}, nil, store)
@@ -1011,6 +1012,12 @@ func TestResponsesWSBillingTierAuto(t *testing.T) {
 		_ = readResponsesWSFrame(t, c)
 	}
 	readResponsesWSClose(t, c, websocket.StatusNormalClosure)
+
+	hooks.mu.Lock()
+	frames := hooks.frames
+	hooks.mu.Unlock()
+	require.Len(t, frames, 1)
+	require.NotContains(t, frames[0], `"service_tier"`, "未命中强制档不能把计费默认值 auto 写入首帧")
 
 	require.NoError(t, p.rec.Close(context.Background()))
 	store.mu.Lock()

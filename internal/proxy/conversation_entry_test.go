@@ -49,7 +49,7 @@ func parseEntry(t *testing.T, body string, hdr map[string]string) *reqMeta {
 	p := &Proxy{cfg: Config{MaxBodySize: 1 << 20}}
 	r, _ := entryRequest(body, hdr)
 	rm := &reqMeta{format: domain.FormatOpenAIResponses}
-	_, _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
+	_, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIResponses, formatParams{}, httptest.NewRecorder(), r, rm, "rid", 1, time.Time{})
 	require.True(t, ok)
 	return rm
 }
@@ -61,8 +61,16 @@ func wsEntry(frame string, hdr map[string]string) *reqMeta {
 		h.Set(k, v)
 	}
 	rm := &reqMeta{format: domain.FormatOpenAIResponsesWS}
-	rm.setWSEntryIdentity(h, []byte(frame))
+	setWSIdentity(rm, h, []byte(frame))
 	return rm
+}
+
+func setWSIdentity(rm *reqMeta, h http.Header, frame []byte) {
+	var vals [6][]byte
+	if dup, _ := scanRequestFields(frame, domain.FormatOpenAIResponsesWS, &vals); dup != "" {
+		panic("duplicate " + dup)
+	}
+	rm.setEntryIdentity(h, vals[3:], domain.FormatOpenAIResponsesWS)
 }
 
 // C3-1：六个来源的优先级（头 Thread-Id > Session-Id > X-Session-Id > 体
@@ -111,7 +119,7 @@ func TestConversationIdentifierPrecedence(t *testing.T) {
 // 只发 Thread-Id 也参与粘性（r8 新增）；无头时哈希与改动前（只看体键）相同。
 // HTTP 与 WS 一致。
 //
-// 顺序与 setConversation **故意不同**（那里 Thread-Id 优先）：会话级标识比线程级稳定，
+// 顺序与 SDK 对话标识 **故意不同**（那里 Thread-Id 优先）：会话级标识比线程级稳定，
 // 拿它作粘性 basis 不会把缓存域按线程碎片化。两套顺序都由本用例的对照行钉住。
 func TestAffinityPrefersSessionHeaders(t *testing.T) {
 	body := `{"model":"m","prompt_cache_key":"b-pck","conversation_id":"b-conv"}`
@@ -150,7 +158,7 @@ func TestBPSReuseKeyScope(t *testing.T) {
 	meta := activeKey(1, 2, 3)
 	key := func(m domain.KeyMeta, body string, headers map[string]string) [32]byte {
 		rm := parseEntry(t, body, headers)
-		rm.meta = m
+		rm.meta = projectKey(m)
 		return rm.bpsReuseKey()
 	}
 	thread := map[string]string{"Thread-Id": "id"}
@@ -192,14 +200,14 @@ func TestBPSReuseKeyScope(t *testing.T) {
 	}
 	// Native WS and converted requests never need to retain an extra BPS body view.
 	require.Zero(t, wsEntry(all, thread).bpsReuseKey())
-	chat := reqMeta{meta: meta, format: domain.FormatOpenAIChat}
-	chat.setConversation(convHeaders{}, []byte(`"shared"`), []byte(`"id"`), nil, nil)
+	chat := reqMeta{meta: projectKey(meta), format: domain.FormatOpenAIChat}
+	chat.setEntryIdentity(nil, [][]byte{[]byte(`"shared"`), []byte(`"id"`)}, chat.format)
 	require.Equal(t, "shared", chat.conversation())
 	require.Nil(t, chat.bpsBody)
 
 	// A prior Codex attempt may have already materialized the cache hint.
 	rm := parseEntry(t, all, nil)
-	rm.meta = meta
+	rm.meta = projectKey(meta)
 	require.Equal(t, "shared", rm.conversation())
 	require.Equal(t, scheduler.CacheAffinityHash("shared"), rm.AffinityHash)
 	require.Equal(t, key(meta, `{"model":"m","conversation_id":"id"}`, nil), rm.bpsReuseKey())
@@ -214,7 +222,7 @@ func TestBPSReuseKeyScope(t *testing.T) {
 func TestBPSReuseDecodedFieldNames(t *testing.T) {
 	entry := func(body string) *reqMeta {
 		rm := parseEntry(t, body, nil)
-		rm.meta = activeKey(1, 2, 3)
+		rm.meta = projectKey(activeKey(1, 2, 3))
 		return rm
 	}
 	a := entry(`{"model":"m","conversation\u005fid":"a","session_id":"shared"}`)
@@ -231,9 +239,8 @@ func TestBPSReuseDecodedFieldNames(t *testing.T) {
 		escaped := entry(wire)
 		input := []byte(wire)
 		var vals [6][]byte
-		var ids [2][]byte
 		require.Zero(t, testing.AllocsPerRun(200, func() {
-			scanRequestFields(input, sensitiveBodyKeys, &vals, false, &ids)
+			scanRequestFields(input, domain.FormatOpenAIResponses, &vals)
 		}))
 		require.False(t, escaped.hasConv)
 		require.False(t, escaped.HasAffinity)
@@ -258,14 +265,14 @@ func TestBPSReuseDecodedFieldNames(t *testing.T) {
 
 type identityRetentionProbe struct {
 	upstreamAttempt
-	r                 *http.Request
+	ctx               context.Context
 	retained, wireCap int
 	viewCap           int
 }
 
 func (p *identityRetentionProbe) call(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, group int64, start time.Time, sel *api.Selection, model string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
-	p.r, p.retained, p.wireCap = r, st.retained, cap(body)
-	p.viewCap = cap(r.Context().Value(ctxKeyReqMeta{}).(*reqMeta).bpsBody)
+	p.ctx, p.retained, p.wireCap = ctx, st.retained, cap(body)
+	p.viewCap = cap(ctx.Value(ctxKeyReqMeta{}).(*reqMeta).bpsBody)
 	return p.upstreamAttempt.call(ctx, w, r, id, group, start, sel, model, body, st)
 }
 
@@ -314,8 +321,8 @@ func TestBPSOnlyViewAfterRewrite(t *testing.T) {
 			}
 			// A later BPS hop must get the same tenant- and source-scoped key.
 			want := parseEntry(t, `{"model":"gpt-4o","conversation_id":"ab"}`, nil)
-			want.meta = meta
-			require.Equal(t, want.bpsReuseKey(), bpsHTTPReuseKey(probe.r, domain.CodexResponsesTransportWS))
+			want.meta = projectKey(meta)
+			require.Equal(t, want.bpsReuseKey(), bpsHTTPReuseKey(probe.ctx, domain.CodexResponsesTransportWS))
 		})
 	}
 }
@@ -328,7 +335,7 @@ func TestBPSReuseKeyNoAllocs(t *testing.T) {
 		"escaped": parseEntry(t, `{"model":"m","conversation_id":"`+long+`\/x"}`, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
-			rm.meta = activeKey(1, 2, 3)
+			rm.meta = projectKey(activeKey(1, 2, 3))
 			require.Zero(t, testing.AllocsPerRun(100, func() {
 				entry := *rm
 				key := entry.bpsReuseKey()
@@ -347,8 +354,8 @@ func BenchmarkBPSReuseKey(b *testing.B) {
 			b.Run(fmt.Sprintf("%dB/%d", size, calls), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
-					rm := reqMeta{meta: activeKey(1, 2, 3), format: domain.FormatOpenAIResponses}
-					rm.setConversation(convHeaders{}, nil, id, nil, &[2][]byte{id, nil})
+					rm := reqMeta{meta: projectKey(activeKey(1, 2, 3)), format: domain.FormatOpenAIResponses}
+					rm.bpsBody, rm.bpsSource = explicitBodyID(id, nil)
 					for range calls {
 						if rm.bpsReuseKey() == [32]byte{} {
 							b.Fatal("explicit ID lost")
@@ -373,7 +380,7 @@ func TestBPSReuseEgressHint(t *testing.T) {
 		installTestEgresses(t, p)
 		check := func(format domain.RequestFormat, rm *reqMeta) {
 			t.Helper()
-			rm.meta, rm.format = activeKey(1, 1, 10), format
+			rm.meta, rm.format = projectKey(activeKey(1, 1, 10)), format
 			want := rm.AffinityHash
 			if format == rest && transport == domain.CodexResponsesTransportWS {
 				entry := *rm
@@ -382,8 +389,9 @@ func TestBPSReuseEgressHint(t *testing.T) {
 					require.NotEqual(t, rm.AffinityHash%3, want%3, "fixture must distinguish reuse from ordinary affinity")
 				}
 			}
-			r := contResponsesReq(body).WithContext(context.WithValue(t.Context(), ctxKeyReqMeta{}, rm))
-			in := p.firstRoute(r, rm, "bps", "gpt-4o", 0)
+			r := contResponsesReq(body)
+			ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
+			in := p.firstRoute(ctx, r, rm, "bps", "gpt-4o", 0)
 			d := p.admitFirst(&in)
 			defer d.release()
 			require.NoError(t, d.err)
@@ -408,15 +416,16 @@ func TestBookEgressKey(t *testing.T) {
 	var got, want []int64
 	for _, key := range []int64{1, 2, 1} {
 		rm := parseEntry(t, `{"model":"gpt-4o"}`, map[string]string{"Session-Id": "session", "Thread-Id": "thread"})
-		rm.meta, rm.format = activeKey(key, 1, 10), resp
-		r := httptest.NewRequestWithContext(context.WithValue(t.Context(), ctxKeyReqMeta{}, rm), http.MethodPost, "/v1/responses", nil)
-		in := p.firstRoute(r, rm, "book", "gpt-4o", 0)
+		rm.meta, rm.format = projectKey(activeKey(key, 1, 10)), resp
+		r := contResponsesReq(`{}`)
+		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
+		in := p.firstRoute(ctx, r, rm, "book", "gpt-4o", 0)
 		d := p.admitFirst(&in)
 		require.NoError(t, d.err)
 		require.True(t, p.promoteFirst(&in, &d))
 		first := d.sel
 		first.HandleOrDetached().Release()
-		next, a, local := p.reserveRetry(r, &d.plan, &attemptState{}, "gpt-4o", time.Time{}, sdkbridge.RetryAdvice{}, limitDecision{})
+		next, a, local := p.reserveRetry(ctx, r, &d.plan, &attemptState{}, "gpt-4o", time.Time{}, sdkbridge.RetryAdvice{}, limitDecision{})
 		require.Nil(t, local)
 		require.NotNil(t, next)
 		next.HandleOrDetached().Release()
@@ -441,8 +450,8 @@ func TestBookEgressKey(t *testing.T) {
 func TestBookEgressKeyMissingAtHandoff(t *testing.T) {
 	p := newConvTestProxy(t, newEgressFaceUpstream(t).URL, convTestOpts{accs: []convTestAcc{{id: 1}}, book: newMiniredisBook(t, miniredis.RunT(t))})
 	installTestEgresses(t, p)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses, hasConv: true}
-	in := p.firstRoute(contResponsesReq(`{}`), rm, "missing-book", "gpt-4o", 0)
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses, hasConv: true}
+	in := p.firstRoute(t.Context(), contResponsesReq(`{}`), rm, "missing-book", "gpt-4o", 0)
 	d := p.admitFirst(&in)
 	require.NoError(t, d.err)
 	require.NotNil(t, d.sel)
@@ -476,18 +485,19 @@ func TestMultiEgressChoiceAllocBook(t *testing.T) {
 	measure := func() testing.BenchmarkResult {
 		return testing.Benchmark(func(b *testing.B) {
 			for range b.N {
-				rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
-				rm.setConversation(convHeaders{}, nil, body, nil, &[2][]byte{body, nil})
-				req := r.WithContext(context.WithValue(r.Context(), ctxKeyReqMeta{}, rm))
-				in := p.firstRoute(req, rm, "book", "gpt-4o", 0)
+				rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
+				rm.setEntryIdentity(nil, [][]byte{nil, body}, rm.format)
+				rm.bpsBody, rm.bpsSource = explicitBodyID(body, nil)
+				ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
+				in := p.firstRoute(ctx, r, rm, "book", "gpt-4o", 0)
 				d := p.admitFirst(&in)
 				if !p.promoteFirst(&in, &d) {
 					b.Fatal("promotion failed")
 				}
-				if p.finalizeEgress(req, &d.plan, d.sel) != nil {
+				if p.finalizeEgress(ctx, &d.plan, d.sel) != nil {
 					b.Fatal("repeated finalization must preserve the prepared key")
 				}
-				book, ok := p.bookRequest(req.Context(), d.sel, sdkbridge.Prepared{})
+				book, ok := p.bookRequest(ctx, d.sel, sdkbridge.Prepared{})
 				if !ok || book.ConversationID != conv {
 					b.Fatal("missing conversation")
 				}
@@ -538,7 +548,7 @@ func TestFormatEntryConversationNoNewAllocs(t *testing.T) {
 			rm := &reqMeta{format: domain.FormatOpenAIResponses}
 			n := testing.AllocsPerRun(200, func() {
 				_, _ = rd.Seek(0, 0)
-				if _, _, _, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIResponses, formatParams{}, w, r, rm, "rid", 1, time.Time{}); !ok {
+				if _, _, _, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIResponses, formatParams{}, w, r, rm, "rid", 1, time.Time{}); !ok {
 					panic("entry rejected")
 				}
 			})
@@ -547,7 +557,7 @@ func TestFormatEntryConversationNoNewAllocs(t *testing.T) {
 
 			frame := []byte(tc.body)
 			wsRM := &reqMeta{}
-			ws := testing.AllocsPerRun(200, func() { wsRM.setWSEntryIdentity(r.Header, frame) })
+			ws := testing.AllocsPerRun(200, func() { setWSIdentity(wsRM, r.Header, frame) })
 			require.LessOrEqual(t, ws, tc.wsLimit)
 			require.Equal(t, tc.conv, wsRM.hasConv)
 		})

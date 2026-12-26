@@ -28,14 +28,14 @@ const cacheChatStart = `{"model":"gpt-4o","messages":[{"role":"system","content"
 func chatCacheRoute(t *testing.T, p *Proxy, raw string, headers map[string]string) firstRoute {
 	t.Helper()
 	r, _ := entryRequest(raw, headers)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIChat}
-	model, _, body, messages, ok := p.readAndParseFormatBody(rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 10, time.Now())
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIChat}
+	model, _, body, hints, ok := p.readAndParseFormatBody(r.Context(), rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 10, time.Now())
 	require.True(t, ok)
-	in := p.firstRoute(r, rm, "req", model, cap(body))
+	in := p.firstRoute(r.Context(), r, rm, "req", model, cap(body))
 	var err error
 	in.media, err = inspectMedia(body, rm.format, p.filesEnabled())
 	require.NoError(t, err)
-	in.fallback, in.prefixMessages = domain.ProtocolConvertChatToResp, messages
+	in.fallback, in.prefixMessages = domain.ProtocolConvertChatToResp, hints.messages
 	return in
 }
 
@@ -78,10 +78,10 @@ func TestChatCacheAdmissionScope(t *testing.T) {
 		require.Equal(t, `"gpt-4o"`, string(fields[0]))
 		require.Equal(t, `"response.\u0063reate"`, string(fields[1]))
 		var vals [6][]byte
-		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true, nil)
+		dup, hints := scanRequestFields(body, domain.FormatOpenAIChat, &vals)
 		require.Empty(t, dup)
 		require.Nil(t, vals[1])
-		require.Nil(t, messages)
+		require.Nil(t, hints.messages)
 		body = append(body[:len(body)-1], `,"model":"late"}`...)
 		var partial [1][]byte
 		require.Equal(t, "model", scanUniqueTopLevelKeys(body, keys, partial[:]))

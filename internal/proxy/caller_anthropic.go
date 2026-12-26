@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -25,13 +23,12 @@ type anthropicCaller struct{ p *Proxy }
 
 func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式不解析完整参数，仅 gjson 提取顶层 model；原始字节中继，上游通过 AnthMessageRaw 直透
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// 模型映射：等价 SDK 路径对 params.Model 的覆盖，客户端已带 stream:true 无需注入，命中则零分配复用原切片
-		streamBody, err := setModel(body, sel.Model)
+		streamBody, err := setKnownModel(body, reqModel, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -95,9 +92,6 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		resp.Body.Close()
 		// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一状态。
 		cc, cc1h = cache.finalize()
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
 		base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, cc1h))
 		if err != nil {
@@ -137,15 +131,15 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
-			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return f.handled(err)
 		}
 		base.Usage.OutputTokens = ot
 		base.Usage.InputTokens = it
-		base.Timing.TTFTMS = ttft
 		base.Timing.LatencyMS = time.Since(start).Milliseconds()
 		oc := base
 		oc.Result = ResultSuccess
@@ -156,16 +150,17 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		oc.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start))
+		l.TTFTMS = ttft
+		p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()
@@ -200,7 +195,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	out.Usage = AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

@@ -342,12 +342,13 @@ func TestGuardPipelineLowBalanceAllocsParity(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer ck-1")
 		var failed bool
 		allocs := testing.AllocsPerRun(200, func() {
-			_, rm, level, ok := p.guardPipeline(w, req, domain.FormatOpenAIChat, "r", time.Now(), true)
+			_, rm, _, ok := p.guardPipeline(w, req, domain.FormatOpenAIChat, "r", time.Now(), true)
 			if !ok {
 				failed = true
 				return
 			}
-			p.auth.Release(rm.meta, level) // 复位门禁槽（每轮成功）
+			rm.releaseGate()
+			p.inflight.Add(-1)
 		})
 		require.False(t, failed, "guardPipeline 必须保持可准入（夹具/上限配置错误）")
 		return allocs

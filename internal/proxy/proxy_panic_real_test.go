@@ -34,7 +34,7 @@ func TestProxyRealPanicReleasesLease(t *testing.T) {
 	w := httptest.NewRecorder()
 	pa := &panicProxyAttempt{}
 	require.Panics(t, func() {
-		px.failoverLoopWithPlan(w, req, domain.FormatOpenAIChat, "req", 10, time.Now(), "gpt-4o", []byte("{}"), sel, plan, attempt, attemptState{}, pa, &httpSink{}, false)
+		px.failoverLoopWithPlan(req.Context(), w, req, domain.FormatOpenAIChat, "req", 10, time.Now(), "gpt-4o", []byte("{}"), sel, plan, attempt, attemptState{}, pa, &httpSink{}, false)
 	})
 	ri, _ = px.sched.Runtime(1)
 	require.Equal(t, int64(0), ri.Concurrency, "panic must release lease via failoverLoopWithPlan guard")

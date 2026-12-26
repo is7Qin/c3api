@@ -282,7 +282,7 @@ func TestFoldProducer_panicClosesChainAsIncomplete(t *testing.T) {
 	require.Equal(t, "req-flow-panic", plan.Identity().RequestID)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	require.Panics(t, func() {
-		p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat,
+		p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req, domain.FormatOpenAIChat,
 			"req-flow-panic", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt, attemptState{},
 			panickingAttempt{}, &httpSink{}, false)
 	})
@@ -324,7 +324,7 @@ func TestFoldProducer_duplicateCompletionAppendsExactlyOnce(t *testing.T) {
 	// the session is a stack value — bound identity echoes the request.
 	require.Equal(t, "req-flow-dup", plan.Identity().RequestID)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
-	p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat,
+	p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req, domain.FormatOpenAIChat,
 		"req-flow-dup", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt, attemptState{},
 		doubleCompleteAttempt{}, &httpSink{}, false)
 
@@ -362,7 +362,7 @@ func TestFoldProducer_planlessDispatchProducesNoRowsNoObservation(t *testing.T) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat,
+		p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req, domain.FormatOpenAIChat,
 			"req-flow-planless", 10, time.Now(), "gpt-4o", nil, sel, scheduler.AttemptPlan{}, scheduler.Attempt{}, attemptState{},
 			noObservationAttempt{t}, &httpSink{}, false)
 	}()

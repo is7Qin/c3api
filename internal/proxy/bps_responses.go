@@ -120,10 +120,10 @@ func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID s
 }
 
 func (p *Proxy) finishBPSLocalReject(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat) {
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
 }
 
-func (p *Proxy) rejectBPSHTTP(w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery *streamDelivery) {
+func (p *Proxy) rejectBPSHTTP(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery *streamDelivery) {
 	if sel == nil {
 		if delivery.isCommitted() {
 			writeCommittedStreamError(w, domain.FormatOpenAIResponses, errBPSResponsesNotIntegrated.msg)
@@ -133,7 +133,7 @@ func (p *Proxy) rejectBPSHTTP(w http.ResponseWriter, r *http.Request, reqID stri
 		return
 	}
 	sel.HandleOrDetached().Release()
-	p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
+	p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
 	if delivery.isCommitted() {
 		// 已提交 wire（§5.4 / §13 B1）：记录面与释放顺序不变，错误面改一组
 		// Responses 错误帧（不 WriteHeader、不写 JSON）。
@@ -145,10 +145,10 @@ func (p *Proxy) rejectBPSHTTP(w http.ResponseWriter, r *http.Request, reqID stri
 
 // rejectBPSWS is the corresponding post-upgrade seam. WebSocket requests carry
 // the local error in a standard Responses error frame rather than an HTTP 503.
-func (p *Proxy) rejectBPSWS(client *websocket.Conn, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string) {
+func (p *Proxy) rejectBPSWS(ctx context.Context, client *websocket.Conn, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string) {
 	if sel != nil {
-		p.recordRejected(r.Context(), reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
+		p.recordRejected(ctx, reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponsesWS, errBPSResponsesNotIntegrated.status, domain.ErrBilling, 0, usageTuple{}, start, errBPSResponsesNotIntegrated.msg)
 		sel.HandleOrDetached().Release()
 	}
-	wsWriteError(client, errBPSResponsesNotIntegrated.msg, pendingWSRead(r.Context()) != nil)
+	wsWriteError(client, errBPSResponsesNotIntegrated.msg, pendingWSRead(ctx) != nil)
 }

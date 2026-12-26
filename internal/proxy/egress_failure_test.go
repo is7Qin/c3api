@@ -255,7 +255,7 @@ func TestMultiEgressFirstHop(t *testing.T) {
 						tc.err = cancelOnEgressMessage{cause: tc.err, cancel: cancel}
 					}
 				}
-				p.failoverLoopWithPlan(w, r, domain.FormatOpenAIChat, "failure", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt, attemptState{}, fatalPipelineAttempt{err: tc.err}, &httpSink{}, false)
+				p.failoverLoopWithPlan(r.Context(), w, r, domain.FormatOpenAIChat, "failure", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt, attemptState{}, fatalPipelineAttempt{err: tc.err}, &httpSink{}, false)
 			}
 			require.NoError(t, worker.Close(t.Context()))
 			require.Zero(t, directHits.Load())

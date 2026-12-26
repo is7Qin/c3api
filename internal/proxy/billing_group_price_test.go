@@ -102,7 +102,7 @@ func TestApplyBillingPassesUsageLogGroupID(t *testing.T) {
 	l := &domain.UsageLog{Model: "gpt-4o", GroupID: 10, Format: domain.FormatOpenAIChat,
 		InputTokens: 3, OutputTokens: 5, BillingTier: "auto",
 		ToolCalls: domain.ToolCallCounts{WebSearch: 1}}
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 
 	// 图片面。
 	li := &domain.UsageLog{Model: "images-model", GroupID: 10, Format: domain.FormatOpenAIImages,
@@ -155,7 +155,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	// token：base 1e7/2e7 → 覆盖 2e7/4e7。
 	l := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 10, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	const wantRaw = int64(2e7 + 4e7) // 1M each
 	require.Equal(t, wantRaw, l.RawCost, "覆盖价生效（RawCost = 覆盖价计算结果）")
 	require.Equal(t, wantRaw*2, l.Cost, "组倍率 ×2 仍施加在覆盖价之上")
@@ -163,7 +163,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	// 工具：web_search 覆盖按次价 700（2 次计数）。
 	lt := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 10, Format: domain.FormatOpenAIChat,
 		BillingTier: "auto", ToolCalls: domain.ToolCallCounts{WebSearch: 2}}
-	p.applyBilling(lt)
+	p.applyBilling(t.Context(), lt, 0, nil)
 	require.Equal(t, int64(2*700), lt.RawCost, "工具键覆盖价生效（2 次 × 700）")
 
 	// 图片：每张覆盖价 10800（×2 张）。
@@ -182,7 +182,7 @@ func TestGroupOverrideEffectiveOnAllBillingLanes(t *testing.T) {
 	pNo := &Proxy{bill: &BillingHooks{Resolver: &fakeGroupPriceLookup{base: prices.base}, Balances: gpUnitBalances(t, nil)}}
 	lg := &domain.UsageLog{Model: "gpt-4o", UserID: 1, GroupID: 11, Format: domain.FormatOpenAIChat,
 		InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
-	pNo.applyBilling(lg)
+	pNo.applyBilling(t.Context(), lg, 0, nil)
 	const wantGlobal = int64(1e7 + 2e7)
 	require.Equal(t, wantGlobal, lg.RawCost, "无覆盖组与全局价逐值一致")
 	require.Equal(t, wantGlobal, lg.Cost, "无覆盖组倍率 ×1（无专属倍率）")

@@ -240,7 +240,7 @@ func TestFailoverLoopWithPlan_PlanlessAdvancesNoFurtherDispatch(t *testing.T) {
 		defer close(done)
 		// zero session + zero attempt — a retryable 429 carries no identity
 		// to advance on, so the loop still stops after exactly one dispatch.
-		p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat,
+		p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req, domain.FormatOpenAIChat,
 			"req-noplan-loop", 10, time.Now(), "gpt-4o", nil, sel, scheduler.AttemptPlan{}, scheduler.Attempt{}, attemptState{},
 			reject429Attempt{calls: &calls}, &httpSink{}, false)
 	}()

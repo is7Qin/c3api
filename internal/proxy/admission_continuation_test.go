@@ -382,6 +382,7 @@ func TestAdmissionContinuationDuplicatePrevious(t *testing.T) {
 	for _, format := range []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS} {
 		for _, tc := range []struct{ name, body string }{
 			{"empty first", duplicatePrevious},
+			{"null first", `{"model":"gpt-4o","previous_response_id":null,"previous_response_id":"resp_prev"}`},
 			{"busy", duplicatePrevious},
 			{"mixed static first", duplicatePrevious},
 			{"escaped", escapedDuplicatePrevious},
@@ -442,7 +443,10 @@ func TestAdmissionContinuationDuplicateOnWake(t *testing.T) {
 func TestAdmissionContinuationOrdinaryNoAllocs(t *testing.T) {
 	body := []byte(`{"model":"gpt-4o","input":"hi","metadata":{"previous_response_id":"nested"}}`)
 	require.Zero(t, testing.AllocsPerRun(1000, func() {
-		if id, duplicate := firstPreviousResponseID(body); id != "" || duplicate {
+		var vals [6][]byte
+		dup, hints := scanRequestFields(body, domain.FormatOpenAIResponses, &vals)
+		id, ambiguous := hints.previous.materialize(body)
+		if dup != "" || id != "" || ambiguous {
 			t.Fatal("nested predecessor should not affect routing")
 		}
 	}))

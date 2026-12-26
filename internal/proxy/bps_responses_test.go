@@ -335,7 +335,7 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 				disconnect()
 				wantCode, wantType = statusClientClosedRequest, domain.ErrAbort
 			}
-			p.failoverLoopWithPlan(w, r, domain.FormatOpenAIChat, "bps-deadline", 10, time.Now(), "gpt-4o", nil,
+			p.failoverLoopWithPlan(r.Context(), w, r, domain.FormatOpenAIChat, "bps-deadline", 10, time.Now(), "gpt-4o", nil,
 				sel, plan, attempt, attemptState{}, fatalPipelineAttempt{code: code, err: err}, &httpSink{}, false)
 			used, failed := drainSurface(t, p, usageStore, errStore)
 			require.Empty(t, used)
@@ -515,7 +515,7 @@ func TestBPSContinuationPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(src), "bpsSkipsContinuation(d.sel)")
 	require.NotContains(t, string(src), "bpsStripContinuation")
-	in := firstRoute{r: contResponsesReq(admissionFollowUp), prevID: "resp_prev"}
+	in := firstRoute{ctx: t.Context(), r: contResponsesReq(admissionFollowUp), prevID: "resp_prev"}
 	d := firstDispatch{sel: &api.Selection{SkipContinuation: true}}
 	(&Proxy{}).admitContinuation(&in, &d)
 	require.Nil(t, d.local, "must skip lookup even with no store")

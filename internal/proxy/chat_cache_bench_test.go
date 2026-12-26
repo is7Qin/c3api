@@ -78,8 +78,8 @@ func benchmarkChatCache(b *testing.B, entry bool) {
 					var rm reqMeta
 					for b.Loop() {
 						_, _ = rd.Seek(0, 0)
-						rm = reqMeta{meta: key, format: domain.FormatOpenAIChat}
-						model, stream, body, _, ok := p.readAndParseFormatBody(domain.FormatOpenAIChat, formatParams{}, w, r, &rm, "req", 10, time.Time{})
+						rm = reqMeta{meta: projectKey(key), format: domain.FormatOpenAIChat}
+						model, stream, body, _, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIChat, formatParams{}, w, r, &rm, "req", 10, time.Time{})
 						if !ok || stream || model != "gpt-4o" || len(body) != len(raw) || rm.HasAffinity != (lane == "Explicit") {
 							b.Fatal("unexpected entry result")
 						}

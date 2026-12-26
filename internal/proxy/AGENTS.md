@@ -232,6 +232,12 @@
   的响应字节：共享内核抽取必须零行为变化（`gemini_models_test.go` 逐字节钉住）。
 - `pipeline.go`：`guardPipeline`（鉴权→组资格→quota→可花预检→两级并发门→限流）与
   `failoverLoopWithPlan`（共享 failover 骨架，`attemptState` 按值传入）。
+  REST、WS、search、countTokens、Files 共用 `guardPipeline`：鉴权前一次绑定 `reqMeta`，
+  返回入口 ctx 和同一个元数据指针，不改写或复制原请求。入口与唤醒重验各用当次完整 `KeyMeta` 校验，
+  `reqMeta.meta` 只保留 `projectKey` 投影（归属、有效并发上限、转换方向和强制档位匹配器）。
+  强制档位只存归一化值；`TierAuto` 表示未命中，不写入上行。准入、续接、重试检查和失败日志用入口 ctx；
+  派发观测、SDK 和各层预算从它向下派生。`r.Context()` 仅保留传输状态，不能从中取日志归属；
+  唯一例外是 `wsAttempt.call` 按跳用 `r.WithContext(ctx)` 适配 WS 拨号和中继。
   `stream_delivery.go` 承载「已提交 wire 的交付事实」（`streamDelivery` /
   `isCommitted()` 唯一读点 / 前置交接错误包装 `preDeliveryFailure` / 已提交错误面写出
   `clientStreamError.writeCommitted`；见下面「前置交接」条）。
@@ -298,7 +304,7 @@
   入队；未消费则转交，不另加位。混合版本的远端归零可能仍需等字段过期；视图变旧本身不发信号，故同步故障时即使
   新请求可以放行，老请求仍可能超时。
 - WS 升级后拒绝写错误事件帧，不再写 HTTP。只有真正排队才由 `admission_ws.go` 启动**一个**受监督的
-  `client.Reader(r.Context())`：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
+  `client.Reader(ctx)`（入口 ctx，不带等待期限）：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
   client-loop 按原类型和 `responsesWSClientReadLimit`（`MaxBodySize` 限于 16–64 MiB）消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
   交接时不取消读、不并发 `Read`、不使用 `CloseRead`。已启动 Reader 时，准入拒绝或 relay 前失败
   （含拨号、缺价、SDK 本地拒绝）发错误帧后 `CloseNow` 再等待读者退出，不做会读完载荷的关闭握手；
@@ -365,7 +371,7 @@
     1000 尝试覆盖种子，并断言 `UpsertPriceEntriesFromLiteLLM` 只落地 2/4 行
     （`WHERE source != 'manual'` 整行跳过）；删守卫即红，别把这两行当空转数据删掉。
 - **组资格在鉴权后、quota 前硬生效**（spec group-entitlement；`KeyMeta.GroupEntitled`，
-  零值 = 拒绝 fail-closed）：`guardPipeline` 的分支必须夹在 `rm.meta = meta` **之后**
+  零值 = 拒绝 fail-closed）：`guardPipeline` 的分支必须夹在 `rm.meta = projectKey(meta)` **之后**
   （err_logs 的 user_id/key_id 取自 rm.meta，提前则归属 0/0）与 quota 块 **之前**（未授权
   key 无论额度是否耗尽、可花是否为 0 都是 403，不漏成 429/402）。请求期只有一次 bool 读 +
   一个分支（零 DB/零分配/零锁）；判据（公开 || 直接授予 || active 组织授予；组软删 ⇒ false）
@@ -399,19 +405,32 @@
   `p.log.Debug(...)` 必须落在某个 `if … DebugEnabled() { … }` 体内；白名单只有
   `caller_gemini.go` 的 `gemini countTokens unsupported` 这一条 fail-closed 罕见路径，
   新增/删除站点必须同步该表）。
+- **入口字段投影**：REST JSON 与 WS 首帧都在 `json.Valid` 后由 `scanRequestFields` 单遍按解码键名拒绝重复
+  `model` / `stream`。REST 六个入口字段只读裸键首值，WS 首帧用解码键名；两种 Responses 的
+  `previous_response_id` 按解码键名取值，重复（含首值为 null 或空串）时不取 ID，只标记歧义。
+  不在扫描层一律拒绝：静态车道 400，SDK 车道保留原文、禁止换到未绑定的静态账号；受管文件仍由
+  `inspectMedia` 独立校验歧义。仅 Chat 借用原始 `messages`，续接 ID 独立持有。
+  直连文本 HTTP 的非空无转义模型可经 `directRequestModel` 复用本跳 `RequestedModel`，目标仍是
+  `sel.Model`；独立调用、非规范模型和转换体按各自 wire 取值，不在改写后复用原始偏移。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（REST 复用 `scanRequestFields` 的裸键首值，WS 取首帧）。
-  入口只记原始切片，会话簿只在 Codex 尝试里构造 `ConversationKey` 时物化；转换车道用入口
-  原始头与原始体。提取的标识用于 `ConversationKey`（SHA-256）与粘性哈希，不额外写入报文或日志。
+  入口只记原始切片，首次构造 Codex 会话键时才物化；出口定型和 SDK 共用本跳 `bookKey`，
+  重试时只清此键，不清计费所需的 `convBody`。转换车道也用入口原始头体，不额外写入报文或日志。
+  **BPS 的 REST → WS 复用键独立**：头同样优先取线程；体只认解码键名 `conversation_id` 再
+  `session_id`，任一逻辑键重复就放弃体来源。`bpsKey` 按请求复用，不替代粘性哈希或计费身份。
+  等待时两种借用共享的原体只计一次；改写后若仅 BPS 借用，首派前留摘要释放原体。
   **唯一有界例外**：`risk.go` 的可选计费策略只取显式粘性来源（Session-Id 优先；体键按完整 JSON 解码，
   非空、无控制字符、最多 256 UTF-8 字节，排除凭据）。仅 Codex（含 SIWC）Responses 明确声明
   `cyber_policy` 输入拒绝时，每请求或已确认 WS 轮最多一次，由 `risk.Engine` 在入队前独立复制，
   原值仅在限时 Redis 管理记录中供管理员查看，不进日志、DB、指标或 Redis 键。词表与错误状态仍以 SDK 为准。
   `enforce` 仅在后续同网关 Key ID、同会话的可计费文本行把缓存读移入普通输入；不改总量、缓存写、
-  上游或下行、质量观测、健康与重试。收尾查本地视图，不新增请求级 I/O；HTTP 用准入前的起点，WS
-  后续轮用已确认 create 的入站时间，不能确定归属或起点时不加价。`BillCacheAsInput` 只是交付判定前的
-  临时布尔值，计价入口消费并清除，不携带请求指针或标识。
+  上游或下行、质量观测、健康与重试。`logWithCtx` 只盖章；`applyBilling` 以 gross 选档成功后、写价格快照前，
+  仅对 `logBillable` 且有缓存读的文本行同步查一次 `risk.Engine.Lookup`。关闭、观察或无标记时不解码身份；
+  不做请求级 I/O，不在日志上携带策略、请求指针或标识。HTTP 和 WS 首轮都用准入前的起点；WS 后续轮只用
+  已确认 create 的入站消息头时间（含停泊、分片），不用 `CreatedAt`。触发本轮、陈旧、归属或起点不明不加价。
+  仅 WS 上游读者可在 `wsCreates` 中跨轮复用已验证的 Key 绑定摘要，翻轮或回滚不复制；每次结算重查策略、
+  激活和过期时间，拒绝观测仍从原始有界来源提取。
   这不改变普通 HTTP 的 `RelayHeaders`，也不抹去独立的显式协议字段：Chat → Responses 与原生
   Responses 一样，静态上游可收到显式 `prompt_cache_key` 和 `prompt_cache_retention`（可信
   `request_patch` 最后生效）；SIWC 平台由 SDK 保留显式 body key、过滤 retention。两者都不根据
@@ -426,7 +445,9 @@
   标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
   （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
   `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
-- **Gemini 生成例外**：`readConvHeaders(...).sessionAffinity()` 只按上述粘性顺序取三个头的首值，
+  `setEntryIdentity` 一次选定粘性来源；计费和观测只读胜出头或 `convBody` 原片，凭据排除后不回退。
+  WS 粘性哈希完整解码字符串，REST 粘性及 SDK 对话标识沿用 `parseStringValue` 的转义语义。
+- **Gemini 生成例外**：`setEntryIdentity` 只按上述粘性顺序取三个头的首值，
   首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
   不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **匿名 Chat → Responses 补差**：每次首派或唤醒仍先试直连。仅当补差计划构建成功，且无显式亲和、
@@ -956,10 +977,11 @@
       `err_logs` 由 BASE 的 1 行变 **0 行**（错误事实只在 `attempt_logs`；`err_logs` 只在
       耗尽/终态/本地拒绝落）——以 `err_logs` 统计错误率的看板看不到「已恢复的失败尝试」，
       需知悉。
-    - **TTFT 口径**：零语义交付失败的 err 行 `TTFTMS` 为 **NULL**（`writeFailoverExhausted`
-      用 `r.Context()` 建行，不带 `ctxKeyTTFT{}`）；TTFT 事实仍进派发观测
-      `AttemptTiming.TTFTMS`（`carryStreamUsage`，见 `codex_responses_http_test.go` 的
-      `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）。已交付形态的失败行照旧带 TTFT。
+    - **TTFT 按尝试归属**：SSE 中继出口把本跳采样的 `*int64` 直接写入对应行（Chat/Gemini 共用
+      `reportFormatOutcome` 读取 `outcome.Timing.TTFTMS`），0 毫秒不等于未测；不经 ctx 或 `reqMeta`。
+      零语义交付交回骨架时，`carryStreamUsage` 仍把采样交给本跳派发观测（见
+      `TestCodexResponsesStreamTTFTOnlyOnRealPayload`）；`writeFailoverExhausted` 建的耗尽行 `TTFTMS`
+      恒为 **NULL**，不继承任何一跳的采样。已交付失败行保留本跳 TTFT。
     - **客户端面变化（已声明）**：零语义交付的流失败不再补 SSE 错误帧（客户端也看不到截断
       原文）——无心跳/未提交形态落 **HTTP 错误面**（502 + 规则归一文案，截断原文进
       `err_logs.error_message`）；已被网关心跳提交的形态只写**一组** SSE 错误帧。上游注释帧在

@@ -48,19 +48,21 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	var prepared *sdkbridge.BPSPrepared
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			reqModel, _ := directRequestModel(ctx, body)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		var err error
 		prepared, err = p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{
 			Credential: sel.HandleOrDetached().Credential(), Format: sel.Format, Egress: sel.Egress,
-			Transport: sel.CodexResponsesTransport, ReuseKey: bpsHTTPReuseKey(r, sel.CodexResponsesTransport),
+			Transport: sel.CodexResponsesTransport, ReuseKey: bpsHTTPReuseKey(ctx, sel.CodexResponsesTransport),
 		})
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0, nil, false, ctx.Err()
 			}
-			p.rejectBPSHTTP(w, r, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			reqModel, _ := directRequestModel(ctx, body)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		defer prepared.Close()
@@ -69,13 +71,12 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	if prepared == nil && sel.StripImageTools {
 		body = stripImageTools(body)
 	}
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式不解析完整参数，仅 gjson 提取顶层 model；原始字节中继，上游通过 ResponseRaw 直透
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// 模型映射：等价 SDK 路径对 params.Model 的覆盖，客户端已带 stream:true 无需注入，命中则零分配复用原切片
-		streamBody, err := setModel(body, sel.Model)
+		streamBody, err := setKnownModel(body, reqModel, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -191,9 +192,6 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				err = t
 			}
 		}
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
 		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
 		if err != nil {
@@ -256,10 +254,11 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
+			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
-			p.finish(sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
+			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return f.handled(err)
 		}
 		oc := base
@@ -270,16 +269,17 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		oc.BusinessFrameSent = true
 		health := &AttemptHealthEvent{Kind: rule.KindOK}
 		p.observeDispatchOutcome(ctx, oc, health)
-		p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
+		l.TTFTMS = ttft
+		p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()
@@ -331,7 +331,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				out.Terminal = true
 				p.observeDispatchOutcome(ctx, out, nil)
 				writeErr(w, ferr)
-				p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
+				p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, ferr.status, domain.ErrAbort, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), out.Commit))
 				return ferr.status, nil, true, nil
 			}
 		}
@@ -347,7 +347,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	out.BusinessFrameSent = true
 	health := &AttemptHealthEvent{Kind: rule.KindOK}
 	p.observeDispatchOutcome(ctx, out, health)
-	p.finish(sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
+	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, string(reqModel), sel.LogMappedModel(string(reqModel)), domain.FormatOpenAIResponses, 200, domain.ErrNone, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start)), CommitResponseStarted))
 	return 200, nil, true, nil
 }
 

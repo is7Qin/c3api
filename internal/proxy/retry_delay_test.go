@@ -398,7 +398,8 @@ func TestCodexRetryBoundOrHeartbeat(t *testing.T) {
 			}), domain.CodexResponsesTransportWS, 2, false)
 			start, w := time.Now(), httptest.NewRecorder()
 			const format = domain.FormatOpenAIResponses
-			r, rm, _, ok := f.guardPipeline(w, contResponsesReq(retryRequest), format, "bound", start, true)
+			r := contResponsesReq(retryRequest)
+			ctx, rm, _, ok := f.guardPipeline(w, r, format, "bound", start, true)
 			require.True(t, ok)
 			defer rm.releaseGate()
 			defer f.inflight.Add(-1)
@@ -408,7 +409,7 @@ func TestCodexRetryBoundOrHeartbeat(t *testing.T) {
 				w.WriteHeader(200)
 			}
 			st := attemptState{format: format, routeFormat: format, stream: true, caller: f.callers[format], hardContinuation: hard, delivery: &streamDelivery{committed: !hard}}
-			f.failoverLoopWithPlan(w, r, format, "bound", 10, start, "gpt-4o", []byte(retryRequest), sel, plan, attempt, st, f.chatAttempt, f.httpSink, true)
+			f.failoverLoopWithPlan(ctx, w, r, format, "bound", 10, start, "gpt-4o", []byte(retryRequest), sel, plan, attempt, st, f.chatAttempt, f.httpSink, true)
 			require.EqualValues(t, 1, calls.Load())
 			require.Zero(t, time.Since(start))
 			if hard {

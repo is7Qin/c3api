@@ -158,16 +158,6 @@ func dispatchBinding(ctx context.Context, protocolTag, respID string, groupID in
 	}, true
 }
 
-// REST and WS first frames share this check. A present but empty first value
-// can hide a second ID. Only a hit needs the decoded-key duplicate scan.
-func firstPreviousResponseID(body []byte) (id string, duplicate bool) {
-	prev := gjson.GetBytes(body, "previous_response_id")
-	if prev.Exists() && duplicateTopLevelKey(body, []string{"previous_response_id"}) != "" {
-		return "", true
-	}
-	return prev.String(), false
-}
-
 // contResolve looks up the binding for a previous_response_id. The route class
 // is the plan-canonical identity of the request (the same value contBind wrote
 // — never a re-derivation that can diverge from the compiled bucket the plan

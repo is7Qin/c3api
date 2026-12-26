@@ -146,14 +146,14 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 
 	l1 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
-	p.applyBilling(l1)
+	p.applyBilling(t.Context(), l1, 0, nil)
 	const wantRaw = int64(2e7 + 4e7) // 1M each
 	require.Equal(t, wantRaw, l1.RawCost, "g1 token 计费按覆盖价")
 	require.Equal(t, wantRaw*2, l1.Cost, "g1 组倍率 ×2 施加在覆盖价之上")
 
 	l2 := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g2.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1000000, OutputTokens: 1000000, BillingTier: "auto"}
-	p.applyBilling(l2)
+	p.applyBilling(t.Context(), l2, 0, nil)
 	const wantGlobal = int64(1e7 + 2e7)
 	require.Equal(t, wantGlobal, l2.RawCost, "g2 无覆盖 ⇒ 全局价（回归等价）")
 	require.Equal(t, wantGlobal, l2.Cost, "g2 无专属倍率 ×1")
@@ -175,7 +175,7 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	lt := &domain.UsageLog{Model: "ov-token", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, BillingTier: "auto",
 		ToolCalls: domain.ToolCallCounts{WebSearch: 2}}
-	p.applyBilling(lt)
+	p.applyBilling(t.Context(), lt, 0, nil)
 	// 模型价（无 token 用量=0）+ 工具 2×700。
 	require.Equal(t, int64(2*700), lt.RawCost, "工具分量按 g1 覆盖价（2 次 × 700）")
 
@@ -223,7 +223,7 @@ func TestGroupPriceOverrideEndToEndPG(t *testing.T) {
 	require.NoError(t, svc.ReloadPricingCtx(ctx))
 	wide := &domain.UsageLog{Model: "wide", UserID: 1, GroupID: g1.ID,
 		Format: domain.FormatOpenAIChat, InputTokens: 1_000_000, BillingTier: "auto"}
-	p.applyBilling(wide)
+	p.applyBilling(t.Context(), wide, 0, nil)
 	require.Equal(t, 2000*unit, wide.RawCost)
 	require.Equal(t, 4000*unit, wide.Cost)
 

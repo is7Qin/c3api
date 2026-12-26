@@ -606,9 +606,9 @@ func TestFileConvertedResponsesRepinKeepsEligibility(t *testing.T) {
 	const resp = domain.FormatOpenAIResponses
 	f := fileRoute(t, resp, resp, resp)
 	f.replaceWithBPS(t, 2)
-	r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
+	ctx, r, rm := holdAdmissionGate(t, f.Proxy, "ck-1")
 	for _, id := range []int64{1, 2} { // named namespace, then native-only provider
-		in := f.firstRoute(r, rm, "repin", "gpt-4o", 32)
+		in := f.firstRoute(ctx, r, rm, "repin", "gpt-4o", 32)
 		in.fallback = domain.ProtocolConvertChatToResp
 		d := f.admitFirst(&in)
 		require.NoError(t, d.err)
@@ -654,7 +654,7 @@ func TestFileResourceAdmission(t *testing.T) {
 			f.cont = store
 			r := httptest.NewRequest(http.MethodPost, "/v1/files", nil)
 			r.Header.Set("Authorization", "Bearer ck-1")
-			r, rm, _, ok := f.guardPipeline(httptest.NewRecorder(), r, resp, "resource", time.Now(), true)
+			ctx, rm, _, ok := f.guardPipeline(httptest.NewRecorder(), r, resp, "resource", time.Now(), true)
 			require.True(t, ok)
 			defer f.inflight.Add(-1)
 			defer rm.releaseGate()
@@ -689,7 +689,7 @@ func TestFileResourceAdmission(t *testing.T) {
 				other.Handle.Release() // the unrelated account must remain unused
 				want = 429
 			}
-			d := f.admitFileResource(r, rm, "resource", rec)
+			d := f.admitFileResource(ctx, r, rm, "resource", rec)
 			defer d.release()
 			require.NoError(t, d.err)
 			if want != 0 {
@@ -726,16 +726,17 @@ func TestFileResourceGateOnWake(t *testing.T) {
 			m := activeKey(1, 1, 10)
 			m.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
 			f.auth.Upsert("ck-1", m)
-			r := httptest.NewRequest(http.MethodGet, "/v1/files/file-A/content", nil)
+			client, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := httptest.NewRequestWithContext(client, http.MethodGet, "/v1/files/file-A/content", nil)
 			r.Header.Set("Authorization", "Bearer ck-1")
-			r, rm, _, ok := f.guardPipeline(httptest.NewRecorder(), r, resp, "resource", time.Now(), true)
+			ctx, rm, _, ok := f.guardPipeline(httptest.NewRecorder(), r, resp, "resource", time.Now(), true)
 			require.True(t, ok)
 			defer f.inflight.Add(-1)
 			defer rm.releaseGate()
 			if how == "canceled" {
-				ctx, cancel := context.WithCancel(r.Context())
 				cancel()
-				d := f.admitFileResource(r.WithContext(ctx), rm, "resource", nil)
+				d := f.admitFileResource(ctx, r, rm, "resource", nil)
 				defer d.release()
 				require.Same(t, errAdmissionCancelled, d.local)
 				require.Nil(t, d.sel)
@@ -745,7 +746,7 @@ func TestFileResourceGateOnWake(t *testing.T) {
 			require.NoError(t, store.PublishFile(t.Context(), issuingOwner, rec))
 			holder, _ := f.hold(t, resp)
 			done := make(chan firstDispatch, 1)
-			go func() { done <- f.admitFileResource(r, rm, "resource", &rec) }()
+			go func() { done <- f.admitFileResource(ctx, r, rm, "resource", &rec) }()
 			require.Eventually(t, func() bool { return f.admission.account.Load() == 1 }, 2*time.Second, time.Millisecond)
 			switch how {
 			case "expired":
@@ -839,11 +840,11 @@ func TestFileHeaderAffectsOnlyDedicatedTemplate(t *testing.T) {
 func TestFileOrdinaryNoNewAllocs(t *testing.T) {
 	f := fileRoute(t, domain.FormatOpenAIResponses)
 	r := contResponsesReq(`{}`)
-	rm := &reqMeta{meta: activeKey(1, 1, 10), format: domain.FormatOpenAIResponses}
+	rm := &reqMeta{meta: projectKey(activeKey(1, 1, 10)), format: domain.FormatOpenAIResponses}
 	body := []byte(`{"model":"gpt-4o","input":"hi"}`)
 	measure := func() float64 {
 		return testing.AllocsPerRun(500, func() {
-			in := f.firstRoute(r, rm, "simple", "gpt-4o", cap(body))
+			in := f.firstRoute(r.Context(), r, rm, "simple", "gpt-4o", cap(body))
 			in.media, _ = inspectMedia(body, rm.format, f.filesEnabled())
 			d := f.admitFirst(&in)
 			if !f.promoteFirst(&in, &d) {

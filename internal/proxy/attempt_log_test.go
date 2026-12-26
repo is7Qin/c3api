@@ -192,7 +192,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 			scheduler.AttemptPlanIdentity{RequestID: "req-handled", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
-		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-handled", 10, time.Now(), "gpt-4o", nil,
 			sel, plan, attempt, attemptState{}, handledFailureAttempt{code: http.StatusInternalServerError}, &httpSink{}, false)
 		require.Empty(t, sink.snapshot(), "handled=true ⇒ 已交付失败，循环不落尝试行")
@@ -209,7 +209,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 			scheduler.AttemptPlanIdentity{RequestID: "req-4xx", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		rec := httptest.NewRecorder()
-		p.failoverLoopWithPlan(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		p.failoverLoopWithPlan(t.Context(), rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-4xx", 10, time.Now(), "gpt-4o", nil,
 			sel, plan, attempt, attemptState{}, rejectedPipelineAttempt{code: http.StatusUnauthorized, body: []byte(`{"error":{"message":"nope"}}`)}, &httpSink{}, false)
 
@@ -238,7 +238,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // 客户端在首字节前就断了
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
-		p.failoverLoopWithPlan(httptest.NewRecorder(), req,
+		p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req,
 			domain.FormatOpenAIChat, "req-cancel", 10, time.Now(), "gpt-4o", nil,
 			sel, plan, attempt, attemptState{}, rejectedPipelineAttempt{code: 0}, &httpSink{}, false)
 
@@ -266,7 +266,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 			scheduler.AttemptPlanIdentity{RequestID: "req-4xx-empty", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
 		// 上游 401 且 **没有** body：既没有 message 也没有 callErr 文本。
-		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-4xx-empty", 10, time.Now(), "gpt-4o", nil,
 			sel, plan, attempt, attemptState{}, rejectedPipelineAttempt{code: http.StatusUnauthorized}, &httpSink{}, false)
 
@@ -289,7 +289,7 @@ func TestAttemptLogsCoverageBoundaries(t *testing.T) {
 		sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 			scheduler.AttemptPlanIdentity{RequestID: "req-fatal", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
-		p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+		p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 			domain.FormatOpenAIChat, "req-fatal", 10, time.Now(), "gpt-4o", nil,
 			sel, plan, attempt, attemptState{}, fatalPipelineAttempt{err: &codexsdk.RefreshOAuthError{}}, &httpSink{}, false)
 
@@ -426,7 +426,7 @@ func TestAttemptLogsFatal4xxExhaustedSameErrorType(t *testing.T) {
 		scheduler.AttemptPlanIdentity{RequestID: "req-fatal-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
 	w := httptest.NewRecorder()
-	p.failoverLoopWithPlan(w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+	p.failoverLoopWithPlan(t.Context(), w, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		domain.FormatOpenAIChat, "req-fatal-4xx", 10, time.Now(), "gpt-4o", nil,
 		sel, plan, attempt, attemptState{},
 		fatalPipelineAttempt{code: http.StatusUnauthorized, err: &codexsdk.RefreshOAuthError{}}, &httpSink{}, false)
@@ -476,7 +476,7 @@ func TestAttemptLogsNoRetryObservations(t *testing.T) {
 			sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 				scheduler.AttemptPlanIdentity{RequestID: "no-retry", UserID: 1}, scheduler.Execution{})
 			require.NoError(t, err)
-			p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+			p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 				domain.FormatOpenAIChat, "no-retry", 10, time.Now(), "gpt-4o", nil, sel, plan, attempt,
 				attemptState{hardContinuation: tc.hard}, fatalPipelineAttempt{code: tc.code, err: tc.err}, &httpSink{}, false)
 			used, _ := drainSurface(t, p, usageStore, errStore)
@@ -609,7 +609,7 @@ func TestWriteSurfaceRowsGolden4xx(t *testing.T) {
 	sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 		scheduler.AttemptPlanIdentity{RequestID: "req-golden-4xx", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
-	p.failoverLoopWithPlan(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
+	p.failoverLoopWithPlan(t.Context(), httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil),
 		domain.FormatOpenAIChat, "req-golden-4xx", 10, time.Now(), "gpt-4o", nil,
 		sel, plan, attempt, attemptState{}, rejectedPipelineAttempt{code: http.StatusUnauthorized, body: []byte(`{"error":{"message":"nope"}}`)}, &httpSink{}, false)
 
@@ -652,7 +652,7 @@ func BenchmarkFailoverLoopHandledDispatch(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				p.failoverLoopWithPlan(httptest.NewRecorder(), req, domain.FormatOpenAIChat, "req-bench", 10,
+				p.failoverLoopWithPlan(req.Context(), httptest.NewRecorder(), req, domain.FormatOpenAIChat, "req-bench", 10,
 					time.Now(), "gpt-4o", nil, sel, plan, attempt, attemptState{}, handledPipelineAttempt{}, &httpSink{}, false)
 				sel.HandleOrDetached().Release()
 			}

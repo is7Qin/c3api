@@ -124,7 +124,7 @@ func TestRoundG16dSettleTwiceIsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(sel.HandleOrDetached().Release)
 
-	rm := &reqMeta{meta: quotaKey}
+	rm := &reqMeta{meta: projectKey(quotaKey)}
 	ctx := context.WithValue(context.Background(), ctxKeyReqMeta{}, rm)
 
 	rd := newRound(newReqID(), time.Now())

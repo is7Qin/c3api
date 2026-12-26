@@ -707,7 +707,7 @@ func dialToolWS(t *testing.T, env *toolWSServer, ft wsRelayTransport, first []by
 	reqID := newReqID()
 	start := time.Now()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rm := &reqMeta{meta: env.quotaKey}
+		rm := &reqMeta{meta: projectKey(env.quotaKey)}
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
 		if tap != nil {
 			ctx = context.WithValue(ctx, ctxKeyDispatch{}, dispatchFromContext(tap.ctx))
@@ -985,7 +985,7 @@ func TestProxySearchEndpointUnchanged(t *testing.T) {
 	require.Equal(t, int64(1), l.CallCount, "按次端点本义：1 次")
 	require.Zero(t, l.ToolCalls.Total(), "search 行 ToolCalls 恒 0（无工具车道）")
 	require.Equal(t, int64(1), l.ImageCalls, "buildLog 唯一落值：ImageCalls = usageTuple.calls")
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Equal(t, int64(10_000_000), l.Cost, "search 恒 1 次 × 1e7")
 	require.NotNil(t, l.PricePerCallMillis)
 	require.Equal(t, int64(10_000_000), *l.PricePerCallMillis)
@@ -1011,7 +1011,7 @@ func TestProxyImagesFormatUnchanged(t *testing.T) {
 	require.Equal(t, int64(2), l.ImageCalls)
 	require.Equal(t, int64(2), l.CallCount)
 	require.Zero(t, l.ToolCalls.Total(), "images 行 ToolCalls 恒 0（无工具车道）")
-	p.applyBilling(l)
+	p.applyBilling(t.Context(), l, 0, nil)
 	require.Equal(t, int64(10800), l.Cost, "2 张 × 5400（工具分量不参与）")
 	require.Equal(t, int64(5400), *l.PricePerCallMillis)
 
@@ -1020,7 +1020,7 @@ func TestProxyImagesFormatUnchanged(t *testing.T) {
 		RequestID: "r2", Model: "gpt-4o", Format: domain.FormatOpenAIImages, StatusCode: 200,
 		CallCount: 2 + 5, ImageCalls: 2, ToolCalls: domain.ToolCallCounts{WebSearch: 5},
 	}
-	p.applyBilling(expanded)
+	p.applyBilling(t.Context(), expanded, 0, nil)
 	require.Equal(t, int64(10800), expanded.Cost, "工具 5 次不得按图片单价计时")
 	require.Equal(t, int64(5400), *expanded.PricePerCallMillis)
 }

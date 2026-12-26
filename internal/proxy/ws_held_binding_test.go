@@ -50,7 +50,7 @@ func TestWSRoundHeldSuccessor(t *testing.T) {
 				}
 				var waited, accepted bool
 				synctest.Test(t, func(t *testing.T) {
-					ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: key}))
+					ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: projectKey(key)}))
 					defer cancel()
 					r := newRound("ws", time.Now())
 					observe := func(f []byte) bool {

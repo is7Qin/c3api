@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/sserelay"
@@ -26,23 +24,23 @@ type chatCaller struct{ p *Proxy }
 func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式无完整 params 解析，gjson 顶层
-		// 提取（1 次分配，远低于旧的完整参数解析）。ChatModel 即 string 别名。
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
-		// SDK NewStreaming 会在请求层注入 "stream": true；原始请求必须显式注入，
-		// 否则上游按非流式响应，relay 收不到 SSE。注入后仍需发送原始 body。
-		// 模型改写：调度器选号已应用 ModelMapping（sel.Model 为上游模型名），
-		// 与 SDK 路径 params.Model = sel.Model 等价，映射配置在流式下不失效。
-		// GC 削减：短路守卫（stream 已是 true 且 model 已匹配 → 原切片
-		// 零分配）或单次 map 往返同时改两字段（与旧两次往返字节逐位相同）。
-		streamBody, err := setStreamAndModel(body, true, sel.Model)
+		// 直连入口已确认 stream:true，只需应用本跳模型映射。独立调用和
+		// 非规范模型仍从报文判断，并在需要时注入 stream:true。
+		var streamBody []byte
+		var err error
+		if validated {
+			streamBody, err = setKnownModel(body, reqModel, sel.Model)
+		} else {
+			streamBody, err = setStreamAndModel(body, true, sel.Model)
+		}
 		if err != nil {
 			return 0, nil, false, err
 		}
-		// request_patch：既有变换（setStreamAndModel）之后、出网之前最后一步；
+		// request_patch：既有变换之后、出网之前最后一步；
 		// {api_key} 用当次 attempt 的原始 cred 展开（failover 每轮重算）。
 		streamBody = p.bodyPatch(sel, patchKeyChat, streamBody)
 		resp, err := p.clients.ChatCompletionRaw(ctx, sel.TemplateID, sel.BaseURL, targetPath(sel, pathKeyChat, defaultPathChat), cred, streamBody, r.Header, sel.Egress.HTTP(), headerDecorator(sel, patchKeyChat, cred))
@@ -62,8 +60,7 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		var it, ot, cr, cc int64
 		// TTFT 采集（首 token 时间毫秒）：首个 SSE 帧（任意事件）到达时间——
 		// 统一写出前 seam 回调（Mapper 之后、写缓冲之前），与客户端感知首 chunk
-		// 最接近；单帧旁路零成本（time.Now 一次 + 毫秒换算）。首帧后写入 ctx
-		// （logWithCtx 读取）；无首 token 路径（Relay 前失败）不写入 → nil。
+		// 最接近；本跳 outcome 和日志共用首帧采样，无首帧则 nil。
 		var ttft *int64
 		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
@@ -87,9 +84,6 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 			},
 		})
 		resp.Body.Close()
-		if ttft != nil {
-			ctx = context.WithValue(ctx, ctxKeyTTFT{}, ttft)
-		}
 		if err != nil {
 			err = redactStreamPayload(err, upstreamKeyOf(sel))
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
@@ -124,15 +118,12 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		return 200, nil, true, nil
 	}
 
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
-		// 本地拒绝（handled=true，无记录）：请求体形状非法记本地 400，不记日志；
-		// 已占并发槽必须释放。
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()

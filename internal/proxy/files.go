@@ -49,14 +49,14 @@ func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
 	// connection reuse. Clearing here would leave that flush unbounded.
 	w.Header().Set("Cache-Control", "private, no-store")
 	reqID := newReqID()
-	r, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponses, reqID, time.Now(), true)
+	ctx, rm, _, ok := p.guardPipeline(w, r, domain.FormatOpenAIResponses, reqID, time.Now(), true)
 	if !ok {
 		return
 	}
 	defer p.inflight.Add(-1)
 	defer rm.releaseGate()
 	var rejected scheduler.RejectionSet
-	if e := p.serveFiles(w, r, rm, reqID, &rejected); e != nil && e != errAdmissionCancelled && r.Context().Err() == nil {
+	if e := p.serveFiles(ctx, w, r, rm, reqID, &rejected); e != nil && e != errAdmissionCancelled && r.Context().Err() == nil {
 		p.admission.busyRejection(e, rejected)
 		if e.status == http.StatusBadRequest {
 			writeInvalidRequestError(w, rm.format, e.status, e.msg)
@@ -66,7 +66,7 @@ func (p *Proxy) handleFiles(out http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, rejected *scheduler.RejectionSet) *formatError {
+func (p *Proxy) serveFiles(ctx context.Context, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, rejected *scheduler.RejectionSet) *formatError {
 	if fileHeaderOverride(r.Header) {
 		return errFileHeaders
 	}
@@ -78,7 +78,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 	}
 	id := chi.URLParam(r, "file_id")
 	if r.Method == http.MethodGet && id == "" {
-		return p.listFiles(w, r, rm)
+		return p.listFiles(ctx, w, r.URL.RawQuery, rm)
 	}
 	if r.URL.RawQuery != "" || r.URL.RawPath != "" {
 		return errFileRequest
@@ -105,7 +105,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		if !domain.ValidManagedFileID(id) {
 			return errFileRequest
 		}
-		recs, e := p.lookupFiles(r.Context(), rm, []string{id})
+		recs, e := p.lookupFiles(ctx, rm, []string{id})
 		if e != nil {
 			return e
 		}
@@ -121,7 +121,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		}
 	}
 
-	d := p.admitFileResource(r, rm, reqID, rec)
+	d := p.admitFileResource(ctx, r, rm, reqID, rec)
 	if d.local != nil {
 		*rejected = d.rejected
 		return d.local
@@ -132,7 +132,7 @@ func (p *Proxy) serveFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta, 
 		return errFileUnavailable
 	}
 	base, hc := d.sel.BaseURL, d.sel.Egress.HTTP()
-	ctx, cancel := context.WithTimeout(r.Context(), p.cfg.UpstreamTimeout)
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.UpstreamTimeout)
 	defer cancel()
 	switch r.Method {
 	case http.MethodPost:
@@ -238,8 +238,7 @@ func fileMetadata(rec continuation.FileRecord) map[string]any {
 		"bytes": rec.Bytes, "created_at": rec.CreatedAt, "expires_at": rec.ExpiresAt}
 }
 
-func (p *Proxy) listFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta) *formatError {
-	raw := r.URL.RawQuery
+func (p *Proxy) listFiles(ctx context.Context, w http.ResponseWriter, raw string, rm *reqMeta) *formatError {
 	if len(raw) > 512 {
 		return errFileRequest
 	}
@@ -277,7 +276,7 @@ func (p *Proxy) listFiles(w http.ResponseWriter, r *http.Request, rm *reqMeta) *
 			return errFileRequest
 		}
 	}
-	rows, err := p.cont.ListFiles(r.Context(), fileOwner(rm))
+	rows, err := p.cont.ListFiles(ctx, fileOwner(rm))
 	if err != nil {
 		return fileStoreError(err)
 	}

@@ -5,6 +5,7 @@
 package proxy
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -38,8 +39,7 @@ func (p *Proxy) policyChanged(rm *reqMeta, m *domain.KeyMeta, model string) bool
 	}
 	// Gemini、search 不处理客户端 service_tier，WS 始终直达 Responses。
 	if rm.format == domain.FormatOpenAIResponsesWS || (rm.format != domain.FormatGemini && canReachResponses(rm.format, m.ProtocolConverts)) {
-		_, wire, _ := resolveForcedTier(m.ServiceTierForce, model)
-		if wire != rm.forceWire {
+		if resolveForcedTier(m.ServiceTierForce, model) != rm.forceTier {
 			return true
 		}
 	}
@@ -71,26 +71,26 @@ func (p *Proxy) refreshGate(r *http.Request, rm *reqMeta, model *string) (*gateS
 	if rm.clamped {
 		m.UserMaxConc = capLowBalanceUserConc(m.UserMaxConc, p.cfg.LowBalanceConcCap)
 	}
-	rm.meta = m
+	rm.meta = projectKey(m)
 	return snap, nil
 }
 
 // resumeGate 是读体后从零持有恢复的入口。账号等待中的 deadline 和未消费的
 // 账号唤醒仍由外层持有；若又卡在门禁，先传递唤醒，再注册新票。
-func (p *Proxy) resumeGate(r *http.Request, rm *reqMeta, model string, size int, peer <-chan struct{}, nonInference bool) *formatError {
+func (p *Proxy) resumeGate(ctx context.Context, r *http.Request, rm *reqMeta, model string, size int, peer <-chan struct{}, nonInference bool) *formatError {
 	parsed := &model
 	if nonInference {
 		// 非推理操作不冻结转换/档位决议；仍要重验授权、配额、并发上限。
 		parsed = nil
 	}
-	return p.waitGate(r, rm, parsed, size, peer, nil, gateSlot{})
+	return p.waitGate(ctx, r, rm, parsed, size, peer, nil, gateSlot{})
 }
 
-func (p *Proxy) waitGate(r *http.Request, rm *reqMeta, model *string, size int, peer <-chan struct{}, snap *gateSnapshot, blocked gateSlot) *formatError {
+func (p *Proxy) waitGate(ctx context.Context, r *http.Request, rm *reqMeta, model *string, size int, peer <-chan struct{}, snap *gateSnapshot, blocked gateSlot) *formatError {
 	var w *admissionWait
 	var ownsWait, retriedPublication bool
 	for {
-		if e := p.admissionInterrupted(r.Context(), peer); e != nil {
+		if e := p.admissionInterrupted(ctx, peer); e != nil {
 			return e
 		}
 		if blocked.counter != nil {
@@ -117,7 +117,7 @@ func (p *Proxy) waitGate(r *http.Request, rm *reqMeta, model *string, size int, 
 			// 唤醒自己或让同一批等候者互相反复唤醒。
 			if snap.quotaRetiring.Load() || blocked.available(p.auth.gate, blocked.counter.Load(), p.auth.gate.instancesN()) {
 				w.closeTicket()
-				if _, e := w.check(r.Context(), peer, time.Time{}, errConcurrency); e != nil {
+				if _, e := w.check(ctx, peer, time.Time{}, errConcurrency); e != nil {
 					return e
 				}
 			} else {
@@ -125,7 +125,7 @@ func (p *Proxy) waitGate(r *http.Request, rm *reqMeta, model *string, size int, 
 				if blocked.key {
 					episodes = &p.admission.key
 				}
-				if _, e := w.park(r.Context(), rm, peer, time.Time{}, errConcurrency, episodes); e != nil {
+				if _, e := w.park(ctx, rm, peer, time.Time{}, errConcurrency, episodes); e != nil {
 					return e
 				}
 			}
@@ -175,9 +175,9 @@ func (p *Proxy) waitGate(r *http.Request, rm *reqMeta, model *string, size int, 
 			return errInvalidKey
 		}
 		if w != nil {
-			_, e = w.check(r.Context(), peer, time.Time{}, errConcurrency)
+			_, e = w.check(ctx, peer, time.Time{}, errConcurrency)
 		} else {
-			e = p.admissionInterrupted(r.Context(), peer)
+			e = p.admissionInterrupted(ctx, peer)
 		}
 		if e != nil {
 			rm.releaseGate()

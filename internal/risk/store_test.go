@@ -410,6 +410,10 @@ func TestRiskSearch(t *testing.T) {
 	b.tick(ctx)
 	require.False(t, b.Match(1, page.Rows[1].Session, clock, clock))
 	require.True(t, b.Match(1, "restarted", clock.Add(time.Second), clock.Add(time.Second)))
+	mr.FlushAll()
+	b.tick(ctx)
+	_, ready := b.Lookup(clock, clock)
+	require.False(t, ready, "an empty epoch reset must discard every occupied shard")
 }
 
 // Only run against a dedicated disposable instance. Never flush a database,
@@ -484,6 +488,29 @@ func (h *replyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
+func TestRiskExecutionViewActivationDuringSync(t *testing.T) {
+	ctx, clock := t.Context(), base
+	c := testRedis(t, miniredis.RunT(t).Addr())
+	a, b := pair(t, c, &clock, 2)
+	a.Observe(event("active"))
+	a.tick(ctx)
+	clock = clock.Add(time.Minute)
+	// Re-enable between the peer's read and publication, after the old
+	// activation and mark. Its imported marks must use the new activation.
+	c.AddHook(&replyHook{after: func(cmd redis.Cmder) error {
+		if cmd.Name() == "evalsha" && cmd.Args()[1] == syncScript.Hash() {
+			for _, mode := range []string{"off", "enforce"} {
+				require.NoError(t, b.SavePolicy(ctx, domain.RiskPolicy{Mode: mode, TTLHours: 1, Capacity: 2}))
+			}
+		}
+		return nil
+	}})
+	require.NoError(t, b.sync(ctx))
+	later := clock.Add(time.Second)
+	require.False(t, b.Match(1, "active", clock, later))
+	require.True(t, b.Match(1, "active", later, later))
+}
+
 func TestRiskDelayedRedisResponse(t *testing.T) {
 	ctx, clock := t.Context(), base
 	mr := miniredis.RunT(t)
@@ -513,6 +540,8 @@ func TestRiskDelayedRedisResponse(t *testing.T) {
 	<-done
 	require.NoError(t, err)
 	require.False(t, b.Match(1, "delayed", clock, clock))
+	_, ready := b.Lookup(clock, clock)
+	require.False(t, ready, "a fenced-out sync cannot restore occupancy")
 	var writes int
 	h.after = func(cmd redis.Cmder) error {
 		if cmd.Name() == "eval" && cmd.NoRetry() {

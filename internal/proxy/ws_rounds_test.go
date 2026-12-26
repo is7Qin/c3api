@@ -511,7 +511,7 @@ func TestStaticWSPreviousEgress(t *testing.T) {
 	t.Run("store unavailable and SDK bypass", func(t *testing.T) {
 		mr, store, hook := contFixture(t)
 		p := &Proxy{cont: store}
-		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: activeKey(1, 1, 10)})
+		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: projectKey(activeKey(1, 1, 10))})
 		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{})
 		frame := []byte(admissionFollowUp)
 		mr.SetError("ERR unavailable")
