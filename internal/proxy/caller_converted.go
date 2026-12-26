@@ -393,7 +393,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 	// 客户端原始体里的重复 model 键由转换器按 last-wins 收敛成单键，随后必然经过
 	// setModel 改写成路由选定的 sel.Model（两者不同则改写，相同则本就一致），因此
 	// 不存在「路由看首个、上游执行末个」的分叉；原生格式则在校验里直接拒掉重复键。
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, false); err != nil {
 		// 客户端协议感知的错误信封（gemini → google 信封；其余与 BASE 逐字节
 		// 相同）——spec gemini-to-resp §5.6 的 T1 遗留①。
 		writeMessageOnlyError(w, client, http.StatusBadRequest, "invalid request body: "+err.Error())

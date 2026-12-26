@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
 )
 
@@ -24,26 +25,29 @@ func TestAffinityIdentity_prefersExplicitKeys(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			hash, has := affinityIdentity(convHeaders{}, tc.values[0], tc.values[1], tc.values[2])
-			require.Equal(t, tc.has, has)
+			var rm reqMeta
+			rm.setEntryIdentity(nil, tc.values, domain.FormatOpenAIChat)
+			require.Equal(t, tc.has, rm.HasAffinity)
 			if tc.has {
-				require.Equal(t, scheduler.CacheAffinityHash(tc.want), hash)
+				require.Equal(t, scheduler.CacheAffinityHash(tc.want), rm.AffinityHash)
 			}
 		})
 	}
 }
 
 func TestAffinityIdentity_emptyExplicitKeyUsesNoAffinity(t *testing.T) {
-	hash, has := affinityIdentity(convHeaders{}, []byte(`""`), []byte(`""`), []byte(`""`))
-	require.Zero(t, hash)
-	require.False(t, has)
+	var rm reqMeta
+	rm.setEntryIdentity(nil, [][]byte{[]byte(`""`), []byte(`""`), []byte(`""`)}, domain.FormatOpenAIChat)
+	require.Zero(t, rm.AffinityHash)
+	require.False(t, rm.HasAffinity)
 }
 
 func TestAffinityIdentityFromFrame_readsOnlyTopLevelExplicitKeys(t *testing.T) {
 	frame := []byte(`{"input":{"session_id":"nested"},"conversation_id":"conversation"}`)
-	hash, has, raw, source := affinityIdentityFromFrame(convHeaders{}, frame)
-	require.Equal(t, "conversation_id", frameAffinityKeys[source])
-	require.True(t, has)
-	require.Equal(t, scheduler.CacheAffinityHash("conversation"), hash)
-	require.Equal(t, `"conversation"`, string(raw))
+	var rm reqMeta
+	setWSIdentity(&rm, nil, frame)
+	require.Equal(t, "conversation_id", frameAffinityKeys[rm.bodyKey])
+	require.True(t, rm.HasAffinity)
+	require.Equal(t, scheduler.CacheAffinityHash("conversation"), rm.AffinityHash)
+	require.Equal(t, `"conversation"`, string(rm.convBody))
 }

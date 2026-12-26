@@ -110,14 +110,10 @@ func callUpstream(caller UpstreamCaller, ctx context.Context, w http.ResponseWri
 	return caller.Call(ctx, w, r, reqID, groupID, start, sel, cred, body, stream)
 }
 
-// extractTier 提取并归一化请求体 service_tier（resp-ws 专用，纯函数；HTTP 路径
-// 由 handleFormat 的 scanRequestFields 单遍提取直接判定——同语义不同入口）：gjson 顶层
-// 读取零分配；类型错误（非 string/null）→ error（WS 错误帧语义，调用方决定
-// 写出与拒绝记录）；空/未知 → TierAuto（auto 兜底，无 hasTier 返回——
-// TierPolicy 只对 priority/flex/fast/ultrafast 四档生效，auto 恒透传不策略，
-// hasTier 无独立信息量）。
-func extractTier(body []byte) (billing.Tier, error) {
-	tierVal := gjson.GetBytes(body, "service_tier")
+// extractTier normalizes only the projected first WS tier. Billing-disabled
+// requests still skip this type check.
+func extractTier(raw []byte) (billing.Tier, error) {
+	tierVal := gjson.ParseBytes(raw)
 	if tierVal.Type != gjson.String && tierVal.Type != gjson.Null {
 		return billing.TierAuto, errors.New("service_tier must be a string")
 	}
@@ -165,7 +161,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	defer rm.releaseGate()
 	groupID := rm.meta.GroupID
 
-	reqModel, stream, body, messages, ok := p.readAndParseFormatBody(ctx, format, fp, w, r, rm, reqID, groupID, start)
+	reqModel, stream, body, hints, ok := p.readAndParseFormatBody(ctx, format, fp, w, r, rm, reqID, groupID, start)
 	if !ok {
 		return
 	}
@@ -176,11 +172,6 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	// 零 Redis，回写由会话簿 worker 异步批量完成），不在此处。解析在计划就绪后
 	// 执行（route class 取计划规范身份，与 create 侧绑定键同源），失败一律
 	// fail-closed（missing/expired→410、Redis 不可用→503），零上游拨号。
-	contPrevID := ""
-	if format == domain.FormatOpenAIResponses {
-		contPrevID = gjson.GetBytes(body, "previous_response_id").String()
-	}
-
 	// 路由信息：格式 + 调用器 + 请求体。默认 = 客户端格式直连（零转换）；
 	// images 端点按请求路径选调用器（generations/edits 上游子路径不同）；
 	// 协议转换（只补差）命中时整体替换为模板协议路由。
@@ -190,7 +181,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	}
 
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(body))
-	in.prevID, in.protocol = contPrevID, contProtocolREST
+	in.prevID, in.protocol = hints.prevID, contProtocolREST
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	var err error
 	in.media, err = inspectMedia(body, format, p.filesEnabled())
@@ -200,7 +191,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	}
 	_, in.fallback, _ = convertedRoute(rm.meta.ProtocolConverts, format)
 	if format == domain.FormatOpenAIChat && in.fallback == domain.ProtocolConvertChatToResp && !rm.HasAffinity && !rm.hasConv {
-		in.prefixMessages = messages
+		in.prefixMessages = hints.messages
 	}
 	if ic, ok := route.caller.(*imagesCaller); ok {
 		in.ref = scheduler.RouteRefForOp(groupID, string(format), reqModel, ic.operationTag())
@@ -223,6 +214,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 		}
 	}
 	if conv := d.conversion; conv != "" {
+		rm.plainModel = false // The converted wire body has its own model.
 		// 只在转换前注入 URL 模型，且覆盖为字符串（转换器只读字符串 model）。
 		var cerr error
 		if fp.Model != "" {
@@ -287,7 +279,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	if rm.convBody != nil && len(route.body) > 0 && &route.body[0] != &body[0] {
 		in.size += cap(body)
 	}
-	if contPrevID != "" {
+	if in.prevID != "" {
 		p.admitContinuation(&in, &d)
 	}
 	if !p.promoteFirst(&in, &d) {
@@ -314,8 +306,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 
 // readAndParseFormatBody 读请求体并解析格式差异段（multipart / JSON 校验、查重、取值及 tier 策略）。
 // 仅 Chat 可随 body 借用原始 messages 数组。okParsed=false 表示已写出错误响应。
-func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body, messages []byte, okParsed bool) {
-	rm.ingressHeaders = r.Header
+func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.RequestFormat, fp formatParams, w http.ResponseWriter, r *http.Request, rm *reqMeta, reqID string, groupID int64, start time.Time) (reqModel string, stream bool, body []byte, hints ingressHints, okParsed bool) {
 	if p.risk != nil && p.bill != nil && p.bill.Resolver != nil && format != domain.FormatOpenAIImages {
 		rm.billingRisk, rm.requestStart = p.risk, start.UnixNano()
 	}
@@ -331,7 +322,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 	if fp.Model != "" || fp.Stream != nil {
 		reqModel, stream, body, okParsed = p.readGeminiFormatBody(body, fp, w)
 		if okParsed {
-			rm.AffinityHash, rm.HasAffinity = readConvHeaders(r.Header).sessionAffinity()
+			rm.setEntryIdentity(r.Header, nil, domain.FormatGemini)
 		}
 		return
 	}
@@ -364,7 +355,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 		// 转换、codex 与图片 JSON 一次覆盖（multipart 分支在 if 外，形态无此问题）。
 		var vals [6][]byte
 		var dup string
-		dup, messages = scanRequestFields(body, sensitiveBodyKeys, &vals, format == domain.FormatOpenAIChat)
+		dup, hints = scanRequestFields(body, format, &vals)
 		if dup != "" {
 			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: duplicate "+dup+" key")
 			return
@@ -372,11 +363,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 		streamRaw, modelRaw, tierRaw := vals[0], vals[1], vals[2]
 		// 粘性键与对话标识：头用规范形键直接查 map，体复用已取的原始值切片。
 		// 协议转换车道同样用这里算好的原始头体。零新增分配。
-		ch := readConvHeaders(r.Header)
-		affinityHash, hasAffinity := affinityIdentity(ch, vals[3], vals[4], vals[5])
-		rm.AffinityHash = affinityHash
-		rm.HasAffinity = hasAffinity
-		rm.setConversation(ch, vals[3], vals[4], vals[5])
+		rm.setEntryIdentity(r.Header, vals[3:], format)
 		switch {
 		case streamRaw == nil || bytes.Equal(streamRaw, falseBytes) || bytes.Equal(streamRaw, nullBytes):
 			stream = false
@@ -392,6 +379,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 			return
 		}
 		reqModel = string(modelVal)
+		rm.plainModel = reqModel != "" && bytes.IndexByte(modelRaw, '\\') < 0
 		tierVal, ok := parseStringValue(tierRaw)
 		if !ok {
 			writeMessageOnlyError(w, format, http.StatusBadRequest, "invalid request body: service_tier must be a string")
@@ -420,7 +408,7 @@ func (p *Proxy) readAndParseFormatBody(ctx context.Context, format domain.Reques
 			}
 		}
 	}
-	return reqModel, stream, body, messages, true
+	return reqModel, stream, body, hints, true
 }
 
 // 同一构造期政策位决定是否推迟亲和溢出和是否需要解析绑定。

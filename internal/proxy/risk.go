@@ -21,8 +21,10 @@ import (
 const riskSessionWireMax = 6*256 + 2
 
 func (rm *reqMeta) riskSession(scratch []byte) (value, source string) {
-	value, source = readConvHeaders(rm.ingressHeaders).sessionValue()
-	if value == "" {
+	if rm.headerKey != 0 {
+		header := sessionHeaders[rm.headerKey-1]
+		value, source = firstHeaderValue(rm.ingressHeaders, header.key), header.source
+	} else {
 		if len(rm.convBody) == 0 || len(rm.convBody) > riskSessionWireMax {
 			return "", ""
 		}

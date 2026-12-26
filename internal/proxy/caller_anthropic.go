@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -25,13 +23,12 @@ type anthropicCaller struct{ p *Proxy }
 
 func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式不解析完整参数，仅 gjson 提取顶层 model；原始字节中继，上游通过 AnthMessageRaw 直透
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// 模型映射：等价 SDK 路径对 params.Model 的覆盖，客户端已带 stream:true 无需注入，命中则零分配复用原切片
-		streamBody, err := setModel(body, sel.Model)
+		streamBody, err := setKnownModel(body, reqModel, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -158,13 +155,12 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		p.finish(sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()

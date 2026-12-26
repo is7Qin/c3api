@@ -48,7 +48,8 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	var prepared *sdkbridge.BPSPrepared
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {
 		if p.bps == nil {
-			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			reqModel, _ := directRequestModel(ctx, body)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		var err error
@@ -57,7 +58,8 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			if ctx.Err() != nil {
 				return 0, nil, false, ctx.Err()
 			}
-			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, gjson.GetBytes(body, "model").String(), domain.FormatOpenAIResponses, delivery)
+			reqModel, _ := directRequestModel(ctx, body)
+			p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses, delivery)
 			return 0, nil, true, nil
 		}
 		defer prepared.Close()
@@ -66,13 +68,12 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	if prepared == nil && sel.StripImageTools {
 		body = stripImageTools(body)
 	}
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式不解析完整参数，仅 gjson 提取顶层 model；原始字节中继，上游通过 ResponseRaw 直透
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// 模型映射：等价 SDK 路径对 params.Model 的覆盖，客户端已带 stream:true 无需注入，命中则零分配复用原切片
-		streamBody, err := setModel(body, sel.Model)
+		streamBody, err := setKnownModel(body, reqModel, sel.Model)
 		if err != nil {
 			return 0, nil, false, err
 		}
@@ -261,13 +262,12 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		p.finish(sel, withCommit(l, CommitResponseStarted))
 		return 200, nil, true, nil
 	}
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()

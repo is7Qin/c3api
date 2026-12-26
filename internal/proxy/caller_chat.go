@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/sserelay"
@@ -26,21 +24,21 @@ type chatCaller struct{ p *Proxy }
 func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
 	p := c.p
 
+	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
-		// 客户端请求模型：流式无完整 params 解析，gjson 顶层
-		// 提取（1 次分配，远低于旧的完整参数解析）。ChatModel 即 string 别名。
-		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
 		defer cancel()
 		// SDK NewStreaming 会在请求层注入 "stream": true；原始请求必须显式注入，
 		// 否则上游按非流式响应，relay 收不到 SSE。注入后仍需发送原始 body。
 		// 模型改写：调度器选号已应用 ModelMapping（sel.Model 为上游模型名），
 		// 与 SDK 路径 params.Model = sel.Model 等价，映射配置在流式下不失效。
-		// GC 削减：短路守卫（stream 已是 true 且 model 已匹配 → 原切片
-		// 零分配）或单次 map 往返同时改两字段（与旧两次往返字节逐位相同）。
-		streamBody, err := setStreamAndModel(body, true, sel.Model)
-		if err != nil {
-			return 0, nil, false, err
+		streamBody := body
+		if !validated || reqModel != sel.Model {
+			var err error
+			streamBody, err = setStreamAndModel(body, true, sel.Model)
+			if err != nil {
+				return 0, nil, false, err
+			}
 		}
 		// request_patch：既有变换（setStreamAndModel）之后、出网之前最后一步；
 		// {api_key} 用当次 attempt 的原始 cred 展开（failover 每轮重算）。
@@ -120,15 +118,12 @@ func (c *chatCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Re
 		return 200, nil, true, nil
 	}
 
-	reqModel := gjson.GetBytes(body, "model").String()
-	if err := validateNonStreamBody(body); err != nil {
-		// 本地拒绝（handled=true，无记录）：请求体形状非法记本地 400，不记日志；
-		// 已占并发槽必须释放。
+	if err := validateNonStreamBody(body, validated); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + err.Error()}})
 		sel.HandleOrDetached().Release()
 		return 400, nil, true, nil
 	}
-	upBody, setErr := setModel(body, sel.Model)
+	upBody, setErr := setKnownModel(body, reqModel, sel.Model)
 	if setErr != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "invalid request body: " + setErr.Error()}})
 		sel.HandleOrDetached().Release()

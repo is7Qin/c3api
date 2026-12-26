@@ -120,9 +120,7 @@ func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r
 	// 之后不再变 ⇒ 语义正好是"产生首字节那条腿的传输"。转换车道绕过本函数
 	// （直接调 core），因此天然不写头。
 	w.Header().Set(headerUpstreamTransport, sel.CodexResponsesTransport.Name())
-	// 客户端请求模型（日志口径）：gjson 顶层提取（与 typed 流式路径同款，
-	// 1 次分配；codex 分支无完整 params 解析）。
-	reqModel := gjson.GetBytes(body, "model").String()
+	reqModel, _ := directRequestModel(ctx, body)
 	if p.codex == nil {
 		// 适配层未装配（SetCodex 未调用）：显式 501（防 nil 误走凭据缺失 502）。
 		o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, usageTuple{}, nil))
@@ -286,6 +284,15 @@ func codexResponsesError(ctx context.Context, err error, source responseErrorSou
 	return err
 }
 
+// Both dispatched lanes supply the current wire model (after conversion, if
+// any). Standalone core calls can supply a logging name unrelated to the body.
+func setCodexModel(ctx context.Context, body []byte, current, target string) ([]byte, error) {
+	if dispatchFromContext(ctx) == nil {
+		return setModel(body, target)
+	}
+	return setKnownModel(body, current, target)
+}
+
 // nonstreamCodexResponses 直连 codex resp 非流式（薄封装 core：注入直连 output——
 // 合成体原样透传、日志口径 openai-responses）。直连路径逐字节不变。
 func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte) (int, []byte, bool, error) {
@@ -301,7 +308,7 @@ func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWrit
 // ——本层不读也不回写。
 // 日志 Format 由 out.LogFormat() 自报。
 func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, out codexRespBody) (int, []byte, bool, error) {
-	streamBody, err := setModel(body, sel.Model)
+	streamBody, err := setCodexModel(ctx, body, reqModel, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
 	}
@@ -410,7 +417,7 @@ func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbrid
 func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery *streamDelivery) (int, []byte, bool, error) {
 	ctx, cancel := p.streamBudgetCtx(ctx)
 	defer cancel()
-	streamBody, err := setModel(body, sel.Model)
+	streamBody, err := setCodexModel(ctx, body, reqModel, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
 	}

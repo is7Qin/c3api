@@ -51,8 +51,16 @@ func wsEntry(frame string, hdr map[string]string) *reqMeta {
 		h.Set(k, v)
 	}
 	rm := &reqMeta{}
-	rm.setWSEntryIdentity(h, []byte(frame))
+	setWSIdentity(rm, h, []byte(frame))
 	return rm
+}
+
+func setWSIdentity(rm *reqMeta, h http.Header, frame []byte) {
+	var vals [6][]byte
+	if dup, _ := scanRequestFields(frame, domain.FormatOpenAIResponsesWS, &vals); dup != "" {
+		panic("duplicate " + dup)
+	}
+	rm.setEntryIdentity(h, vals[3:], domain.FormatOpenAIResponsesWS)
 }
 
 // C3-1：六个来源的优先级（头 Thread-Id > Session-Id > X-Session-Id > 体
@@ -101,7 +109,7 @@ func TestConversationIdentifierPrecedence(t *testing.T) {
 // 只发 Thread-Id 也参与粘性（r8 新增）；无头时哈希与改动前（只看体键）相同。
 // HTTP 与 WS 一致。
 //
-// 顺序与 setConversation **故意不同**（那里 Thread-Id 优先）：会话级标识比线程级稳定，
+// 顺序与 SDK 对话标识 **故意不同**（那里 Thread-Id 优先）：会话级标识比线程级稳定，
 // 拿它作粘性 basis 不会把缓存域按线程碎片化。两套顺序都由本用例的对照行钉住。
 func TestAffinityPrefersSessionHeaders(t *testing.T) {
 	body := `{"model":"m","prompt_cache_key":"b-pck","conversation_id":"b-conv"}`
@@ -176,7 +184,7 @@ func TestFormatEntryConversationNoNewAllocs(t *testing.T) {
 
 			frame := []byte(tc.body)
 			wsRM := &reqMeta{}
-			ws := testing.AllocsPerRun(200, func() { wsRM.setWSEntryIdentity(r.Header, frame) })
+			ws := testing.AllocsPerRun(200, func() { setWSIdentity(wsRM, r.Header, frame) })
 			require.LessOrEqual(t, ws, tc.wsLimit)
 			require.Equal(t, tc.conv, wsRM.hasConv)
 		})

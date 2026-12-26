@@ -1301,7 +1301,7 @@ func TestProxyBillingDisabledPassthrough(t *testing.T) {
 	require.Zero(t, store.logs[0].Cost)
 }
 
-// TestExtractTier extractTier 纯函数单测（HTTP 与 resp-ws 共用）：auto 兜底
+// TestExtractTier extractTier 首帧档位：auto 兜底
 // （缺失/空/未知值/null）、类型错误（非 string/null → error）、priority/flex/
 // fast/ultrafast 四档归一化（大小写不敏感、去空格）。
 func TestExtractTier(t *testing.T) {
@@ -1328,7 +1328,10 @@ func TestExtractTier(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := extractTier([]byte(c.body))
+			var vals [6][]byte
+			dup, _ := scanRequestFields([]byte(c.body), domain.FormatOpenAIResponsesWS, &vals)
+			require.Empty(t, dup)
+			got, err := extractTier(vals[2])
 			if c.werr {
 				require.Error(t, err)
 				return

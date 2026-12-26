@@ -947,6 +947,8 @@ type reqMeta struct {
 	// unlike convHeader. Body aliases reuse convBody, not the whole JSON.
 	ingressHeaders http.Header
 	bodyKey        uint8 // frameAffinityKeys index, valid only when convBody is present
+	headerKey      uint8 // selected sessionHeaders index + 1; zero means no header
+	plainModel     bool  // direct REST model is a validated, non-empty, unescaped string
 	riskObserved   bool
 	billingRisk    *risk.Engine // HTTP only; WS settles each confirmed round separately.
 	requestStart   int64        // Unix nanoseconds, before guard/admission
@@ -1371,8 +1373,8 @@ var (
 // 顶层重复的 `model`/`stream` 不在这里判——那一条在 <b>handleFormat 入口</b>
 // 统一拒（caller.go 的 JSON 分支），覆盖流式与非流式、原生与转换；此处再判一遍
 // 只会让每请求多扫一份 body。
-func validateNonStreamBody(body []byte) error {
-	if !isJSONObjectRoot(body) || gjson.GetBytes(body, "model").Type != gjson.String {
+func validateNonStreamBody(body []byte, validated bool) error {
+	if !validated && (!isJSONObjectRoot(body) || gjson.GetBytes(body, "model").Type != gjson.String) {
 		return errBodyModelString
 	}
 	return nil
@@ -1397,18 +1399,34 @@ func scanUniqueTopLevelKeys(body []byte, keys []string, values [][]byte) string 
 	return dup
 }
 
-// scanRequestFields 在 json.Valid 后遍历顶层。敏感键按逻辑名称查重（位图上限 64），
-// 六个入口值按裸键首现取原片。即使值已齐也要扫到对象结束，以免漏掉尾部重复。
-// chat 只允许从 true 变 false：遇转义键名、重复身份键或不明确的 messages 即放弃借用。
-func scanRequestFields(body []byte, sensitive []string, vals *[6][]byte, chat bool) (dup string, messages []byte) {
-	if vals != nil {
-		*vals = [6][]byte{}
-	}
-	return scanTopLevelFields(body, sensitive, nil, vals, chat)
+// Only Chat borrows messages. Responses owns its continuation string before
+// any body rewrite, so an admission wait does not pin an extra input buffer.
+type ingressHints struct {
+	messages []byte
+	prevID   string
 }
 
-// Unique keys use decoded names. The six REST fields keep their first literal spelling.
-func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]byte, chat bool) (dup string, messages []byte) {
+type ingressProjection struct {
+	vals          *[6][]byte
+	previous      []byte
+	ws, responses bool
+}
+
+func scanRequestFields(body []byte, format domain.RequestFormat, vals *[6][]byte) (dup string, hints ingressHints) {
+	*vals = [6][]byte{}
+	ws := format == domain.FormatOpenAIResponsesWS
+	fields := ingressProjection{vals: vals, ws: ws, responses: ws || format == domain.FormatOpenAIResponses}
+	dup, hints.messages = scanTopLevelFields(body, sensitiveBodyKeys, nil, &fields, format == domain.FormatOpenAIChat)
+	if dup == "" && fields.previous != nil {
+		hints.prevID = gjson.ParseBytes(fields.previous).String()
+	}
+	return dup, hints
+}
+
+// Unique keys use decoded names. The six REST fields keep their first literal
+// spelling; WS and previous_response_id use the first decoded name. Never stop
+// early: a duplicate model or stream anywhere at the top level rejects entry.
+func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ingressProjection, chat bool) (dup string, messages []byte) {
 	i := skipSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
 		return "", nil
@@ -1467,8 +1485,13 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 					values[ki] = body[j:valEnd]
 				}
 			}
+			keyStart := i
 			i = valEnd
-			if vals == nil {
+			if fields == nil {
+				continue
+			}
+			if fields.responses && fields.previous == nil && (string(name) == "previous_response_id" || escaped && modelStringEquals(body[keyStart:next], "previous_response_id")) {
+				fields.previous = body[j:valEnd] // null and empty still win; duplicates are allowed.
 				continue
 			}
 			if chat && escaped {
@@ -1483,11 +1506,11 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 				continue
 			}
 			for ki, k := range requestAffinityKeys {
-				if !bytes.Equal(name, k) {
+				if !bytes.Equal(name, k) && !(fields.ws && escaped && modelStringEquals(body[keyStart:next], string(k))) {
 					continue
 				}
-				if vals[ki] == nil {
-					vals[ki] = body[j:valEnd]
+				if fields.vals[ki] == nil {
+					fields.vals[ki] = body[j:valEnd]
 				} else if ki >= 3 { // prompt_cache_key / conversation_id / session_id
 					chat = false
 				}
@@ -1497,6 +1520,17 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 			return "", nil
 		}
 	}
+}
+
+// Only direct text callers use this shortcut. REST's parser preserves some
+// escapes, so noncanonical models and standalone calls still read the wire.
+func directRequestModel(ctx context.Context, body []byte) (model string, validated bool) {
+	if rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); rm != nil && rm.plainModel {
+		if d := dispatchFromContext(ctx); d != nil && d.base.RequestedModel != "" {
+			return d.base.RequestedModel, true
+		}
+	}
+	return gjson.GetBytes(body, "model").String(), false
 }
 
 // setModel 把原始请求体里的 "model" 字段改写为调度器选定的上游模型名
@@ -1510,7 +1544,11 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, vals *[6][]
 // 补字段，与 map 版本一致。等价性核对见分析报告：sel.Model 非空时 null/数字
 // 恒走改写，行为不变）。
 func setModel(body []byte, model string) ([]byte, error) {
-	if gjson.GetBytes(body, "model").String() == model {
+	return setKnownModel(body, gjson.GetBytes(body, "model").String(), model)
+}
+
+func setKnownModel(body []byte, current, model string) ([]byte, error) {
+	if current == model {
 		return body, nil
 	}
 	if !isJSONObjectRoot(body) {

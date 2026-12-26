@@ -54,18 +54,18 @@ func checkChatCacheIngress(t *testing.T, body []byte) {
 		scanKeys(body, [][]byte{[]byte("stream"), []byte("model"), []byte("service_tier"),
 			[]byte("prompt_cache_key"), []byte("conversation_id"), []byte("session_id")}, want[:])
 	}
-	for _, chat := range []bool{false, true} {
+	for _, format := range []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIChat} {
 		var got [6][]byte
 		for i := range got {
 			got[i] = []byte("stale")
 		}
-		dup, messages := scanRequestFields(body, sensitiveBodyKeys, &got, chat)
+		dup, hints := scanRequestFields(body, format, &got)
 		require.Equal(t, wantDup, dup)
 		if dup == "" {
 			require.Equal(t, want, got)
 		}
-		if !chat {
-			require.Nil(t, messages)
+		if format != domain.FormatOpenAIChat {
+			require.Nil(t, hints.messages)
 		}
 	}
 }
@@ -94,9 +94,9 @@ func TestChatCacheIngressParity(t *testing.T) {
 	checkChatCacheIngress(t, []byte(`{"x":`+strings.Repeat(`[`, 9000)+`{"model":1}`+strings.Repeat(`]`, 9000)+`,"model":"m"}`))
 	body := []byte(`{"stream":true,"model":"m","service_tier":null,"prompt_cache_key":"k","conversation_id":"c","session_id":"s","model":"late"}`)
 	var vals [6][]byte
-	bad, _ := scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+	bad, _ := scanRequestFields(body, domain.FormatOpenAIChat, &vals)
 	require.Equal(t, "model", bad)
-	bad, _ = scanRequestFields([]byte(chatCacheSix+`,"session_id":"late","service_tier":"flex"}`), sensitiveBodyKeys, &vals, true)
+	bad, _ = scanRequestFields([]byte(chatCacheSix+`,"session_id":"late","service_tier":"flex"}`), domain.FormatOpenAIChat, &vals)
 	require.Empty(t, bad)
 	require.Equal(t, [6][]byte{[]byte(`true`), []byte(`"m"`), []byte(`null`), []byte(`"k"`), []byte(`"c"`), []byte(`"s"`)}, vals)
 
@@ -147,13 +147,13 @@ func TestChatCacheMessageBorrow(t *testing.T) {
 		if format == domain.FormatGemini {
 			fp.Model = "m"
 		}
-		_, _, body, messages, ok := p.readAndParseFormatBody(r.Context(), format, fp, httptest.NewRecorder(), r, &reqMeta{}, "rid", 1, time.Time{})
+		_, _, body, hints, ok := p.readAndParseFormatBody(r.Context(), format, fp, httptest.NewRecorder(), r, &reqMeta{}, "rid", 1, time.Time{})
 		require.True(t, ok)
 		if format == domain.FormatOpenAIChat {
-			require.Equal(t, msgs, string(messages))
-			require.Same(t, &body[strings.Index(raw, msgs)], &messages[0])
+			require.Equal(t, msgs, string(hints.messages))
+			require.Same(t, &body[strings.Index(raw, msgs)], &hints.messages[0])
 		} else {
-			require.Nil(t, messages)
+			require.Nil(t, hints.messages)
 		}
 	}
 	var vals [6][]byte
@@ -165,24 +165,24 @@ func TestChatCacheMessageBorrow(t *testing.T) {
 		`{"conversation_id":"c","messages":[],"conversation_id":"c"}`,
 		chatCacheSix + `,"messages":[],"session_id":null}`,
 	} {
-		dup, messages := scanRequestFields([]byte(raw), sensitiveBodyKeys, &vals, true)
+		dup, hints := scanRequestFields([]byte(raw), domain.FormatOpenAIChat, &vals)
 		require.Empty(t, dup, raw)
-		require.Nil(t, messages, raw)
+		require.Nil(t, hints.messages, raw)
 		checkChatCacheIngress(t, []byte(raw))
 	}
 	body := []byte(`{"prompt_cache_key":null,"conversation_id":"","session_id":1,"service_tier":null,"service_tier":"flex","messages":[],"x":"a\\b"}`)
-	dup, messages := scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+	dup, hints := scanRequestFields(body, domain.FormatOpenAIChat, &vals)
 	require.Empty(t, dup)
-	require.Equal(t, `[]`, string(messages))
+	require.Equal(t, `[]`, string(hints.messages))
 	require.Zero(t, testing.AllocsPerRun(500, func() {
-		scanRequestFields(body, sensitiveBodyKeys, &vals, true)
+		scanRequestFields(body, domain.FormatOpenAIChat, &vals)
 	}))
 	r, rd := entryRequest(raw, nil)
 	w, rm := httptest.NewRecorder(), &reqMeta{}
 	n := testing.AllocsPerRun(500, func() {
 		_, _ = rd.Seek(0, 0)
 		_, _, _, got, ok := p.readAndParseFormatBody(r.Context(), domain.FormatOpenAIChat, formatParams{}, w, r, rm, "rid", 1, time.Time{})
-		if !ok || string(got) != msgs {
+		if !ok || string(got.messages) != msgs {
 			t.Fatal("expected borrowed Chat messages")
 		}
 	})

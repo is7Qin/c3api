@@ -403,6 +403,12 @@
   `p.log.Debug(...)` 必须落在某个 `if … DebugEnabled() { … }` 体内；白名单只有
   `caller_gemini.go` 的 `gemini countTokens unsupported` 这一条 fail-closed 罕见路径，
   新增/删除站点必须同步该表）。
+- **入口字段投影**：REST JSON 与 WS 首帧都在 `json.Valid` 后由 `scanRequestFields` 单遍按解码键名拒绝重复
+  `model` / `stream`。REST 六个入口字段只读裸键首值，WS 首帧用解码键名；两种 Responses 的
+  `previous_response_id` 同取解码键名的首值（即使为 null 或空串），不新增重复拒绝键；受管文件另按
+  `inspectMedia` 校验歧义。仅 Chat 借用原始 `messages`，续接 ID 独立持有，不改变等待字节预算。
+  直连文本 HTTP 的非空无转义模型可经 `directRequestModel` 复用本跳 `RequestedModel`，目标仍是
+  `sel.Model`；独立调用、非规范模型和转换体按各自 wire 取值，不在改写后复用原始偏移。
 - **对话标识**（入口 `reqMeta.hasConv/convHeader/convBody`）：顺序为头 `Thread-Id`、`Session-Id`、
   `X-Session-Id`（规范形键直查 `r.Header` map，不得用小写键 `Get`），然后体键
   `prompt_cache_key`、`conversation_id`、`session_id`（REST 复用 `scanRequestFields` 的裸键首值，WS 取首帧）。
@@ -430,7 +436,9 @@
   标识。合并其中任何一套都会静默改掉另一种行为——`TestAffinityPrefersSessionHeaders`
   （`conversation_entry_test.go`）逐行钉住两边的顺序差（三头同发取 `Session-Id`；只发
   `Thread-Id` 也粘）。**没有"无亲和时用对话哈希兜底"的第二套机制**（不可达且热路径分配）。
-- **Gemini 生成例外**：`readConvHeaders(...).sessionAffinity()` 只按上述粘性顺序取三个头的首值，
+  `setEntryIdentity` 一次选定粘性来源；计费和观测只读胜出头或 `convBody` 原片，凭据排除后不回退。
+  WS 粘性哈希完整解码字符串，REST 粘性及 SDK 对话标识沿用 `parseStringValue` 的转义语义。
+- **Gemini 生成例外**：`setEntryIdentity` 只按上述粘性顺序取三个头的首值，
   首值为空就换下一个头。原值直接哈希，不从请求体（含 `cachedContent`）推断，不设置对话标识、
   不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **匿名 Chat → Responses 补差**：每次首派或唤醒仍先试直连。仅当补差计划构建成功，且无显式亲和、

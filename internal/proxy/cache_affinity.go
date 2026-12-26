@@ -9,6 +9,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
 )
 
@@ -29,20 +30,6 @@ const (
 	hdrXSessionID = "X-Session-Id"
 )
 
-// convHeaders 是入口三个对话类请求头的首值（缺失或空 = ""）。值直接引用
-// r.Header 里的字符串，零复制。
-type convHeaders struct {
-	thread, session, xSession string
-}
-
-func readConvHeaders(h http.Header) convHeaders {
-	return convHeaders{
-		thread:   firstHeaderValue(h, hdrThreadID),
-		session:  firstHeaderValue(h, hdrSessionID),
-		xSession: firstHeaderValue(h, hdrXSessionID),
-	}
-}
-
 func firstHeaderValue(h http.Header, canonicalKey string) string {
 	if v := h[canonicalKey]; len(v) > 0 {
 		return v[0]
@@ -50,140 +37,55 @@ func firstHeaderValue(h http.Header, canonicalKey string) string {
 	return ""
 }
 
-// sessionAffinity 头部粘性键：`Session-Id > X-Session-Id > Thread-Id`。
-//
-// **顺序故意与 setConversation 不同**（那里是 Thread-Id 优先）：会话级标识比线程级
-// 更稳定（thread ⊂ session，线程会随窗口轮换），拿它作粘性 basis 才不会让缓存域按
-// 线程碎片化；而"这次请求属于哪个对话"要的恰恰是最细的那个标识。两套顺序服务于两个
-// 问题，合并其中任何一套都会静默改掉另一种行为：
-//   - 既有客户端（发 `Session-Id`/`X-Session-Id`）的粘性 basis **逐字节不变**；
-//   - 只有"只发 `Thread-Id`"的请求新增粘性（r8 新增，此前它完全不参与）。
-//
-// 哈希 basis 是跨版本契约（参与键集合 + CacheAffinityHash 实现）：同一个 hash 同时喂
-// 缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
-// （`Pool.ClaimAffine`），所以**任何参与键集合的变更都是破坏性变更**（滚动升级期同
-// 对话可能两套 session/两个缓存域，首次部署冷启动一次）。见 `internal/proxy/AGENTS.md`。
-func (ch convHeaders) sessionAffinity() (uint64, bool) {
-	if value, _ := ch.sessionValue(); value != "" {
-		return scheduler.CacheAffinityHash(value), true
-	}
-	return 0, false
-}
-
-func (ch convHeaders) sessionValue() (value, source string) {
-	switch {
-	case ch.session != "":
-		return ch.session, "session-id"
-	case ch.xSession != "":
-		return ch.xSession, "x-session-id"
-	case ch.thread != "":
-		return ch.thread, "thread-id"
-	}
-	return "", ""
-}
-
-// affinityIdentity 粘性键：Session-Id 头、X-Session-Id 头、Thread-Id 头，然后体键
-// prompt_cache_key > conversation_id > session_id（取第一个非空字符串）。三个头都没有
-// 时哈希与改动前相同（体键顺序未变）。
-//
-// **没有第二套"无亲和时用对话哈希兜底"的机制**（r8 §2.3）：对话标识与粘性键是两件事
-// （前者含 Thread-Id 优先级、会物化成字符串），在这里兜底既不可达（有对话标识的请求
-// 通常也有粘性键）又会在热路径上多一次分配。
-func affinityIdentity(ch convHeaders, rawPromptCacheKey, rawConversationID, rawSessionID []byte) (uint64, bool) {
-	if hash, ok := ch.sessionAffinity(); ok {
-		return hash, true
-	}
-	if hash, ok := affinityHashValue(rawPromptCacheKey); ok {
-		return hash, true
-	}
-	if hash, ok := affinityHashValue(rawConversationID); ok {
-		return hash, true
-	}
-	if hash, ok := affinityHashValue(rawSessionID); ok {
-		return hash, true
-	}
-	return 0, false
-}
-
-func affinityHashValue(raw []byte) (uint64, bool) {
-	value, ok := parseStringValue(raw)
-	if !ok || len(value) == 0 {
-		return 0, false
-	}
-	return scheduler.CacheAffinityHash(string(value)), true
+// Affinity and risk prefer a session; the SDK uses the narrower thread.
+// Only a selected source index and the existing borrowed input survive entry.
+var sessionHeaders = [...]struct{ key, source string }{
+	{hdrSessionID, "session-id"}, {hdrXSessionID, "x-session-id"}, {hdrThreadID, "thread-id"},
 }
 
 var frameAffinityKeys = [...]string{"prompt_cache_key", "conversation_id", "session_id"}
 
-// affinityIdentityFromFrame WS 版粘性键：升级头 Session-Id、X-Session-Id 优先；
-// 否则按体键顺序取首帧第一个非空字符串（gjson 取值，哈希与改动前相同）。
-// convRaw 是该体值在 frame 里的原始字节切片（含引号，引用 frame，零复制）——
-// 体对话标识与体粘性键是同一组键、同一顺序、同一"非空字符串"判据，故同源。
-// 头命中时不扫首帧，convRaw 为 nil（此时对话标识也来自头，见 setConversation）。
-func affinityIdentityFromFrame(ch convHeaders, frame []byte) (hash uint64, ok bool, convRaw []byte, bodyKey uint8) {
-	if hash, ok := ch.sessionAffinity(); ok {
-		return hash, true, nil, 0
-	}
-	for i, key := range frameAffinityKeys {
-		result := gjson.GetBytes(frame, key)
-		if result.Type == gjson.String && result.Str != "" {
-			return scheduler.CacheAffinityHash(result.Str), true, frameRawValue(frame, result, key), uint8(i)
+func (rm *reqMeta) setEntryIdentity(h http.Header, aliases [][]byte, format domain.RequestFormat) {
+	rm.ingressHeaders, rm.headerKey, rm.bodyKey = h, 0, 0
+	rm.AffinityHash, rm.HasAffinity = 0, false
+	rm.hasConv, rm.convHeader, rm.convBody = false, "", nil
+	for i, header := range sessionHeaders {
+		value := firstHeaderValue(h, header.key)
+		if value == "" {
+			continue
 		}
-	}
-	return 0, false, nil, 0
-}
-
-// frameRawValue 取 gjson 结果在原 frame 中的原始字节区间（Index 已知时零扫描；
-// 未知时回退 scanKeyValue 定位同一顶层键）。
-func frameRawValue(frame []byte, r gjson.Result, key string) []byte {
-	if r.Index > 0 && r.Index+len(r.Raw) <= len(frame) {
-		return frame[r.Index : r.Index+len(r.Raw)]
-	}
-	if s, e, ok := scanKeyValue(frame, []byte(key)); ok {
-		return frame[s:e]
-	}
-	return nil
-}
-
-// setWSEntryIdentity WS 入口：升级请求头 + 首帧 → 粘性键与对话标识。首帧体值
-// 的原始切片由亲和取值同时给出（同一组键、同一顺序），零新增分配。
-func (rm *reqMeta) setWSEntryIdentity(h http.Header, first []byte) {
-	ch := readConvHeaders(h)
-	hash, ok, convRaw, source := affinityIdentityFromFrame(ch, first)
-	rm.AffinityHash, rm.HasAffinity = hash, ok
-	rm.setConversation(ch, convRaw, nil, nil)
-	rm.ingressHeaders, rm.bodyKey = h, source
-}
-
-// nonEmptyJSONString 原始值是非空 JSON 字符串（非 `""`、首字节是引号）。零分配。
-func nonEmptyJSONString(raw []byte) bool {
-	return len(raw) > 2 && raw[0] == '"'
-}
-
-// setConversation 按设计 §2 的六个来源取第一个非空：头 Thread-Id、Session-Id、
-// X-Session-Id，然后体 prompt_cache_key、conversation_id、session_id（体值传入
-// 前三者的原始切片）。只记录来源（头值或体原始切片），不物化字符串。
-func (rm *reqMeta) setConversation(ch convHeaders, rawPromptCacheKey, rawConversationID, rawSessionID []byte) {
-	rm.hasConv, rm.convHeader, rm.convBody, rm.bodyKey = false, "", nil, 0
-	switch {
-	case ch.thread != "":
-		rm.convHeader = ch.thread
-	case ch.session != "":
-		rm.convHeader = ch.session
-	case ch.xSession != "":
-		rm.convHeader = ch.xSession
-	default:
-		for i, raw := range [...][]byte{rawPromptCacheKey, rawConversationID, rawSessionID} {
-			if nonEmptyJSONString(raw) {
-				rm.convBody, rm.bodyKey = raw, uint8(i)
-				break
+		rm.AffinityHash, rm.HasAffinity = scheduler.CacheAffinityHash(value), true
+		rm.headerKey = uint8(i + 1)
+		if format != domain.FormatGemini {
+			rm.hasConv, rm.convHeader = true, value
+			if header.key != hdrThreadID {
+				if thread := firstHeaderValue(h, hdrThreadID); thread != "" {
+					rm.convHeader = thread
+				}
 			}
 		}
-		if rm.convBody == nil {
-			return
-		}
+		return
 	}
-	rm.hasConv = true
+	for i, raw := range aliases {
+		if !nonEmptyJSONString(raw) {
+			continue
+		}
+		// WS affinity decodes every escape; REST and the SDK only decode
+		// Unicode escapes. Risk always gets the original quoted interval.
+		if format == domain.FormatOpenAIResponsesWS && bytes.IndexByte(raw, '\\') >= 0 {
+			rm.AffinityHash = scheduler.CacheAffinityHash(gjson.ParseBytes(raw).Str)
+		} else {
+			value, _ := parseStringValue(raw)
+			rm.AffinityHash = scheduler.CacheAffinityHash(string(value))
+		}
+		rm.HasAffinity, rm.hasConv = true, true
+		rm.convBody, rm.bodyKey = raw, uint8(i)
+		return
+	}
+}
+
+func nonEmptyJSONString(raw []byte) bool {
+	return len(raw) > 2 && raw[0] == '"'
 }
 
 // conversation 物化对话标识（只在 Codex 尝试构造 ConversationKey 时调用）：头值
