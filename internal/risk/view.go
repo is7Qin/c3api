@@ -45,7 +45,14 @@ func digest(keyID int64, session string) sessionID {
 
 type mark struct{ first, until int64 } // Unix microseconds, exact in Redis scores
 
+// One causal watermark for all rejections, never a pointer back to the view.
+type watermark struct {
+	epoch string
+	rev   int64
+}
+
 type view struct {
+	seen      *watermark
 	policy    domain.RiskPolicy
 	activated time.Time
 	shards    [256]map[sessionID]mark

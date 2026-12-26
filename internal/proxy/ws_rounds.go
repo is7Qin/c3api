@@ -726,7 +726,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 				code = riskDeclaration(f, riskErrorFrame)
 			}
 			if cyberRejection(code) {
-				failure.riskAt = time.Now().UnixNano()
+				failure.riskEvent = p.risk.NewEvent()
 			}
 		}
 	}
@@ -759,9 +759,9 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 }
 
 func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
-	if failure.riskAt != 0 && !r.ws.unsolicited && !r.ws.riskStale && !r.billingSettled {
+	if failure.riskEvent != nil && !r.ws.unsolicited && !r.ws.riskStale && !r.billingSettled {
 		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {
-			rm.observeRisk(p.risk, sel.AccountID, reqModel, time.Unix(0, failure.riskAt))
+			rm.observeRisk(p.risk, sel.AccountID, reqModel, *failure.riskEvent)
 		}
 	}
 	base := mergeDispatchBase(ctx, wsDispatchedBase(sel, reqModel, r.StartedAt))

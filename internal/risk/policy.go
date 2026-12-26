@@ -75,7 +75,7 @@ type Engine struct {
 func New(store Settings, rdb *redis.Client, log *logx.Logger) *Engine {
 	e := &Engine{store: store, rdb: rdb, log: log, now: time.Now,
 		queue: make(chan queued, 4096), wake: make(chan struct{}, 1)}
-	e.view.Store(&view{})
+	e.view.Store(&view{seen: &watermark{}})
 	return e
 }
 

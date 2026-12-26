@@ -17,6 +17,13 @@ type Event struct {
 	UserID, KeyID, GroupID, AccountID int64
 	Session, Source, Model            string
 	At                                time.Time `json:"-"`
+	seen                              *watermark
+}
+
+// NewEvent freezes the release evidence at rejection, before a pending WS
+// write can delay confirmation. No request bytes are held while waiting.
+func (e *Engine) NewEvent() *Event {
+	return &Event{seen: e.view.Load().seen, At: e.now()}
 }
 
 type queued struct {
@@ -36,9 +43,13 @@ func (e *Engine) Observe(ev Event) {
 	if !e.CanObserve() || ev.KeyID <= 0 || !validSource(ev.Source) || !validSession(ev.Session) {
 		return
 	}
-	p := e.view.Load().policy
+	v := e.view.Load()
+	p := v.policy
 	if p.Mode != "observe" && p.Mode != "enforce" {
 		return
+	}
+	if ev.seen == nil {
+		ev.seen = v.seen
 	}
 	if ev.At.IsZero() {
 		ev.At = e.now()
@@ -133,8 +144,13 @@ func (e *Engine) tick(parent context.Context) {
 	}
 }
 
-// Coalesce to one write per identity. Keep only trigger times in addition to
-// the newest metadata so Redis can split a batch spanning a release exactly.
+// Only coalesce triggers with the same release evidence. Otherwise a stale
+// trigger from a fast producer could supply metadata for a fresh one.
+type batchKey struct {
+	id   sessionID
+	seen *watermark
+}
+
 type batchRow struct {
 	queued
 	times []int64
@@ -142,21 +158,21 @@ type batchRow struct {
 
 // Close can take exclusive ownership of the remaining queue on timeout.
 // Producers share this lock; Redis I/O is always outside the barrier.
-func (e *Engine) takeBatch() (map[sessionID]*batchRow, int) {
+func (e *Engine) takeBatch() (map[batchKey]*batchRow, int) {
 	e.queueMu.RLock()
 	defer e.queueMu.RUnlock()
 	n := len(e.queue)
 	if n == 0 {
 		return nil, 0
 	}
-	rows := make(map[sessionID]*batchRow)
+	rows := make(map[batchKey]*batchRow)
 	for range n {
 		q := <-e.queue
-		id := digest(q.KeyID, q.Session)
-		r := rows[id]
+		key := batchKey{digest(q.KeyID, q.Session), q.seen}
+		r := rows[key]
 		if r == nil {
 			r = &batchRow{}
-			rows[id] = r
+			rows[key] = r
 		}
 		if !r.At.After(q.At) {
 			r.queued = q
@@ -178,13 +194,13 @@ func (e *Engine) flush(ctx context.Context) error {
 	}
 	var batch []any
 	pending := n
-	for id, r := range rows {
-		batch = appendRow(batch, id, r)
+	for key, r := range rows {
+		batch = appendRow(batch, key.id, r)
 		n -= len(r.times)
 		if n != 0 && len(batch) < batchSize*rowArgs {
 			continue
 		}
-		if err := e.mutate(ctx, e.now().UnixMicro(), p.Capacity, "", batch); err != nil {
+		if _, err := e.mutate(ctx, e.now().UnixMicro(), p.Capacity, "", batch); err != nil {
 			e.writeLost.Add(int64(pending))
 			return err // an ambiguous result must never be retried
 		}

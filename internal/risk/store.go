@@ -23,7 +23,7 @@ const (
 	deletedKey = "c3api:risk:v1:deleted"
 	metaKey    = "c3api:risk:v1:meta"
 	batchSize  = 256
-	rowArgs    = 4
+	rowArgs    = 6
 )
 
 var keys = []string{indexKey, detailsKey, changesKey, deletedKey, metaKey}
@@ -40,8 +40,8 @@ func parseID(s string) (id sessionID, ok bool) {
 
 // The revision index stores just the latest change per digest, not every hit.
 // At most 8192 deleted digests retain a release/expiry cutoff. On eviction the
-// revision floor forces lagging replicas to rebuild; the time floor rejects
-// ambiguous older triggers even if their individual fence has been trimmed.
+// revision floor forces lagging replicas to rebuild; only manual releases
+// advance the time and causal floors for triggers with no individual fence.
 const common = `
 local idx,details,changes,deleted,meta = unpack(KEYS)
 local now = tonumber(ARGV[1])
@@ -64,26 +64,31 @@ local function remove(id,expiry)
       redis.call('HSET',meta,'expired:'..id,first..':'..count..':'..decimal(expiry))
     end
   else
-    redis.call('HSET',meta,id,decimal(math.max(now,cutoff(id))))
     redis.call('HDEL',meta,'expired:'..id)
   end
   redis.call('ZREM',idx,id)
   redis.call('HDEL',details,id)
-  redis.call('ZADD',deleted,change(id),id)
+  local rev = change(id)
+  redis.call('ZADD',deleted,rev,id)
+  if not expiry then
+    redis.call('HSET',meta,id,decimal(math.max(now,cutoff(id))),'released:'..id,decimal(rev))
+  end
 end
 local function trim()
   local extra = redis.call('ZCARD',deleted)-8192
   if extra <= 0 then return end
   local old = redis.call('ZRANGE',deleted,0,extra-1,'WITHSCORES')
   local before = tonumber(redis.call('HGET',meta,'before') or 0)
+  local released = tonumber(redis.call('HGET',meta,'release_floor') or 0)
   for i=1,#old,2 do
     local id = old[i]
     before = math.max(before,tonumber(redis.call('HGET',meta,id) or 0))
-    redis.call('HDEL',meta,id,'expired:'..id)
+    released = math.max(released,tonumber(redis.call('HGET',meta,'released:'..id) or 0))
+    redis.call('HDEL',meta,id,'expired:'..id,'released:'..id)
     if not redis.call('ZSCORE',idx,id) then redis.call('ZREM',changes,id) end
   end
   redis.call('ZREMRANGEBYRANK',deleted,0,extra-1)
-  redis.call('HSET',meta,'floor',old[#old],'before',decimal(before))
+  redis.call('HSET',meta,'floor',old[#old],'before',decimal(before),'release_floor',decimal(released))
 end
 local function purge()
   local expired = redis.call('ZRANGEBYSCORE',idx,'-inf',ARGV[1],'WITHSCORES','LIMIT',0,256)
@@ -97,22 +102,30 @@ const mutateLua = common + `
 local cap,release = tonumber(ARGV[3]),ARGV[4]
 if release ~= '' then
   local row = redis.call('HGET',details,release)
-  if row and tonumber(string.match(row,'^%d+:(%d+):')) > now then return {-1,0} end
+  if row and tonumber(string.match(row,'^%d+:(%d+):')) > now then return {'conflict','0'} end
 end
 redis.call('HSETNX',meta,'epoch',ARGV[2])
+local epoch = redis.call('HGET',meta,'epoch')
 purge()
-if release ~= '' then remove(release) end
+if release ~= '' then
+  remove(release)
+  trim()
+  return {epoch,redis.call('HGET',meta,'rev')}
+end
 local active = redis.call('ZCOUNT',idx,'('..ARGV[1],'+inf')
+local floor = tonumber(redis.call('HGET',meta,'release_floor') or 0)
 local full,stale = 0,0
-for i=5,#ARGV,4 do
+for i=5,#ARGV,6 do
   local id,expires,metadata = ARGV[i],tonumber(ARGV[i+1]),ARGV[i+2]
   local score = tonumber(redis.call('ZSCORE',idx,id) or 0)
   if score > 0 and score <= now then remove(id,score); score=0 end
   local fence = cutoff(id)
+  local released = math.max(floor,tonumber(redis.call('HGET',meta,'released:'..id) or 0))
+  local uncertain = released > 0 and (ARGV[i+4] ~= epoch or tonumber(ARGV[i+5]) < released)
   local first,last,count = math.huge,0,0
   for t in string.gmatch(ARGV[i+3],'%d+') do
     local at = tonumber(t)
-    if at <= fence or expires <= now then stale=stale+1
+    if uncertain or at <= fence or expires <= now then stale=stale+1
     else first=math.min(first,at); last=math.max(last,at); count=count+1 end
   end
   if count > 0 then
@@ -159,10 +172,10 @@ func appendRow(args []any, id sessionID, r *batchRow) []any {
 		times = strconv.AppendInt(times, at, 10)
 		times = append(times, ',')
 	}
-	return append(args, opaque(id), r.until, metadata, times)
+	return append(args, opaque(id), r.until, metadata, times, r.seen.epoch, r.seen.rev)
 }
 
-func (e *Engine) mutate(ctx context.Context, now int64, capacity int, release string, batch []any) error {
+func (e *Engine) mutate(ctx context.Context, now int64, capacity int, release string, batch []any) (*watermark, error) {
 	args := []any{"eval", mutateLua, len(keys)}
 	for _, k := range keys {
 		args = append(args, k)
@@ -170,18 +183,29 @@ func (e *Engine) mutate(ctx context.Context, now int64, capacity int, release st
 	args = append(args, now, rand.Text(), capacity, release)
 	cmd := onceCmd{redis.NewCmd(ctx, append(args, batch...)...)}
 	if err := e.rdb.Process(ctx, cmd); err != nil {
-		return domain.ErrRiskUnavailable
+		return nil, domain.ErrRiskUnavailable
+	}
+	if release != "" {
+		out, err := cmd.StringSlice()
+		if err != nil || len(out) != 2 || out[0] == "" {
+			return nil, domain.ErrRiskUnavailable
+		}
+		if out[0] == "conflict" {
+			return nil, domain.ErrRiskConflict
+		}
+		rev, err := strconv.ParseInt(out[1], 10, 64)
+		if err != nil || rev < 1 {
+			return nil, domain.ErrRiskUnavailable
+		}
+		return &watermark{out[0], rev}, nil
 	}
 	counts, err := cmd.Int64Slice()
 	if err != nil || len(counts) != 2 {
-		return domain.ErrRiskUnavailable
-	}
-	if counts[0] == -1 {
-		return domain.ErrRiskConflict
+		return nil, domain.ErrRiskUnavailable
 	}
 	e.capacityDropped.Add(counts[0])
 	e.staleDropped.Add(counts[1])
-	return nil
+	return nil, nil
 }
 
 func (e *Engine) Release(ctx context.Context, s string) error {
@@ -190,18 +214,22 @@ func (e *Engine) Release(ctx context.Context, s string) error {
 		return domain.ErrRiskInvalid
 	}
 	at := e.now().UnixMicro()
-	if err := e.mutate(ctx, at, 0, s, nil); err != nil {
+	seen, err := e.mutate(ctx, at, 0, s, nil)
+	if err != nil {
 		return err
 	}
 	e.publishMu.Lock()
 	defer e.publishMu.Unlock()
 	e.releases++ // invalidate reads that began before the delete completed
 	v := e.view.Load()
-	if m, found := v.shards[id[0]][id]; found && m.first <= at {
-		ed := viewEdit{view: *v}
-		ed.set(id, mark{})
-		e.view.Store(&ed.view)
+	ed := viewEdit{view: *v}
+	if seen.epoch != v.seen.epoch || seen.rev > v.seen.rev {
+		ed.seen = seen
 	}
+	if m, found := v.shards[id[0]][id]; found && m.first <= at {
+		ed.set(id, mark{})
+	}
+	e.view.Store(&ed.view)
 	return nil
 }
 
@@ -218,7 +246,7 @@ local reset = '0'
 if epoch ~= ARGV[2] or cursor > head or math.max(cursor,boundary) < floor then
   reset='1'; cursor=0; boundary=head
 end
-local out = {epoch,reset,decimal(boundary),decimal(cursor)}
+local out = {epoch,reset,decimal(boundary),decimal(cursor),decimal(head)}
 if cursor < head then
   local delta = redis.call('ZRANGEBYSCORE',changes,'('..decimal(cursor),'+inf','WITHSCORES','LIMIT',0,ARGV[6])
   for i=1,#delta,2 do
@@ -247,9 +275,14 @@ func (e *Engine) sync(ctx context.Context) error {
 	e.publishMu.Unlock()
 	p := e.progress
 	var ed *viewEdit
+	var head int64 // causal evidence does not advance the incremental cursor
 	for i := range 16 {
 		out, err := syncScript.Run(ctx, e.rdb, keys, e.now().UnixMicro(), p.epoch, p.cursor, p.boundary, i == 0, batchSize).StringSlice()
-		if err != nil || len(out) < 4 || (len(out)-4)%3 != 0 {
+		if err != nil || len(out) < 5 || (len(out)-5)%3 != 0 {
+			return domain.ErrRiskUnavailable
+		}
+		head, err = strconv.ParseInt(out[4], 10, 64)
+		if err != nil || head < 0 {
 			return domain.ErrRiskUnavailable
 		}
 		p.epoch = out[0]
@@ -264,10 +297,10 @@ func (e *Engine) sync(ctx context.Context) error {
 		if out[1] == "1" {
 			ed = new(viewEdit)
 		}
-		if len(out) > 4 && ed == nil {
+		if ed == nil && (len(out) > 5 || v.seen.epoch != p.epoch || v.seen.rev != head) {
 			ed = &viewEdit{view: *v}
 		}
-		for j := 4; j < len(out); j += 3 {
+		for j := 5; j < len(out); j += 3 {
 			id, ok := parseID(out[j])
 			first, err1 := strconv.ParseInt(out[j+1], 10, 64)
 			until, err2 := strconv.ParseInt(out[j+2], 10, 64)
@@ -276,7 +309,7 @@ func (e *Engine) sync(ctx context.Context) error {
 			}
 			ed.set(id, mark{first, until})
 		}
-		if len(out) < 4+batchSize*3 {
+		if len(out) < 5+batchSize*3 {
 			break
 		}
 	}
@@ -289,6 +322,7 @@ func (e *Engine) sync(ctx context.Context) error {
 	if ed != nil {
 		current := e.view.Load()
 		ed.policy, ed.activated = current.policy, current.activated
+		ed.seen = &watermark{p.epoch, head}
 		e.view.Store(&ed.view)
 	}
 	return nil

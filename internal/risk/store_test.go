@@ -108,6 +108,7 @@ func testLifecycle(t *testing.T, c *redis.Client) {
 	require.NoError(t, b.Release(ctx, row.ID))
 	require.NoError(t, b.Release(ctx, row.ID))
 	require.False(t, b.Match(1, "client-session", clock, clock))
+	require.NoError(t, a.sync(ctx)) // no flush: old and fresh triggers stay in the same batch
 	clock = clock.Add(time.Second)
 	a.Observe(event("client-session"))
 	a.tick(ctx)
@@ -227,6 +228,78 @@ func TestRiskRenewalFlushOrder(t *testing.T) {
 	}
 }
 
+func TestRiskReleaseSkewQueued(t *testing.T) {
+	for _, tc := range []string{"delayed", "mixed", "local", "trimmed", "new-epoch"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx, clock := t.Context(), base
+			mr := miniredis.RunT(t)
+			c := testRedis(t, mr.Addr())
+			a, b := pair(t, c, &clock, 4)
+			a.Observe(event("skew"))
+			a.tick(ctx)
+			id := search(t, b, domain.RiskFilter{}).Rows[0].ID
+			clock = base.Add(time.Minute)
+			old := event("skew")
+			old.At = clock.Add(40 * time.Millisecond) // fast producer, queued before release
+			old.Model = "stale"
+			a.Observe(old)
+			if tc == "new-epoch" {
+				mr.FlushAll() // the first release reuses revision 1 in a different epoch
+			}
+			if tc == "local" {
+				b = a
+			}
+			require.NoError(t, b.Release(ctx, id))
+			if tc == "trimmed" {
+				// Age the actual release out of the bounded tombstone set.
+				more := make([]redis.Z, 8192)
+				for i := range more {
+					more[i] = redis.Z{Score: float64(i + 3), Member: fmt.Sprint(i)}
+				}
+				require.NoError(t, c.ZAdd(ctx, deletedKey, more...).Err())
+				require.NoError(t, c.HSet(ctx, metaKey, "rev", len(more)+2).Err())
+				require.NoError(t, b.sync(ctx))
+				require.Equal(t, int64(8192), c.ZCard(ctx, deletedKey).Val())
+			}
+			clock = clock.Add(10 * time.Millisecond)
+			if tc == "mixed" {
+				a.Observe(event("skew"))      // even after release, unsynchronized work is uncertain
+				a.Observe(event("different")) // no matching release
+				require.NoError(t, a.sync(ctx))
+			}
+			if tc == "mixed" || tc == "local" {
+				fresh := event("skew")
+				fresh.Model, fresh.AccountID, fresh.Source = "fresh", 5, "thread-id"
+				a.Observe(fresh)
+			}
+			a.tick(ctx)
+			rows := search(t, a, domain.RiskFilter{Session: "skew"}).Rows
+			if tc == "mixed" || tc == "local" {
+				require.Len(t, rows, 1)
+				r := rows[0]
+				require.Equal(t, 1, r.Count)
+				require.Equal(t, "fresh", r.Model)
+				require.Equal(t, int64(5), r.AccountID)
+				require.Equal(t, "thread-id", r.Source)
+				require.Equal(t, clock, r.FirstAt)
+				require.Equal(t, clock, r.LastAt)
+				require.Equal(t, clock.Add(time.Hour), r.ExpiresAt)
+			} else {
+				require.Empty(t, rows)
+				a.Observe(event("skew")) // confirmed sync; a new trigger is allowed
+				a.tick(ctx)
+				require.Equal(t, 1, search(t, a, domain.RiskFilter{}).Rows[0].Count)
+			}
+			if tc == "mixed" {
+				require.Len(t, search(t, a, domain.RiskFilter{Session: "different"}).Rows, 1)
+				require.Equal(t, int64(2), a.Stats().(stats).StaleDropped)
+			} else {
+				require.Equal(t, int64(1), a.Stats().(stats).StaleDropped)
+			}
+		})
+	}
+}
+
 func TestRiskReleaseClockConflict(t *testing.T) {
 	ctx, clock := t.Context(), base
 	a, b := pair(t, testRedis(t, miniredis.RunT(t).Addr()), &clock, 1)
@@ -241,6 +314,7 @@ func TestRiskReleaseClockConflict(t *testing.T) {
 	adminClock = clock.Add(time.Second)
 	require.NoError(t, b.Release(ctx, id))
 	require.Empty(t, search(t, a, domain.RiskFilter{}).Rows)
+	require.NoError(t, a.sync(ctx))
 	clock = adminClock.Add(time.Second)
 	a.Observe(event("skew"))
 	a.tick(ctx)

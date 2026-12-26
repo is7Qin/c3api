@@ -145,11 +145,11 @@ func (p *Proxy) riskHTTPCode(ctx context.Context, accountID int64, model, code s
 	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
 	if rm != nil && !rm.riskObserved {
 		rm.riskObserved = true // retries and error + failed share a single HTTP owner
-		rm.observeRisk(p.risk, accountID, model, time.Now())
+		rm.observeRisk(p.risk, accountID, model, *p.risk.NewEvent())
 	}
 }
 
-func (rm *reqMeta) observeRisk(e *risk.Engine, accountID int64, model string, at time.Time) {
+func (rm *reqMeta) observeRisk(e *risk.Engine, accountID int64, model string, ev risk.Event) {
 	var scratch [riskSessionWireMax]byte
 	session, source := rm.riskSession(scratch[:0])
 	if session == "" {
@@ -158,6 +158,7 @@ func (rm *reqMeta) observeRisk(e *risk.Engine, accountID int64, model string, at
 	if len(model) > 256 || rm.credentialEcho(model) {
 		model = ""
 	}
-	e.Observe(risk.Event{UserID: rm.meta.UserID, KeyID: rm.meta.KeyID, GroupID: rm.meta.GroupID,
-		AccountID: accountID, Model: model, Session: session, Source: source, At: at})
+	ev.UserID, ev.KeyID, ev.GroupID = rm.meta.UserID, rm.meta.KeyID, rm.meta.GroupID
+	ev.AccountID, ev.Model, ev.Session, ev.Source = accountID, model, session, source
+	e.Observe(ev)
 }

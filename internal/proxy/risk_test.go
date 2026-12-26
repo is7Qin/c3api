@@ -457,10 +457,15 @@ func TestRiskWSKnownPrior(t *testing.T) {
 }
 
 func TestRiskWSTentative(t *testing.T) {
-	for _, fail := range []bool{true, false} {
+	for _, verdict := range []string{"withdrawn", "confirmed", "released"} {
 		s, _ := newWSRoundSession(t, credential.TypeCodexPAT, 4)
 		p := s.p
 		p.risk = newGatewayRisk(t, "observe")
+		if verdict == "released" {
+			riskMode(t, p.risk, "enforce")
+			p.risk.Observe(risk.Event{KeyID: 1, Session: "ws", Source: "session-id"})
+			riskReady(t, p.risk, "ws")
+		}
 		sel, err := p.sched.Select(10, domain.FormatOpenAIResponsesWS, "gpt-4o")
 		require.NoError(t, err)
 		t.Cleanup(sel.HandleOrDetached().Release)
@@ -470,7 +475,7 @@ func TestRiskWSTentative(t *testing.T) {
 		r := newRound("ws", time.Now())
 		require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, roundWireCompleted("old", 1, 1)))
 		tr := &firstWriteFailTransport{}
-		if fail {
+		if verdict == "withdrawn" {
 			tr.err = io.ErrClosedPipe
 		}
 		w := &wsGatedWrite{wsRelayTransport: tr, writes: 1, started: make(chan struct{}), release: make(chan struct{})}
@@ -483,11 +488,21 @@ func TestRiskWSTentative(t *testing.T) {
 		}
 		require.False(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskFailed)))
 		require.NotNil(t, r.ws.raced)
+		if verdict == "released" {
+			// Simulate a fast producer. Confirmation must not borrow the newer release.
+			rejection := r.ws.raced.failure.riskEvent
+			require.NotNil(t, rejection)
+			rejection.At = rejection.At.Add(time.Minute)
+			page, err := p.risk.Search(ctx, domain.RiskFilter{})
+			require.NoError(t, err)
+			require.Len(t, page.Rows, 1)
+			require.NoError(t, p.risk.Release(ctx, page.Rows[0].ID))
+		}
 		close(w.release)
 		require.ErrorIs(t, <-done, tr.err)
 		r.resolveRaced(p, ctx, sel, "gpt-4o", 10, <-r.ws.raced.verdict)
 		marks := riskMarks(t, p.risk)
-		if fail {
+		if verdict != "confirmed" {
 			require.Empty(t, marks)
 		} else {
 			require.Len(t, marks, 1)
