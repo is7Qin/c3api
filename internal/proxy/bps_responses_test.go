@@ -272,6 +272,109 @@ func TestBPSStreamPostOpenReplay(t *testing.T) {
 	}
 }
 
+func TestBPSDeadlineDisposition(t *testing.T) {
+	// A typed pre-write failure is not an unknown deadline, even on WS.
+	transportErr := sdkbridge.BPSFailure{Kind: sdkbridge.BPSFailureTransport, Err: context.DeadlineExceeded}
+	require.Equal(t, sdkbridge.RetryAdvice{}, bpsDeadlineAdvice(transportErr))
+
+	for _, tc := range []struct {
+		phase     string
+		transport sdkbridge.BPSTransport
+		attempts  int
+	}{
+		{"aggregate", sdkbridge.BPSTransportWS, 1},
+		{"aggregate", sdkbridge.BPSTransportHTTP, 2},
+		{"read", sdkbridge.BPSTransportWS, 1},
+		{"read", sdkbridge.BPSTransportHTTP, 2},
+		{"open", sdkbridge.BPSTransportWS, 2},
+		{"refusal", sdkbridge.BPSTransportWS, 2},
+		{"canceled", sdkbridge.BPSTransportWS, 1},
+	} {
+		t.Run(tc.transport.String()+" "+tc.phase, func(t *testing.T) {
+			// The two candidates exercise the real reservation gate without sending anything.
+			sink := &captureAttemptSink{}
+			p, usageStore, errStore := attemptLogProxy(t, "http://127.0.0.1", 2, sink)
+			p.cfg.FailoverAttempts = 2
+			rec, tap := wireObserverHarness(t, p)
+			sel, plan, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
+				scheduler.AttemptPlanIdentity{RequestID: "bps-deadline", UserID: 1}, scheduler.Execution{})
+			require.NoError(t, err)
+			parent, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			r := httptest.NewRequestWithContext(parent, http.MethodPost, "/v1/responses", nil)
+			w := httptest.NewRecorder()
+			past := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+			child, cancel := context.WithDeadlineCause(parent, past, errGatewayUpstreamTimeout)
+			defer cancel()
+			require.NoError(t, parent.Err())
+			ws := tc.transport == sdkbridge.BPSTransportWS
+			var code int
+			var handled bool
+			wantCode, wantType, wantCommit := 0, domain.ErrTimeout, CommitNotSent
+			switch tc.phase {
+			case "open":
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", child.Err(), nil)
+			case "read":
+				err = withBPSReadVeto(markGatewayBudget(child, child.Err()), ws)
+			default:
+				cause := fmt.Errorf("aggregate: %w", child.Err())
+				if tc.phase == "refusal" {
+					cause = fmt.Errorf("drain: %w: %w", bpsTestStatusError(http.StatusServiceUnavailable), cause)
+					wantCode, wantType, wantCommit = http.StatusServiceUnavailable, domain.Err5xx, CommitUpstreamResponded
+				}
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", cause, nil)
+				err = withBPSReadVeto(err, ws)
+			}
+			require.False(t, handled)
+			require.Equal(t, wantCode, code)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, errGatewayUpstreamTimeout)
+			if tc.phase == "canceled" {
+				disconnect()
+				wantCode, wantType = statusClientClosedRequest, domain.ErrAbort
+			}
+			p.failoverLoopWithPlan(w, r, domain.FormatOpenAIChat, "bps-deadline", 10, time.Now(), "gpt-4o", nil,
+				sel, plan, attempt, attemptState{}, fatalPipelineAttempt{code: code, err: err}, &httpSink{}, false)
+			used, failed := drainSurface(t, p, usageStore, errStore)
+			require.Empty(t, used)
+			require.Len(t, failed, 1)
+			require.Equal(t, wantType, failed[0].ErrorType)
+			require.Equal(t, wantCode, failed[0].StatusCode)
+			attempts, obs, rows := sink.snapshot(), tap.snapshot(), collectFlowRows(rec)
+			require.Equal(t, tc.attempts, len(attempts), "dispatch count")
+			if veto, ok := err.(*attemptRetryFailure); tc.attempts == 1 {
+				require.True(t, ok)
+				require.Equal(t, sdkbridge.RetryAdvice{Forbidden: true}, veto.advice)
+			} else {
+				require.False(t, ok)
+			}
+			require.Len(t, obs, tc.attempts)
+			require.Len(t, rows, tc.attempts)
+			for i, o := range obs {
+				require.Equal(t, string(wantType), attempts[i].ErrorType)
+				require.NoError(t, o.Validate())
+				require.True(t, o.IsDispatched())
+				require.Equal(t, wantCommit, o.Commit)
+				require.EqualValues(t, code, o.HTTPStatus)
+				if tc.phase == "canceled" {
+					require.Equal(t, ResultClientCancel, o.Result)
+				} else {
+					require.False(t, o.Terminal)
+					require.Equal(t, ResultFailed, o.Result)
+				}
+				require.Equal(t, i == tc.attempts-1, rows[i].IsTerminal)
+			}
+			require.Zero(t, rec.GlobalInflight())
+			require.Zero(t, rejectedOf(NewDispatchObserverStats(p)))
+			for _, id := range []int64{1, 2} {
+				ri, ok := p.sched.Runtime(id)
+				require.True(t, ok)
+				require.Zero(t, ri.Concurrency)
+			}
+		})
+	}
+}
+
 type bpsTestStatusError int
 
 func (e bpsTestStatusError) Error() string   { return "BPS test upstream status" }

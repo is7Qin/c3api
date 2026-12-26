@@ -202,7 +202,9 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
 			// BPS HTTP→WS 也会在读体期才报告禁止重放。保留这条事实给两个交接出口，
 			// 不把 relay 的普通载荷/截断错误改写为 SDK 拒绝。
+			var bpsWSRead bool
 			if prepared != nil && !out.BusinessFrameSent() {
+				bpsWSRead = prepared.Transport() == sdkbridge.BPSTransportWS
 				if _, failure := bpsErrorResponse(err); failure.noRetry {
 					err = failure
 				}
@@ -218,7 +220,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 						bodyErr = &safe
 					}
 				}
-				return upstreamStatusOf(err), upstreamBody(bodyErr), false, markGatewayBudget(ctx, err)
+				return upstreamStatusOf(err), upstreamBody(bodyErr), false, withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)
 			}
 			// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
 			// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
@@ -227,7 +229,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			if !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
 				exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
 				carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
-				return 0, nil, false, preDeliveryFailure{err: markGatewayBudget(ctx, err), committed: out.Committed()}
+				return 0, nil, false, preDeliveryFailure{err: withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead), committed: out.Committed()}
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5），出口只提供事实。
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
@@ -289,7 +291,8 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		defer cancel()
 		result, err := prepared.Responses(callCtx, upBody)
 		if err != nil {
-			return p.bpsHTTPError(callCtx, w, reqID, groupID, start, sel, reqModel, err, delivery)
+			code, rb, handled, callErr := p.bpsHTTPError(callCtx, w, reqID, groupID, start, sel, reqModel, err, delivery)
+			return code, rb, handled, withBPSReadVeto(callErr, prepared.Transport() == sdkbridge.BPSTransportWS)
 		}
 		data = result.Raw
 	} else {

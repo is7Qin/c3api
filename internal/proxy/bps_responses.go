@@ -47,6 +47,19 @@ func (e *bpsAttemptError) Unwrap() error { return e.cause }
 
 var errBPSDispatched = &bpsAttemptError{noRetry: true}
 
+// Responses 聚合和已开流的读取都可能在 WS 写出后只返回 deadline。
+// 仅否决重放，不推断上游是否收到；开流失败不算读体。
+func withBPSReadVeto(err error, wsRead bool) error {
+	if !wsRead || !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return withRetryAdvice(err, bpsDeadlineAdvice(sdkbridge.ClassifyBPSFailure(err)))
+}
+
+func bpsDeadlineAdvice(failure sdkbridge.BPSFailure) sdkbridge.RetryAdvice {
+	return sdkbridge.RetryAdvice{Forbidden: failure.Kind == sdkbridge.BPSFailureUnknown && failure.Status == 0}
+}
+
 func bpsErrorResponse(err error) (int, *bpsAttemptError) {
 	failure := sdkbridge.ClassifyBPSFailure(err)
 	status := failure.Status
