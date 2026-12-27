@@ -223,6 +223,72 @@ func TestReasoningRecoverySIWCHistory(t *testing.T) {
 	}
 }
 
+func TestResponsesProtocolPrelude(t *testing.T) {
+	for _, prefix := range []string{protocolMetadataFrame, protocolTimingFrame} {
+		name := gjson.Get(prefix, "type").Str
+		for _, tc := range []struct{ code, frame string }{
+			{"context_length_exceeded", inputStatusReject},
+			// The existing SDK still vetoes correction after any prior WS message.
+			{rejectionCode, `{"type":"error","status":400,` + reasoningRejection[1:]},
+		} {
+			t.Run(name+"/"+tc.code, func(t *testing.T) {
+				up, ws := newCodexWSScriptUpstream(t, prefix, tc.frame)
+				f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+				f.useSIWC(t)
+				w := f.serve(contResponsesReq(reasoningRequest(true)))
+				usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				attempts := f.attempts.snapshot()
+				creates := ws.framesSnapshot()
+				require.Len(t, creates, 1)
+				require.True(t, reasoningShape([]byte(creates[0]), false))
+				require.Equal(t, 400, w.Code)
+				require.Len(t, attempts, 1)
+				require.Equal(t, 400, attempts[0].StatusCode)
+				require.Equal(t, new("upstream_responded"), attempts[0].CommitState)
+				require.Empty(t, usage)
+				require.Len(t, errs, 1)
+				require.Equal(t, 400, errs[0].StatusCode)
+				require.Equal(t, tc.code, gjson.GetBytes(w.Body.Bytes(), "error.code").Str)
+				require.NotContains(t, w.Body.String(), name)
+				require.NotContains(t, w.Body.String(), "private")
+			})
+		}
+	}
+	t.Run("success", func(t *testing.T) {
+		up, ws := newCodexWSScriptUpstream(t, protocolMetadataFrame, protocolTimingFrame, respTermDelta, responsesWSCompletedFrame)
+		f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+		f.useSIWC(t)
+		w := f.serve(contResponsesReq(reasoningRequest(true)))
+		require.Equal(t, 200, w.Code)
+		require.Len(t, ws.framesSnapshot(), 1)
+		require.Contains(t, w.Body.String(), "[DONE]") // the SDK's final data line has no type
+		require.Equal(t, []string{"codex.response.metadata", "responsesapi.websocket_timing", "response.output_text.delta", "response.completed", ""}, sseTopLevelTypes(w.Body.String()))
+		require.EqualValues(t, 11, f.drain(t, 0, 200).TotalTokens)
+	})
+}
+
+func TestResponsesProtocolPreludeWSDisconnect(t *testing.T) {
+	for _, code := range []websocket.StatusCode{websocket.StatusInternalError, websocket.StatusMessageTooBig} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			up, ws := newCodexWSCloseUpstream(t, code, protocolMetadataFrame)
+			local := newFirstFrameGuardTransport(t, up.URL)
+			var posts atomic.Int32
+			f := newReplayFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodPost {
+					posts.Add(1)
+				}
+				return local.RoundTrip(r)
+			}))
+			f.useSIWC(t)
+			w := f.serve(contResponsesReq(reasoningRequest(true)))
+			require.Zero(t, posts.Load())
+			require.Equal(t, 502, w.Code)
+			require.NotContains(t, w.Body.String(), "codex.response.metadata")
+			f.replayFailure(t, ws, 0, CommitNotSent)
+		})
+	}
+}
+
 func TestReasoningRecoveryTransports(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, tc := range []struct {

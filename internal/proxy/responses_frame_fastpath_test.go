@@ -59,6 +59,8 @@ func referenceKind(data []byte) respFrameKind {
 		return respFrameFailed
 	case bytes.Equal(typ, refIncompleteType):
 		return respFrameIncomplete
+	case string(typ) == "codex.response.metadata", string(typ) == "responsesapi.websocket_timing":
+		return respFrameProtocol
 	case bytes.Equal(typ, refInProgressType),
 		bytes.Equal(typ, refQueuedType),
 		bytes.Equal(typ, refMetadataType),
@@ -75,6 +77,7 @@ func referenceKind(data []byte) respFrameKind {
 //	Incomplete = data.type==incomplete || event=="response.incomplete" （不吃空行门）
 //	Terminal  = data.type 三终态之一 || event 三终态之一               （吃空行门）
 //	Content   = 门前源 kind == Other || ItemDone
+//	Protocol  = 门前源 kind == Protocol
 //	Kind      = 源 kind，末帧无结尾空行时打回 Other
 func referenceFrameInfo(ev sserelay.Event) responsesFrameInfo {
 	kind := referenceKind(ev.Data)
@@ -85,7 +88,8 @@ func referenceFrameInfo(ev sserelay.Event) responsesFrameInfo {
 		Terminal: kind == respFrameCompleted || kind == respFrameFailed || kind == respFrameIncomplete ||
 			bytes.Equal(ev.Event, refCompletedType) || bytes.Equal(ev.Event, refFailedType) ||
 			bytes.Equal(ev.Event, refIncompleteType),
-		Content: kind == respFrameOther || kind == respFrameItemDone,
+		Content:  kind == respFrameOther || kind == respFrameItemDone,
+		Protocol: kind == respFrameProtocol,
 	}
 	if !endsWithBlankLine(ev.Raw) {
 		info.Kind = respFrameOther
@@ -117,6 +121,10 @@ func frameCorpusContent() []struct {
 		{"in_progress", frameInProgressData},
 		{"queued", frameQueuedData},
 		{"metadata", frameMetadataData},
+		{"codex metadata", []byte(protocolMetadataFrame)},
+		{"websocket timing", []byte(protocolTimingFrame)},
+		{"codex metadata later", []byte(`{"headers":{},"type":"codex.response.metadata"}`)},
+		{"websocket timing later", []byte(`{"sequence_number":1,"type":"responsesapi.websocket_timing"}`)},
 		{"output_item.added", frameOutputItemAddedData},
 		{"content_part.added", frameContentPartAddedData},
 		{"content_part.done", frameContentPartDoneData},
@@ -185,7 +193,7 @@ var frameCorpusTail = []struct {
 }
 
 // TestClassifyResponsesFrameMatchesReference A15：优化实现与独立参考实现在
-// 语料全量上**逐字段**（Kind/Completed/Incomplete/Terminal/Content）相等。
+// 语料全量上**逐字段**（Kind/Completed/Incomplete/Terminal/Content/Protocol）相等。
 func TestClassifyResponsesFrameMatchesReference(t *testing.T) {
 	content := frameCorpusContent()
 	require.NotEmpty(t, content)
@@ -203,6 +211,7 @@ func TestClassifyResponsesFrameMatchesReference(t *testing.T) {
 					require.Equal(t, want.Incomplete, got.Incomplete, "Incomplete")
 					require.Equal(t, want.Terminal, got.Terminal, "Terminal")
 					require.Equal(t, want.Content, got.Content, "Content")
+					require.Equal(t, want.Protocol, got.Protocol, "Protocol")
 				})
 				checked++
 			}

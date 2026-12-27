@@ -681,7 +681,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 		return wsFrameDecision{business: !pending && r.state == RoundOpen}
 	case respFrameError, respFrameFailed, respFrameRejected:
 		declaration = true
-	case respFrameOther, respFrameUnparsed, respFrameOutputDone:
+	case respFrameOther, respFrameUnparsed, respFrameOutputDone, respFrameProtocol:
 		ev := sserelay.Event{Data: f}
 		pe = sserelay.AsPayloadError(ev)
 		declaration = pe != nil
@@ -697,6 +697,10 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 		if refusal.QuotaReason != "" || refusal.Unsafe {
 			decision.action = wsDrop
 		}
+	}
+	// A protocol label must not hide a payload error or claim a create ticket.
+	if kind == respFrameProtocol && !declaration {
+		return decision
 	}
 	if (kind == respFrameOther || kind == respFrameUnparsed) && pe == nil && decision.action == wsPass {
 		return wsFrameDecision{business: !pending && r.state == RoundOpen}

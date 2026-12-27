@@ -1076,6 +1076,12 @@ func TestCodexResponsesStreamTTFTOnlyOnRealPayload(t *testing.T) {
 		outcomes := run(t, ": ping\n\ndata: [DONE]\n\n")
 		require.Nil(t, outcomes[0].Timing.TTFTMS, "仅注释/控制帧 + [DONE] → 不误记 TTFT")
 	})
+	for _, frame := range []string{protocolMetadataFrame, protocolTimingFrame} {
+		t.Run(gjson.Get(frame, "type").Str, func(t *testing.T) {
+			require.Nil(t, run(t, sseData("", frame))[0].Timing.TTFTMS)
+			require.Nil(t, run(t, "data: "+frame)[0].Timing.TTFTMS)
+		})
+	}
 	t.Run("real_payload_non_nil", func(t *testing.T) {
 		outcomes := run(t, "event: response.created\ndata: "+t6RespCreated+"\n\ndata: [DONE]\n\n")
 		require.NotNil(t, outcomes[0].Timing.TTFTMS, "真实帧 → TTFT 非 nil")

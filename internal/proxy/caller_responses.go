@@ -109,7 +109,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		// 共用同一闭包；HTTP 车道**不重置**——done 累加、completed 定位成功才整体
 		// 取代（R2.2/R5.2）。
 		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
-		// TTFT 首帧语义：首个 SSE 事件（写出前 seam）记录毫秒，已提交流无帧则保持 nil
+		// TTFT 取协议元数据、计时报告以外的首个 SSE 事件（包括 response.created）。
 		var ttft *int64
 		// 异步续接（§3.1：统一写出前 seam）：首个有效响应 id 帧在写出前快照入队
 		// 一次。未装配（store/worker nil）不加逻辑，保持零行为变化。
@@ -148,7 +148,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 					sawContent = true
 				}
 				// 统一写出前采样 seam：TTFT/usage/图像计数 + 续接入队同点。
-				if ttft == nil {
+				if ttft == nil && !info.Protocol {
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}

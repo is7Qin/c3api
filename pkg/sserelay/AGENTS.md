@@ -25,7 +25,7 @@
   `OnEvent`。**Mapper drop 帧（`out == nil`）不暂存、不写出、也不调判据**，仍触发 `OnEvent`。
   暂存的是 **Mapper 之后**的字节（`out`）。
 - **暂存必须 copy**：`frame` / Mapper 返回值生命周期仅限本帧（根 `AGENTS.md` 反模式 #8）；
-  `hold.stage` 用 `append([]byte(nil), out...)` 取独立副本，释放时才写出。
+  `hold.stage` 逐槽复制到 `relayBufio` 自有缓冲，只按 `slots[:n]` 的顺序逐帧写出。
 - **释放时机只有一处**：首个返回 false 的帧（含终态帧）⇒ 先按到达顺序写出暂存、再写当前
   帧；此后本流不再暂存（判据不再被调用）。**读错误 / 取消 / 写失败 / 干净 EOF 无 false 帧
   一律丢弃暂存**（`Relay` 在 `run()` 之后、`DrainFlush`/`Terminal` 之前 `hold.reset()`）；
@@ -41,9 +41,10 @@
   `BusinessFrameSent`）；`Heartbeat()` 的错误按 relay 写失败返回（`finished`/`writeFailed`
   时它返回 nil，保持既有语义）。
 - **暂存帧不写出 ⇒ 不置 `BusinessFrameSent`**。
-- **分配代价（M6 登记）**：hold 开启时每个被暂存的前导帧一次 `append([]byte(nil), out...)`
-  copy 分配（Responses 流默认开 hold，通常 2–4 次小分配/流）——这是反模式 #8 的正确
-  代价；`TestRelayHoldOffZeroAllocs` 只约束 hold 关闭路径。
+- **分配代价**：槽按需增长，冷启动或扩容仍有分配；同一 owner 预热后暂存两帧再丢弃为
+  **0 B / 0 allocs**（`TestRelayHoldReuse`）。64 个 delta 的 Responses 成功样本中，两帧暂存
+  从 124 降至 120 allocs/op，与提前释放对照相同。`reset` 清空有效帧数和字节数，所有槽
+  （含未用尾槽）总容量超过 64 KiB 即丢弃字节缓冲，避免大帧常驻池。
 - **上限降级**：`holdMaxFrames`(64) / `holdMaxBytes`(256 KiB) 超限即按序写出已暂存帧 +
   **永久停用**暂存（降级为逐帧直写；代价是放弃本流换号资格），不得无界增长、不得重复
   下发前导帧。

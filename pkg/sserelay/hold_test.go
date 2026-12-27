@@ -231,6 +231,97 @@ func TestRelayHoldPrelude(t *testing.T) {
 	})
 }
 
+func TestRelayHoldReuse(t *testing.T) {
+	// 同一个 owner 依次经历写失败（仍有后缀）、丢弃、成功释放，不能依赖池命中。
+	h := hold{on: true}
+	broken := &failAfterFirstWriteWriter{err: io.ErrClosedPipe}
+	failed := NewOutput(broken, 0, OutputOptions{FlushBytes: 1})
+	defer failed.Release()
+	for _, s := range []string{"first", "failed", "suffix"} {
+		require.NoError(t, h.stage(failed, []byte(s)))
+	}
+	require.ErrorIs(t, h.release(failed), io.ErrClosedPipe)
+	require.Equal(t, 2, broken.calls)
+
+	sink := &safeWriter{}
+	out := NewOutput(sink, 0, OutputOptions{FlushBytes: 1})
+	defer out.Release()
+	require.NoError(t, h.release(out)) // 失败的后缀不能再写出
+	h.on = true
+	require.NoError(t, h.stage(out, []byte("discard")))
+	h.reset()
+
+	h.on = true
+	mapped := []byte("abc")
+	require.NoError(t, h.stage(out, mapped))
+	mapped[0] = 'x'
+	require.NoError(t, h.stage(out, mapped[:1]))
+	mapped[0] = 'y'
+	require.False(t, out.Committed())
+	require.NoError(t, h.release(out))
+	require.NoError(t, h.release(out))
+	require.Equal(t, "abcx", sink.String())
+	require.Equal(t, 2, sink.WriteCalls(), "保留逐帧写边界")
+
+	stageAndReset := func() {
+		h.on = true
+		for range 2 {
+			if err := h.stage(out, mapped); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.reset()
+	}
+	stageAndReset()
+	require.Zero(t, testing.AllocsPerRun(100, stageAndReset))
+}
+
+func TestRelayHoldRetention(t *testing.T) {
+	// 第一条流留下两槽；第二条流只扩大首槽，容量上限仍须计入未用的尾槽。
+	h := hold{on: true}
+	frame := make([]byte, 40<<10)
+	for range 2 {
+		require.NoError(t, h.stage(nil, frame[:32<<10]))
+	}
+	h.reset()
+	h.on = true
+	require.NoError(t, h.stage(nil, frame))
+	h.reset()
+	var retained int
+	for _, slot := range h.slots {
+		retained += cap(slot)
+	}
+	require.LessOrEqual(t, retained, 64<<10)
+}
+
+func TestRelayHoldLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		count, size int
+	}{
+		{"frames", 64, 1},
+		{"bytes", 2, 128 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &safeWriter{}
+			out := NewOutput(sink, 0, OutputOptions{FlushBytes: 1})
+			defer out.Release()
+			h := hold{on: true}
+			frame := bytes.Repeat([]byte("x"), tc.size)
+			for range tc.count {
+				require.NoError(t, h.stage(out, frame))
+			}
+			require.True(t, h.on)
+			require.False(t, out.Committed())
+			require.NoError(t, h.stage(out, []byte("!")))
+			require.False(t, h.on)
+			require.NoError(t, h.release(out))
+			require.Equal(t, strings.Repeat("x", tc.count*tc.size)+"!", sink.String())
+			require.Equal(t, tc.count+1, sink.WriteCalls())
+		})
+	}
+}
+
 // holdSink 零分配 sink：只计数、不保留字节；不实现 http.Flusher，故 flush 探测
 // 走 FlushWriter 的 ErrNotSupported 分支（不产生分配）。
 type holdSink struct{ n int }
@@ -246,7 +337,7 @@ func TestRelayHoldOffZeroAllocs(t *testing.T) {
 	sink := &holdSink{}
 	out := NewOutput(sink, 0, OutputOptions{})
 	defer out.Release()
-	r := &relay{cfg: Config{}, out: out, hold: hold{on: false}} // 与 Relay 对 nil 回调的构造一致
+	r := &relay{out: out, hold: &hold{}} // 与 Relay 对 nil 回调的构造一致
 	frame := []byte("data: {\"type\":\"response.created\"}\n\n")
 	ev := Event{Raw: frame, Data: []byte(`{"type":"response.created"}`)}
 	var err error
