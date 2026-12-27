@@ -112,13 +112,13 @@ func TestStreamFailureG2CodexWSInbandPayloadHealthIs5xxNoStatus(t *testing.T) {
 		"序 1 不合成状态：规则事件 HTTPStatus 必须为空（带 http_status 条件的规则因此不匹配）")
 }
 
-// G3a：出站 ws，错误帧带 status=429 且已提交 ⇒ 429 + status_code=429 +
-// 规则事件 Kind429 / status 429（SDK 把 numric status 翻成 HTTP 面同形错误）。
+// G3a：出站 WS 的普通限流靠 status=429 归因，仍向规则投递 Kind429。
+// 明确耗尽绕过普通规则，见 TestCodexQuotaStream。
 func TestStreamFailureG3aWSCodexErrorFrameStatus429(t *testing.T) {
 	testHealthSink.reset()
 	up, _ := newCodexWSScriptUpstream(t,
 		`{"type":"response.output_text.delta","delta":"hi"}`,
-		wsErrFrame429)
+		`{"type":"error","status":429,"error":{"type":"rate_limit_error","message":"busy"}}`)
 	store := &captureLogStore{}
 	p, _ := newWSErrProxy(t, up.URL, map[int64]*domain.AccountExt{10: codexPATExt(10, "pat-10")}, store)
 	pinWSRoute(p, 10)

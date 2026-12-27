@@ -1214,6 +1214,9 @@ type TTFTSummary struct {
 	Source string
 }
 
+// ResponsesQuotaMessage is the only client-visible description of a confirmed quota rejection.
+const ResponsesQuotaMessage = "Rate limit exceeded. Please try again later."
+
 // —— 规则引擎（可编排状态管理） ——
 type RuleWhen struct {
 	Kind                   *string  `json:"kind,omitempty"`

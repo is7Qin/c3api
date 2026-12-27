@@ -9,6 +9,9 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 const healthBatchSize = 256
@@ -23,13 +26,19 @@ local function record(key)
 end
 `
 
+// Enumerate the two HASH indexes in the same round trip. Quota rows need no
+// membership in the ordinary activity ZSET, even on a completely cold replica.
+const healthHashIndexesLua = healthBatchStartLua + `
+return {gen, run, epoch, redis.call('HKEYS', tombHash), redis.call('HKEYS', '` + healthQuotaHash + `')}
+`
+
 // Cleanup is a second observation of just the bounded stale candidates. Use
 // its rows too: a recreation seen here supersedes the first observed absence.
 const healthBatchLua = healthBatchStartLua + `
 local cleanup = ARGV[5]
-local rows = {}
-for i = 6, #ARGV do
-  local field = ARGV[i]
+local quota = '` + healthQuotaHash + `'
+local function read(field)
+  if string.sub(field, 1, 1) == '@' then return redis.call('HGET', quota, field) end
   local recKey = recPrefix .. field
   local row = record(recKey)
   local tomb = redis.call('HGET', tombHash, field)
@@ -40,8 +49,15 @@ for i = 6, #ARGV do
   if cleanup == 'active' and not row[1] then redis.call('ZREM', activeKey, field) end
   if cleanup == 'tomb' and not marker then redis.call('HDEL', tombHash, field) end
   row[6], row[7], row[8] = tomb, marker, account
-  rows[i-5] = row
+  local id = string.match(field, '^(%d+):%*:')
+  if id then
+    row[9] = redis.call('HGET', quota, field)
+    row[10] = redis.call('HGET', quota, '@' .. id)
+  end
+  return row
 end
+local rows = {}
+for i = 6, #ARGV do rows[i-5] = read(ARGV[i]) end
 return {gen, run, epoch, rows}
 `
 
@@ -76,6 +92,7 @@ type healthSweep struct {
 	fields        []string
 	facts         []healthFact
 	clears        map[int64]healthStamp
+	quotaClears   map[int64]healthStamp
 	staleActive   []int
 	staleTomb     []int
 	activeCount   int
@@ -116,7 +133,7 @@ func parseHealthTomb(marker string) (healthStamp, error) {
 	return healthStamp{healthEpoch{run, token}, n}, nil
 }
 
-func (s *healthSweep) observeClear(accountID int64, raw any) error {
+func (s *healthSweep) observeClear(accountID int64, raw any, quota bool) error {
 	if raw == nil {
 		return nil
 	}
@@ -125,24 +142,50 @@ func (s *healthSweep) observeClear(accountID int64, raw any) error {
 	if err != nil {
 		return err
 	}
-	if stamp.healthEpoch == s.cursor.healthEpoch && stamp.gen > s.cursor.gen {
+	clears := s.clears
+	if quota {
+		if stamp.token != s.cursor.token {
+			return nil // a restored marker lost its counter namespace
+		}
+		clears = s.quotaClears
+	}
+	if (quota || stamp.healthEpoch == s.cursor.healthEpoch) && stamp.gen > s.cursor.gen {
 		return errors.New("health: account tombstone above generation")
 	}
 	// Keep the strongest current proof for all siblings, including later batches.
-	prev := s.clears[accountID]
+	prev := clears[accountID]
 	if prev.healthEpoch != s.cursor.healthEpoch || (stamp.healthEpoch == prev.healthEpoch && stamp.gen > prev.gen) {
-		s.clears[accountID] = stamp
+		clears[accountID] = stamp
 	}
 	return nil
 }
 
 func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
-	row, ok := raw.([]any)
-	if !ok || len(row) != 8 {
-		return errors.New("health: invalid batch row")
-	}
 	f := &s.facts[i]
 	key := f.entry.Key
+	if key.Quality == "" { // @account has no ordinary row
+		if raw == nil && f.quotaObserved == 0 {
+			return errors.New("health: missing durable quota clear")
+		}
+		return s.observeClear(key.AccountID, raw, true)
+	}
+	row, ok := raw.([]any)
+	if key.Quality == "*" && len(row) == 10 {
+		if err := s.observeClear(key.AccountID, row[9], true); err != nil {
+			return err
+		}
+		f.quotaObserved, f.quota, f.quotaRaw = s.cursor.gen, nil, ""
+		if row[8] != nil {
+			f.quotaRaw, _ = row[8].(string)
+			record, err := parseQuotaRecord(f.quotaRaw)
+			if err != nil || record.Generation > s.cursor.gen {
+				return errors.New("health: invalid quota record")
+			}
+			f.quota = &record
+		}
+	} else if !ok || len(row) != 8 || key.Quality == "*" {
+		return errors.New("health: invalid batch row")
+	}
 	// The decimal HASH can resolve a deletion within the current epoch.
 	if row[5] != nil {
 		n, err := healthNumber(row[5])
@@ -177,7 +220,7 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 		}
 		f.entry = healthEntry{Key: key}
 		f.observed = s.cursor.gen
-		return s.observeClear(key.AccountID, row[7])
+		return s.observeClear(key.AccountID, row[7], false)
 	}
 	var state HealthState
 	switch row[0] {
@@ -207,7 +250,7 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 		return errors.New("health: invalid record until")
 	}
 	f.entry = healthEntry{Key: key, State: state, Generation: gen, Revision: rev, TTLms: ttl, ExpiresAt: expires, UpdatedAt: s.now}
-	return s.observeClear(key.AccountID, row[7])
+	return s.observeClear(key.AccountID, row[7], false)
 }
 
 func (h *RuntimeHealth) evalHealthBatch(ctx context.Context, s *healthSweep, script string, args []any, replySize int) ([]any, error) {
@@ -285,7 +328,7 @@ func (h *RuntimeHealth) sweepBoundary(ctx context.Context, s *healthSweep) error
 // Sync serializes sweeps only. Network IO never holds the publication lock.
 func (h *RuntimeHealth) Sync(ctx context.Context) error {
 	if h.client == nil {
-		return nil
+		return errors.New("health: no redis")
 	}
 	if !h.syncMu.TryLock() {
 		return errors.New("health: sync already running")
@@ -300,28 +343,61 @@ func (h *RuntimeHealth) Sync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tombs, err := h.client.HKeys(ctx, healthTombstoneHash).Result()
+	s := healthSweep{start: start, cursor: start, now: h.currentMs(), clears: make(map[int64]healthStamp), quotaClears: make(map[int64]healthStamp)}
+	indexes, err := h.evalHealthBatch(ctx, &s, healthHashIndexesLua, make([]any, 4), 5)
 	if err != nil {
 		return err
 	}
-	n := len(active) + len(tombs)
-	s := healthSweep{start: start, cursor: start, now: h.currentMs(),
-		index: make(map[HealthKey]int, n), fields: make([]string, 0, n), facts: make([]healthFact, 0, n), clears: make(map[int64]healthStamp)}
-	for i, index := range [][]string{active, tombs} {
-		for _, field := range index {
-			key, ok := parseHealthKey(field)
-			if !ok {
-				// Outside the schema: neither read nor clean up the member.
-				continue
-			}
+	tombs, okT := indexes[0].([]any)
+	quotas, okQ := indexes[1].([]any)
+	if !okT || !okQ {
+		return errors.New("health: invalid hash indexes")
+	}
+	n := len(active) + len(tombs) + len(quotas)
+	s.index = make(map[HealthKey]int, n)
+	s.fields = make([]string, 0, n)
+	s.facts = make([]healthFact, 0, n)
+	for _, field := range active {
+		if key, ok := parseHealthKey(field); ok {
 			s.add(key, field)
 		}
-		if i == 0 {
-			s.activeCount = len(s.fields)
+	}
+	s.activeCount = len(s.fields)
+	for _, item := range tombs {
+		field, _ := item.(string)
+		if key, ok := parseHealthKey(field); ok {
+			s.add(key, field)
 		}
+	}
+	for _, item := range quotas {
+		field, _ := item.(string)
+		if id, marker := strings.CutPrefix(field, "@"); marker {
+			account, err := parseGenStrict(id)
+			if err != nil || account <= 0 {
+				return errors.New("health: invalid quota clear key")
+			}
+			s.add(HealthKey{AccountID: account}, field)
+			continue
+		}
+		key, ok := parseHealthKey(field)
+		if !ok || key.Quality != "*" || key.AccountID <= 0 || key.IdentityRevision <= 0 {
+			return errors.New("health: invalid quota key")
+		}
+		s.add(key, field)
 	}
 	for k := range base.entries {
 		s.add(k, "")
+	}
+	// Recheck known clears even if HKEYS no longer lists the field. For
+	// @account only, quotaObserved is the proof from before this sweep.
+	if base.origin != nil && base.epoch == start.healthEpoch {
+		for id, gen := range base.origin.clears {
+			k := HealthKey{AccountID: id}
+			if _, ok := s.index[k]; !ok {
+				s.add(k, fmt.Sprintf("@%d", id))
+			}
+			s.facts[s.index[k]].quotaObserved = gen
+		}
 	}
 	if err := h.readHealthRange(ctx, &s, 0); err != nil {
 		return err
@@ -407,11 +483,49 @@ func (h *RuntimeHealth) clearHealthOrphans(ctx context.Context, s *healthSweep) 
 	return clears, nil
 }
 
+func (h *RuntimeHealth) clearQuotaOrphans(ctx context.Context, s *healthSweep) error {
+	if len(s.quotaClears) == 0 {
+		return nil
+	}
+	var ids []int
+	for i := range s.facts {
+		f := &s.facts[i]
+		clear := s.quotaClears[f.entry.Key.AccountID]
+		if f.quota == nil || clear.token != s.start.token || clear.gen > s.cursor.gen {
+			continue
+		}
+		if f.quota.Generation == clear.gen {
+			return errors.New("health: quota record conflicts with account clear")
+		}
+		if f.quota.Generation < clear.gen {
+			ids = append(ids, i)
+		}
+	}
+	for batch := range slices.Chunk(ids, healthCleanupBound) {
+		args := make([]any, 4, 4+3*len(batch))
+		for _, i := range batch {
+			f := &s.facts[i]
+			t := s.quotaClears[f.entry.Key.AccountID]
+			args = append(args, s.fields[i], f.quotaRaw, fmt.Sprintf("%s:%s:%d", t.runID, t.token, t.gen))
+		}
+		if _, err := h.evalHealthBatch(ctx, s, healthQuotaOrphanLua, args, 3); err != nil {
+			return err
+		}
+		for _, i := range batch {
+			s.facts[i].quota = nil
+		}
+	}
+	return nil
+}
+
 func (h *RuntimeHealth) finishSweep(ctx context.Context, s *healthSweep, base *healthView) error {
 	prev := base
 	for {
 		clears, err := h.clearHealthOrphans(ctx, s)
 		if err != nil {
+			return err
+		}
+		if err := h.clearQuotaOrphans(ctx, s); err != nil {
 			return err
 		}
 		if err := h.sweepBoundary(ctx, s); err != nil {
@@ -433,7 +547,8 @@ func (h *RuntimeHealth) finishSweep(ctx context.Context, s *healthSweep, base *h
 					continue
 				}
 				for k, row := range shard.entries {
-					if row.epoch != s.start.healthEpoch || row.Generation <= s.start.gen {
+					if row.pending != nil || (row.State != StateReady && (row.epoch != s.start.healthEpoch || row.Generation <= s.start.gen)) ||
+						(row.origin != nil && (row.origin.seen.healthEpoch != s.start.healthEpoch || row.quota.Generation <= s.start.gen)) {
 						s.add(k, "")
 					}
 				}
@@ -442,13 +557,30 @@ func (h *RuntimeHealth) finishSweep(ctx context.Context, s *healthSweep, base *h
 		if len(s.fields) == from {
 			e := latest.edit(s.cursor)
 			e.gen = s.start.gen
+			e.freezeOrigin(s.quotaClears)
+			e.applyClears(s.quotaClears, quotaClearSweep)
+			var warnAccount int64
 			for _, f := range s.facts {
+				key := f.entry.Key
+				if key.Quality == "" {
+					if s.quotaClears[key.AccountID].gen < f.quotaObserved {
+						warnAccount = key.AccountID // retain the fence, not an active suspension
+					}
+					continue
+				}
 				e.merge(f, s.now)
+				if key.Quality == "*" && e.mergeQuota(key, f.quota, f.quotaObserved) {
+					warnAccount = key.AccountID
+				}
 			}
 			e.clearAccounts(clears)
 			e.prune()
 			h.view.Store(&e.healthView)
 			h.publishMu.Unlock()
+			if warnAccount != 0 && s.now-h.lastQuotaWarn >= time.Minute.Milliseconds() {
+				h.lastQuotaWarn = s.now
+				h.log.Warn("runtime-health: quota record or clear lost or rewound; retaining local protection", logx.Int64("account_id", warnAccount))
+			}
 			return nil
 		}
 		h.publishMu.Unlock()

@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 func openWSRound(tb testing.TB, p *Proxy, sel *api.Selection) *round {
@@ -132,5 +135,61 @@ func BenchmarkWSRounds(b *testing.B) {
 				b.Fatal("last create did not reach transport.Write")
 			}
 		})
+	}
+}
+
+// Sweeping an unchanged health view must not create a per-ticket history.
+func TestQuotaWSTicketAllocs(t *testing.T) {
+	hr := newHealthReadback(t)
+	s, _ := newWSRoundSession(t, credential.TypeSIWC, 4)
+	f := admissionFixture{Proxy: s.p}
+	sel, _ := f.hold(t, domain.FormatOpenAIResponsesWS)
+	first := scheduler.QuotaSource(sel)
+	require.NotNil(t, first)
+	ctx := t.Context()
+	require.NoError(t, hr.h.Sync(ctx))
+	second, ok := s.p.sched.NextQuotaRound(sel)
+	require.True(t, ok)
+	require.NotNil(t, second)
+	up, c := &firstWriteFailTransport{}, &wsCreates{accountID: sel.AccountID}
+	send := func(origin *scheduler.QuotaOrigin) {
+		up.failed.Store(false)
+		if err := c.write(ctx, up, websocket.MessageText, nil, 0, origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	require.Zero(t, testing.AllocsPerRun(500, func() {
+		send(first)
+		send(second)
+		for range 2 {
+			ok, verdict, _, origin := c.claim()
+			if !ok || verdict != nil || origin == nil {
+				t.Fatal("lost confirmed source")
+			}
+		}
+	}))
+
+	// Keep two tickets outstanding. Retaining each consumed origin here would
+	// pin the entire history of account-clear maps on a long-lived socket.
+	send(second)
+	send(second)
+	for range 5 {
+		_, err := hr.h.ClearAccount(ctx, sel.AccountID)
+		require.NoError(t, err)
+		current, ok := s.p.sched.NextQuotaRound(sel)
+		require.True(t, ok)
+		send(current)
+		ok, _, _, _ = c.claim()
+		require.True(t, ok)
+		for b := c.older.Load(); b != nil; b = b.older {
+			require.Greater(t, b.through, c.consumed.Load(), "retained an already consumed source")
+		}
+	}
+}
+
+func TestQuotaWSRacedRoundSize(t *testing.T) {
+	if strconv.IntSize == 64 {
+		// A larger checkpoint moves a raced create from 480 to 512 B/op.
+		require.LessOrEqual(t, reflect.TypeFor[wsRacedRound]().Size(), uintptr(480))
 	}
 }

@@ -234,14 +234,9 @@
   `QuotaCodes() []string` 是同一张表配额族的**只读枚举转发**（排序副本）。
   `internal/domain` 的 `TestUsageFaceCodeParity` 双向一致门禁靠它遍历 SDK 侧，因此
   门禁本身**不需要** import `codexsdk`，`boundary_gate_test.go` 的白名单不变。
-  `QuotaExhaustionCodes()` 转发 SDK 的耗尽族枚举供测试核对；生产的 `typ` 回退和
-  相对冷却下限 10m 都用 SDK 的 `IsQuotaExhaustion` 判断成员资格。
-  `HTTPErrorCode(err) string` 是**首帧守卫路径的码回读口**：`errors.AsType[*codexsdk.HTTPError]`
-  沿 `EnvelopeError.Unwrap` 链取 `HTTPError.Code`（无则空串）。`Code` 只在守卫路径非空——
-  守卫把失败声明的码折算成等价状态后错误链上没有 `*sserelay.PayloadError`，网关
-  的冷却判据仍由它回读；其余构造点（非 2xx / WS 升级失败 / 错误事件帧 / 合成失败终态）
-  恒空 ⇒ 调用方按「无码」退回 BASE 规则档位冷却。
-  该回读**不能证明事件来源**。`ResponsesCallEvent` 仅在 Responses 调用失败时接受直接的
+  `QuotaRejection` 与输入拒绝分开：只由 SDK 确认本次调用、受管读或明确失败事件的耗尽原因与等待提示。
+  `InspectResponsesFailure` 不检查普通内容帧。`HTTPError.Code` 仍为首帧守卫的来源标记，
+  不从错误链上单独取码推断耗尽。`ResponsesCallEvent` 仅在 Responses 调用失败时接受直接的
   `*EnvelopeError → *codexsdk.HTTPError`，通过 SDK `ResponsesEventPayload()` 借用守卫/WS
   的事件原文或聚合器选定的裸错误对象；普通 HTTP 非 2xx、升级拒绝及嵌套历史错误均不算。
   读体期只认 `MarkWSReadError` 的当次直接标记，`ResponsesReadPayload` 区分事件与惰性 HTTP 回退。
@@ -533,9 +528,7 @@
     `TestReportCredentialEventWarnOnlyOnCASWinner`；端到端（真实 PG + 调度器 +
     适配层 + Proxy）在 `internal/proxy/pg_siwc_generic400_test.go`。
 - 2026-12（`upstream-failure-faces`）：
-  - `upstream_status.go` 新增 `UpstreamStatusFrom(code, typ)`、`QuotaExhaustionCodes()`、
-    `IsQuotaExhaustion()`（耗尽族 4 码，配额族 8 码）与 `HTTPErrorCode(err)`（首帧守卫
-    路径的码回读口，取 `*codexsdk.HTTPError.Code`，只在守卫路径非空）。
+  - `upstream_status.go` 的 `UpstreamStatusFrom(code, typ)` 复用 SDK 码表（耗尽族 4 码，配额族 8 码）。
   - `siwc_cred.go` 在 `buildSIWCAuth` 里给条目置 `firstFrameGuard = true`（**唯一置位
     点**：凭据类型在那里已经定了），`codex.go` 的 `clientOnEgress` 据此对 SDK 客户端
     调 `EnableFirstFrameGuard()`——平台面的「200 之后、内容帧之前」错误声明因此在

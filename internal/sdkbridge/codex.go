@@ -424,7 +424,9 @@ func (a *Codex) GenerateImageStream(ctx context.Context, cred *domain.AccountCre
 // 错误翻译同 GenerateImage（translateError——SDK *HTTPError → 信封；fatal 五类
 // 统一回调双源去重；RefreshError/网络原样）。transport 为出站传输开关（spec §5：
 // 构造期参数 ⇒ 走 clientFor 的键维度；映射点只有 codexTransport 一处）。
-func (a *Codex) ResponsesPrepared(ctx context.Context, p Prepared, eg *egress.Client, payload []byte, id codexsdk.Identity, transport domain.CodexResponsesTransport) (*codexsdk.HTTPResponse, error) {
+// A caller needing a verified first terminal may supply one completion result.
+// It is only meaningful on success; ordinary aggregates do no extra validation.
+func (a *Codex) ResponsesPrepared(ctx context.Context, p Prepared, eg *egress.Client, payload []byte, id codexsdk.Identity, transport domain.CodexResponsesTransport, completion ...*bool) (*codexsdk.HTTPResponse, error) {
 	if p.entry == nil {
 		return nil, errUnprepared
 	}
@@ -432,7 +434,12 @@ func (a *Codex) ResponsesPrepared(ctx context.Context, p Prepared, eg *egress.Cl
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Responses(ctx, payload, id)
+	var resp *codexsdk.HTTPResponse
+	if len(completion) != 0 && completion[0] != nil {
+		resp, *completion[0], err = client.ResponsesWithCompletion(ctx, payload, id)
+	} else {
+		resp, err = client.Responses(ctx, payload, id)
+	}
 	if err != nil {
 		return nil, a.translateError(p.entry, p.srcRev, p.failureEpoch, err)
 	}

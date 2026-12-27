@@ -59,13 +59,23 @@ func newHealthProber(lookup func(accountID int64) (*domain.Account, bool),
 // "runtime-health"（注册序=反序排空语义依赖）。Stats 原样透出——ops 运维面
 // 不因适配掉线。
 type healthWorker struct {
-	h     *scheduler.RuntimeHealth
-	probe scheduler.ProbeFunc
+	h          *scheduler.RuntimeHealth
+	probe      scheduler.ProbeFunc
+	retryQuota func(context.Context)
 }
 
-func (w healthWorker) Name() string                    { return w.h.Name() }
-func (w healthWorker) Stats() any                      { return w.h.Stats() }
-func (w healthWorker) Start(ctx context.Context) error { return w.h.Start(ctx, w.probe) }
+func (w healthWorker) Name() string { return w.h.Name() }
+func (w healthWorker) Stats() any   { return w.h.Stats() }
+
+// StartAll must not allow the listener to open on an empty health view.
+func (w healthWorker) Start(ctx context.Context) error {
+	initial, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := w.h.Sync(initial); err != nil {
+		return fmt.Errorf("initial health sync: %w", err)
+	}
+	return w.h.Start(ctx, w.probe, w.retryQuota)
+}
 func (w healthWorker) Close(ctx context.Context) error { return w.h.Close(ctx) }
 
 func (p *healthProber) probe(ctx context.Context, key scheduler.HealthKey) error {
@@ -99,6 +109,9 @@ func (p *healthProber) probe(ctx context.Context, key scheduler.HealthKey) error
 	cred, isCodex := sdkbridge.CodexCredentialFromAccount(acct)
 	switch {
 	case isCodex:
+		if !tpl.CredentialType.HasUsageFace() {
+			return nil // no synthetic probe; this only resolves the ordinary health component
+		}
 		if p.codex == nil {
 			return fmt.Errorf("health probe: codex adapter not wired for account %d", key.AccountID)
 		}

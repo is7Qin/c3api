@@ -469,7 +469,7 @@ func newTestCodexWSProxy(t *testing.T, credType credential.Type, accounts map[in
 		UpstreamStreamTimeout: 30 * time.Second,
 		UsageCapture:          true,
 	}
-	re := rule.New(rule.Config{}, &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}, nil, testHealthSink, nil)
+	re := rule.New(rule.Config{}, &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}, nil, testRuleSinkOrRecorder(), nil)
 	require.NoError(t, re.Reload(context.Background()))
 	// 出口池：调度器快照与 codex 适配层用**同一个**（M3 起 codex 客户端的
 	// transport 取自 sel.Egress.HTTP().Transport，两者不同源就等于没接线——
@@ -481,7 +481,7 @@ func newTestCodexWSProxy(t *testing.T, credType credential.Type, accounts map[in
 		rt = newProxyOfficialRewriteTransportWithAssert(t, upstream)
 	}
 	egPool := testEgressPool(rt)
-	sched := scheduler.New(scheduler.Config{SyncInterval: time.Hour, Egress: egPool}, noopLoader{accs: accs}, re, nil, nil, nil, nil)
+	sched := scheduler.New(scheduler.Config{SyncInterval: time.Hour, Egress: egPool}, noopLoader{accs: accs}, re, testRuntimeHealth, nil, nil, nil)
 	require.NoError(t, sched.InvalidateAllSync())
 	publishTestRoutes(t, sched)
 

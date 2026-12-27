@@ -142,14 +142,14 @@ func TestResponsesEventVisibility(t *testing.T) {
 				attemptMessage := *attempt.ErrorMessage
 				f.sched.FlushRules()
 				if tc.status == 429 {
-					require.Equal(t, "rate limited", gjson.Get(wire, "error.message").Str)
-					want := raw
-					if lane.name == "aggregate" {
-						want = "rejected"
-					}
-					require.Equal(t, want, *row.ErrorMessage)
-					require.Equal(t, want, attemptMessage)
-					require.Len(t, f.health.throttles(), 1)
+					require.Equal(t, domain.ResponsesQuotaMessage, gjson.Get(wire, "error.message").Str)
+					require.Equal(t, domain.ResponsesQuotaMessage, *row.ErrorMessage)
+					require.Equal(t, domain.ResponsesQuotaMessage, attemptMessage)
+					require.Empty(t, w.Header().Values("Retry-After"))
+					require.Zero(t, f.sched.RuleEventsSubmitted())
+					require.Empty(t, f.health.throttles())
+					require.Empty(t, fx.rejects(t))
+					return
 				} else {
 					require.Empty(t, f.health.throttles())
 					want := strings.Replace(safe, code, tc.wantCode, 1)
@@ -364,8 +364,9 @@ func TestStreamRejectWSDiagnostics(t *testing.T) {
 		{"prewarm", noMessage, 502, 422, "other_rejection", "", "param-only", ""},
 		{"aggregate", noMessage, 502, 422, "other_rejection", "", "param-only", ""},
 		{"empty", noFields, 400, 400, "", "", "", ""},
-		{"created", wsErrFrame429, 429, 429, "", "usage_limit_reached", "", "You've reached your usage limit."},
-		{"delta", wsErrFrame429, 200, 429, "", "usage_limit_reached", "", "You've reached your usage limit."},
+		{"ordinary", `{"type":"error","status":429,"error":{"type":"rate_limit_error","message":"busy"}}`, 429, 429, "", "rate_limit_error", "", "busy"},
+		{"created", wsErrFrame429, 429, 429, "", "", "", ""},
+		{"delta", wsErrFrame429, 200, 429, "", "", "", ""},
 	} {
 		t.Run(tc.phase, func(t *testing.T) {
 			resetUpstreamRejectGate()
@@ -383,9 +384,21 @@ func TestStreamRejectWSDiagnostics(t *testing.T) {
 				request = `{"model":"gpt-4o","input":"hi"}`
 			}
 			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
-			resp, _ := postPreDelivery(t, fx.attach(f.Proxy), request)
+			resp, body := postPreDelivery(t, fx.attach(f.Proxy), request)
 			require.Equal(t, tc.wire, resp.StatusCode)
 			rejects := fx.rejects(t)
+			if tc.frame == wsErrFrame429 {
+				require.Empty(t, rejects)
+				require.Empty(t, resp.Header.Values("Retry-After"))
+				if tc.phase == "delta" {
+					require.Contains(t, body, respTermDelta)
+					require.Equal(t, 2, strings.Count(body, domain.ResponsesQuotaMessage))
+					require.NotContains(t, body, "You've reached your usage limit.")
+				} else {
+					require.JSONEq(t, `{"error":{"type":"rate_limit_error","message":"Rate limit exceeded. Please try again later."}}`, body)
+				}
+				return
+			}
 			require.Len(t, rejects, 1)
 			r := rejects[0]
 			require.EqualValues(t, tc.upstream, r["up_status"])
@@ -548,7 +561,6 @@ func TestStreamRejectSourceBoundary(t *testing.T) {
 				events := testHealthSink.eventsFor(1)
 				require.Len(t, events, 1)
 				require.Equal(t, rule.Kind429, events[0].kind)
-				require.Zero(t, events[0].floor)
 			}
 		})
 	}

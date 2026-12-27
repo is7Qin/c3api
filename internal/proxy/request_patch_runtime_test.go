@@ -666,8 +666,8 @@ func TestStaticFailureProjectionQuota(t *testing.T) {
 		})
 	}
 
-	t.Run("type_only_cooldown", func(t *testing.T) {
-		// The type doubles as the fixture key. Redacting the cause would lose both status and floor.
+	t.Run("type_only_status", func(t *testing.T) {
+		// The type doubles as the fixture key. Redacting the cause before classification would lose its status.
 		testHealthSink.reset()
 		up, _ := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{200, typOnlyExhaustionFrame})
 		tpl := preDeliveryNativeTemplate(up.URL, 1)
@@ -677,7 +677,7 @@ func TestStaticFailureProjectionQuota(t *testing.T) {
 		p.sched.FlushRules()
 		events := testHealthSink.throttles()
 		require.Len(t, events, 1)
-		require.Equal(t, 10*time.Minute, events[0].floor)
+		require.Equal(t, 429, *events[0].status)
 	})
 }
 

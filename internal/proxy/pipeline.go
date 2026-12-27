@@ -247,6 +247,7 @@ type upstreamAttempt interface {
 //
 // writeUpstreamMessage 只接收规则文案或固定句，不接收诊断文本。
 type pipelineSink interface {
+	writeQuota(w http.ResponseWriter, st attemptState, notBefore time.Time)
 	// 4xx 确定性拒绝；status 是规则输出，upstream/cause 是当跳原归因。
 	writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error, key string)
 	writePrecheckRejected(w http.ResponseWriter, st attemptState) // 缺价 402 本地拒绝（骨架 precheck 失败收尾；http writeErr / ws 错误帧）
@@ -270,16 +271,20 @@ func passthroughStatus(then domain.RuleThen, upstream int) int {
 	return upstream
 }
 
-// 只对未覆写的 429 投影本跳 SDK 提示。向上取整时先减再加，避免极大时长溢出。
-func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr http.Header, status int, notBefore time.Time) {
-	if then.ResponseCode != nil {
-		return
-	}
-	if status == http.StatusTooManyRequests && !notBefore.IsZero() {
+// 向上取整时先减再加，避免极大时长溢出。只有普通 429 会在无提示时回退到 1s。
+func applyRetryHint(w http.ResponseWriter, notBefore time.Time) bool {
+	if !notBefore.IsZero() {
 		if left := time.Until(notBefore); left > 0 {
 			w.Header().Set("Retry-After", strconv.FormatInt(1+int64((left-1)/time.Second), 10))
-			return
+			return true
 		}
+	}
+	return false
+}
+
+func applyPassthroughHeader(w http.ResponseWriter, then domain.RuleThen, hdr http.Header, status int, notBefore time.Time) {
+	if then.ResponseCode != nil || status == http.StatusTooManyRequests && applyRetryHint(w, notBefore) {
+		return
 	}
 	if hdr != nil {
 		if v := hdr.Get("Retry-After"); v != "" {
@@ -357,8 +362,18 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		openDispatch.abandon()
 	}()
 	maxAttempts := p.normalizedAttempts()
-	// Only dispatch inherits the shared retry budget. Admission and failure attribution use ingress.
+	// A review deadline belongs to this attempt only. Native WS bounds the
+	// opening and first round separately so the relay can outlive the check.
 	dispatchCtx := ctx
+	review := scheduler.QuotaCheckFor(sel)
+	if review != nil && st.client == nil {
+		bounded, cancel := context.WithDeadlineCause(ctx, review.Deadline(), errGatewayUpstreamTimeout)
+		dispatchCtx, cancelRetry = bounded, cancel
+		// Write and Flush do not observe ctx. Arm once, before the relay's
+		// cancellation watcher can shorten the deadline. On handled exits
+		// net/http owns the final buffered flush and connection reset.
+		_ = http.NewResponseController(w).SetWriteDeadline(review.Deadline())
+	}
 	for dispatched := 1; dispatched <= maxAttempts; dispatched++ {
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
 		// mappedFor 推断（不触达 Selection 身份方法），其余格式直取
@@ -371,7 +386,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// 无映射用上游目标。images 格式查统一价格快照 image 分量（跳过 chat
 		// 价预检——纯 image 价模型无 token 行，chat 预检会先行 402 误杀，
 		// "image 分量定生死"轮不到执行）；其余格式照旧。
-		if precheck && p.failoverPrecheckPrice(ctx, format, reqID, groupID, start, reqModel, mapped, sel) {
+		if precheck && review == nil && p.failoverPrecheckPrice(ctx, format, reqID, groupID, start, reqModel, mapped, sel) {
 			sel.HandleOrDetached().Release()
 			sel = nil
 			sink.writePrecheckRejected(w, st)
@@ -437,6 +452,13 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			if last403 != nil {
 				callErr = last403.err
 			}
+			if q, ok := callErr.(*quotaRefusal); ok {
+				// A 429 projection cannot grant replay for a terminal transport
+				// status or enter the unsent turn's delay/ReservePrevious path.
+				advice.veto = advice.veto || advice.unsent || code != 0 && !retryableHTTPStatus(code)
+				advice.notBefore = q.notBefore
+				code, respBody, hdr = http.StatusTooManyRequests, nil, nil
+			}
 			// The loop owns the shared HTTP budget across providers, including
 			// preparation and stream opens that return only the transport error.
 			if cancelRetry != nil && code == 0 && !errors.Is(callErr, errGatewayUpstreamTimeout) {
@@ -478,8 +500,10 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// Cancellation was already classified. A first-hop proxy fault affects
 		// only that egress, not the account, even if the client now disconnects.
 		isolated := last.kind == rule.KindNetwork && scheduler.NoteProxyFailure(&plan, callErr, time.Now())
-		if last.punish && !isolated {
-			p.sched.MarkResultWithCooldownFloor(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model, last.cooldownFloor)
+		if last.quota != nil {
+			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, last.quota)
+		} else if last.punish && !isolated {
+			p.sched.MarkResult(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model)
 		}
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
 		openDispatch = nil
@@ -500,6 +524,17 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		sel = nil
 		lastSel.HandleOrDetached().Release()
+		if review != nil {
+			review.Finish(ctx, false)
+			review = nil
+			if cancelRetry != nil {
+				// The relay and its deadline watcher have joined. A handoff must
+				// not leave this attempt's write deadline on the next provider.
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+				cancelRetry()
+				dispatchCtx, cancelRetry = ctx, nil
+			}
+		}
 		fallbacks = dispatch.sampleWSFallback(fallbacks, format, lastSel.CredentialType)
 		// A disconnect after the 499 gate stops recovery but cannot reattribute
 		// an already confirmed first-hop proxy failure to the client.
@@ -516,6 +551,9 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			st.restrictedUsed = true
 			lastErr = nil
 			st.retained += cap(lastBody)
+			if charge, ok := callErr.(redactedTurnBody); ok {
+				st.retained += int(charge) // lastBody was withheld; admission still counts it.
+			}
 		}
 		nextSel, nextAttempt, local := p.reserveRetry(ctx, r, &plan, &st, reqModel, callStart, d, previous)
 		if local != nil {
@@ -541,11 +579,14 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		p.recordAttemptLog(ctx, start, lastSel, l)
 		last.writeRejection(w, st, sink, lastHdr, lastBody, lastErr, upstreamKeyOf(lastSel))
 		if last403 != nil && last.status == http.StatusForbidden {
-			p.codex.ObserveResponses403(last403.prep, lastErr, reqID, last403.rowXID, last403.entry, last403.transport, last403.facts)
+			last403.observe(p.codex, reqID)
 		}
 		return
 	}
 	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, last, lastErr, lastHdr, lastBody, st, sink, lastNotBefore)
+	if last403 != nil && last.quota != nil {
+		last403.observe(p.codex, reqID)
+	}
 }
 
 // A price rejection is local: no dispatch identity, observation or attempt log.
@@ -568,13 +609,13 @@ func (p *Proxy) failoverPrecheckPrice(ctx context.Context, format domain.Request
 // The disposition describes the failure, not permission to dispatch. Only
 // ordinary 429 keeps the same rule verdict for health, recovery and exhaustion.
 type attemptDisposition struct {
-	status        int
-	message       string
-	then          domain.RuleThen
-	kind          rule.Kind
-	cooldownFloor time.Duration
-	punish        bool
-	face          failureFace
+	status  int
+	message string
+	then    domain.RuleThen
+	kind    rule.Kind
+	quota   *quotaRefusal
+	punish  bool
+	face    failureFace
 }
 
 type failureFace uint8
@@ -591,6 +632,9 @@ const (
 // marks health or releases the selection. The raw observation stays unchanged.
 func (p *Proxy) classifyFailoverAttempt(ctx context.Context, sel *api.Selection, failure AttemptOutcome, respBody []byte, callErr error) attemptDisposition {
 	code := int(failure.HTTPStatus)
+	if q, ok := callErr.(*quotaRefusal); ok {
+		return attemptDisposition{status: code, message: q.Error(), kind: rule.Kind429, quota: q}
+	}
 	d := attemptDisposition{status: code}
 	switch {
 	case dispatchClientCancel(ctx, code):
@@ -624,9 +668,6 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, sel *api.Selection,
 		}
 	}
 	d.then, d.punish = p.failoverRule(sel, d.kind, d.status, d.message)
-	if d.punish && d.kind == rule.Kind429 {
-		d.cooldownFloor = cooldownFloorValue(quotaCooldownFloorOf(callErr))
-	}
 	return d
 }
 
@@ -703,7 +744,7 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 	status := passthroughStatus(then, lastCode)
 	// 已提交 wire（零业务帧交接后仍失败）：头/状态都不可再改，错误面归 sink
 	// 的 SSE 错误组（Spec §5.4）。
-	if !st.deliveredCommitted() {
+	if last.quota == nil && !st.deliveredCommitted() {
 		applyPassthroughHeader(w, then, lastHdr, status, notBefore)
 	}
 	// 耗尽时均未向下游交付业务内容，不计费。上游给了状态 ⇒ upstream_responded，
@@ -725,6 +766,10 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 		l.ErrorMessage = optionalMessage(lastErrMsg)
 	}
 	p.recordLog(l)
+	if last.quota != nil {
+		sink.writeQuota(w, st, notBefore)
+		return
+	}
 	// 公开面只接受规则文案或本跳可公开的拒绝。兜底取原码，不读私有诊断。
 	msg, custom := rule.UnifiedMessage(then, "")
 	if !custom {
@@ -750,6 +795,19 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 // §5.4）：状态码在那时早已发出，再写 JSON 会与 SSE 字节混写。直连 Responses 的
 // 已知输入拒绝按提交态重建；其余维持原错误面。
 type httpSink struct{}
+
+func (*httpSink) writeQuota(w http.ResponseWriter, st attemptState, notBefore time.Time) {
+	if st.deliveredCommitted() {
+		clientStreamError{rateLimit: true}.writeCommitted(w, st.format)
+		return
+	}
+	applyRetryHint(w, notBefore)
+	if st.format == domain.FormatGemini {
+		writeGeminiEnvelope(w, http.StatusTooManyRequests, domain.ResponsesQuotaMessage)
+		return
+	}
+	writeJSON(w, http.StatusTooManyRequests, quotaEnvelope(st.format))
+}
 
 func (s *httpSink) writeUpstreamRejection(w http.ResponseWriter, st attemptState, status int, body []byte, upstream int, cause error, key string) {
 	committed := st.deliveredCommitted()
@@ -798,6 +856,11 @@ func (s *httpSink) writeExhaustedBody(w http.ResponseWriter, st attemptState, st
 // wsSink WS 错误事件帧收尾（WS 无 HTTP 状态码，拒绝语义经事件帧承载；无状态
 // ——client 经方法参数 attemptState 流入）。
 type wsSink struct{}
+
+func (*wsSink) writeQuota(_ http.ResponseWriter, st attemptState, _ time.Time) {
+	_ = writeWSLocalErrorFrame(context.Background(), st.client, http.StatusTooManyRequests, quotaErrorDetail())
+	wsCloseAfterError(st.client, st.wsQueued)
+}
 
 func (st attemptState) writeWSError(msg string) {
 	wsWriteError(st.client, msg, st.wsQueued)

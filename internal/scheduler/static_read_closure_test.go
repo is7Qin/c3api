@@ -82,32 +82,32 @@ const (
 // staticReaderFuncs 是允许读快照静态事实的函数全集，值写明它为何要读。断言是**相等**
 // （双向）：新增一个读静态视图的函数 ⇒ 失败；某个函数不再读 ⇒ 陈旧条目 ⇒ 失败。
 var staticReaderFuncs = map[string]string{
-	"Classify":                    "事件分类：按账号的 template_id 归质量键",
-	"InvalidateTargets":           "取账号所属组集合做定向重载",
-	"invalidateOneIntoLocked":     "单组折叠：复用/替换叶子并登记引用集",
-	"IsLatched":                   "latch 谓词按 (指纹, K) 判定",
-	"MarkResultWithCooldownFloor": "运行结果记账的唯一构造点（六参 MarkResult 只是它的薄包装）：状态、K、template_id、事件组、相对冷却下限",
-	"ProbeAccount":                "探针：把整个账号交给候选指纹权威",
-	"Runtimes":                    "运行时视图：并发上限与名字",
-	"attachCompilerFacts":         "把逐账号编译事实挂到静态根",
-	"buildIdentityPools":          "按静态叶重建 codex 槽位池：凭据类型、K、installation",
-	"buildRoutes":                 "路由索引：模板的格式集/模型集（按模板事实去重）",
-	"buildSnapshots":              "构造快照：复用判定需读旧叶子",
-	"deriveCompilerAccountFacts":  "编译事实派生（决策输入）",
-	"eventGID":                    "事件组 ID（group_ids 的确定性派生）",
-	"failureEvent":                "失效事件构造：K、template_id、事件组",
-	"accountEgress":               "从同一叶投影首个出口、完整集合、可用位及 K/E/凭据代际",
-	"indexRoutesForAccount":       "账号的组引用集登记",
-	"mergeGroupedEgress":          "全量及组级重载共用：用工作根叶子覆盖账号配置基线",
-	"newAccountSnapshot":          "叶子构造：账号 ID",
-	"newSnapshotStatic":           "唯一构造函数：一次派生并持有 planKey 与载荷摘要（读全部源字段，写 $S.key / $S.payload）",
-	"reconcileAccounts":           "并发视图发布后，按当前叶的 MaxConcurrency 和本地在途值限量唤醒",
-	"onRuleFailure":               "失效事件的 fail-closed fence（K）",
-	"payloadKeyOf":                "载荷投影：只读回构造期缓存的 $S.payload（零调用、零 $S.acc 路径）",
-	"planKeyOf":                   "决策输入投影",
-	"reloadLocked":                "全量重载：K 变化检测",
-	"reserveOnView":               "预留谓词与 Selection 装配",
-	"staticKeyOf":                 "叶子复用判据",
+	"Classify":                   "事件分类：按账号的 template_id 归质量键",
+	"InvalidateTargets":          "取账号所属组集合做定向重载",
+	"invalidateOneIntoLocked":    "单组折叠：复用/替换叶子并登记引用集",
+	"IsLatched":                  "latch 谓词按 (指纹, K) 判定",
+	"MarkResult":                 "普通规则事件的唯一构造点：状态、K、template_id、事件组",
+	"ProbeAccount":               "探针：把整个账号交给候选指纹权威",
+	"Runtimes":                   "运行时视图：并发上限与名字",
+	"attachCompilerFacts":        "把逐账号编译事实挂到静态根",
+	"buildIdentityPools":         "按静态叶重建 codex 槽位池：凭据类型、K、installation",
+	"buildRoutes":                "路由索引：模板的格式集/模型集（按模板事实去重）",
+	"buildSnapshots":             "构造快照：复用判定需读旧叶子",
+	"deriveCompilerAccountFacts": "编译事实派生（决策输入）",
+	"eventGID":                   "事件组 ID（group_ids 的确定性派生）",
+	"failureEvent":               "失效事件构造：K、template_id、事件组",
+	"accountEgress":              "从同一叶投影首个出口、完整集合、可用位及 K/E/凭据代际",
+	"indexRoutesForAccount":      "账号的组引用集登记",
+	"mergeGroupedEgress":         "全量及组级重载共用：用工作根叶子覆盖账号配置基线",
+	"newAccountSnapshot":         "叶子构造：账号 ID",
+	"newSnapshotStatic":          "唯一构造函数：一次派生并持有 planKey 与载荷摘要（读全部源字段，写 $S.key / $S.payload）",
+	"reconcileAccounts":          "并发视图发布后，按当前叶的 MaxConcurrency 和本地在途值限量唤醒",
+	"onRuleFailure":              "失效事件的 fail-closed fence（K）",
+	"payloadKeyOf":               "载荷投影：只读回构造期缓存的 $S.payload（零调用、零 $S.acc 路径）",
+	"planKeyOf":                  "决策输入投影",
+	"reloadLocked":               "全量重载：K 变化检测",
+	"reserveOnView":              "预留谓词与 Selection 装配",
+	"staticKeyOf":                "叶子复用判据",
 }
 
 // 路径分类：field 落到某个键字段；derived 由另一条路径覆盖；container 是整结构体/
@@ -162,8 +162,8 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.acc.UpstreamCostMultiplierBp": {staticPathField, "upstreamCostMultiplierBp"},
 	"$S.acc.IdentityRevision":         {staticPathField, "identityRevision"},
 	// 判决代际 E（spec 2026-11-28 §4.7）：租借认领时与 K 同批冻结，由 fail 事件带进
-	// CAS。它**进键**，与 K 完全同构——`leaseToken` 从当前叶读它
-	// （attempt_plan_reservation.go 的 `failureEpoch: curAv.acc.FailureEpoch`），
+	// CAS。它**进键**，与 K 完全同构——`reserveOnView` 在健康门读取 E，
+	// `leaseToken` 保存同一片不可变叶作为 K/E 的来源，
 	// 按本表开头的定义，从当前叶读到的静态事实就必须落进某个键字段。
 	//
 	// 曾经登记成 `derived`（"不进键，围栏由 FailAccountCAS 的 E guard 承担"）是**错的**：

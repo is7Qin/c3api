@@ -2,6 +2,8 @@
 package scheduler
 
 import (
+	"time"
+
 	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -45,10 +47,11 @@ type AdmissionPin struct {
 // Contended means a valid pin lost both CASes with headroom: retryable, not
 // stale, but not evidence to wait. The result fields reset on each call.
 type FirstReservation struct {
-	Prefer bool
-	Pin    *AdmissionPin
-	Watch  *admission.Ticket
-	Grant  *admission.Signal // Cleared on matching reservation or confirmed full retry.
+	Entered time.Time // Original ingress, never a wake time. Zero disables quota review.
+	Prefer  bool
+	Pin     *AdmissionPin
+	Watch   *admission.Ticket
+	Grant   *admission.Signal // Cleared on matching reservation or confirmed full retry.
 
 	Reserved      *admission.Signal // Watched success; a ticket may have won during the recheck.
 	Busy          bool

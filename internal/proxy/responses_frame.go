@@ -99,14 +99,14 @@ func (k respFrameKind) usageTerminal() bool {
 //     分类（空行门之前）派生，因此截断的内容帧仍算内容、截断的结构帧仍不算。
 //     它不属于 Kind 的谓词，也不参与门体内任何写回。
 type responsesFrameInfo struct {
-	Kind        respFrameKind
-	Completed   bool
-	Incomplete  bool
-	Terminal    bool
-	Content     bool
-	ErrorEvent  bool // Explicit or inferred error, independent of content and terminal semantics.
-	Rejected    bool // Declaration only: does not change delivery or terminal semantics.
-	FailedEvent bool // Also recognizes escaped selectors, without changing legacy delivery or billing.
+	Kind         respFrameKind
+	Completed    bool
+	Incomplete   bool
+	Terminal     bool
+	Content      bool
+	ErrorEvent   bool // Explicit or inferred error, independent of content and terminal semantics.
+	Rejected     bool // Declaration only: does not change delivery or terminal semantics.
+	FailureEvent bool // SDK candidate, including escaped and unterminated declarations. Not a replay or risk signal.
 }
 
 // usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
@@ -122,59 +122,64 @@ func (i responsesFrameInfo) usageTerminal() bool { return i.Completed || i.Incom
 // （`{"type":"`，9 字节）。仅作常量判据，不参与解析。
 const respTypeWirePrefix = `{"type":"`
 
-// classifyResponsesFrame HTTP 车道（sserelay.OnEvent）的**唯一**帧判据：
+// classifyResponsesFrame HTTP 车道（OnEvent 或 ProcessFrame）的**唯一**帧判据：
 // 一次分类给出计数类别、usage 门、终态事实与「是否已交付内容」。
 func classifyResponsesFrame(ev sserelay.Event) responsesFrameInfo {
-	eventCompleted, eventIncomplete, eventFailed := eventNameFacts(ev.Event)
-	eventTerminal := eventCompleted || eventIncomplete || eventFailed
+	info, _ := classifyResponsesSource(ev, false)
+	return info
+}
+
+// Only an unresolved review needs the cancellation veto. Reuse the source
+// selector without changing the delivery, failure or usage classification.
+func classifyResponsesSource(ev sserelay.Event, checkCancellation bool) (responsesFrameInfo, bool) {
+	event := eventTerminalKind(ev.Event)
 	eventError := len(ev.Event) == len("error") && bytes.EqualFold(ev.Event, []byte("error"))
-	var raw []byte
-	var declared, escapedFailed bool
+	var raw, escaped []byte
+	var declared bool
 	if wire := responsesWireValue(ev.Data); wire != nil {
 		raw = responsesWireType(wire)
 	} else {
-		raw, declared, escapedFailed = scanResponsesFrameType(ev)
+		raw, declared, escaped = scanResponsesFrameType(ev)
 	}
 	typ := responsesTypeText(raw)
 	// As for WS, no lifecycle or error declaration ends in .delta. A
 	// truncated delta is still content; independent event names win above.
 	const delta = ".delta"
-	if !eventTerminal && !eventError && len(typ) >= len(delta) && string(typ[len(typ)-len(delta):]) == delta {
-		return responsesFrameInfo{Kind: respFrameOther, Content: true}
+	if event == respFrameOther && !eventError && len(typ) >= len(delta) && string(typ[len(typ)-len(delta):]) == delta {
+		return responsesFrameInfo{Kind: respFrameOther, Content: true}, false
 	}
 	if len(typ) >= len("error") && len(typ) <= 6*len("error") && (typ[0] == 'e' || typ[0] == '\\') {
-		declared = string(typ) == "error" || endsWithBlankLine(ev.Raw) && modelStringEquals(raw, "error")
+		declared = string(typ) == "error" || modelStringEquals(raw, "error")
 	}
 	kind := respFrameKindOf(typ)
-	info := responsesFrameInfo{
-		Kind:       kind,
-		ErrorEvent: declared || eventError,
-		Rejected:   string(typ) == "response.rejected" || string(ev.Event) == "response.rejected",
-		FailedEvent: eventFailed || kind == respFrameFailed || escapedFailed ||
-			kind == respFrameOther && len(typ) > len(failedTypeBytes) && modelStringEquals(raw, "response.failed"),
-		// Completed / Incomplete **必须门前算**（#35：截断终态帧的 token 照计）。
-		Completed:  kind == respFrameCompleted || eventCompleted,
-		Incomplete: kind == respFrameIncomplete || eventIncomplete,
-		Terminal:   kind.terminal() || eventTerminal,
-		// Content 由**源** kind 派生（门前，spec §3 D1）：截断的内容帧仍是内容、
-		// 截断的结构帧仍不是内容。未知字符串 type 落 respFrameOther ⇒ 算内容
-		// （fail-safe 方向：宁可少一次冷却，不可错罚健康账号；见 I7）。
-		Content: kind == respFrameOther || kind == respFrameItemDone,
-	}
-	// 空行门（R7.3/Q9）：relay 把 EOF 处的半截末行也当帧派发（relay.go:454-475），
-	// 截断帧即便 type 已完整也不得计 calls/算终态。Completed 在门之前算好——
-	// token 路径不加门（#35：截断 completed 帧 token 照计）。
-	//
-	// 按需执行（spec ws-close-truth §3 D1b-2）：门前已是 Other 且非终态时，门体
-	// 只会写回同样的值（Kind=Other 已是、Terminal=false 已是）⇒ 跳过等价，省掉
-	// 每帧一次结尾字节检查。门体本身与 BASE 逐字节相同。
-	if kind != respFrameOther || info.Terminal {
-		if !endsWithBlankLine(ev.Raw) {
-			info.Kind = respFrameOther
-			info.Terminal = false
+	rejected := string(typ) == "response.rejected" || string(ev.Event) == "response.rejected"
+	failure := eventError || declared || event == respFrameFailed || kind == respFrameFailed || rejected
+	var cancelled bool
+	// No known literal kind can be a cancellation or an escaped refusal.
+	// Only an unknown selector or escaped key needs the quoted source value.
+	if escaped != nil || kind == respFrameOther && len(typ) > len(failedTypeBytes) {
+		if escaped != nil {
+			raw = escaped
 		}
+		cancelled = checkCancellation && len(raw) >= len(`"response.cancelled"`) && modelStringEquals(raw, "response.cancelled")
+		failure = failure || modelStringEquals(raw, "response.failed") || modelStringEquals(raw, "response.rejected")
 	}
-	return info
+	// The blank-line gate affects only delivery and counting. Keep the source
+	// kind for usage and content, and construct the return value just once.
+	delivered, terminal := kind, kind.terminal() || event != respFrameOther
+	if (kind != respFrameOther || terminal) && !endsWithBlankLine(ev.Raw) {
+		delivered, terminal = respFrameOther, false
+	}
+	return responsesFrameInfo{
+		Kind:         delivered,
+		ErrorEvent:   eventError || declared && (string(typ) == "error" || endsWithBlankLine(ev.Raw)),
+		Rejected:     rejected,
+		FailureEvent: failure,
+		Completed:    kind == respFrameCompleted || event == respFrameCompleted,
+		Incomplete:   kind == respFrameIncomplete || event == respFrameIncomplete,
+		Terminal:     terminal,
+		Content:      kind == respFrameOther || kind == respFrameItemDone,
+	}, cancelled
 }
 
 // A quoted empty string and a missing or non-string type have different kinds.
@@ -186,14 +191,13 @@ func responsesTypeText(raw []byte) []byte {
 }
 
 // Keep the first literal type for delivery and billing. Only when it is absent
-// may an escaped key or bare error object supply a failure hint, never a frame kind.
-func scanResponsesFrameType(ev sserelay.Event) (raw []byte, declared, escapedFailed bool) {
+// may an escaped key supply a refusal or cancellation hint, never a frame kind.
+func scanResponsesFrameType(ev sserelay.Event) (raw []byte, declared bool, escaped []byte) {
 	data := ev.Data
 	i := skipSpace(data, 0)
 	if i == len(data) || data[i] != '{' {
-		return nil, false, false
+		return nil, false, nil
 	}
-	var escaped, envelope []byte
 	for i = skipSpace(data, i+1); i < len(data) && data[i] == '"'; i = skipSpace(data, i+1) {
 		next := skipJSONString(data, i)
 		if next < 0 {
@@ -205,18 +209,19 @@ func scanResponsesFrameType(ev sserelay.Event) (raw []byte, declared, escapedFai
 			break
 		}
 		start := skipSpace(data, i+1)
+		// A truncated bare object must also reach the SDK's unsafe verdict.
+		if len(ev.Event) == 0 && start < len(data) && data[start] == '{' && modelStringEquals(key, "error") {
+			declared = true
+		}
 		end := skipValue(data, start)
 		if end <= start {
 			break
 		}
-		value := data[start:end]
-		switch {
-		case string(key) == `"type"`:
-			return value, false, false
-		case len(key) > len(`"type"`) && escaped == nil && modelStringEquals(key, "type"):
-			escaped = value
-		case len(key) >= len(`"error"`) && len(ev.Event) == 0 && envelope == nil && modelStringEquals(key, "error"):
-			envelope = value
+		if string(key) == `"type"` {
+			return data[start:end], false, nil
+		}
+		if len(key) > len(`"type"`) && escaped == nil && modelStringEquals(key, "type") {
+			escaped = data[start:end]
 		}
 		i = skipSpace(data, end)
 		if i == len(data) || data[i] != ',' {
@@ -224,28 +229,29 @@ func scanResponsesFrameType(ev sserelay.Event) (raw []byte, declared, escapedFai
 		}
 	}
 	if escaped != nil {
-		return nil, endsWithBlankLine(ev.Raw) && modelStringEquals(escaped, "error"), modelStringEquals(escaped, "response.failed")
+		return nil, modelStringEquals(escaped, "error"), escaped
 	}
-	return nil, len(envelope) > 0 && envelope[0] == '{' && endsWithBlankLine(ev.Raw), false
+	return nil, declared, nil
 }
 
-// eventNameFacts separates the three terminal names in one length switch.
-func eventNameFacts(event []byte) (completed, incomplete, failed bool) {
+// One event name can declare at most one terminal. Its contribution to
+// usage and delivery stays independent of the data selector.
+func eventTerminalKind(event []byte) respFrameKind {
 	switch len(event) {
-	case len(completedTypeBytes): // 18 = "response.completed"
+	case len(completedTypeBytes):
 		if bytes.Equal(event, completedTypeBytes) {
-			return true, false, false
+			return respFrameCompleted
 		}
-	case len(failedTypeBytes): // 15 = "response.failed"
+	case len(failedTypeBytes):
 		if bytes.Equal(event, failedTypeBytes) {
-			return false, false, true
+			return respFrameFailed
 		}
-	case len(incompleteTypeBytes): // 19 = "response.incomplete"
+	case len(incompleteTypeBytes):
 		if bytes.Equal(event, incompleteTypeBytes) {
-			return false, true, false
+			return respFrameIncomplete
 		}
 	}
-	return false, false, false
+	return respFrameOther
 }
 
 // HTTP 与 WS 共用 wire 快路。保留开引号，转义值可直接用原区间比较；

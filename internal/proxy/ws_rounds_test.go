@@ -34,7 +34,7 @@ import (
 const (
 	wsRoundCreate = `{"type":"response.create","model":"gpt-4o","input":"hi"}`
 	wsRoundBad    = `{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"bad request"}}`
-	wsRoundLimit  = `{"type":"error","status":429,"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"no quota"}}`
+	wsRoundLimit  = `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"slow down"}}`
 )
 
 // Drive both ends of a real native session. Wire delivery does not fence the
@@ -263,15 +263,14 @@ func TestWSRoundOutcomes(t *testing.T) {
 		frame  string
 		status int
 		et     domain.ErrorType
-		floor  time.Duration
 	}{
-		{wsRoundBad, 400, domain.Err4xx, 0},
-		{wsRoundLimit, 429, domain.Err429, 10 * time.Minute},
-		{`{"type":"error","status":429,"error":{"message":"slow down"}}`, 429, domain.Err429, 0},
+		{wsRoundBad, 400, domain.Err4xx},
+		{wsRoundLimit, 429, domain.Err429},
+		{`{"type":"error","status":429,"error":{"message":"slow down"}}`, 429, domain.Err429},
 	} {
 		for _, created := range []bool{false, true} {
 			for _, next := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%d/floor=%s/created=%t/next=%t", tc.status, tc.floor, created, next), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%d/created=%t/next=%t", tc.status, created, next), func(t *testing.T) {
 					testHealthSink.reset()
 					hr := newHealthReadback(t)
 					s := startWSRounds(t, credential.TypeSIWC)
@@ -296,13 +295,10 @@ func TestWSRoundOutcomes(t *testing.T) {
 						events := testHealthSink.eventsFor(10)
 						require.Len(t, events, 1)
 						require.Equal(t, rule.Kind429, events[0].kind)
-						require.Equal(t, tc.floor, events[0].floor)
 						require.Len(t, states, 1)
 						for key, state := range states {
 							require.Equal(t, scheduler.StateRetryAfter, state)
-							ttl := time.Until(time.UnixMilli(hr.h.View()[key].ExpiresAt))
-							require.GreaterOrEqual(t, ttl, tc.floor-5*time.Second)
-							require.Less(t, ttl, tc.floor+time.Minute)
+							require.EqualValues(t, 30000, hr.h.View()[key].TTLms)
 						}
 					}
 					want := ResultFailed
@@ -415,10 +411,11 @@ func TestWSRoundCorrelation(t *testing.T) {
 		`{"type":"response.completed","response":{"usage":{"input_tokens":888}}}`,
 		`{"type":"response.failed","response_id":7}`,
 		`{"type":"response.failed","response":{"id":"different"},"response_id":"b"}`,
-		`{"type":"response.failed","response":{"id":"wrong","id":"b"}}`,
 	} {
 		s.reply(t, late)
 	}
+	// A duplicate ID makes this failure unsafe: don't release its bytes or claim the ticket.
+	require.NoError(t, s.peer.Write(t.Context(), websocket.MessageText, []byte(`{"type":"response.failed","response":{"id":"wrong","id":"b"}}`)))
 	s.reply(t, `{"type":"response.incomplete","response":{"id":"b","usage":{"input_tokens":7}}}`)
 	s.create(t)
 	s.reply(t, string(roundWireCreated("c")))
@@ -1246,7 +1243,7 @@ func TestWSRoundIndependentCreatedOverflow(t *testing.T) {
 				writeCtx, stopWrite := context.WithCancel(t.Context()) // cancellation can precede the verdict
 				defer stopWrite()
 				done := make(chan error, 1)
-				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil, 0) }()
+				go func() { done <- r.ws.creates.write(writeCtx, w, websocket.MessageText, nil, 0, nil) }()
 				<-w.started
 				require.True(t, observe(roundWireCompleted("b", 2, 3)))
 				require.True(t, observe(roundWireCreated("c")))
@@ -1313,7 +1310,7 @@ func TestWSRoundConfirmedDeltaDoesNotWaitForWriter(t *testing.T) {
 	r.state = RoundCompletedWithUsage
 	r.ws.active, _ = wsID([]byte(`"a"`))
 	c := r.ws.creates
-	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate), 0))
+	require.NoError(t, c.write(t.Context(), &fakeTransport{}, websocket.MessageText, []byte(wsRoundCreate), 0, nil))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	got := make(chan bool, 1)
@@ -1334,7 +1331,7 @@ func (r *round) writeNextWSCreate(ctx context.Context, up wsRelayTransport, sel 
 	if create, msg := siwcClientCreate(frame, sel.Model); !create || msg != "" {
 		return fmt.Errorf("expected SIWC create, got %q", msg)
 	}
-	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model), 0)
+	return r.ws.creates.write(ctx, up, websocket.MessageText, wsFirstFrameForSel(frame, sel, sel.Model), 0, nil)
 }
 
 func TestWSRoundFirstDeltaZeroAlloc(t *testing.T) {
@@ -1384,7 +1381,7 @@ func BenchmarkWSRoundFirstDelta(b *testing.B) {
 			ft := &firstWriteFailTransport{} // first Write with a nil error is a no-op
 			for range b.N {
 				ft.failed.Store(false)
-				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil, 0); err != nil {
+				if err := r.ws.creates.write(ctx, ft, websocket.MessageText, nil, 0, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -1411,7 +1408,11 @@ func TestWSRoundMalformedLifecycle(t *testing.T) {
 			s := startWSRounds(t, credential.TypeSIWC)
 			s.reply(t, string(roundWireCompleted("a", 1, 1)))
 			s.create(t)
-			s.reply(t, tc.bad)
+			if tc.name == "truncated failure" {
+				require.NoError(t, s.peer.Write(t.Context(), websocket.MessageText, []byte(tc.bad)))
+			} else {
+				s.reply(t, tc.bad)
+			}
 			s.reply(t, string(roundWireCompleted("b", 2, 3)))
 			u, e := s.finish(t, ResultSuccess)
 			require.Empty(t, e)
@@ -1461,12 +1462,11 @@ func TestWSRoundLargeFailureDeclaration(t *testing.T) {
 	for _, tc := range []struct {
 		name, frame string
 		status      int
-		floor       time.Duration
 	}{
-		{"code", `{"type":"error","status":429,"error":{"message":"` + msg + `","code":"usage_limit_reached"}}`, 429, 10 * time.Minute},
-		{"nested type", `{"type":"response.failed","status":400,"response":{"error":{"type":"usage_limit_reached","message":"` + msg + `"}}}`, 429, 10 * time.Minute},
-		{"top-level code", `{"type":"error","status":500,"code":"context_length_exceeded","message":"` + msg + `"}`, 400, 0},
-		{"ordinary", `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"` + msg + `"}}`, 429, 0},
+		{"code", `{"type":"error","status":429,"error":{"message":"` + msg + `","code":"rate_limit_exceeded"}}`, 429},
+		{"nested code", `{"type":"response.failed","status":400,"response":{"error":{"code":"too_many_requests","message":"` + msg + `"}}}`, 429},
+		{"top-level code", `{"type":"error","status":500,"code":"context_length_exceeded","message":"` + msg + `"}`, 400},
+		{"ordinary", `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"` + msg + `"}}`, 429},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testHealthSink.reset()
@@ -1484,7 +1484,6 @@ func TestWSRoundLargeFailureDeclaration(t *testing.T) {
 			if tc.status == 429 {
 				events := testHealthSink.eventsFor(10)
 				require.Len(t, events, 1)
-				require.Equal(t, tc.floor, events[0].floor)
 			}
 		})
 	}
@@ -1510,7 +1509,7 @@ func TestWSRoundFailures(t *testing.T) {
 		et     domain.ErrorType
 	}{
 		{`{"type":"response.failed","status":500,"response":{"id":"a","error":{"code":"context_length_exceeded","message":"too long"},"usage":{"output_tokens":999}}}`, 400, domain.Err4xx},
-		{`{"type":"error","response_id":null,"status":400,"error":{"type":"usage_limit_reached"}}`, 429, domain.Err429},
+		{`{"type":"error","response_id":null,"status":400,"error":{"code":"rate_limit_error"}}`, 429, domain.Err429},
 		{`{"type":"response.failed","status":422,"response":{"id":null,"error":{"message":"failed"}}}`, 422, domain.Err4xx},
 		{`{"type":"error","status":"401"}`, 0, domain.Err5xx},
 		{`{"type":"error","status":400.5}`, 0, domain.Err5xx},

@@ -81,22 +81,24 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 					require.False(t, strings.Contains(string(data), "resp_cc"), "exhausted account prelude leaked")
 					return takeCalls()
 				}
+				earliest := time.Now().Add(10 * time.Minute).UnixMilli()
 				businessCalls := post()
+				latest := time.Now().Add(10 * time.Minute).UnixMilli()
 				require.Equal(t, []int64{a, b}, businessCalls, "first POST")
 				p.sched.FlushRules() // the only barrier: no health refresh between requests
 				secondCalls := post()
 				require.Equal(t, []int64{b}, secondCalls, "same affinity after first POST %v", businessCalls)
 
-				events := testHealthSink.eventsFor(a)
-				require.Len(t, events, 1)
-				require.Equal(t, 10*time.Minute, events[0].floor)
+				require.Empty(t, testHealthSink.eventsFor(a), "quota refusals bypass ordinary rules")
 				view := h.View()
 				require.Len(t, view, 1)
 				for key, entry := range view {
 					require.Equal(t, a, key.AccountID)
 					require.Equal(t, "*", key.Quality)
 					require.Equal(t, scheduler.StateRetryAfter, entry.State)
-					require.InDelta(t, (10 * time.Minute).Milliseconds(), entry.ExpiresAt-entry.UpdatedAt, 1000)
+					// Quota projects NextCheckAt, not the ordinary rule's UpdatedAt.
+					require.GreaterOrEqual(t, entry.ExpiresAt, earliest)
+					require.LessOrEqual(t, entry.ExpiresAt, latest)
 				}
 				d, _ := decisions.Route(10, string(domain.FormatOpenAIResponses), "gpt-4o")
 				require.Len(t, d.Explore.Ordered, 2) // no quality history

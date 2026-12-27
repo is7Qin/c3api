@@ -78,15 +78,15 @@ func TestHealthBatchClearAccounts(t *testing.T) {
 	old := healthKeyFor(10, "q", 1)
 	base := &healthView{epoch: current, gen: 3, high: 3}
 	base.shards[7] = &healthShard{entries: map[HealthKey]healthRow{
-		retained: {healthEntry{Key: retained, Generation: 1}, prior},
-		foreign:  {healthEntry{Key: foreign, Generation: 1}, healthEpoch{"B", "old"}},
-		neighbor: {healthEntry{Key: neighbor, Generation: 2}, current},
+		retained: {Generation: 1, epoch: prior},
+		foreign:  {Generation: 1, epoch: healthEpoch{"B", "old"}},
+		neighbor: {Generation: 2, epoch: current},
 	}}
 	base.shards[8] = &healthShard{entries: map[HealthKey]healthRow{
-		other: {healthEntry{Key: other, Generation: 1}, current},
+		other: {Generation: 1, epoch: current},
 	}}
 	base.shards[10] = &healthShard{entries: map[HealthKey]healthRow{
-		old: {healthEntry{Key: old, Generation: 20}, prior},
+		old: {Generation: 20, epoch: prior},
 	}}
 	h.view.Store(base)
 	s := healthSweep{
@@ -144,7 +144,7 @@ func BenchmarkHealthClearBatch(b *testing.B) {
 			// Covered markers and unrelated live rows all share shard 7.
 			for i := range n {
 				k := healthKeyFor(7+int64(i)*256, "q", 1)
-				shard.entries[k] = healthRow{healthEntry{Key: k, State: StateOPEN, Generation: 1}, epoch}
+				shard.entries[k] = healthRow{State: StateOPEN, Generation: 1, epoch: epoch}
 				s.clears[k.AccountID+int64(n)*256] = stamp
 			}
 			b.ReportAllocs()
@@ -167,7 +167,7 @@ func BenchmarkHealthClearReceipt(b *testing.B) {
 	v := &healthView{epoch: epoch, gen: 2, high: 2}
 	neighbor := healthKeyFor(263, "q", 1)
 	v.shards[7] = &healthShard{fenceEpoch: epoch, entries: map[HealthKey]healthRow{
-		neighbor: {healthEntry{Key: neighbor, Generation: 1}, epoch},
+		neighbor: {Generation: 1, epoch: epoch},
 	}}
 	fact := healthFact{entry: healthEntry{Key: HealthKey{AccountID: 7}}, clear: true, tomb: stamp}
 	b.ReportAllocs()

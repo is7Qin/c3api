@@ -53,7 +53,7 @@ const (
 	extBoundaryDoc = "`Ext` 指向快照内对象；除 nil 判空外一律不许触碰（写、读字段、别名、传参都算）"
 )
 
-// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 8 个方法
+// allowedSchedMethods 是数据面经 p.sched 访问控制面的**精确基线**：只有这 10 个方法
 // 可以直接调用，且每条都带上放行理由（理由是评审的依据，不是注释装饰）。
 //
 // 纪律：删除方法必须同提交收紧 rowsMax；新增方法（含 P3 的 Select 合并）**不得自动
@@ -66,20 +66,16 @@ var allowedSchedMethods = map[string]string{
 	// 唯一调用点 failover_plan.go 的 reserveRetry，沿用占槽门和原计划预算。
 	"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
 	"MarkResult":      "上报尝试结果（健康/规则事件）",
-	// 与 MarkResult 同一条回流（后者是 floor=0 的薄包装），唯一差别是把**相对冷却
-	// 下限**从数据面带进规则事件。调用清单恰 2 处：`pipeline.go` 的未提交失败与
-	// `pipeline_observer.go` 的已提交面——配额耗尽族的 10m 下限只能在那里算（判据是
-	// 上游错误载荷，属数据面知识），宿主把下限放进 `HealthEvent` 后经事件交给 sink。
-	// 放行理由：它不新增任何控制面能力——`MarkResult` 的 6 个参数、CAS 与投递路径完全
-	// 相同，只是多带一个 `time.Duration`。
-	"MarkResultWithCooldownFloor": "上报尝试结果 + 相对冷却下限（与 MarkResult 同一条回流）",
-	"Classify":                    "读规则引擎的处置建议（只读）",
-	"GroupModels":                 "读组可用模型列表（只读）",
+	"ClaimQuota":      "仅 reviewFirst 对到期且已验证的首派争取一次复核权",
+	"NextQuotaRound":  "仅原生 Codex WS 后继 create 在发布前复核本地资格并冻结来源",
+	"ReportQuota":     "仅由 reportQuota 按来源租约上报明确耗尽，不经普通规则队列",
+	"Classify":        "读规则引擎的处置建议（只读）",
+	"GroupModels":     "读组可用模型列表（只读）",
 }
 
 // rowsMax 是允许集的行数上限，与 len(allowedSchedMethods) 精确相等：只删行时忘了
 // 改小它，测试红；想加行必须先把 rowsMax 抬高，diff 里看得见。
-const rowsMax = 8
+const rowsMax = 10
 
 // controlPlaneScan 是一次控制面访问面扫描的完整结果。Violations 非空即失败；其余
 // 计数是 tripwire 的锚点（扫描面静默缩小 / 符号改名会让计数掉到 0，而不是"0 违规"）。
@@ -234,14 +230,16 @@ func (sc *controlPlaneScan) violate(fset *token.FileSet, pos token.Pos, doc, for
 // 并在评审里说明），理由被清空/改写同样红——理由是放行依据，不是注释装饰。
 func TestControlPlaneSurfaceAllowedSetIsExact(t *testing.T) {
 	want := map[string]string{
-		"NewAttemptPlan":              "预留计划构造的唯一入口（数据面不自行组计划）",
-		"ReserveAttempt":              "未启用等待及实际重试的占槽与租约入口",
-		"ReserveFirst":                "首次派发的占槽与容量事实，和重试共用预留实现",
-		"ReservePrevious":             "仅复核并重新预留原计划上一真实候选",
-		"MarkResult":                  "上报尝试结果（健康/规则事件）",
-		"MarkResultWithCooldownFloor": "上报尝试结果 + 相对冷却下限（与 MarkResult 同一条回流）",
-		"Classify":                    "读规则引擎的处置建议（只读）",
-		"GroupModels":                 "读组可用模型列表（只读）",
+		"NewAttemptPlan":  "预留计划构造的唯一入口（数据面不自行组计划）",
+		"ReserveAttempt":  "未启用等待及实际重试的占槽与租约入口",
+		"ReserveFirst":    "首次派发的占槽与容量事实，和重试共用预留实现",
+		"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
+		"MarkResult":      "上报尝试结果（健康/规则事件）",
+		"ClaimQuota":      "仅 reviewFirst 对到期且已验证的首派争取一次复核权",
+		"NextQuotaRound":  "仅原生 Codex WS 后继 create 在发布前复核本地资格并冻结来源",
+		"ReportQuota":     "仅由 reportQuota 按来源租约上报明确耗尽，不经普通规则队列",
+		"Classify":        "读规则引擎的处置建议（只读）",
+		"GroupModels":     "读组可用模型列表（只读）",
 	}
 	require.Len(t, allowedSchedMethods, rowsMax,
 		"允许集只许变短：删方法必须同提交改小 rowsMax；新增方法必须单独评审并同步抬高 rowsMax")
@@ -265,9 +263,11 @@ func TestControlPlaneSurfaceRepo(t *testing.T) {
 	// 另有 Codex WS 自持的分类/投递及已提交面的投递。调用点增删必须同步更新锚点。
 	require.Equal(t, 1, scan.SchedCalls["ReservePrevious"])
 	require.Equal(t, 2, scan.SchedCalls["Classify"])
-	require.Equal(t, 1, scan.SchedCalls["MarkResult"])
-	require.Equal(t, 2, scan.SchedCalls["MarkResultWithCooldownFloor"])
-	require.Equal(t, 12, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
+	require.Equal(t, 3, scan.SchedCalls["MarkResult"])
+	require.Equal(t, 1, scan.SchedCalls["NextQuotaRound"])
+	require.Equal(t, 1, scan.SchedCalls["ReportQuota"])
+	require.Equal(t, 1, scan.SchedCalls["ClaimQuota"])
+	require.Equal(t, 15, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
 	require.Equal(t, 2, scan.SchedNil, "实仓 `p.sched` nil 判空基线漂移")
 	require.Equal(t, 4, scan.ExtRefs, "实仓 `.Ext` 引用基线漂移：确认扫描面没有缩小")
 	require.Equal(t, 4, scan.ExtNil, "实仓 `.Ext` 只许 nil 判空：今天 4 处全在此列")
@@ -323,19 +323,29 @@ func TestControlPlaneSurfaceSelfTests(t *testing.T) {
 		p.sched.ReserveFirst(plan, first)
 		p.sched.ReservePrevious(plan)
 		p.sched.MarkResult(id, kind, nil, status, msg, model)
-		p.sched.MarkResultWithCooldownFloor(id, kind, nil, status, msg, model, floor)
+		p.sched.ClaimQuota(ctx, sel, quality, budget)
+		p.sched.NextQuotaRound(sel)
+		p.sched.ReportQuota(ctx, sel, origin, groupID, reason, notBefore)
 		p.sched.Classify(event)
 		p.sched.GroupModels(groupID)`),
 			calls: map[string]int{
-				"NewAttemptPlan":              1,
-				"ReserveAttempt":              1,
-				"ReserveFirst":                1,
-				"ReservePrevious":             1,
-				"MarkResult":                  1,
-				"MarkResultWithCooldownFloor": 1,
-				"Classify":                    1,
-				"GroupModels":                 1,
+				"NewAttemptPlan":  1,
+				"ReserveAttempt":  1,
+				"ReserveFirst":    1,
+				"ReservePrevious": 1,
+				"MarkResult":      1,
+				"ClaimQuota":      1,
+				"NextQuotaRound":  1,
+				"ReportQuota":     1,
+				"Classify":        1,
+				"GroupModels":     1,
 			},
+		},
+		{
+			name:     "额度上报不可提取为方法值",
+			src:      syntheticProxySource(`report := p.sched.ReportQuota`),
+			wantErr:  1,
+			contains: "方法值",
 		},
 		{
 			name:     "非允许方法调用红",

@@ -40,6 +40,9 @@ type StaticView struct {
 	// routeIndex maps events to affected routes. Born at stage with
 	// the root, dies with it, read-only between (compile-lane-owned).
 	routeIndex *compileRouteIndex
+	// Verified ungrouped identities lack compiler facts. Group refreshes share
+	// this immutable full-scan proof; present routing facts win.
+	ungroupedQuota map[int64]quotaAccountProof
 }
 
 func (s *StaticView) Generation() uint64 {
@@ -377,9 +380,19 @@ func (p *routingPublisher) publishInitialStaticLocked(sv *StaticView) {
 		gen = 1
 	}
 	sv.setGeneration(gen)
-	nv := &RoutingView{generation: gen, static: sv, decision: nil}
+	p.storeStaticLocked(&RoutingView{generation: gen, static: sv, decision: nil})
+}
+
+// Serialize a new static root with local quota reports and their callbacks.
+// Same lock order as full-scan retirement; no I/O in this critical section.
+func (p *routingPublisher) storeStaticLocked(nv *RoutingView) {
+	if h := p.sched.health; h != nil {
+		h.publishMu.Lock()
+		defer h.publishMu.Unlock()
+	}
 	p.sched.view.Store(nv)
-	p.sched.gen.Store(gen)
+	p.sched.gen.Store(nv.generation)
+	p.sched.releaseRecoveredPending(nv.static)
 }
 
 // publishPairLocked publishes a matched static+decision pair under one fresh
@@ -407,9 +420,7 @@ func (p *routingPublisher) publishPairLocked(staticView *StaticView, decisionVie
 	if decisionView != nil {
 		decisionView.generation = gen
 	}
-	nv := &RoutingView{generation: gen, static: staticView, decision: decisionView}
-	p.sched.view.Store(nv)
-	p.sched.gen.Store(gen)
+	p.storeStaticLocked(&RoutingView{generation: gen, static: staticView, decision: decisionView})
 	p.pending = nil
 	return staticView
 }

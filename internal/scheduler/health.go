@@ -201,10 +201,17 @@ if not oldUntil or oldUntil <= nowMs then return 0 end
 ` + healthPrepareLua + cooldownFinishLua
 
 	// A zero-count clear must still resolve old-run keys absent from the index.
-	clearAccountLua = healthWriteLua + healthPrepareLua + healthAdvanceLua + `
+	clearAccountLua = healthWriteLua + `
 local accId = ARGV[1]
 local ttl = ARGV[4]
-redis.call('SET', tombPrefix .. 'account:' .. accId, run .. ':' .. epoch .. ':' .. gen, 'PX', ttl)
+local quota = '` + healthQuotaHash + `'
+redis.call('HGET', quota, '@' .. accId) -- check type before INCR
+` + healthPrepareLua + healthAdvanceLua + `
+local marker = run .. ':' .. epoch .. ':' .. gen
+redis.call('SET', tombPrefix .. 'account:' .. accId, marker, 'PX', ttl)
+-- Quota evidence can arrive long after the ordinary tomb expires. Mask every
+-- old field atomically; Sync reclaims the physical rows in bounded chunks.
+redis.call('HSET', quota, '@' .. accId, marker)
 local prefix = accId .. ':'
 local plen = string.len(prefix)
 local cleared = 0
@@ -269,11 +276,13 @@ type RuntimeHealth struct {
 	members    func() []string
 	rendezvous func(key string, members []string) string
 	probeFn    ProbeFunc
+	retryQuota func(context.Context)
 	log        *logx.Logger
 
-	view      atomic.Pointer[healthView]
-	publishMu sync.Mutex
-	syncMu    sync.Mutex
+	view          atomic.Pointer[healthView]
+	publishMu     sync.Mutex
+	syncMu        sync.Mutex
+	lastQuotaWarn int64 // protected by syncMu, milliseconds
 
 	permit       chan struct{}
 	firstSuccess map[HealthKey]healthStamp // owned by the tick holding permit
@@ -372,9 +381,12 @@ func (h *RuntimeHealth) Name() string { return "runtime-health" }
 // probe 是 Start 期依赖：循环 spawn 之前单次交接（h.probeFn = probe），循环
 // 启动后只读——Start 后不存在回填写入，消除回填读写竞态。nil probe 保持
 // fail-closed（doProbe 恒失败）。
-func (h *RuntimeHealth) Start(ctx context.Context, probe ProbeFunc) error {
+func (h *RuntimeHealth) Start(ctx context.Context, probe ProbeFunc, retryQuota ...func(context.Context)) error {
 	h.startOnce.Do(func() {
 		h.probeFn = probe
+		if len(retryQuota) != 0 {
+			h.retryQuota = retryQuota[0]
+		}
 		c, cancel := context.WithCancel(ctx)
 		h.cancel = cancel
 		h.syncDone = worker.GoLoop(c, "runtime-health-sync", h.log, h.syncLoop)
@@ -424,6 +436,9 @@ func (h *RuntimeHealth) syncLoop(ctx context.Context) {
 			}
 			h.lastSyncOkMs.Store(h.currentMs())
 			h.lastTickOk.Store(true)
+			if h.retryQuota != nil {
+				h.retryQuota(ctx)
+			}
 		}
 	}
 }
@@ -555,6 +570,9 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 	if h.client == nil {
 		return 0, nil
 	}
+	if accountID <= 0 {
+		return 0, errors.New("health: invalid clear account")
+	}
 	beforeClear := h.view.Load().shards[uint8(accountID)]
 	res, err := h.healthMutation(ctx, clearAccountLua, strconv.FormatInt(accountID, 10), "", 0, 30000, 0, nil)
 	if err != nil {
@@ -578,18 +596,59 @@ func (h *RuntimeHealth) ClearAccount(ctx context.Context, accountID int64) (int6
 // EffectiveState returns the worse of route and account-scope health for
 // this fingerprint and revision. A different identity has its own decisions.
 func (h *RuntimeHealth) EffectiveState(accountID int64, quality, identity string, identityRevision int64) HealthState {
-	view := h.view.Load()
-	if view == nil {
-		return StateReady
+	state, _ := h.reservationHealth(HealthKey{accountID, quality, identity, identityRevision}, 0, time.Time{})
+	return state
+}
+
+// Both the decision and dispatch fence come from one immutable root. The
+// wildcard hit is the only place a reservation can see a quota constraint.
+func (h *RuntimeHealth) reservationHealth(key HealthKey, failureEpoch int64, entered time.Time) (HealthState, *QuotaOrigin) {
+	v := h.view.Load()
+	if v == nil {
+		return StateReady, nil
+	}
+	s := v.shards[uint8(key.AccountID)]
+	if s == nil {
+		return StateReady, v.origin
 	}
 	best := StateReady
-	for _, q := range [2]string{quality, "*"} {
-		e, ok := view.lookup(HealthKey{AccountID: accountID, Quality: q, Identity: identity, IdentityRevision: identityRevision})
-		if ok && e.State.severity() > best.severity() {
-			best = e.State
+	q, origin := s.loneQuota, s.loneOrigin
+	if q != nil {
+		key.Quality = "*"
+		if key != s.loneKey {
+			return StateReady, v.origin
+		}
+	} else {
+		if entry, ok := s.entries[key]; ok {
+			best = entry.State
+		}
+		key.Quality = "*"
+		row, ok := s.entries[key]
+		if !ok {
+			return best, v.origin
+		}
+		best = min(best, row.State) // HealthState is ordered worst first
+		if row.pending != nil || row.isolated {
+			return min(best, StateRetryAfter), nil
+		}
+		q, origin = row.quota, row.origin
+		if q == nil {
+			return best, v.origin
 		}
 	}
-	return best
+	if origin.seen.healthEpoch != v.epoch || (failureEpoch != 0 && q.FailureEpoch != failureEpoch) {
+		return min(best, StateRetryAfter), nil
+	}
+	if q.Stage == 0 {
+		return best, origin
+	}
+	if !entered.IsZero() && entered.UnixMilli() >= q.NextCheckAt {
+		if best == StateReady && failureEpoch == q.FailureEpoch {
+			return StateProbing, origin
+		}
+		return min(best, StateProbing), nil
+	}
+	return min(best, StateRetryAfter), nil
 }
 
 // View returns a copy of current immutable view for testing.
@@ -599,8 +658,11 @@ func (h *RuntimeHealth) View() map[HealthKey]healthEntry {
 		return nil
 	}
 	out := make(map[HealthKey]healthEntry)
-	for k, e := range v.entries {
-		out[k] = e.healthEntry
+	now := h.currentMs()
+	for k, row := range v.entries {
+		if e, ok := row.projection(k, now); ok {
+			out[k] = e
+		}
 	}
 	return out
 }
@@ -680,8 +742,13 @@ func (h *RuntimeHealth) AccountHealth(accountID int64) (AccountHealth, bool) {
 	if s == nil {
 		return AccountHealth{}, false
 	}
-	for k, e := range s.entries {
+	now := h.currentMs()
+	for k, row := range s.entries {
 		if k.AccountID != accountID {
+			continue
+		}
+		e, ok := row.projection(k, now)
+		if !ok {
 			continue
 		}
 		sev := e.State.severity()

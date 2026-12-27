@@ -260,6 +260,17 @@ func (p *Proxy) reportWSOutcome(ctx context.Context, outcome AttemptOutcome, sel
 	}
 	if frame != nil {
 		rd.ws.result = outcome.Result
+		if refusal := failure.wsRefusal; refusal != nil {
+			// Fence dispatch before the bounded health write. The relay reader
+			// owns this signal even if a held predecessor was the actual owner.
+			c := rd.ws.creates
+			c.mu.Lock()
+			c.refusal = refusal
+			c.mu.Unlock()
+			if refusal.QuotaReason != "" && rd.ws.origin != nil {
+				p.reportQuota(ctx, sel, rd.ws.origin, groupID, &quotaRefusal{reason: refusal.QuotaReason, notBefore: refusal.RetryNotBefore})
+			}
+		}
 		p.markDispatchHealth(outcome, health)
 	} else {
 		p.observeDispatchOutcome(ctx, outcome, health)

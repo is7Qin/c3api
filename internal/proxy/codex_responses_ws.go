@@ -126,7 +126,21 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 		return true, 0, nil
 	}
 	code = statusOf(dialErr)
-	if code < 400 || code >= 500 || code == http.StatusTooManyRequests || sdkbridge.IsFatal(dialErr) {
+	if sdkbridge.IsFatal(dialErr) {
+		return false, code, dialErr
+	}
+	// Keep the actual upgrade status for replay eligibility, even on 426.
+	rejection := sdkbridge.ResponsesRejectionOf(dialErr)
+	if safe := responsesRejectionError(rejection); safe != nil {
+		if r.Context().Err() != nil {
+			return false, 0, p.canceledCodexCall(r.Context(), sel, groupID, rejection)
+		}
+		if safe != errUnsafeResponsesFailure {
+			return false, code, safe
+		}
+		dialErr = safe
+	}
+	if code < 400 || code >= 500 || code == http.StatusTooManyRequests {
 		return false, code, dialErr
 	}
 	// 原生拨号没有可透传的上游文案。观测归 owner，冷却仍由 Classify→MarkResult 负责。

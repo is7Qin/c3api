@@ -11,6 +11,9 @@ import (
 	"time"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
+
+	"github.com/is7qin/c3api/internal/credential"
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 // RetryAdvice carries this attempt's replay and delay facts. The host can only
@@ -53,6 +56,60 @@ func ResponsesStreamRejection(resp *http.Response, event, data []byte) Responses
 // ResponsesInputRejection keeps native WS classification code-only.
 func ResponsesInputRejection(event, data []byte) (code string, status int) {
 	return codexsdk.ResponsesInputRejection(event, data)
+}
+
+// QuotaRejection retains only SDK facts. Unsafe requires a safe failure,
+// not quota suspension; only a nonempty QuotaReason establishes exhaustion.
+type QuotaRejection codexsdk.QuotaRejection
+
+// ResponsesRejectionOf is for SDK call errors, not arbitrary Body.Read errors.
+func ResponsesRejectionOf(err error) QuotaRejection {
+	return QuotaRejection(codexsdk.ResponsesRejectionOf(err))
+}
+
+// ResponsesReadRejection trusts only SDK-managed reads (including lazy fallback).
+func ResponsesReadRejection(body io.ReadCloser, err error) QuotaRejection {
+	if _, managed := codexsdk.ResponsesWSBody(body); !managed {
+		return QuotaRejection{}
+	}
+	return ResponsesRejectionOf(err)
+}
+
+// RedactBody is a disclosure veto only. RawJSON can expose a previous SDK
+// response through an external read/transport error, even when the current
+// call has no rejection facts. Never promote the inner result to a report.
+func (r QuotaRejection) RedactBody(err error) bool {
+	if r.Unsafe || r.QuotaReason != "" {
+		return true
+	}
+	if he, ok := errors.AsType[*codexsdk.HTTPError](err); ok {
+		prior := codexsdk.ResponsesRejectionOf(he)
+		return prior.Unsafe || prior.QuotaReason != ""
+	}
+	return false
+}
+
+// InspectResponsesFailure is only for an already identified failure event.
+func InspectResponsesFailure(raw []byte) QuotaRejection {
+	return QuotaRejection(codexsdk.InspectResponsesFailure(raw))
+}
+
+// An unverified POST (including a redirect or lazy fallback) cannot suspend
+// the account, but its declaration must not leak through a mapper either.
+func ResponsesStreamQuota(resp *http.Response, raw []byte) QuotaRejection {
+	r := InspectResponsesFailure(raw)
+	if r.QuotaReason != "" && !codexsdk.ResponsesBusinessStream(resp) {
+		return QuotaRejection{Unsafe: true}
+	}
+	return r
+}
+
+func QuotaReason(code, typ string) string { return codexsdk.QuotaReason(code, typ) }
+
+// Only a due reservation needs profile-specific validation. Use the selected
+// face, not Prepare: a dry run must not touch credentials or a conversation.
+func IsNewGeneration(payload []byte, face credential.Face, transport domain.CodexResponsesTransport, format domain.RequestFormat) bool {
+	return codexsdk.IsNewGeneration(payload, face == credential.FaceSIWCPlatform, codexTransport(transport), format == domain.FormatOpenAIResponsesWS)
 }
 
 // ResponsesPayloadVeto is for SSE errors decoded outside the SDK.
@@ -106,21 +163,6 @@ func UpstreamStatusFrom(code, typ string) (int, bool) {
 		return codexsdk.UpstreamStatusForCode(typ)
 	}
 	return 0, false
-}
-
-// QuotaExhaustionCodes 返回**耗尽族**的键集副本（SDK `QuotaExhaustionCodes` 的转发，
-// 字典序）。耗尽族 ⊂ 配额族：普通限流码不在其中。
-//
-// 测试用枚举核对族划分；生产的 typ 回退和冷却下限都用 SDK 的 IsQuotaExhaustion 判定。
-func QuotaExhaustionCodes() []string {
-	return codexsdk.QuotaExhaustionCodes()
-}
-
-// IsQuotaExhaustion 报告该码是否属于耗尽族（大小写不敏感；空串恒 false）。
-//
-// 这是冷却下限的**唯一判据**（`internal/proxy` 不持有任何码集）。
-func IsQuotaExhaustion(code string) bool {
-	return codexsdk.IsQuotaExhaustion(code)
 }
 
 // 用类型标记 WS 读错的来源；单指针值保留原错误链、状态和 RawJSON。
@@ -190,25 +232,6 @@ func ResponsesCallEvent(err error) (raw []byte, guardCode string, selectedObject
 		return nil, "", false
 	}
 	return raw, he.Code, selectedObject
-}
-
-// HTTPErrorCode 取 SDK `*HTTPError` 携带的上游错误码（**首帧守卫路径**的码回读口）。
-//
-// 为什么需要它：首帧守卫命中时 SDK 已经把失败声明的码**折算成等价状态**并返回
-// `*HTTPError{StatusCode, Raw, Code}`——错误链里没有 `*sserelay.PayloadError`。只读
-// 载荷的取码点于是把「码已经被折算掉了」误读成「这次失败没有码」，丢掉耗尽族的
-// 冷却下限（同一账号同一个 `usage_limit_reached`：声明在内容帧前 30s、内容帧后
-// 10m）。`Code` 只在守卫路径非空（`firstFrameErrorCode` 的结果）；其余构造点
-// （HTTP 非 2xx、WS 升级失败、错误事件帧、合成失败终态）恒空 ⇒ 调用方拿到空串按
-// 「无码」处理，退回 BASE 的规则档位冷却。
-//
-// 冷却判定沿 Unwrap 链取码；这不能证明是本次调用的事件（见 ResponsesCallEvent）。
-func HTTPErrorCode(err error) string {
-	he, ok := errors.AsType[*codexsdk.HTTPError](err)
-	if !ok {
-		return ""
-	}
-	return he.Code
 }
 
 // QuotaCodes 返回配额/限流族的**键集副本**（SDK `QuotaStatusCodes` 的转发）。

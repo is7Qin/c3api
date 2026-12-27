@@ -83,6 +83,80 @@ func TestRelayBeforeEvent(t *testing.T) {
 	}
 }
 
+func TestProcessFrameStopsBeforeWrite(t *testing.T) {
+	rejected := errors.New("frame rejected")
+	for _, tc := range []struct{ name, src, want string }{
+		{"held", "data: pre\n\nevent: reject\ndata: private\n\ndata: later\n\n", ""},
+		{"heartbeat and EOF", ": ping\n\ndata: pre\n\ndata: reject", ": keepalive\n"},
+		{"after content", "data: first\n\ndata: reject\n\n", "data: first\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			var mapped, sampled, finished int
+			err := relayStream(rec, tc.src, Config{
+				ProcessFrame: func(e Event) ([]byte, bool, error) {
+					if string(e.Event) == "reject" || string(e.Data) == "reject" {
+						return e.Raw, false, rejected // 错误优先于返回的待写字节。
+					}
+					return e.Raw, false, nil
+				},
+				Mapper:      func(e Event) ([]byte, bool) { mapped++; return e.Raw, false },
+				OnEvent:     func(Event) { sampled++ },
+				HoldPrelude: holdPrelude,
+				Terminal:    func() []byte { finished++; return []byte("data: done\n\n") },
+			})
+			require.ErrorIs(t, err, rejected, "wire: %q", rec.Body.String())
+			require.Equal(t, tc.want, rec.Body.String())
+			require.Zero(t, mapped)
+			require.Zero(t, sampled)
+			require.Zero(t, finished)
+		})
+	}
+}
+
+func TestProcessFrameAfterBeforeEvent(t *testing.T) {
+	stop := errors.New("rejected before payload check")
+	var processed []string
+	w := httptest.NewRecorder()
+	err := relayStream(w, "data: first\n\nevent: error\ndata: {\"error\":{\"message\":\"private\"}}\n\n", Config{
+		BeforeEvent: func(e Event) error {
+			if string(e.Event) == "error" {
+				return stop
+			}
+			return nil
+		},
+		FailOnErrorPayload: true,
+		ProcessFrame: func(e Event) ([]byte, bool, error) {
+			processed = append(processed, string(e.Data))
+			return []byte("data: mapped\n\n"), false, nil
+		},
+	})
+	require.ErrorIs(t, err, stop)
+	require.Equal(t, []string{"first"}, processed)
+	require.Equal(t, "data: mapped\n\n", w.Body.String())
+}
+
+func TestProcessFrameHoldAndDrop(t *testing.T) {
+	var buf []byte
+	var processed, held []string
+	res := holdRun(t, "data: pre-1\n\ndata: skip\n\ndata: pre-2\n\ndata: end", Config{
+		ProcessFrame: func(e Event) ([]byte, bool, error) {
+			processed = append(processed, string(e.Data))
+			buf = append(buf[:0], "data: mapped-"...)
+			buf = append(buf, e.Data...)
+			return append(buf, '\n', '\n'), string(e.Data) == "skip", nil
+		},
+		HoldPrelude: func(e Event) bool {
+			held = append(held, string(e.Data))
+			return holdPrelude(e)
+		},
+		Terminal: func() []byte { return []byte("data: done\n\n") },
+	})
+	require.Equal(t, "data: mapped-pre-1\n\ndata: mapped-pre-2\n\ndata: mapped-end\n\ndata: done\n\n", res.body)
+	require.Equal(t, []string{"pre-1", "skip", "pre-2", "end"}, processed)
+	require.Equal(t, []string{"pre-1", "pre-2", "end"}, held)
+}
+
 func TestRelayPreservesRawBytes(t *testing.T) {
 	src := "event: message_start\ndata: {\"type\":\"message_start\"}\n\n" +
 		"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +

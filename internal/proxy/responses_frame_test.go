@@ -403,8 +403,8 @@ func TestResponsesFrameContentTruthTable(t *testing.T) {
 	}
 }
 
-// Decoded declarations only inform replay. Delivery, counting and billing still
-// use the first literal type and the independent event-name facts.
+// EOF without a blank line widens only the SDK candidate, not replay, risk,
+// delivery, counting or billing.
 func TestClassifyResponsesFrameDecodedDeclarations(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -429,9 +429,24 @@ func TestClassifyResponsesFrameDecodedDeclarations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := referenceFrameInfo(tc.ev)
 			want.ErrorEvent = tc.err
+			want.FailureEvent = tc.err || tc.name == "truncated"
 			require.Equal(t, want, classifyResponsesFrame(tc.ev))
 			require.Zero(t, testing.AllocsPerRun(100, func() { _ = classifyResponsesFrame(tc.ev) }))
 		})
+	}
+}
+
+func TestClassifyResponsesFrameRejected(t *testing.T) {
+	for _, ev := range []sserelay.Event{
+		dataOnlyFrame([]byte(`{"type":"response.rej\u0065cted"}`)),
+		truncatedFrame("", []byte(`{"ty\u0070e":"response.rejected"}`)),
+		namedFrame("response.rejected", []byte(`{"response":{}}`)),
+	} {
+		want := referenceFrameInfo(ev)
+		want.FailureEvent = true
+		want.Rejected = len(ev.Event) != 0 // preserve the literal-only risk gate
+		require.Equal(t, want, classifyResponsesFrame(ev))
+		require.Zero(t, testing.AllocsPerRun(100, func() { _ = classifyResponsesFrame(ev) }))
 	}
 }
 

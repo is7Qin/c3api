@@ -3,6 +3,7 @@ package scheduler
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -151,4 +152,42 @@ func TestLatchSinkSkipsQuotaWhenWriteFails(t *testing.T) {
 
 	require.Error(t, sink.Throttle(quotaSinkEvent(), th))
 	require.Empty(t, drainQuotaQueue(t, q), "健康写失败 ⇒ 不得入队")
+}
+
+// Verify the actual record, not just the projected retry-after state.
+func TestOrdinaryQuotaIsolation(t *testing.T) {
+	now := time.Date(2026, 8, 20, 10, 0, 0, 0, time.UTC)
+	reset := now.Add(2 * time.Minute)
+	for _, tc := range []struct {
+		name     string
+		state    HealthState
+		duration *int64
+		reset    *time.Time
+		want     int64
+	}{
+		{"default", StateRetryAfter, nil, nil, 30000},
+		{"short", StateRetryAfter, new(int64(5000)), nil, 5000},
+		{"long", StateRetryAfter, new(int64(900000)), nil, 900000},
+		{"absolute", StateRetryAfter, new(int64(5000)), &reset, 120000},
+		{"open", StateOPEN, new(int64(5000)), nil, 5000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _, _ := newTestHealthWithLatch(t)
+			h.now = func() time.Time { return now }
+			sink := NewLatchSink(h, nil, nil, nil)
+			ev := quotaSinkEvent()
+			ev.ResetAt = tc.reset
+			th := domain.ThrottleAction{Scope: domain.ThrottleScopeAccountRoute, Mode: domain.ThrottleModeRetryAfter, UseReset: true, DurationMs: tc.duration}
+			if tc.state == StateOPEN {
+				th.Mode, th.UseReset = domain.ThrottleModeOpen, false
+			}
+			require.NoError(t, sink.Throttle(ev, th))
+			key := HealthKey{AccountID: 1, Quality: "q1", Identity: testIdentity, IdentityRevision: 5}
+			rec, err := h.client.HGetAll(t.Context(), healthRecordPrefix+key.String()).Result()
+			require.NoError(t, err)
+			require.Equal(t, tc.state.String(), rec["state"])
+			require.Equal(t, strconv.FormatInt(tc.want, 10), rec["ttl"])
+			require.Equal(t, strconv.FormatInt(now.UnixMilli()+tc.want, 10), rec["until"])
+		})
+	}
 }

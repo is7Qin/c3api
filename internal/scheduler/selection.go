@@ -117,18 +117,18 @@ func (s *selection) Credential() domain.AccountCredential {
 // identityRevision 本次请求所用凭据的**来源身份代际 K**（认领租借时冻结的那一版）。
 // 0 = 无租借（非选号调用面）。
 func (s *selection) identityRevision() int64 {
-	if s == nil || s.lease.acc == nil {
+	if s == nil || s.lease.frozen == nil {
 		return 0
 	}
-	return s.lease.identityRevision
+	return s.lease.frozen.acc.IdentityRevision
 }
 
 // failureEpoch 本次请求所用凭据的**来源判决代际 E**（与 K 同批冻结）。0 = 无租借。
 func (s *selection) failureEpoch() int64 {
-	if s == nil || s.lease.acc == nil {
+	if s == nil || s.lease.frozen == nil {
 		return 0
 	}
-	return s.lease.failureEpoch
+	return s.lease.frozen.acc.FailureEpoch
 }
 
 // leaseAccountForTest 暴露租借账号（测试断言租借归属用）。

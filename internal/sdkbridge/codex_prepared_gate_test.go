@@ -85,7 +85,7 @@ func TestCodexCredentialMethodsDoNotBypassPrepare(t *testing.T) {
 		"免登记表最多 2 条：再长就不是例外，是通道")
 
 	root := moduleRoot(t)
-	forbidden := map[string]bool{}
+	forbidden := map[string]bool{"ResponsesWithCompletion": true}
 	for _, name := range unpreparedEntryNames {
 		forbidden[name] = true
 	}

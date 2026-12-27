@@ -92,8 +92,11 @@ func terminalCloseOut(ctx context.Context, err error, terminalSeen, writeFailed 
 		!errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled)
 }
 
-// clientStreamError 是安全的错误投影。code 为空时沿用各协议既有错误形状。
-type clientStreamError struct{ message, code string }
+// code 仅用于已知输入拒绝；限流是独立类别，不借用输入错误码。
+type clientStreamError struct {
+	message, code string
+	rateLimit     bool
+}
 
 // 只有 SSE 的 event: error 带顶层 type；字段顺序与原 JSON 字节一致。
 type responsesInputEnvelope struct {

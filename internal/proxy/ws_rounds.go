@@ -20,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/risk"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -31,59 +32,96 @@ type wsCreates struct {
 	mu        sync.Mutex // relay's endMu; never held over I/O
 	writing   sync.WaitGroup
 	published atomic.Uint64 // two units per confirmed create; low bit = pending Write
-	consumed  uint64        // same units, owned by the upstream reader
+	consumed  atomic.Uint64 // advanced only by the reader; writer checks for outstanding tickets
 	verdict   chan bool
 	// Latest write only. If a later create overtakes an unclaimed ticket its
 	// start is no longer provable, so skip the charge rather than guess.
-	pendingAt   int64 // protected by mu
-	confirmedAt atomic.Int64
+	pendingAt     int64 // protected by mu
+	confirmedAt   atomic.Int64
+	accountID     int64
+	pendingOrigin *scheduler.QuotaOrigin // protected by mu, withdrawn with the intent
+	origin        atomic.Pointer[scheduler.QuotaOrigin]
+	older         atomic.Pointer[wsQuotaBoundary]
+	refusal       *sdkbridge.QuotaRejection // reader sets once under mu to fence later writes
 	// Reader-owned, like consumed. A tentative round rollback never copies or
 	// restores this connection's verified identity.
 	identity risk.Identity
 }
 
+// The common FIFO has one source. Only an actual change while earlier
+// confirmed tickets remain needs a boundary, never an entry per create.
+type wsQuotaBoundary struct {
+	through uint64
+	origin  *scheduler.QuotaOrigin
+	older   *wsQuotaBoundary
+}
+
 // Confirmed tickets always precede an in-flight intent. Only the latter
 // needs to rendezvous with the writer: the SDK may still reject it locally.
-func (c *wsCreates) claim() (bool, <-chan bool, int64) {
+func (c *wsCreates) claim() (bool, <-chan bool, int64, *scheduler.QuotaOrigin) {
+	consumed := c.consumed.Load()
 	n := c.published.Load()
-	if n == c.consumed+1 {
+	if n == consumed+1 {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		n = c.published.Load()
-		if n == c.consumed+1 {
-			c.published.Store(c.consumed) // reserved here; Write must not post it again
+		if n == consumed+1 {
+			c.published.Store(consumed) // reserved here; Write must not post it again
 			c.verdict = make(chan bool, 1)
-			return true, c.verdict, c.pendingAt
+			return true, c.verdict, c.pendingAt, c.pendingOrigin
 		}
 	}
-	if n == c.consumed {
-		return false, nil, 0
+	if n == consumed {
+		return false, nil, 0, nil
 	}
-	c.consumed += 2
+	consumed += 2
+	// The writer publishes a boundary before changing origin. Don't retire
+	// the ticket until its source is frozen, even if another write overtakes it.
+	origin := c.origin.Load()
+	if b := c.older.Load(); b != nil {
+		for prev := b; prev != nil && consumed <= prev.through; {
+			origin = prev.origin
+			// Only the reader traverses published links. Release a spent
+			// source even when newer tickets keep the FIFO nonempty.
+			next := prev.older
+			if next != nil && consumed >= next.through {
+				prev.older = nil
+			}
+			prev = next
+		}
+		if consumed >= b.through {
+			c.older.CompareAndSwap(b, nil)
+		}
+	}
+	c.consumed.Store(consumed)
 	started := c.confirmedAt.Load()
 	// A writer publishes its pending bit before changing confirmedAt. A
 	// failed write may restore the count but never changes the timestamp.
-	if c.published.Load() != c.consumed {
+	if c.published.Load() != consumed {
 		started = 0
 	}
-	return true, nil, started
+	return true, nil, started, origin
 }
 
 // Only after cancellation and writing.Wait: there are no reversible intents left.
 func (c *wsCreates) remaining() uint64 {
-	return (c.published.Load() - c.consumed) / 2
+	return (c.published.Load() - c.consumed.Load()) / 2
 }
 
-func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte, started int64) error {
+func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocket.MessageType, frame []byte, started int64, origin *scheduler.QuotaOrigin) error {
 	// Fence registration against the final snapshot after cancellation.
 	c.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		c.mu.Unlock()
 		return err
 	}
+	if c.refusal != nil {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	c.writing.Add(1)
 	base := c.published.Load()
-	c.pendingAt = started
+	c.pendingAt, c.pendingOrigin = started, origin
 	c.published.Store(base + 1)
 	c.mu.Unlock()
 	written := false
@@ -94,11 +132,18 @@ func (c *wsCreates) write(ctx context.Context, up wsRelayTransport, typ websocke
 			c.verdict = nil
 		} else {
 			if written {
+				if prev := c.origin.Load(); prev != origin {
+					if base > c.consumed.Load() && !origin.SameAuthority(prev, c.accountID) {
+						c.older.Store(&wsQuotaBoundary{base, prev, c.older.Load()})
+					}
+					c.origin.Store(origin)
+				}
 				c.confirmedAt.Store(started)
 				base += 2
 			}
 			c.published.Store(base)
 		}
+		c.pendingOrigin = nil
 		c.mu.Unlock()
 		c.writing.Done()
 	}()
@@ -241,6 +286,7 @@ type wsReadResult struct {
 
 type wsRounds struct {
 	creates      *wsCreates
+	origin       *scheduler.QuotaOrigin
 	raced        *wsRacedRound
 	active, last wsResponseID
 	siwcBase     wsResponseID // only a confirmed create's successful lifecycle can replace it
@@ -529,7 +575,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 		if success && !named || named && (id == r.ws.active || id == r.ws.siwcBase || r.ws.active.size == 0 && prior) {
 			return false
 		}
-		ok, verdict, started := r.ws.creates.claim()
+		ok, verdict, started, origin := r.ws.creates.claim()
 		if !ok && !created {
 			return false
 		}
@@ -537,7 +583,7 @@ func (r *round) acceptWS(id wsResponseID, created, success bool) bool {
 			r.ws.raced = &wsRacedRound{before: *r, verdict: verdict, independent: created}
 		}
 		r.roll(time.Now())
-		r.ws.unsolicited, r.ws.riskExcluded, r.ws.started = !ok, prior, started
+		r.ws.unsolicited, r.ws.riskExcluded, r.ws.started, r.ws.origin = !ok, prior, started, origin
 	} else if named && (r.ws.priorID(id) || r.ws.active.size != 0 && id != r.ws.active) {
 		return false
 	} else if success && !named && !r.ws.created && r.index > 1 {
@@ -590,41 +636,73 @@ func errorSelector(raw, fallback []byte) string {
 	return string(v)
 }
 
-// The return value is eligibility for the actual downstream delivery count.
-// Only a static continuation gate needs the extra per-frame projection.
-func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte, ack *wsContObservation) bool {
+type wsWireAction uint8
+
+const (
+	wsPass   wsWireAction = iota
+	wsDrop                // sensitive declaration, stale or awaiting the write verdict
+	wsReject              // emit only the approved error during shutdown
+)
+
+type wsFrameDecision struct {
+	business  bool
+	action    wsWireAction
+	completed bool // accepted source completion, not incomplete or a duplicate
+}
+
+// Wire safety is independent of ownership. Only an accepted round may settle
+// a refusal, and only frames actually delivered count as business traffic.
+func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte, ack *wsContObservation) wsFrameDecision {
+	var decision wsFrameDecision
 	kind := classifyResponsesWSData(f)
 	early := r.ws.raced
 	if kind == respFrameDelta {
 		if r.state == RoundOpen {
-			return early == nil || early.failure.ET == ""
+			return wsFrameDecision{business: early == nil || early.failure.ET == ""}
 		}
 		c := r.ws.creates
-		if early != nil || c.published.Load() == c.consumed {
-			return false
+		if early != nil || c.published.Load() == c.consumed.Load() {
+			return decision
 		}
 		if ack != nil {
 			ack.probe(f)
-			return !ack.invalid && r.acceptWS(ack.id, false, false)
+			return wsFrameDecision{business: !ack.invalid && r.acceptWS(ack.id, false, false)}
 		}
 		id, ok := wsFirstDeltaID(f)
-		return ok && r.acceptWS(id, false, false)
+		return wsFrameDecision{business: ok && r.acceptWS(id, false, false)}
 	}
 	pending := r.pendingWSTerminal()
-	if ack == nil && pending && kind != respFrameCreated && early.before.state != RoundOpen {
-		return false
-	}
 	var pe *sserelay.PayloadError
+	var declaration bool
 	switch kind {
 	case respFrameInterrupt:
-		return false
+		return decision
 	case respFrameLifecycle:
-		return !pending && r.state == RoundOpen
+		return wsFrameDecision{business: !pending && r.state == RoundOpen}
+	case respFrameError, respFrameFailed, respFrameRejected:
+		declaration = true
 	case respFrameOther, respFrameUnparsed, respFrameOutputDone:
-		pe = sserelay.AsPayloadError(sserelay.Event{Data: f})
-		if pe == nil && kind != respFrameOutputDone {
-			return !pending && r.state == RoundOpen
+		ev := sserelay.Event{Data: f}
+		pe = sserelay.AsPayloadError(ev)
+		declaration = pe != nil
+		// The bounded payload prefilter misses spaced/large bare errors.
+		// Only an untyped frame needs the same declaration hint as HTTP.
+		if !declaration && kind == respFrameUnparsed && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+			_, declaration, _ = scanResponsesFrameType(ev)
 		}
+	}
+	var refusal sdkbridge.QuotaRejection
+	if declaration && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+		refusal = sdkbridge.InspectResponsesFailure(f)
+		if refusal.QuotaReason != "" || refusal.Unsafe {
+			decision.action = wsDrop
+		}
+	}
+	if (kind == respFrameOther || kind == respFrameUnparsed) && pe == nil && decision.action == wsPass {
+		return wsFrameDecision{business: !pending && r.state == RoundOpen}
+	}
+	if ack == nil && pending && kind != respFrameCreated && early.before.state != RoundOpen {
+		return decision
 	}
 	var event wsLifecycle
 	ok := event.scan(f)
@@ -633,36 +711,39 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 		ack.terminal = kind.usageTerminal() || kind == respFrameFailed || kind == respFrameError || kind == respFrameCancelled || kind == respFrameRejected || pe != nil
 	}
 	if !ok {
-		return false
+		return decision
 	}
 	if kind == respFrameCreated {
 		if pending || early != nil && early.held().terminal() {
 			if event.id.size != 0 && (event.id == r.ws.active || r.ws.priorID(event.id)) {
-				return false
+				return decision
 			}
 			if early.advanced == nil {
 				early.advance(r, event.id)
-				return true
+				return wsFrameDecision{business: true}
 			}
 			// A second successor exhausts the checkpoint. After backpressure,
 			// recheck the recovered binding instead of unconditionally rolling it.
 			select {
 			case sent := <-early.verdict:
 				r.resolveRaced(p, ctx, sel, reqModel, groupID, sent)
+				if r.ws.creates.refusal != nil {
+					return wsFrameDecision{action: wsReject}
+				}
 				early = nil
 			case <-ctx.Done():
-				return false
+				return decision
 			}
 		}
 		if !r.acceptWS(event.id, true, false) {
 			// Only a confirmed second create can retire an active binding. On a
 			// read-before-write race, keep both outcomes until the verdict.
 			if r.state != RoundOpen || r.ws.priorID(event.id) || early != nil {
-				return false
+				return decision
 			}
-			ok, verdict, started := r.ws.creates.claim()
+			ok, verdict, started, origin := r.ws.creates.claim()
 			if !ok {
-				return false
+				return decision
 			}
 			if verdict == nil {
 				r.abortWSRound(p, ctx, sel, reqModel, groupID, classifyStreamFailure(io.ErrUnexpectedEOF), false)
@@ -670,10 +751,10 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 				r.ws.raced = &wsRacedRound{before: *r, verdict: verdict}
 			}
 			r.roll(time.Now())
-			r.ws.active, r.ws.lifecycleID, r.ws.started = event.id, true, started
+			r.ws.active, r.ws.lifecycleID, r.ws.started, r.ws.origin = event.id, true, started, origin
 		}
 		r.ws.created = true
-		return true
+		return wsFrameDecision{business: true}
 	}
 	fallback := early.fallbackFor(event.id)
 	if kind.usageTerminal() {
@@ -681,16 +762,16 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 			fallback.observeWSTerminal(p, &event, sel)
 		}
 		if pending || !r.observeWSTerminal(p, &event, sel) {
-			return false
+			return decision
 		}
 		if r.ws.raced == nil {
 			p.settleRound(ctx, r, sel, reqModel, groupID)
 		}
-		return true
+		return wsFrameDecision{business: true, completed: kind == respFrameCompleted}
 	}
 	if kind == respFrameItemDone || kind == respFrameOutputDone && pe == nil {
 		if kind == respFrameOutputDone && event.id.size == 0 {
-			return !pending && r.state == RoundOpen // 无 ID 的尾帧不足以新开一轮。
+			return wsFrameDecision{business: !pending && r.state == RoundOpen} // 无 ID 的尾帧不足以新开一轮。
 		}
 		current := !pending && r.acceptWS(event.id, false, false)
 		if kind == respFrameItemDone && (current || fallback != nil) {
@@ -705,22 +786,34 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 				fallback.counts.addItemDone(counts)
 			}
 		}
-		return current
+		return wsFrameDecision{business: current}
 	}
-	current := !pending && r.acceptWS(event.id, false, false)
+	// Don't let a known prior ID claim a fresh ticket after an intervening
+	// success. A tentative takeover may still restore the old binding.
+	stale := decision.action == wsDrop && event.id.size != 0 && r.ws.priorID(event.id)
+	current := !pending && !stale && r.acceptWS(event.id, false, false)
 	if !current && fallback == nil {
-		return false
+		return decision
 	}
 	// Only an owned Codex declaration can supply a rejection. The SDK needs
 	// the whole message, not just response.error; retain only its fixed code.
 	codex := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
 	var code string
 	var status int
-	if codex && (kind == respFrameError || kind == respFrameFailed) {
+	if codex && decision.action == wsPass && (kind == respFrameError || kind == respFrameFailed) {
 		code, status = sdkbridge.ResponsesInputRejection(nil, f)
 	}
 	var failure streamFailure
 	switch {
+	case decision.action == wsDrop:
+		// Keep facts, never raw frame text, in raced and held snapshots.
+		if refusal.Unsafe {
+			failure = failureFromStatus(502)
+			failure.Message = errUnsafeResponsesFailure.Error()
+		} else {
+			failure.Status, failure.ET, failure.Message = 429, domain.Err429, domain.ResponsesQuotaMessage
+		}
+		failure.wsRefusal = new(refusal)
 	case kind == respFrameCancelled:
 		failure.ET = domain.ErrAbort
 	case status != 0:
@@ -735,7 +828,7 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 			pe = wsPayloadError(payload)
 		}
 		failure = classifyPayloadFailure(pe, event.status, pe.Error())
-		if p.risk.CanObserve() && credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+		if p.risk.CanObserve() && codex {
 			code := pe.Code
 			if kind == respFrameFailed || kind == respFrameRejected {
 				// The terminal owns response.error itself, not an envelope inside it.
@@ -762,21 +855,28 @@ func (r *round) observeWS(p *Proxy, ctx context.Context, sel *api.Selection, req
 		fallback.failure = failure
 	}
 	if !current || holdLegacy(r) {
-		return false
+		return decision
 	}
 	if early := r.ws.raced; early != nil {
 		early.failure = failure
-		return false
+		return decision
 	}
 	if ack != nil {
 		ack.failure = failure // after the prefix is delivered or discarded, before the next Read
-		return false
+		return decision
 	}
 	r.abortWSRound(p, ctx, sel, reqModel, groupID, failure, false)
-	return false
+	if r.ws.creates.refusal != nil {
+		decision.action = wsReject
+	}
+	return decision
 }
 
 func (r *round) abortWSRound(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, failure streamFailure, writeFailed bool) {
+	// No confirmed create, including a withdrawn takeover.
+	if failure.wsRefusal != nil && r.ws.unsolicited {
+		return
+	}
 	if failure.riskEvent != nil && !r.ws.unsolicited && !r.ws.riskExcluded && !r.billingSettled {
 		r.ws.riskExcluded = true // never surcharge this triggering round
 		if rm, ok := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); ok {

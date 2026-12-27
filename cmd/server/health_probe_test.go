@@ -16,7 +16,35 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/worker"
 )
+
+func TestQuotaHealthStartup(t *testing.T) {
+	ctx := t.Context()
+	c := newAssemblyRedis(t)
+	const quota, field = "c3api:health:quota", "7:*:fp-test:3"
+	require.NoError(t, c.Set(ctx, "c3api:health:generation", 1, 0).Err())
+	require.NoError(t, c.HSet(ctx, quota, field, "corrupt").Err())
+	var events []string
+	w := healthWorker{h: scheduler.NewRuntimeHealth(c, "a", nil, nil)}
+	m := worker.New(nil)
+	require.NoError(t, m.Register(w, &lifecycleWorker{name: "serve", mu: &sync.Mutex{}, events: &events}))
+	startupErr := m.StartAll(ctx)
+	served := len(events) != 0
+	require.NoError(t, w.Close(ctx))
+	require.Error(t, startupErr)
+	require.False(t, served)
+	unwired := healthWorker{h: scheduler.NewRuntimeHealth(nil, "unwired", nil, nil)}
+	startupErr = unwired.Start(ctx)
+	require.NoError(t, unwired.Close(ctx))
+	require.Error(t, startupErr)
+
+	require.NoError(t, c.HSet(ctx, quota, field, "1:1:0:1:1:1:1785543000000:0:0:0:0:0:1785543000000").Err())
+	w = healthWorker{h: scheduler.NewRuntimeHealth(c, "b", nil, nil)}
+	require.NoError(t, w.Start(ctx))
+	require.NotEqual(t, scheduler.StateReady, w.h.EffectiveState(7, "route", healthTestIdentity, 3))
+	require.NoError(t, w.Close(ctx))
+}
 
 // healthTestIdentity 是健康键身份分量在测试里的取值：写入与读取自洽即可，
 // 不必是真实候选指纹（PROBING 记录本身按通配身份写，任何取值都能命中）。
@@ -70,6 +98,14 @@ func probeRuntimeActive() func(int64) (scheduler.RuntimeInfo, bool) {
 func probeFn(t *testing.T, lookup func(int64) (*domain.Account, bool), codex codexUsageProber) scheduler.ProbeFunc {
 	t.Helper()
 	return newHealthProber(lookup, probeRuntimeActive(), codex, 5*time.Second)
+}
+
+func TestHealthProbeNoUsageFace(t *testing.T) {
+	codex := &fakeCodexProber{}
+	tpl := probeTpl(3, credential.TypeSIWC, domain.FormatOpenAIResponses)
+	fn := probeFn(t, probeLookup(map[int64]*domain.Account{7: probeAcc(7, tpl, 5, "")}), codex)
+	require.NoError(t, fn(t.Context(), scheduler.HealthKey{AccountID: 7, Quality: "*", Identity: healthTestIdentity, IdentityRevision: 5}))
+	require.Zero(t, codex.calls)
 }
 
 // TestHealthProbeRevisionFenceFailClosed：账号缺失（已删/未加载）与 revision

@@ -105,9 +105,21 @@ func (a *Codex) DialCall(ctx context.Context, p Prepared, eg *egress.Client, r C
 	return &Stream{c: c}, nil
 }
 
+// ResponsesCompletionStatusOK only checks the declared status of a validated
+// terminal. Framing, classification and round ownership remain with the caller.
+func ResponsesCompletionStatusOK(raw []byte) bool {
+	return codexsdk.ResponsesCompletionStatusOK(raw)
+}
+
+// ResponsesStreamCompletion must run after reading the terminal: a selected
+// WS transport may have fallen back to a different HTTP response.
+func ResponsesStreamCompletion(resp *http.Response, raw []byte) bool {
+	return codexsdk.ResponsesBusinessStream(resp) && ResponsesCompletionStatusOK(raw)
+}
+
 // ResponsesCall 非流式 responses（返回合成体原始字节：直连 = 原样转发、转换 = 反向映射）。
-func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) ([]byte, error) {
-	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
+func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport, completion ...*bool) ([]byte, error) {
+	resp, err := a.ResponsesPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport, completion...)
 	if err != nil {
 		return nil, err
 	}

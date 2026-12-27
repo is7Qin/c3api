@@ -117,8 +117,9 @@ const (
 	// 失败收尾：lastSel 显式声明和 failoverRule 形参各 +1；仅当前 sel 持有租约，
 	// 删去 panic 再释上跳与不可能执行的零次循环兜底（Release / 句柄各 -2）。
 	// 更正输入：attemptState.acceptsInputCorrection 只读本跳 *api.Selection（106 → 107）。
-	datapathScanFiles     = 75
-	datapathContractSites = 107
+	// codex_quota.go：reportQuota 与 canceledCodexCall 只借用来源租约，不改句柄或释放点。
+	datapathScanFiles     = 76
+	datapathContractSites = 109
 	datapathReleaseSites  = 34
 	datapathHandleCalls   = 46
 	datapathContractFloor = 84 // V0 下限

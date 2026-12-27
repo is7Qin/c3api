@@ -40,6 +40,7 @@ var (
 
 type Config struct {
 	SyncInterval time.Duration
+	QuotaQueue   *QuotaQueue // shared with the ordinary 429 deadline worker
 	// RotatePolicy codex 伪装身份轮换策略：会话池开线程与推进用它采样/演进。
 	// 零值 = Hi 0（线程不退休）；窗口推进口径（按完成轮数、每窗口随机 span）由 SDK
 	// 内部定。类型是**会话池的**（identitypool.Policy）——策略的所有者是池，本包
@@ -128,13 +129,8 @@ const accountExtMismatchLogLimit = 20
 type leaseToken struct {
 	acc      *accountSnapshot
 	released atomic.Bool
-	// identityRevision 本租借认领时该账号的身份代际 K。与 acc 同一次快照读、同时
-	// 冻结：请求侧此后拿到的凭据投影与事件都以此为**来源版本**（§3.3b-2）。
-	identityRevision int64
-	// failureEpoch 本租借认领时该账号的判决代际 E（spec 2026-11-28 §4.7），与 K
-	// **同批冻结**：事件的 E 必须与 K 同源，任何写面都不得现读——现读会让"同一事件的
-	// E"随到达时刻漂移，recover 的作废就围不住在途判决。
-	failureEpoch int64
+	frozen   *snapshotStatic // K/E 与载荷来自认领时同一片不可变叶；永不回读 acc.static
+	quota    *QuotaOrigin    // 与健康判决同一次读取，普通放行共享不可变基准戳
 }
 
 // RuntimeInfo 账号运行时视图（管理端展示 + overview 聚合）。Status = 运行时
@@ -181,6 +177,7 @@ type Scheduler struct {
 	startOnce atomic.Bool
 	latch     *latch.LatchStore
 	health    *RuntimeHealth
+	quota     quotaWork // cold-path work only, guarded by health.publishMu
 	// slotWarn 槽位会话装配期的限频告警表（1/min/账号；退化账号的一次性告警各一格）。
 	// 控制面专用：只在 publisher.mu 内的池构建路径与后台 Touch worker 里写。
 	slotWarn slotSessionWarnGate
@@ -457,6 +454,12 @@ func (s *Scheduler) loadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) error {
 	// refresh-first baseline (never after — see refreshProbeBaseline).
 	s.refreshProbeBaseline(ctx)
+	// A full account scan can retire only quota identities already observed
+	// before that scan. A peer's subsequent record must win the Redis CAS.
+	var quotaBefore *healthView
+	if s.health != nil {
+		quotaBefore = s.health.view.Load()
+	}
 	m, all, err := s.loadGroupsAccountsFull(ctx)
 	if err != nil {
 		// Any full-load failure → sticky retry obligation (r8 §2 T1). Because
@@ -537,26 +540,33 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 			}
 		}
 	}
-	// 身份代际 K 推进 ⇒ 清该账号的健康记录（含 Redis 侧墓碑）。K 变了意味着
-	// 身份写入发生，旧 K 下的健康事实不再适用。**只清内存视图不够**：Sync 按
-	// 活动 ZSET 重建，未过期 OPEN 记录仅在被墓碑标注时才丢弃（故原语内写墓碑）。
-	// 与 latch 同一收敛点：快照重建后、发布前，且同样以 oldByID 为对照——
-	// 这样"K 推进"只在一个地方判定，不散落成多个可能分歧的判断。
-	if s.health != nil && oldByID != nil {
-		for id, as := range byID {
-			old, ok := oldByID[id]
-			if !ok {
+	// A peer may already have suspended the new K. Only explicit recovery
+	// clears an account; retire observed old-K ordinary rows by exact CAS.
+	if quotaBefore != nil && oldByID != nil {
+		var oldRows []healthEntry
+		for key, row := range quotaBefore.entries {
+			as, old := byID[key.AccountID], oldByID[key.AccountID]
+			if row.State == StateReady || row.epoch != quotaBefore.epoch || as == nil || old == nil {
 				continue
 			}
 			av, oldAv := as.static.Load(), old.static.Load()
-			if av == nil || oldAv == nil || av.acc.IdentityRevision == oldAv.acc.IdentityRevision {
-				continue
+			if oldAv.acc.IdentityRevision == key.IdentityRevision && av.acc.IdentityRevision > key.IdentityRevision {
+				oldRows = append(oldRows, healthEntry{Key: key, Generation: row.Generation})
 			}
-			if _, err := s.health.ClearAccount(ctx, id); err != nil {
-				s.log.Warn("health clear on identity revision advance failed", logx.Int64("account_id", id), logx.Error(err))
+		}
+		if len(oldRows) != 0 {
+			reclaim.clearHealth = func() {
+				ctx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				for _, row := range oldRows {
+					if _, err := s.health.MarkReady(ctx, row.Key, row.Generation, 0); err != nil {
+						s.log.Warn("health clear on identity revision advance failed", logx.Int64("account_id", row.Key.AccountID), logx.Error(err))
+					}
+				}
 			}
 		}
 	}
+	s.stageQuotaRetirement(quotaBefore, all, sv)
 	s.publisher.stageLocked(sv, cfg.gen)
 	// 出口 client 回收（spec §8 失效矩阵）：新快照成为唯一活跃根之后，池里不再被
 	// **账号配置**引用的规格 client 摘出注册表。输入与传输资源表的配置批次是同一份
@@ -1022,7 +1032,20 @@ func (s *Scheduler) InvalidateAllSync() error { return s.reload(context.Backgrou
 
 // InvalidateAllSyncCtx 同步全量重载（响应 ctx 取消；notify
 // Dispatcher.FullRefresh 用——断线重连的全量刷新不得耗尽停机预算）。
-func (s *Scheduler) InvalidateAllSyncCtx(ctx context.Context) error { return s.reload(ctx) }
+func (s *Scheduler) InvalidateAllSyncCtx(ctx context.Context) error {
+	// The registry runs before workers. Observe durable quota identities
+	// before the first authoritative scan; a quiet backstop never repeats it.
+	// Worker startup still verifies freshness before opening the listener.
+	if h := s.health; h != nil && h.view.Load().origin == nil {
+		initial, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := h.Sync(initial)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return s.reload(ctx)
+}
 
 // Runtime 供管理端展示运行时视图。快照未加载（启动中/首刷失败）→ 返回
 // false（同 Select 模式——裸断言在此 panic，Warn-and-serve 语义下管理端应见
@@ -1103,22 +1126,7 @@ func (s *Scheduler) Runtimes() []AccountRuntime {
 // 动作应用全部由规则命中后的 typed sink 完成（本方法不触碰状态）。
 // kind 直接收 rule.Kind（单一 kind 概念——scheduler 不再有第二套枚举；连接级/
 // 5xx 分流由调用点 RuleKindOf 完成）。
-//
-// 六参形态是**绝大多数调用点**的口径（无相对冷却下限）：它是
-// `MarkResultWithCooldownFloor(..., 0)` 的薄包装，两者构造同一个 `rule.Event`，
-// 不产生第二条投递路径。要带下限的实现方请改调后者，**不要**给本方法加参数。
 func (s *Scheduler) MarkResult(accountID int64, kind rule.Kind, resetAt *time.Time, httpStatus int, errMsg string, model string) {
-	s.MarkResultWithCooldownFloor(accountID, kind, resetAt, httpStatus, errMsg, model, 0)
-}
-
-// MarkResultWithCooldownFloor 与 `MarkResult` 同一条回流，额外携带**相对冷却下限**
-// （0 = 不加下限，规则档位说了算）。
-//
-// 下限的语义与边界都定义在 `sink.go` 的 `Throttle`：它只抬高 `RetryAfter` 档的
-// **相对 TTL**，`ResetAt` 已给的绝对截止与 `Open` 档位都不受影响。这里只做搬运——
-// 判据（"哪些码算耗尽"）在 `internal/proxy` 的 `quotaCooldownFloor`，scheduler 不
-// 认识任何错误码。
-func (s *Scheduler) MarkResultWithCooldownFloor(accountID int64, kind rule.Kind, resetAt *time.Time, httpStatus int, errMsg string, model string, cooldownFloor time.Duration) {
 	v := s.view.Load()
 	if v == nil || v.StaticView() == nil {
 		return
@@ -1163,7 +1171,6 @@ func (s *Scheduler) MarkResultWithCooldownFloor(accountID int64, kind rule.Kind,
 		ResetAt:                  resetAt,
 		OccurredAt:               s.timeNow(),
 		CandidateFingerprint:     fp,
-		CooldownFloor:            cooldownFloor,
 	}
 	s.ruleEventsSubmitted.Add(1)
 	s.rule.Enqueue(ev)

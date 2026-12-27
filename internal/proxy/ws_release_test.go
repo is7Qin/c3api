@@ -35,7 +35,7 @@ const (
 
 // Existing round tests and benchmarks exercise the unconfigured relay path.
 func (r *round) observeWSFrame(p *Proxy, ctx context.Context, sel *api.Selection, reqModel string, groupID int64, f []byte) bool {
-	return r.observeWS(p, ctx, sel, reqModel, groupID, f, nil)
+	return r.observeWS(p, ctx, sel, reqModel, groupID, f, nil).business
 }
 
 // Keep the value-returning fixture for differential and allocation tests.
@@ -550,7 +550,7 @@ func TestWSRoundACKDeltaZeroAlloc(t *testing.T) {
 		want, _ := wsDecodedID([]byte(tc.id))
 		require.Zero(t, testing.AllocsPerRun(1000, func() {
 			var ack wsContObservation
-			if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, &ack) {
+			if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, &ack).business {
 				t.Fatal("lost delta")
 			}
 			if !ack.checked {
@@ -574,7 +574,7 @@ func BenchmarkWSRoundACK(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
 				var ack wsContObservation
-				if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, &ack) {
+				if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, &ack).business {
 					b.Fatal("lost delta")
 				}
 				if !ack.checked {
@@ -588,7 +588,7 @@ func BenchmarkWSRoundACK(b *testing.B) {
 		b.Run("nil/"+tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, nil) {
+				if !r.observeWS(p, ctx, sel, sel.Model, 10, tc.f, nil).business {
 					b.Fatal("lost delta")
 				}
 			}

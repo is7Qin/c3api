@@ -181,7 +181,7 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	}
 
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(body))
-	in.protocol = contProtocolREST
+	in.protocol, in.entered = contProtocolREST, start
 	in.skipDirect = route.caller == nil // 有路由、未注册 caller 时只准走转换补差。
 	var err error
 	in.media, err = inspectMedia(body, format, p.filesEnabled())
@@ -214,6 +214,8 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 			return
 		}
 	}
+	baseBody, baseTier := route.body, rm.tier
+prepareRoute:
 	if conv := d.conversion; conv != "" {
 		rm.plainModel = false // The converted wire body has its own model.
 		// 只在转换前注入 URL 模型，且覆盖为字符串（转换器只读字符串 model）。
@@ -284,6 +286,15 @@ func (p *Proxy) handleFormatWith(format domain.RequestFormat, fp formatParams, w
 	}
 	if in.prevID != "" || in.prevAmbiguous {
 		p.admitContinuation(&in, &d)
+	}
+	if scheduler.QuotaSource(d.sel).Due() {
+		p.reviewFirst(&in, &d, route.body, stream)
+		if d.sel != nil && route.format == format && d.conversion != "" {
+			// The direct lane lost review. Only its ordinary conversion fallback
+			// remains; do not leak the forced Responses tier into that lane.
+			route.body, rm.tier = baseBody, baseTier
+			goto prepareRoute
+		}
 	}
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(w, &in, &d, start)

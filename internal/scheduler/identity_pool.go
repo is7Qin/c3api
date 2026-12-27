@@ -108,6 +108,8 @@ type poolReclaim struct {
 	// config 本批次的账号配置快照（账号全集 → 当前出口 + 资源指令 + 批次代号）。
 	// nil = 本批次不携带配置（单元用例直接建池）。应用在锁外、与线程退役同一个批次。
 	config *accountConfig
+	// Old ordinary health records are retired by exact key and generation after unlocking.
+	clearHealth func()
 	// egress 本批次被摘出注册表的出口 client（EgressPool.Detach 的返回）：与配置
 	// 指令共享"锁内只收集、锁外才动系统调用"的纪律——关闭空闲连接可能在连接收尾上
 	// 等待，不能留在 publisher.mu 里。
@@ -129,6 +131,7 @@ func (b *poolReclaim) discard() {
 	b.Reclaim.Threads = nil
 	b.egress = nil
 	b.config = nil
+	b.clearHealth = nil
 }
 
 // run 执行收集到的副作用（必须在 publisher.mu 之外调用；nil 安全）。
@@ -152,6 +155,9 @@ func (b *poolReclaim) run() {
 			b.apply(b.config.batch)
 		}
 		b.config.markApplied()
+	}
+	if b.clearHealth != nil {
+		b.clearHealth()
 	}
 }
 

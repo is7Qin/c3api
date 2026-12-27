@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/aiclient"
 )
@@ -189,7 +190,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 
 	// 首帧校验后才准入账号。WS 只走直连；续接政策、精确钉选和预算与 REST 共用。
 	in := p.firstRoute(ctx, r, rm, reqID, reqModel, cap(first))
-	in.protocol, in.client = contProtocolWS, client
+	in.protocol, in.client, in.entered = contProtocolWS, client, start
 	in.media, err = inspectMedia(first, domain.FormatOpenAIResponsesWS, p.filesEnabled())
 	if err != nil {
 		_ = writeCodexInvalidBodyFrameMessage(ctx, client, err.Error())
@@ -203,6 +204,16 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 		p.admitContinuation(&in, &d)
 	}
 	queued := rm.pendingWS() != nil
+	st := attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forcedWire(),
+		wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0}
+	upstream := p.wsAttempt
+	if sel := d.sel; scheduler.QuotaSource(sel).Due() {
+		frame := prepareWSFirstFrame(st, sel, reqModel, false)
+		p.reviewFirst(&in, &d, frame, true)
+		if d.check != nil {
+			upstream = &wsAttempt{p: p, reviewFrame: frame}
+		}
+	}
 	if !p.promoteFirst(&in, &d) {
 		p.rejectFirst(nil, &in, &d, start)
 		if d.local == errAdmissionCancelled {
@@ -231,9 +242,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// Codex 拨号只有未集成（501）、本地拒绝和非判死、非 429 的 4xx 由
 	// handleCodexDialError 收尾；账号级终止交回循环判定能否换号。
 	p.failoverLoopWithPlan(ctx, w, r, domain.FormatOpenAIResponsesWS, reqID, groupID, start, reqModel, nil, d.sel, d.plan, d.attempt,
-		attemptState{client: client, firstTyp: firstTyp, first: first, stripTier: stripTier, forcedTier: rm.forcedWire(),
-			wsQueued: queued, hardContinuation: d.binding != nil || len(in.files) != 0},
-		p.wsAttempt, p.wsSink, true)
+		st, upstream, p.wsSink, true)
 }
 
 // wsAttempt HandleResponsesWS 的 attempt 实现（struct 方法 + 接口引用——不用
@@ -248,7 +257,10 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 // → dialErr 文本回退——纯落盘用途，不达用户帧）；**code==0 也回传 dialErr**
 // （M3：typed retry matrix 的 not_sent+network 判据要求 callErr 非 nil，吞掉
 // 会让代理/网络失败不迁移；循环本身不为 code==0 代发 Warn，gate Minor 2b 不变）。
-type wsAttempt struct{ p *Proxy }
+type wsAttempt struct {
+	p           *Proxy
+	reviewFrame []byte // private to a winning review, never set on the shared caller
+}
 
 func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
 	// 当前 hdr 恒 nil，未回收上游 Header，仅 fallback 生效；后续扩展透传后替换为真实透传
@@ -262,8 +274,18 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 		// 只有 relayWS 定时发 Ping，*sdkbridge.Stream 只转发。
 		// 首帧按**当次** sel 改写模型（故障转移换号时映射可能不同）；同一份字节
 		// 既给拨号（握手头与 Turn.First 的依据）又给 relay 写出——二者必须逐字节相同。
-		frame := prepareWSFirstFrame(st, sel, reqModel, false)
-		up, prep, facts, dialErr := p.dialCodexWS(r, sel, frame, st.retryDeadline)
+		opening, frame := r, a.reviewFrame
+		var cancelOpening context.CancelFunc
+		if frame == nil {
+			frame = prepareWSFirstFrame(st, sel, reqModel, false)
+		} else {
+			a.reviewFrame = nil // any allowed failover maps the original first frame anew
+			bounded, cancel := context.WithDeadlineCause(ctx, scheduler.QuotaCheckFor(sel).Deadline(), errGatewayUpstreamTimeout)
+			defer cancel()
+			cancelOpening = cancel
+			opening = r.WithContext(bounded)
+		}
+		up, prep, facts, dialErr := p.dialCodexWS(opening, sel, frame, st.retryDeadline)
 		if dialErr == nil {
 			// frameHook：每帧判死嗅探（唯一跨边界点——读帧成功后、usage
 			// 嗅探与 client.Write 前调用，即 relayWS 的 frameHook 调用序）；
@@ -289,10 +311,10 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			// zeroStatusFailureClass 分 timeout/network），与首帧转发失败同档。
 			buf := &bufferedTransport{wsRelayTransport: tr}
 			// 首帧必须先出网。Send 失败由 SDK 区分写前和写中；预读失败时写已成功。
-			if fwErr := relayWSFirstFrame(buf, r, st.firstTyp, frame); fwErr != nil {
+			if fwErr := relayWSFirstFrame(buf, opening, st.firstTyp, frame); fwErr != nil {
 				return p.codexFirstFrameFailed(r, reqID, groupID, start, sel, reqModel, st.client, fwErr)
 			}
-			fatalFrame, peekErr := buf.peekFirstFrame(ctx)
+			fatalFrame, peekErr := buf.peekFirstFrame(opening.Context())
 			if fatalFrame != nil {
 				// 死亡上报（与 relay 内 frameHook 唯一跨边界点同一调用，来源句柄
 				// 仍是本次连接的 prep）
@@ -301,6 +323,9 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			}
 			if peekErr != nil {
 				return 0, nil, nil, false, withRetryAdvice(peekErr, sdkbridge.RetryAdvice{Forbidden: true})
+			}
+			if cancelOpening != nil {
+				cancelOpening() // relay owns the same absolute deadline until the first terminal
 			}
 			// first=nil：首帧已在上方转发（预读需要它先出网）。clientFrameHook 显式
 			// nil：codex 面是 SDK 车道，不消费模板 request_patch（spec §3 矩阵）。
@@ -324,7 +349,12 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			// 统一处理（观测归 observeDispatchFailure）。callErr 必须带上：
 			// 账号级终止的判据就是它（sdkbridge.IsFatal），吞掉会让账号死亡退化成
 			// 一次普通连接失败。
-			return code, nil, nil, false, withRetryAdvice(callErr, sdkbridge.ResponsesRetryAdvice(callErr))
+			// An explicit quota 403 is completed by the loop, not the dial handler.
+			if _, quota := callErr.(*quotaRefusal); quota && eligible && code == http.StatusForbidden {
+				callErr = &codex403Failure{err: callErr, original: dialErr, prep: prep, rowXID: rowXID,
+					entry: sdkbridge.WSDial, transport: domain.CodexResponsesTransportWS, facts: facts}
+			}
+			return code, nil, nil, false, withRetryAdvice(callErr, sdkbridge.ResponsesRetryAdvice(dialErr))
 		}
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {

@@ -358,7 +358,7 @@ type StreamMapper struct {
 	dir domain.ProtocolConvert
 
 	started     bool // 已发出首事件（防御重复的 created/start）
-	done        bool // 已发出终止帧（防御重复的 completed/stop）
+	done        bool // 已产终态或结束映射（防御重复收尾；不代表上游成功）
 	messStopped bool // 源消息已结束；Chat 没有收到 delta 时并未交付终态（done 仍为假）
 	id          string
 	model       string
@@ -643,7 +643,7 @@ func (m *StreamMapper) closeOpenBlocks() []byte {
 // 可绑定 id 的权威（连续绑定键必须与真实响应对象 id 同源）。
 func (m *StreamMapper) BindableID() string { return m.id }
 
-// Done 报告终态，供代理判断后续读错是否发生在交付之后。EOF 收尾只用 FinishOnce。
+// Done 报告映射是否已收尾。判断后续读错是否在终态之后，应在 AbortOnce 前读取。
 func (m *StreamMapper) Done() bool { return m.done }
 
 // Finish 按方向返回**与目标 mapper 自产终止相同**的终止帧（流末补发用）：
@@ -656,7 +656,7 @@ func (m *StreamMapper) Done() bool { return m.done }
 //
 // **Finish 不承担幂等**：部分分支自身不置 m.done（ChatToResp 无条件返回
 // `data: [DONE]`、MessToResp 不查 done），连调两次就会重复产出收尾帧。补发终态
-// 一律调 `FinishOnce`（唯一幂等门）；`Done()` 只是"已交付过终态"的谓词，不是门。
+// 一律调 `FinishOnce`；与 `AbortOnce` 共用幂等门，`Done()` 只是谓词。
 func (m *StreamMapper) Finish() []byte {
 	switch m.dir {
 	case domain.ProtocolConvertMessToResp:
@@ -724,25 +724,26 @@ func (m *StreamMapper) Finish() []byte {
 	return nil
 }
 
-// FinishOnce 是流末补发终态的**唯一幂等门**：首次调用置位并返回 Finish() 的
-// 结果，其后恒 nil。
-//
-// **幂等只在这里**（Finish 是纯构造，见它的注释）：ChatToResp 无条件返回
-// `data: [DONE]`、MessToResp 自身不置 m.done ⇒ 直接连调 Finish 会重复产出收尾帧。
-// 调用方（代理的 `sserelay.Config.Terminal` 装配点、codex 转换适配层）一律接本
-// 方法，**不得**各自再写一版 `if Done() { return nil }`：`Done()` 是谓词
-// （"已交付过终态"，`terminalCloseOut` / `writeClientStreamError` 的 bool 形参
-// 用途），不是幂等门；把它当门用会连"没产过终态"的方向一起跳过（例如 gemini
-// 客户端的 JSON 数组模式要靠终止帧路径闭合 `]`）。
-//
-// 置位**必须在 Finish() 之后**：多数方向的收尾构造器自己检查 m.done，
-// 提前置位会让它们当场返回 nil。没有输出的空流同样在这里关闭。
-func (m *StreamMapper) FinishOnce() []byte {
+// FinishOnce 在干净 EOF 时补发终态。调用方不要再按 Done() 跳过收尾：即使
+// 返回 nil，Gemini 客户端的 JSON 数组模式仍要靠终止帧路径闭合 `]`。
+func (m *StreamMapper) FinishOnce() []byte { return m.finishOnce(false) }
+
+// AbortOnce 在失败时只关闭 Messages 客户端已打开的块，不补成功终态。
+// 错误信封由调用方写出；本方法与 FinishOnce 任一收尾后，再调均返回 nil。
+func (m *StreamMapper) AbortOnce() []byte { return m.finishOnce(true) }
+
+func (m *StreamMapper) finishOnce(abort bool) []byte {
 	if m.done {
 		return nil
 	}
-	out := m.Finish()
-	m.done = true // 必须置位：MessToResp / ChatToResp 分支自身不置 done
+	var out []byte
+	if !abort {
+		out = m.Finish()
+	} else if m.dir.Client() == domain.FormatAnthropic {
+		out = m.closeOpenBlocks()
+	}
+	// 多数收尾构造器自己检查 m.done，必须在 Finish() 后置位；空流也关闭。
+	m.done = true
 	return out
 }
 

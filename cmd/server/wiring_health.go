@@ -152,6 +152,7 @@ func newHealthFace(d healthDeps) *healthFace {
 		RotatePolicy:   identitypool.DefaultPolicy(),
 		Egress:         egressPool,
 		SlotSessions:   slotSessions,
+		QuotaQueue:     quotaQueue,
 		// 线程退休与配置批次应用都走同一张表：退线只退役会话线程，账号资源只按
 		// 控制器算好的**资源指令**（保留键集合 / 待删账号 / 批次代号）摘除——
 		// 表不认识账号全集，"账号不在全集即删除""直连必须保留"都在控制器侧

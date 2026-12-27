@@ -3,9 +3,8 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // Package sserelay 提供原始字节级 SSE relay：从 io.Reader 增量读取 SSE 帧，
-// 经 Mapper 变换后写入统一下行 owner Output（原样转发/自适应批量 Flush/静默
-// 保活），并以写出前回调 OnEvent 暴露原始事件信息（usage/图像计数/轮次钩子/
-// 续接入队；不参与转发决策）。读缓冲留 relay，写缓冲下沉 Output。
+// 经 Mapper 变换、OnEvent 采样，或由 ProcessFrame 统一处理，再写入下行 owner
+// Output（原样转发/自适应批量 Flush/静默保活）。读缓冲留 relay，写缓冲下沉 Output。
 package sserelay
 
 import (
@@ -86,9 +85,8 @@ func (e Event) EventName() []byte {
 // 的各切片仅在回调内有效（见 Event 注释），不得跨帧保留。存在 Mapper 时
 // OnEvent 始终见原始帧（转换不使用量提取失真）。
 //
-// 顺序：组帧 → BeforeEvent → 载荷检查 → Mapper（变换，可得 drop）→ OnEvent（原始 Event，
-// 无论是否 drop 都触发）→ 写出（drop 则不写）。全部 relay 调用点（含
-// converted）在此统一采集 TTFT/usage/图像计数/轮次钩子与续接入队。
+// 顺序：组帧 → BeforeEvent → 载荷检查 → Mapper → OnEvent → 写出。
+// Mapper drop 的帧仍触发 OnEvent。配置 ProcessFrame 时由它取代 Mapper 和 OnEvent。
 type OnEvent func(Event)
 
 type Config struct {
@@ -96,7 +94,11 @@ type Config struct {
 	// BeforeEvent 在载荷检查和 Mapper 前只读查看原帧（含 EOF 残帧）。返回错误
 	// 即停止，不观察或写出该帧、不释放暂存、不调 Terminal。不得保留 Event 内的切片。
 	BeforeEvent func(Event) error
-	// OnEvent 唯一写出前采样回调（取代旧 post-write Observer 语义）。
+	// ProcessFrame 非 nil 时取代 Mapper 和 OnEvent，由调用方一次完成判定、
+	// 映射与采样（含 drop 帧）。原样转发返回 e.Raw；drop 和缓冲生命周期同 Mapper。
+	// err 非 nil 立即停止，不暂存或写出本帧，也不调 Terminal。
+	ProcessFrame func(Event) (frame []byte, drop bool, err error)
+	// OnEvent 写出前采样回调。
 	OnEvent OnEvent
 	// Mapper 可选的逐帧转换器（协议转换）：nil = 原样转发（热路径零开销，
 	// 单帧一次 nil 判定）。非 nil 时每帧先经 Mapper 变换再写出；OnEvent 仍见
@@ -109,10 +111,9 @@ type Config struct {
 	// 释放暂存、再写当前帧**，本流此后直接转发（不再调用本回调）。nil = 关闭
 	// （原行为逐字不变；热路径只多一次布尔判定、零额外分配）。
 	//
-	// 调用点在 OnEvent 之后、写缓冲之前；参数视图同 OnEvent。**暂存的是 Mapper
-	// 之后的字节**（`out`）并 **copy 出池化/复用缓冲**（Event/Mapper 返回切片
-	// 生命周期仅本帧）。Mapper drop 帧（`out == nil`）既不暂存也不写出、也不调用
-	// 本回调（仍然触发 OnEvent）。
+	// 调用点在 OnEvent 或 ProcessFrame 之后、写缓冲之前；参数始终为原始 Event。
+	// 暂存映射后的字节并复制出池化/复用缓冲（返回切片生命周期仅本帧）。
+	// drop 或 nil 帧不暂存、不写出、也不调用本回调。
 	//
 	// 纯注释帧（不含 data 且不含 event 字段，判据见 holdComment）即使判据为 true
 	// 也不暂存、不原样转发，改为调用 Output.Heartbeat()：只置 Committed、不计业务
@@ -145,9 +146,9 @@ type Config struct {
 	// response.completed（含整段 output）也在数 MB。
 	MaxLineBytes int
 	// FailOnErrorPayload 打开「流内错误载荷 = 本流失败」判定（默认 false = 原样
-	// 转发，行为与旧版逐字一致）。打开后每个组好的帧在 Mapper/OnEvent/写出
-	// **之前**过一遍 AsPayloadError：命中 ⇒ 该帧**不写出**、不走 Mapper、不触发
-	// OnEvent，Relay 以 *PayloadError 返回（spec-inband-error-truth §3-2）。
+	// 转发，行为与旧版逐字一致）。打开后每个组好的帧在 ProcessFrame 或
+	// Mapper/OnEvent **之前**过一遍 AsPayloadError：命中 ⇒ 不调上述回调、不写出，
+	// Relay 以 *PayloadError 返回（spec-inband-error-truth §3-2）。
 	//
 	// 默认 false 是因为语义面按调用点逐个开关：转换子车道（protoconv 协议收尾
 	// 依赖该帧产出 closeOpenBlocks + event: error）与 images 车道（error 对象可能
@@ -161,8 +162,7 @@ type Config struct {
 
 type relay struct {
 	ctx   context.Context
-	w     http.ResponseWriter // 原始 dst：取消联动设写侧 deadline（方案 1）
-	out   *Output             // 统一下行 owner（写缓冲/保活/提交态）
+	out   *Output // 统一下行 owner（写缓冲/保活/提交态）
 	rb    *readBuf
 	frame *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
 	cfg   Config
@@ -383,7 +383,7 @@ var relayBufioPool = sync.Pool{
 	},
 }
 
-// Relay 把 src 的 SSE 流经 Mapper/OnEvent 转发到下行 owner。流结束 = EOF /
+// Relay 把 src 的 SSE 流逐帧处理并转发到下行 owner。流结束 = EOF / 处理失败 /
 // 读错误 / ctx 取消。cfg.Output 非 nil 时使用调用方构造的 Output（不 Release）；
 // nil 时自建一个（用 cfg.Interval/Cancel）并在结束时 Release。
 func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) error {
@@ -408,7 +408,6 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 
 	r := &relay{
 		ctx: ctx, cfg: cfg,
-		w:         out.w,
 		out:       out,
 		rb:        &rb.rb,
 		frame:     &rb.frame,
@@ -514,20 +513,24 @@ func (r *relay) run() error {
 				return pe
 			}
 		}
-		out := frame.Bytes()
-		if r.cfg.Mapper != nil {
-			mapped, drop := r.cfg.Mapper(raw)
-			if drop {
-				out = nil
-			} else {
-				out = mapped
+		out := raw.Raw
+		var drop bool
+		if r.cfg.ProcessFrame != nil {
+			var err error
+			out, drop, err = r.cfg.ProcessFrame(raw)
+			if err != nil {
+				return err
+			}
+		} else {
+			if r.cfg.Mapper != nil {
+				out, drop = r.cfg.Mapper(raw)
+			}
+			// 写出前采样：无论是否 drop 都触发（Mapper 之后、写缓冲之前）。
+			if r.cfg.OnEvent != nil {
+				r.cfg.OnEvent(raw)
 			}
 		}
-		// 写出前采样 seam：无论是否 drop 都触发（Mapper 之后、写缓冲之前）。
-		if r.cfg.OnEvent != nil {
-			r.cfg.OnEvent(raw)
-		}
-		if out != nil {
+		if !drop && out != nil {
 			if err := r.emit(raw, out); err != nil {
 				return err
 			}
@@ -630,7 +633,7 @@ func holdComment(ev Event) bool {
 //   - 判据 false ⇒ 先按到达顺序释放暂存、再写当前帧，本流此后不再暂存（释放后
 //     不再调用判据）。
 //
-// Mapper drop 帧（out == nil）不会到此处：既不暂存也不写出。
+// drop 或 nil 帧不会到此处：既不暂存也不写出。
 func (r *relay) emit(raw Event, out []byte) error {
 	h := &r.hold
 	if !h.on {
@@ -718,7 +721,8 @@ func (r *relay) startDeadlineWatcher() {
 			// ResponseController 沿 Unwrap 链下探到真实 writer 才能生效
 			// （无 Unwrap 的包装层 = ErrNotSupported 前置修复：
 			// middleware.statusWriter.Unwrap）。
-			_ = http.NewResponseController(r.w).SetWriteDeadline(time.Now())
+			// watcher 汇合后才 Release，out.w 在此期间不变。
+			_ = http.NewResponseController(r.out.w).SetWriteDeadline(time.Now())
 		case <-r.stopWatch:
 		}
 	}()

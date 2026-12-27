@@ -57,19 +57,21 @@ type recordedThrottle struct {
 	kind      rule.Kind
 	status    *int
 	message   string
-	// floor 是事件携带的**相对冷却下限**（`rule.Event.CooldownFloor`，0 = 无下限）。
-	// 记录它的原因只有一条：耗尽族（额度用完）与普通限流码走同一条 seed-429，
-	// 唯一区别就是这格事实（10m vs 30s 兜底）——不记就无法在规则事件层断言
-	// 「同一档位、不同下限」（spec upstream-error-attribution §9 V4）。
-	floor time.Duration
 }
 
 var testHealthSink = &recordingHealthSink{}
 
+func testRuleSinkOrRecorder() rule.HealthSink {
+	if testRuleSink != nil {
+		return testRuleSink
+	}
+	return testHealthSink
+}
+
 func (s *recordingHealthSink) Throttle(ev rule.Event, th domain.ThrottleAction) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.throttle = append(s.throttle, recordedThrottle{accountID: ev.AccountID, action: th, kind: ev.Kind, status: ev.HTTPStatus, message: ev.ErrorMessage, floor: ev.CooldownFloor})
+	s.throttle = append(s.throttle, recordedThrottle{accountID: ev.AccountID, action: th, kind: ev.Kind, status: ev.HTTPStatus, message: ev.ErrorMessage})
 	return nil
 }
 
@@ -146,11 +148,11 @@ func newTestProxyRules(t *testing.T, upstream string, format domain.RequestForma
 		UpstreamTimeout: 5 * time.Second, UpstreamStreamTimeout: 30 * time.Second,
 		UsageCapture: true,
 	}
-	re := rule.New(rule.Config{}, store, nil, testHealthSink, nil)
+	re := rule.New(rule.Config{}, store, nil, testRuleSinkOrRecorder(), nil)
 	require.NoError(t, re.Reload(context.Background()))
 	sched := scheduler.New(scheduler.Config{
 		SyncInterval: time.Hour,
-	}, noopLoader{accs: accs}, re, nil, nil, nil, nil)
+	}, noopLoader{accs: accs}, re, testRuntimeHealth, nil, nil, nil)
 	require.NoError(t, sched.InvalidateAllSync())
 	publishTestRoutes(t, sched)
 
@@ -318,4 +320,32 @@ func TestErrClassifyWSRelayNetworkSeed5s(t *testing.T) {
 	ri, ok := env.p.sched.Runtime(1)
 	require.True(t, ok)
 	require.Zero(t, ri.Concurrency, "并发槽必须释放")
+}
+
+func TestOrdinaryQuotaIsolation(t *testing.T) {
+	short := domain.Rule{Name: "short", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}, Then: domain.RuleThen{Throttle: &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeRetryAfter, DurationMs: new(int64(5000))}}}
+	for _, tc := range []struct {
+		name, wire string
+		rules      []domain.Rule
+		want       time.Duration
+	}{
+		{"static uncommitted", typOnlyExhaustionFrame, []domain.Rule{short}, 5 * time.Second},
+		{"static committed", sseData("", t6RespDelta) + inbandQuotaFrame, nil, 30 * time.Second},
+		{"ordinary 429", preDeliveryRateLimitFrame, nil, 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hr := newHealthReadback(t)
+			up, _ := newPreDeliveryUpstream(t, "/v1/responses", preDeliveryReply{200, tc.wire})
+			p := newTestProxyRules(t, up.URL, domain.FormatOpenAIResponses, tc.rules...)
+			postResponsesStream(t, p)
+			p.sched.FlushRules()
+			require.EqualValues(t, 1, p.sched.RuleEventsSubmitted())
+			states := hr.statesFor(t, 1)
+			require.Len(t, states, 1)
+			for key, state := range states {
+				require.Equal(t, scheduler.StateRetryAfter, state)
+				require.Equal(t, tc.want.Milliseconds(), hr.h.View()[key].TTLms)
+			}
+		})
+	}
 }

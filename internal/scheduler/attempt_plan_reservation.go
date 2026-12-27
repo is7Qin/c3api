@@ -2,6 +2,8 @@
 package scheduler
 
 import (
+	"time"
+
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -211,11 +213,18 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 	// 放行（占槽成功后）写入，避免被后续 CAS 失败候选污染。
 	var admittedFinance domain.SupplierFinance
 	var pinned *egressMember
+	var cur *accountSnapshot
+	var curAv *snapshotStatic
+	var admittedOrigin *QuotaOrigin
 	var rejected RejectionSet
 	var visited, excluded, incompatible int
 	var first *FirstReservation
+	var entered time.Time
 	if scan != nil {
 		first = scan.first
+		if first != nil && first.Pin == nil && (plan.route.Format == string(domain.FormatOpenAIResponses) || plan.route.Format == string(domain.FormatOpenAIResponsesWS)) {
+			entered = first.Entered
+		}
 	}
 	attempt, candidate, err := plan.reserve(scan, func(c CompiledCandidate) (CompiledCandidate, bool) {
 		if first != nil && first.Pin != nil {
@@ -290,9 +299,14 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 		// 健康判决按身份指纹 + K 双维围栏：指纹不匹配的记录不参与判决。
 		// c.Fingerprint 在放行后恒等于当前身份指纹——放行前提是
 		// planKeyOf(当前) == c.PlanKey，而指纹的每个入参都落在 planKey 内。
-		if s.health != nil && s.health.EffectiveState(av.acc.ID, q, c.Fingerprint, c.IdentityRevision) != StateReady {
-			rejected |= RejectHealth
-			return c, false
+		var origin *QuotaOrigin
+		if s.health != nil {
+			var state HealthState
+			state, origin = s.health.reservationHealth(HealthKey{av.acc.ID, q, c.Fingerprint, c.IdentityRevision}, av.acc.FailureEpoch, entered)
+			if state != StateReady && !(state == StateProbing && origin.Due() && credential.ChannelOf(av.tpl.CredentialType) == credential.ChannelCodex) {
+				rejected |= RejectHealth
+				return c, false
+			}
 		}
 		st := a.statePtr()
 		if st.status == domain.StatusDisabled {
@@ -316,6 +330,10 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			cur := a.runtime.concurrency.Load()
 			full := cur >= share && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1))
 			if full || tries == 2 {
+				if origin.Due() { // A review candidate never arms a capacity wait.
+					rejected |= RejectHealth
+					return c, false
+				}
 				rejected |= RejectBusy
 				if first != nil {
 					first.noteMiss(plan, a.runtime, av.acc.ID, int(limit), full)
@@ -338,6 +356,9 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 		// 每请求多一次堆分配，而这只是管理端展示用的观测值。
 		a.runtime.markUsed(s.timeNow())
 		admittedFinance = admittedFin
+		cur = a
+		curAv = av
+		admittedOrigin = origin
 		return c, true
 	})
 	if err != nil {
@@ -359,14 +380,6 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 	if !applyMapping {
 		mapped = candidate.RequestedModel
 		mappingMode = domain.ModelMappingModeInvalid
-	}
-	cur, ok := v.static.byID[candidate.AccountID]
-	if !ok || cur == nil {
-		return nil, Attempt{}, RejectStale
-	}
-	curAv := cur.static.Load()
-	if curAv == nil || curAv.tpl == nil {
-		return nil, Attempt{}, RejectStale
 	}
 	// 凭据通道在**装配点算一次**（一次 map 查表）：Selection 的续接政策位与
 	// claimCodexSession 的分支共用同一个值，热路径不重复查表。
@@ -429,7 +442,7 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 		// 租借同时冻结账号的身份代际 K 与判决代际 E：本次请求的凭据投影
 		// （Handle.Credential）与由此产生的一切凭据事件都以它们作来源版本（§3.3b-2 /
 		// spec 2026-11-28 §4.7），不再回读"当前"。
-		lease: leaseToken{acc: cur, identityRevision: curAv.acc.IdentityRevision, failureEpoch: curAv.acc.FailureEpoch},
+		lease: leaseToken{acc: cur, frozen: curAv, quota: admittedOrigin},
 		// 载荷摘要与 K/E **同一次视图读取**冻结（spec credential-rotation-propagation
 		// §N2）：SDK 侧据此判"凭据材料换代了"（AT 换代也换条目）。绝不在 Credential()
 		// 里再读快照——认领之后叶可能被替换，那会让内容与版本分属两代。

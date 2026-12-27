@@ -80,7 +80,12 @@ func (h *RuntimeHealth) Stats() any {
 	}
 	if v := h.view.Load(); v != nil {
 		st.Generation = v.gen
-		for _, e := range v.entries {
+		now := h.currentMs()
+		for k, row := range v.entries {
+			e, ok := row.projection(k, now)
+			if !ok {
+				continue
+			}
 			st.Records++
 			switch e.State {
 			case StateOPEN:

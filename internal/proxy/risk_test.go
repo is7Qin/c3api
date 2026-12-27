@@ -242,7 +242,13 @@ func TestRiskGatewayMarkers(t *testing.T) {
 				require.Equal(t, 1, calls.callsN(), w.Body.String())
 				if tc.step.status == http.StatusBadRequest {
 					require.Equal(t, http.StatusBadRequest, w.Code)
-					require.Equal(t, tc.step.body, w.Body.String())
+					if tc.name == "HTTP conflicting declarations" {
+						// Duplicate error objects are unsafe; neither may be exposed or marked.
+						require.Zero(t, p.sched.RuleEventsSubmitted())
+						require.JSONEq(t, `{"error":{"message":"upstream rejected request","type":"upstream_error"}}`, w.Body.String())
+					} else {
+						require.Equal(t, tc.step.body, w.Body.String())
+					}
 				}
 			}
 			switch tc.name {
@@ -287,6 +293,8 @@ func TestRiskHTTPOverWS(t *testing.T) {
 		fallback, want       bool
 	}{
 		{"precommit", siwcGuardPayload, flat, false, true},
+		{"unsafe duplicate", siwcGuardPayload, `{"type":"error","status":400,"error":{"code":"cyber_policy"},"error":{"code":"invalid_prompt"}}`, false, false},
+		{"confirmed quota", siwcGuardPayload, wsQuotaOuterRisk, false, false},
 		{"postcommit", siwcGuardPayload, flat, false, true},
 		{"converted", riskChat, flat, false, true},
 		{"nonstream", riskNonstream, flat, false, true},
@@ -328,6 +336,12 @@ func TestRiskHTTPOverWS(t *testing.T) {
 			w := riskPost(p, tc.payload, "session")
 			require.Len(t, ws.framesSnapshot(), 1)
 			switch {
+			case tc.name == "unsafe duplicate":
+				require.Equal(t, http.StatusBadRequest, w.Code)
+				require.JSONEq(t, `{"error":{"message":"upstream rejected request","type":"upstream_error"}}`, w.Body.String())
+			case tc.name == "confirmed quota":
+				require.Equal(t, http.StatusTooManyRequests, w.Code)
+				require.JSONEq(t, `{"error":{"message":"Rate limit exceeded. Please try again later.","type":"rate_limit_error"}}`, w.Body.String())
 			case tc.fallback:
 				require.Equal(t, 1, posts.callsN())
 				require.Equal(t, http.StatusBadRequest, w.Code)
@@ -404,7 +418,7 @@ func TestRiskWSDeclaration(t *testing.T) {
 	}{
 		{"plain error ignores response", `{"type":"error","status":400,"error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, 400, false},
 		{"plain error owns code", `{"type":"error","status":400,"error":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`, 400, true},
-		{"plain error keeps health", `{"type":"error","status":400,"code":"cyber_policy","response":{"error":{"code":"usage_limit_reached"}}}`, 429, true},
+		{"plain error keeps health", `{"type":"error","status":400,"code":"cyber_policy","response":{"error":{"code":"rate_limit_exceeded"}}}`, 429, true},
 		{"failed owns response", `{"type":"response.failed","error":{"code":"invalid_prompt"},"response":{"error":{"code":"cyber_policy"}}}`, 400, true},
 		{"rejected ignores sibling", `{"type":"response.rejected","error":{"code":"cyber_policy"},"response":{"error":{"code":"invalid_prompt"}}}`, 400, false},
 		{"failed ignores deeper code", `{"type":"response.failed","response":{"error":{"code":"invalid_prompt","error":{"code":"cyber_policy"}}}}`, 400, false},
@@ -520,7 +534,7 @@ func TestRiskWSTentative(t *testing.T) {
 		}
 		w := &wsGatedWrite{wsRelayTransport: tr, writes: 1, started: make(chan struct{}), release: make(chan struct{})}
 		done := make(chan error, 1)
-		go func() { done <- r.ws.creates.write(ctx, w, websocket.MessageText, nil, time.Now().UnixNano()) }()
+		go func() { done <- r.ws.creates.write(ctx, w, websocket.MessageText, nil, time.Now().UnixNano(), nil) }()
 		select {
 		case <-w.started:
 		case <-time.After(5 * time.Second):
@@ -546,7 +560,7 @@ func TestRiskWSTentative(t *testing.T) {
 		require.ErrorIs(t, <-done, tr.err)
 		r.resolveRaced(p, ctx, sel, "gpt-4o", 10, <-r.ws.raced.verdict)
 		if cached {
-			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, nil, time.Now().UnixNano()))
+			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, nil, time.Now().UnixNano(), nil))
 			require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted("next"))))
 			rows, errs := s.drain(t)
 			require.Empty(t, errs)
@@ -584,7 +598,7 @@ func TestRiskWSOverlappingCreates(t *testing.T) {
 		require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted(id))))
 	}
 	create := func() {
-		require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, []byte(wsRoundCreate), time.Now().UnixNano()))
+		require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, []byte(wsRoundCreate), time.Now().UnixNano(), nil))
 	}
 	reply("a")
 	create()
@@ -869,8 +883,8 @@ func TestRiskSettlementWSIdentity(t *testing.T) {
 	riskReady(t, e, "a/b")
 	typ, frame, err := msg.read()
 	require.NoError(t, err)
-	require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, typ, frame, msg.started))
-	ok, verdict, started := r.ws.creates.claim()
+	require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, typ, frame, msg.started, nil))
+	ok, verdict, started, _ := r.ws.creates.claim()
 	require.True(t, ok)
 	require.Nil(t, verdict)
 	require.Positive(t, started)
@@ -918,7 +932,7 @@ func TestRiskSettlementWSExpiry(t *testing.T) {
 			require.True(t, r.observeWSFrame(p, ctx, sel, "gpt-4o", 10, []byte(riskCompleted(id))))
 		}
 		create := func() {
-			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, []byte(riskWSCreate), time.Now().UnixNano()))
+			require.NoError(t, r.ws.creates.write(ctx, &firstWriteFailTransport{}, websocket.MessageText, []byte(riskWSCreate), time.Now().UnixNano(), nil))
 		}
 		reply("warm")
 		require.NotZero(t, r.ws.creates.identity)

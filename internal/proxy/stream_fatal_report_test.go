@@ -49,8 +49,7 @@ const codexWSIneligible403Frame = `{"type":"error","status":403,` +
 	`"message":"The ChatGPT user is not eligible for subscription sharing."}}`
 
 // codexWSQuotaNoStatusFrame 无 status 的配额耗尽帧（形状 #1/#6）：配额族**不判死**
-// （不进 SDK 的判死码表）⇒ 帧照原样成为 `event: error` SSE 字节，由 sserelay 的
-// 流内载荷判定收成 `*sserelay.PayloadError` ⇒ 429 + 10m 下限。
+// （不进 SDK 的判死码表）。SDK 保留额度拒绝事实，未提交时按 429 直接暂停。
 const codexWSQuotaNoStatusFrame = `{"type":"error","error":{"type":"invalid_request_error",` +
 	`"code":"subscription_sharing_usage_limit_exceeded","message":"` + inbandQuotaMsg + `"}}`
 
@@ -274,11 +273,7 @@ func TestStreamFatal4xxFoldCompletion(t *testing.T) {
 	}
 }
 
-// TestStreamFatalQuotaFrameNotReported（V4）：**无 status** 的 429 配额枚举帧
-// （形状 #1/#6）⇒ 无 fatal 上报，仍 429 + 10m 下限（既有正确行为，回归钉住）。
-//
-// 下限断言有两层：规则事件携带 `CooldownFloor`（10m，唯一生产者是耗尽族判据）与
-// 健康面读回 `StateRetryAfter` 且 `ExpiresAt-now ≥ 10m-5s`（下限真正生效）。
+// 无 status 的耗尽帧直接暂停，不走 fatal 或普通规则。
 func TestStreamFatalQuotaFrameNotReported(t *testing.T) {
 	testHealthSink.reset()
 	hr := newHealthReadback(t)
@@ -299,19 +294,17 @@ func TestStreamFatalQuotaFrameNotReported(t *testing.T) {
 	require.Equal(t, domain.Err429, row.ErrorType, "归因 429（序 1 载荷码表）")
 	require.Equal(t, http.StatusTooManyRequests, row.StatusCode)
 	require.NotNil(t, row.ErrorMessage)
-	require.Contains(t, *row.ErrorMessage, inbandQuotaMsg, "err_logs 必须含上游原文")
+	require.Equal(t, domain.ResponsesQuotaMessage, *row.ErrorMessage)
 
 	p.sched.FlushRules()
-	events := testHealthSink.eventsFor(10)
-	require.Len(t, events, 1, "失败账号恰一条规则事件；events=%+v", events)
-	require.Equal(t, rule.Kind429, events[0].kind, "健康 kind 与归因一致（429）")
-	require.Equal(t, 10*time.Minute, events[0].floor,
-		"耗尽族必须带 10m 相对冷却下限（普通限流码不带 ⇒ 30s 兜底）")
+	require.Zero(t, p.sched.RuleEventsSubmitted())
+	require.Empty(t, testHealthSink.eventsFor(10))
 
 	states := hr.statesFor(t, 10)
 	require.Len(t, states, 1, "失败账号必须有一条 health 记录")
-	for _, st := range states {
-		require.Equal(t, scheduler.StateRetryAfter, st, "seed-429 ⇒ RetryAfter 档（use_reset 缺失回落相对 TTL）")
+	for key, st := range states {
+		require.Equal(t, "*", key.Quality)
+		require.Equal(t, scheduler.StateRetryAfter, st)
 	}
 	var until time.Duration
 	for key, e := range hr.h.View() {
