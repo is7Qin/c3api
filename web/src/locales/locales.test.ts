@@ -87,6 +87,11 @@ const DYNAMIC_SENTINELS = [
   // 否则页面显示英文蛇形字段名。P5 新增的 retention 计数（usage_org_group_hourly
   // 分区 DROP）曾漏登记——这里显式钉住（与 P4 org_transfer 同型先例）。
   'ops.stats.last_dropped_org_group_partitions',
+  'ops.stats.shape_siwc_tool_drops',
+  'ops.stats.shape_siwc_harness_conversions',
+  'ops.stats.shape_siwc_choice_rejects',
+  'ops.stats.shape_siwc_search_rejects',
+  'ops.stats.shape_siwc_legacy_rejects',
   'ops.stats.ws_fallback_local_oversize',
   'ops.stats.ws_fallback_peer_1009',
   'ops.stats.ws_fallback_upgrade_426',

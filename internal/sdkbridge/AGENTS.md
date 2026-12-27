@@ -324,7 +324,10 @@
   落进其中之一）：
   - `conv_*` = SDK 会话簿计数（`BookStats`）+ `conv_local_rejects`（转换面本地拒绝，
     计数所有权在 proxy 的转发面，经 `ConversationWorkerConfig.LocalRejects` 注入）；
-  - `shape_*` = 进程级整形计数（`ShapeStats`）；
+  - `shape_*` = SDK 进程级整形计数（`ShapeStats`）。`shape_siwc_tool_drops`、
+    `shape_siwc_harness_conversions` 分别记录工具过滤、输入转换；`shape_siwc_choice_rejects`、
+    `shape_siwc_search_rejects`、`shape_siwc_legacy_rejects` 分别记录工具选择、工具发现历史、
+    旧历史拒绝。五键逐项读 SDK 快照，零值也返回，不按请求总数或 `conv_local_rejects` 推算；
   - `ws_fallback_*` = SDK 进程级 WS → HTTP 决策（`WSFallbackStatsSnapshot`，零值也返回）。
     每次选用 WS 的 `StreamBody` / `Responses` 调用至多计一次：`local_oversize` 写前
     本地判定超限，`peer_1009` 本条消息首个文本帧前对端以 1009 关闭，`upgrade_426`
@@ -335,9 +338,9 @@
     CountTokensUnsupported`（读口 `proxy.GeminiCountTokensUnsupported`），表示
     「请求正确、组里没有能承载该动作的模板」——既不是转换面拒绝（`conv_`），也不是
     上游故障（`error`）。
-- 键集合由 `book_stats_contract_test.go` 的**集合相等**门钉死（`want` 表里每个键
-  都要在，多一个少一个都红）；新增计数器必须同时改 `want` 表、openapi 注释与
-  `web/src/locales/{en,zh}.ts`。
+- 键集合由 `book_stats_contract_test.go` 的 SDK 反射与固定键表双向核对；新增计数器必须同步
+  固定键表、组合根接线测试、OpenAPI 注释、`web/src/locales/{en,zh}.ts` 与 `locales.test.ts`
+  的 `DYNAMIC_SENTINELS`。`TestConversationWorkerSIWCShapeDeltas` 经真实整形调用核对增量。
 
 ## 最近变更
 
@@ -588,13 +591,15 @@
 - 条目上的 E 与 K 一样**只单调抬升**（`ClientTable.Entry` 的同签名复用分支，
   `atomic.Load`/`Store`）：请求级证据仍用 `Prepared` 的冻结点，禁止在请求路径回读条目当前 E
   （机械门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 钉住三条请求级入口的实参形态）。
-- **平台面 body 整形只有一份**：字符串 `input` 包装、`input[]` 项白名单 / item `id`
+- **平台面 body 整形只有一份**：字符串 `input` 包装、`input[]` 项过滤 / item `id`
   剥除、`metadata` 删除、`reasoning_effort` 映射、`reasoning.effort` 的 `ultra`→`xhigh`、
-  `tools[]` 闭集白名单（`function`/`custom`/`web_search`/`namespace`）与成员白名单、
-  `web_search` 整工具删除与 `tool_choice` 清理（含**最终工具集合真值**）全在 SDK 的
-  `platformBody`；sdkbridge/proxy **不得**复制、枚举或缓存这些表，也不得在适配层改写
-  body——`boundary_gate_test.go` 钉住 import 边界。c3api 侧的职责只有「钉版 + 断言钉的
-  这版真的这么整形」（`TestSIWCPlatformBody*`）。
+  工具与历史整形、显式选择校验全归 SDK；sdkbridge/proxy **不得**复制、枚举或缓存这些表，
+  也不得改写 body。`boundary_gate_test.go` 钉住 import 边界，`TestSIWCPlatformBody*` 核对首发：
+  - 裸 `tool_search` 过滤，不补 `execution`；合法 client 声明与配对的工具发现历史原样保留，
+    结果可供 `allowed_tools` 限定选择。合法 `web_search.filters` 保留，未知扩展整项过滤，
+    不降级成裸搜索；直接选择 `namespace` 或过滤后无法满足的显式约束本地拒绝。
+  - `namespace` 缺说明补空串，保留子工具的 `defer_loading:true` 与 schema。明文任务样例的
+    `input` 先是空增量 `additional_tools`，后是承载任务的 user 数据。整形拒绝不出网。
 
 ## 验证
 

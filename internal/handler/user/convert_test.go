@@ -133,6 +133,17 @@ func TestUserErrLogSanitize(t *testing.T) {
 			require.Equal(t, tc.want, *e.ErrorMessage)
 		})
 	}
+	t.Run("SIWC 本地拒绝只向管理员显示诊断", func(t *testing.T) {
+		for _, diagnostic := range []string{
+			"invalid request body: siwc_choice_conflict", "invalid request body: siwc_search_history",
+			"invalid request body: siwc_legacy_history", "invalid request body: previous_response_not_found",
+		} {
+			row := errRow(domain.Err4xx, 400, diagnostic)
+			view := h.toAPIErrLog(row)
+			require.Equal(t, new("upstream rejected request"), view.ErrorMessage)
+			require.Equal(t, &diagnostic, row.ErrorMessage, "不覆盖原始诊断")
+		}
+	})
 }
 
 // TestUserErrLogSanitizeTransmitRule 透传规则不授权读取日志原文。

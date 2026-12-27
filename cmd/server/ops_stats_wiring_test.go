@@ -146,6 +146,8 @@ func TestConversationWorkerSatisfiesStatsProvider(t *testing.T) {
 		"conv_opens", "conv_conversation_cache_hits", "conv_queue_drops", "conv_save_turns_failures",
 		"conv_local_rejects", "cap_count_tokens_unsupported", "shape_anonymous", "shape_unknown_models",
 		"shape_incremental_reinjects", "shape_prewarms", "shape_prewarm_rejections",
+		"shape_siwc_tool_drops", "shape_siwc_harness_conversions", "shape_siwc_choice_rejects",
+		"shape_siwc_search_rejects", "shape_siwc_legacy_rejects",
 		"ws_fallback_local_oversize", "ws_fallback_peer_1009", "ws_fallback_upgrade_426", "ws_fallback_cooldown_bypass",
 	} {
 		_, present := m[k]

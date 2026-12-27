@@ -123,7 +123,8 @@ func preDeliveryMixedProxy(t *testing.T, upstream string, secondTpl *domain.Temp
 	}
 	re := rule.New(rule.Config{}, &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}, nil, testHealthSink, nil)
 	require.NoError(t, re.Reload(context.Background()))
-	pool := testEgressPool(http.DefaultTransport)
+	// 两条车道都只准访问本地替身，即使 SDK 意外放行第二跳。
+	pool := testEgressPool(newProxyOfficialRewriteTransport(upstream))
 	table := sdkbridge.NewBPSClientTable(pool)
 	sched := scheduler.New(scheduler.Config{
 		SyncInterval: time.Hour, Egress: pool, ClientResources: table,
@@ -304,36 +305,50 @@ func TestResponsesCommittedLocalReject(t *testing.T) {
 		requireCommitState(t, row, CommitNotSent)
 	})
 
-	t.Run("codex 本地拒绝（已提交）⇒ 只写一组 SSE 错误帧", func(t *testing.T) {
-		testHealthSink.reset()
-		up, u := newPreDeliveryUpstream(t, "/v1/responses",
-			preDeliveryReply{status: 200, body: preDeliveryPreludeScript})
-		store := &captureLogStore{}
-		tpl, acc := preDeliveryCodexAccount(20)
-		p, sink, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
-		// 本地拒绝在拨号前（SDK 整形拒绝，零出网）：适配层只需可构造，不注入重写传输。
-		p.codex = sdkbridge.NewCodex(nil, testEgressPool(nil), sdkbridge.NewClientTable(), sdkbridge.RotationDeps{})
-		pinPreDeliveryRoute(p, 10, 20)
-		srv, serverLogs := newPreDeliveryObservedServer(t, p)
+	for _, tc := range []struct {
+		name, fields, diagnostic string
+		siwc                     bool
+	}{
+		{"codex 本地拒绝（已提交）⇒ 只写一组 SSE 错误帧", `"input":42`, "invalid request body", false},
+		{"SIWC 工具冲突（已提交）⇒ 只写一组 SSE 错误帧", siwcBadChoice, "invalid request body: siwc_choice_conflict", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testHealthSink.reset()
+			up, u := newPreDeliveryUpstream(t, "/v1/responses",
+				preDeliveryReply{status: 200, body: preDeliveryPreludeScript})
+			store := &captureLogStore{}
+			tpl, acc := preDeliveryCodexAccount(20)
+			if tc.siwc {
+				tpl.CredentialType, acc.Ext = credential.TypeSIWC, siwcGuardExt(20, "at", "rt")
+			}
+			p, sink, _ := preDeliveryMixedProxy(t, up.URL, tpl, acc, store)
+			p.codex = sdkbridge.NewCodex(nil, testEgressPool(nil), sdkbridge.NewClientTable(), sdkbridge.RotationDeps{})
+			pinPreDeliveryRoute(p, 10, 20)
+			srv, serverLogs := newPreDeliveryObservedServer(t, p)
 
-		// input:42：api_key 第一跳原样转发；codex 第二跳 SDK 判 ErrInvalidRequestBody。
-		resp, body := postPreDeliveryServer(t, srv, `{"model":"gpt-4o","input":42,"stream":true}`)
-		require.Equal(t, 1, u.attempts(), "第二跳 codex 本地拒绝不出网（SDK 整形拒绝在拨号前）")
-		require.Equal(t, []string{"Bearer sk-10"}, u.authList())
-		requireCommittedErrorGroup(t, resp, body, serverLogs, codexInvalidBodyMsg)
+			before := ConvLocalRejects()
+			resp, body := postPreDeliveryServer(t, srv, `{"model":"gpt-4o","stream":true,`+tc.fields+`}`)
+			require.Equal(t, before+1, ConvLocalRejects())
+			require.Equal(t, 1, u.attempts(), "第二跳 codex 本地拒绝不出网（SDK 整形拒绝在拨号前）")
+			require.Equal(t, []string{"Bearer sk-10"}, u.authList())
+			requireCommittedErrorGroup(t, resp, body, serverLogs, "invalid request body")
+			frames := sseFrames(t, body)
+			require.Len(t, frames, 2)
+			require.JSONEq(t, `{"error":{"message":"invalid request body","type":"server_error"}}`, frames[0].Raw)
+			require.JSONEq(t, `{"code":"upstream_error","message":"invalid request body"}`, frames[1].Get("response.error").Raw)
 
-		rows := preDeliveryNativeRows(t, p, store)
-		require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, inbandTracks(rows),
-			"finishCodexInvalidBody 记录面不变；rows=%+v", rows)
-		row := inbandErrRow(t, rows)
-		require.Equal(t, domain.Err4xx, row.ErrorType)
-		require.Equal(t, http.StatusBadRequest, row.StatusCode)
-		requireCommitState(t, row, CommitNotSent)
-		require.NotNil(t, row.ErrorMessage)
-		require.Equal(t, codexInvalidBodyMsg, *row.ErrorMessage)
-		al := sink.snapshot()
-		require.Len(t, al, 1, "只有失败的第一跳落 attempt_logs（交接形态）")
-	})
+			rows := preDeliveryNativeRows(t, p, store)
+			require.Equal(t, logTracks{errs: 1}, inbandTracks(rows))
+			row := inbandErrRow(t, rows)
+			require.Equal(t, int64(20), row.AccountID)
+			require.Equal(t, domain.Err4xx, row.ErrorType)
+			require.Equal(t, http.StatusBadRequest, row.StatusCode)
+			requireCommitState(t, row, CommitNotSent)
+			require.NotNil(t, row.ErrorMessage)
+			require.Equal(t, tc.diagnostic, *row.ErrorMessage)
+			requireAttemptRow(t, sink.snapshot(), domain.ErrNetwork, 10)
+		})
+	}
 
 	t.Run("codex 未装配（已提交）⇒ 只写一组 SSE 错误帧", func(t *testing.T) {
 		testHealthSink.reset()

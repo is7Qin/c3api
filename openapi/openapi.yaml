@@ -8109,6 +8109,10 @@ components:
         #     shape_prewarm_rejections（预热收到 4xx/429，提交前返回）,
         #     shape_prewarm_redials（预热失败终态后重拨）, shape_prewarm_chained,
         #     shape_prewarm_unchained（预热成功后真实帧带 / 不带 previous_response_id）;
+        #     SDK 进程级 SIWC 整形决策（零值也返回，不是请求总数）:
+        #     shape_siwc_tool_drops（SIWC 工具过滤）, shape_siwc_harness_conversions（SIWC 输入转换）,
+        #     shape_siwc_choice_rejects（SIWC 工具选择拒绝）, shape_siwc_search_rejects（SIWC 工具发现历史拒绝）,
+        #     shape_siwc_legacy_rejects（SIWC 旧历史拒绝）;
         #     进程级 WS → HTTP 决策计数（SDK 每次 StreamBody / Responses 调用至多一项 +1，
         #     非 HTTP 实发或成功次数，零值也返回）: ws_fallback_local_oversize（写前本地判定超限）,
         #     ws_fallback_peer_1009（本条消息首个文本帧前对端以 1009 关闭）,
