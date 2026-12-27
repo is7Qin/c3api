@@ -166,7 +166,7 @@ type relay struct {
 	rb    *readBuf
 	frame *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
 	cfg   Config
-	hold  hold // 前导帧暂存（Config.HoldPrelude；on=false 时热路径只多一次判定）
+	hold  *hold // 前导帧暂存（归属 relayBufio；on=false 时热路径只多一次判定）
 
 	stopWatch chan struct{}  // 关闭后 deadline watcher 退出
 	wg        sync.WaitGroup // deadline watcher 汇合（替代 deadlineDone chan；spec 2026-08-15-gc-opt-ab）
@@ -180,53 +180,53 @@ const (
 	holdMaxBytes  = 256 << 10
 )
 
-// hold 前导帧暂存状态：只由 relay goroutine 独占（无锁；Output 既有互斥已覆盖
-// 写边界）。frames 存的是 **Mapper 之后字节的独立副本**——必须 copy 出池化/复用
-// 缓冲（frame 与 Mapper 返回值生命周期仅限本帧，根 AGENTS.md 反模式 #8）。
-// 释放/丢弃即失引用。
+// hold 由 relay goroutine 独占。每槽按需复制 Mapper 后的字节，不保留借用切片。
+// 槽随 relayBufio 复用，只有 slots[:n] 属于本流，顺序即写出边界。
 type hold struct {
-	// on 暂存仍在生效：首个非前导帧或超限后永久关闭。on 为 true ⇒
-	// cfg.HoldPrelude != nil（构造期由 Relay 保证，此后只会由 true 变 false）。
-	on     bool
-	frames [][]byte // 已暂存帧（到达顺序）
-	bytes  int      // 已暂存字节数（holdMaxBytes 判据）
+	on       bool // 首个非前导帧或超限后永久关闭
+	slots    [][]byte
+	n        int
+	bytes    int // 本流已暂存字节数（holdMaxBytes 判据）
+	capBytes int // 所有槽的总容量，含本流未用的尾槽
 }
 
 // reset 丢弃全部暂存（错误 / 取消 / 写失败 / 干净 EOF 无触发帧，以及流结束收尾）。
 func (h *hold) reset() {
-	for i := range h.frames {
-		h.frames[i] = nil
+	h.on, h.n, h.bytes = false, 0, 0
+	if h.capBytes > 64<<10 {
+		clear(h.slots)
+		h.capBytes = 0
 	}
-	h.frames = h.frames[:0]
-	h.bytes = 0
 }
 
-// release 按到达顺序写出全部暂存帧并丢弃暂存：无论写出成功与否都不再保留
-// （写失败由调用方传播，剩余暂存同样不得再写出）。
+// release 按到达顺序逐帧写出，写失败时剩余暂存同样不得再写出。
 func (h *hold) release(o *Output) error {
-	for i, f := range h.frames {
-		h.frames[i] = nil // 先失引用：写失败路径也不残留
-		if _, err := o.WriteFrame(f); err != nil {
-			h.frames, h.bytes = h.frames[:0], 0
+	defer h.reset()
+	for _, f := range h.slots[:h.n] {
+		if _, err := o.WriteFrame(f[:len(f):len(f)]); err != nil {
 			return err
 		}
 	}
-	h.frames, h.bytes = h.frames[:0], 0
 	return nil
 }
 
 // stage 复制并暂存本帧（copy 出池化/复用缓冲）。超限 ⇒ 先按序释放暂存、永久停用
 // 暂存，再直接写出本帧——降级为原有逐帧转发。
 func (h *hold) stage(o *Output, out []byte) error {
-	if len(h.frames) >= holdMaxFrames || h.bytes+len(out) > holdMaxBytes {
-		h.on = false
+	if h.n >= holdMaxFrames || len(out) > holdMaxBytes-h.bytes {
 		if err := h.release(o); err != nil {
 			return err
 		}
 		_, err := o.WriteFrame(out)
 		return err
 	}
-	h.frames = append(h.frames, append([]byte(nil), out...))
+	if h.n == len(h.slots) {
+		h.slots = append(h.slots, nil)
+	}
+	buf := h.slots[h.n]
+	h.slots[h.n] = append(buf[:0], out...)
+	h.capBytes += cap(h.slots[h.n]) - cap(buf)
+	h.n++
 	h.bytes += len(out)
 	return nil
 }
@@ -367,14 +367,15 @@ func (b *readBuf) release() {
 	}
 }
 
-// relayBufio 池化的逐流读侧缓冲组：读缓冲 + 帧组装缓冲（写侧已下沉 Output，
-// 由 Output 自带写 bufio）。帧缓冲随组复用（Reset 保容量）。
+// relayBufio 池化的逐流缓冲组：读缓冲 + 帧组装缓冲 + 前导帧暂存（写侧由
+// Output 自带写 bufio）。
 //
 // 流结束解除对 src 的引用后归还——watcher goroutine 在 stopWatcher 汇合后才
 // 归还，无并发复用。
 type relayBufio struct {
 	rb    readBuf
 	frame bytes.Buffer
+	hold  hold
 }
 
 var relayBufioPool = sync.Pool{
@@ -398,6 +399,7 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 	rb.rb.reset()
 	rb.rb.src = &ctxReader{ctx: ctx, r: src}
 	rb.frame.Reset()
+	rb.hold.on = cfg.HoldPrelude != nil
 
 	out := cfg.Output
 	owned := false
@@ -411,7 +413,7 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 		out:       out,
 		rb:        &rb.rb,
 		frame:     &rb.frame,
-		hold:      hold{on: cfg.HoldPrelude != nil},
+		hold:      &rb.hold,
 		stopWatch: make(chan struct{}),
 	}
 	// goroutine 启动前 Add——此后 wg.Wait 恒安全（无 Add/Wait 竞态）
@@ -635,7 +637,7 @@ func holdComment(ev Event) bool {
 //
 // drop 或 nil 帧不会到此处：既不暂存也不写出。
 func (r *relay) emit(raw Event, out []byte) error {
-	h := &r.hold
+	h := r.hold
 	if !h.on {
 		_, err := r.out.WriteFrame(out)
 		return err
@@ -646,7 +648,6 @@ func (r *relay) emit(raw Event, out []byte) error {
 		}
 		return h.stage(r.out, out)
 	}
-	h.on = false
 	if err := h.release(r.out); err != nil {
 		return err
 	}
