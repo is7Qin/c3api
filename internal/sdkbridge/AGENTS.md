@@ -15,7 +15,12 @@
     槽位路径由 `ThreadHandle.identity` 按 `Frame` 组装；WS 拨号
     `DialCall` 经 `wsIdentity` 传入 `WithConversation(book, req, frame)` 或 `WithFirstFrame(frame)`，
     `DialPrepared` 追加出口 `WithTransport`。只有网关 `relayWS` 定时发 Ping（30s，Pong 超时 10s）；
-    读帧空闲上限由 SDK 默认值控制，Ping/Pong 不续期。
+    原生 WS 每次 `Recv` 仍用 SDK 默认 300s 读空闲上限（客户端预算，不是服务端断开保证），Ping/Pong 不续期。
+  - `clientOnEgress` 在构造时统一传 `WithWSGenerationDeadline()`，不覆盖读空闲上限。
+    SDK 仅对 SIWC `StreamBody` 的 WS 臂生效：调用方 ctx 有截止时间且 `Done` 非 nil，首个
+    `response.*` 为 `response.created` 且下一条数据是 `response.in_progress` 时，仅下一次
+    取帧免读空闲上限，已排队的数据也会消耗这次机会。取消和原请求总期限不变；即使不是摘要
+    请求，上游静默也可能占用连接直到该期限。HTTP（含回退）、聚合、预热和原生 WS 不变。
   - **会话簿的取舍在选号侧，不在本层**（spec `platform-session-sticky-slots` §2.4）：
     SIWC 打平台面（`store=false`，原生 WS 仅同连接临时续接），SDK 对「平台面 +
     WithConversation」是**显式拒绝**（`ErrSIWCProfileUnsupported`），且那个错误不是

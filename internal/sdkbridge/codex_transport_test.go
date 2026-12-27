@@ -6,9 +6,13 @@ package sdkbridge
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -148,6 +152,44 @@ func TestCodexTransportMapping(t *testing.T) {
 	for _, tc := range cases {
 		require.Equal(t, tc.want, codexTransport(tc.in), "codexTransport(%q)", string(tc.in))
 	}
+}
+
+// SDK 用虚拟时钟验证等待时序；这里钉住实际构造实参，不能用全局放宽读空闲来替代。
+func TestCodexWSGenerationDeadlineWiring(t *testing.T) {
+	fset := token.NewFileSet()
+	path := filepath.Join(moduleRoot(t), selfPkgDir, "codex.go")
+	file, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	require.NoError(t, err)
+
+	var constructor *ast.CallExpr
+	var generationOptionCount, idleOverrideCount int
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || !isCodexMethod(fn) || fn.Name.Name != "clientOnEgress" {
+			continue
+		}
+		for node := range ast.Preorder(fn.Body) {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			switch exprText(fset, call.Fun) {
+			case "codexsdk.NewHTTPClient":
+				require.Nil(t, constructor)
+				constructor = call
+			case "codexsdk.WithWSIdleTimeout":
+				idleOverrideCount++
+			}
+		}
+	}
+	require.NotNil(t, constructor)
+	for _, arg := range constructor.Args {
+		if exprText(fset, arg) == "codexsdk.WithWSGenerationDeadline()" {
+			generationOptionCount++
+		}
+	}
+	require.Equal(t, 1, generationOptionCount)
+	require.Zero(t, idleOverrideCount)
 }
 
 // TestCodexStreamBodyTransportReachesChosenLeg 流式面组合用例（本轮最重要的门禁）：

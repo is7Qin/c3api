@@ -750,15 +750,13 @@ func (a *Codex) clientOnEgress(p Prepared, eg *egress.Client, transport domain.C
 			// (TransportHTTP) 与"不注入"等价，而不写 if 分支的原因正是要让"注入点
 			// 被删掉"这种变异在组合用例里现红（删了它，ws 臂会静默跑 HTTP）。
 			codexsdk.WithResponsesTransport(codexTransport(transport)),
+			// SDK 仅对 SIWC StreamBody 的 WS 臂放宽一次生成等待：匹配开场事件后，
+			// 下一次取帧只受调用方已有的取消和总期限约束；没有期限则不放宽。
+			codexsdk.WithWSGenerationDeadline(),
 			// G6：**必须**开 WS 连接复用。SDK 默认 0 = 每请求一条新连接；不接这一行，
 			// S1（连接身份去 ts）带来的"可复用"就只是潜力，实际上零复用。
-			//
-			// 复用面由 SDK 的**读空闲上限**兜底（默认 300s = 上游
-			// DEFAULT_STREAM_IDLE_TIMEOUT_MS；只计"一次取帧等待里没有任何可交付帧"，
-			// Ping/Pong 不续命）：超时即退役该连接（不归还、不重试），同 key 的下一请求
-			// 重新拨号。所以这里**不要**再传 WithWSIdleTimeout 放宽（上游自己 5 分钟就断），
-			// 也不要用 WithTimeout 替代——那是整段请求的硬上限，会切断长流。缓存里的空闲
-			// 连接不在等待、不计时；取用时才开始算。
+			// 其余取帧沿用 SDK 默认 300s 读空闲上限（客户端预算，不是服务端断开保证）。
+			// 缓存中不计时；取帧超时即退役连接，不重试，同 key 的下一请求重新拨号。
 			codexsdk.WithWSConnCache(cache),
 			codexsdk.WithWSFallbackObserver(a.onWSFallback),
 		)
@@ -1303,11 +1301,8 @@ func fromSDKUsage(u *codexsdk.UsageStatus) *domain.CodexUsageSnapshot {
 //     链，Refreshed 语义保留：已轮转重连一次仍失败 → 网关避免双份刷新）
 //   - 其余错误交给 translateError；账号级 fatal 去重上报并原样返回，是否换号由网关决定。
 //
-// 读帧空闲上限（仅 WS）不在这里设：SDK 默认 5 分钟（对齐上游
-// DEFAULT_STREAM_IDLE_TIMEOUT_MS；只计"一次取帧等待里没有任何可交付帧"，Ping/Pong
-// 不续命），由 SDK 单点拥有。**不要**用 codexsdk.WithTimeout 或调用方 ctx 期限替代
-// 它——那是整段请求的硬上限，会把长流切成 DeadlineExceeded；也不要在 opts 里放宽
-// WithWSIdleTimeout：上游自己 5 分钟就断，网关宽于上游只会攒死连接。
+// 原生 WS 的每次 Recv 仍用 SDK 默认 300s 读空闲上限（客户端预算，不是服务端断开保证）。
+// Ping/Pong 不续期，轮间静默超限也会关闭会话。HTTP→WS 的生成等待例外不适用于此处。
 func (a *Codex) DialPrepared(ctx context.Context, p Prepared, eg *egress.Client, id codexsdk.Identity, opts ...codexsdk.Option) (*codexsdk.Client, error) {
 	e := p.entry
 	if e == nil {
