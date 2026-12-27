@@ -507,6 +507,14 @@ func TestRelayReaderErrorPropagates(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRelayDeadlineBeforeReadHasNoCause(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	err, masked := RelayWithReadCause(ctx, httptest.NewRecorder(), &errorReader{err: errors.New("unread")}, Config{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, masked)
+}
+
 type errorReader struct{ err error }
 
 func (r *errorReader) Read([]byte) (int, error) { return 0, r.err }

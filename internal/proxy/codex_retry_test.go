@@ -41,6 +41,7 @@ const (
 type retryFixture struct {
 	admissionFixture
 	errs       captureLogStore
+	failures   fakeFailureStore
 	health     retryHealthSink
 	bpsTable   *sdkbridge.BPSClientTable
 	codexTable *sdkbridge.ClientTable
@@ -129,7 +130,7 @@ func newRetryFixtureWithProxy(t testing.TB, rt http.RoundTripper, transport doma
 	cfg := Config{MaxBodySize: 1 << 20, FailoverAttempts: 3, UpstreamTimeout: 15 * time.Second, UpstreamStreamTimeout: 20 * time.Second, UsageCapture: true, ConcurrencyWaitTimeout: time.Second, MaxWaiting: 4}
 	rec := usage.New(usage.UsageConfig{BatchSize: 100, FlushInterval: time.Hour, QuotaFlushInterval: time.Hour}, &f.logs, nil)
 	errlog := usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, &f.errs, nil)
-	codex := sdkbridge.NewCodex(sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &fakeFailureStore{}, Failer: s}), pool, f.codexTable, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
+	codex := sdkbridge.NewCodex(sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &f.failures, Failer: s}), pool, f.codexTable, sdkbridge.RotationDeps{}, sdkbridge.Options{WSFallbackObserver: CaptureCodexWSFallback})
 	f.Proxy = New(cfg, s, rec, nil, auth, nil, nil, errlog, Deps{Codex: codex})
 	require.NoError(t, s.InvalidateAllSync())
 	publishTestRoutes(t, s)

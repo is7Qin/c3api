@@ -213,6 +213,7 @@ type attemptState struct {
 	stream         bool // 流式标志（读请求阶段提取，恒定）
 	stripTier      bool
 	wsQueued       bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
+	writeExpired   bool // any previous or current watcher expired this HTTP wire
 	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool
@@ -432,6 +433,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		var latency time.Duration
 		var advice recoveryEvidence
 		var correction sdkbridge.InputCorrection
+		var pressure wsPressure
 		if handled {
 			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			if callErr == nil {
@@ -446,7 +448,12 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			latency = time.Since(callStart)
 			// Capture authorization only from the direct handoff, before any unwrap.
 			correction = currentCorrection(callErr)
-			callErr = unwrapPreDelivery(callErr, st)
+			var committed bool
+			if dispatch != nil && dispatch.handoff != nil {
+				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
+				st.writeExpired = st.writeExpired || dispatch.handoff.writeExpired
+			}
+			callErr = unwrapPreDelivery(callErr, st, committed)
 			callErr, advice = unwrapRecoveryEvidence(callErr)
 			last403, _ = callErr.(*codex403Failure)
 			if last403 != nil {
@@ -477,8 +484,12 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// Keep the real dispatch separate from the client-facing classification.
 		// Only the ingress context can establish a disconnect, not the shared budget.
 		failure := retryOutcomeForAttempt(attempt, code, callErr, ctx)
+		failure.localPressure = pressure.reason != "" && code == 0 && failure.IsFailed()
 		last = p.classifyFailoverAttempt(ctx, sel, failure, respBody, callErr)
-		advice.veto = advice.veto || last.face == localRejection
+		advice.veto = advice.veto || last.face == localRejection || last.localPressure
+		if last.localPressure {
+			last.message = pressure.diagnostic(last.message)
+		}
 		in := recoveryInput{
 			outcome: failure, remaining: maxAttempts - dispatched, evidence: advice,
 			classified: last.kind == rule.Kind429 || last.face == upstreamRejection, punish: last.punish,
@@ -499,7 +510,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 
 		// Cancellation was already classified. A first-hop proxy fault affects
 		// only that egress, not the account, even if the client now disconnects.
-		isolated := last.kind == rule.KindNetwork && scheduler.NoteProxyFailure(&plan, callErr, time.Now())
+		isolated := !last.localPressure && last.kind == rule.KindNetwork && scheduler.NoteProxyFailure(&plan, callErr, time.Now())
 		if last.quota != nil {
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, last.quota)
 		} else if last.punish && !isolated {
@@ -528,9 +539,11 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			review.Finish(ctx, false)
 			review = nil
 			if cancelRetry != nil {
-				// The relay and its deadline watcher have joined. A handoff must
-				// not leave this attempt's write deadline on the next provider.
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+				// Clear the review deadline for handoff, never an immediate
+				// deadline the joined relay watcher already set on this wire.
+				if !st.writeExpired {
+					_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+				}
 				cancelRetry()
 				dispatchCtx, cancelRetry = ctx, nil
 			}
@@ -609,13 +622,14 @@ func (p *Proxy) failoverPrecheckPrice(ctx context.Context, format domain.Request
 // The disposition describes the failure, not permission to dispatch. Only
 // ordinary 429 keeps the same rule verdict for health, recovery and exhaustion.
 type attemptDisposition struct {
-	status  int
-	message string
-	then    domain.RuleThen
-	kind    rule.Kind
-	quota   *quotaRefusal
-	punish  bool
-	face    failureFace
+	status        int
+	message       string
+	then          domain.RuleThen
+	kind          rule.Kind
+	quota         *quotaRefusal
+	punish        bool
+	localPressure bool
+	face          failureFace
 }
 
 type failureFace uint8
@@ -668,6 +682,9 @@ func (p *Proxy) classifyFailoverAttempt(ctx context.Context, sel *api.Selection,
 		}
 	}
 	d.then, d.punish = p.failoverRule(sel, d.kind, d.status, d.message)
+	if failure.localPressure {
+		d.localPressure, d.punish = true, false
+	}
 	return d
 }
 
@@ -734,7 +751,9 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 	lastCode, lastErrMsg := last.status, last.message
 	et := attemptErrorType(lastCode, lastErr, false)
 	then := last.then
-	if last.kind != rule.Kind429 {
+	// Local pressure already has the safe rule verdict. Its private queue
+	// diagnostics must not become rule inputs.
+	if last.kind != rule.Kind429 && !last.localPressure {
 		kind := last.kind
 		if last.face == accountFatalAudit {
 			kind = failoverRuleKind(lastCode, lastErr)
@@ -769,6 +788,18 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 	if last.quota != nil {
 		sink.writeQuota(w, st, notBefore)
 		return
+	}
+	if last.localPressure && ctx.Err() != nil {
+		return
+	}
+	if last.localPressure && !st.writeExpired {
+		// Output has been released. Bound the single final sink (including
+		// net/http's buffered flush), never another attempt or a dead wire.
+		deadline := time.Now().Add(managedWSWriteTimeout)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(deadline)
 	}
 	// 公开面只接受规则文案或本跳可公开的拒绝。兜底取原码，不读私有诊断。
 	msg, custom := rule.UnifiedMessage(then, "")
