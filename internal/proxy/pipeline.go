@@ -366,6 +366,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	// A review deadline belongs to this attempt only. Native WS bounds the
 	// opening and first round separately so the relay can outlive the check.
 	dispatchCtx := ctx
+	var reviewDeadline time.Time
 	review := scheduler.QuotaCheckFor(sel)
 	if review != nil && st.client == nil {
 		bounded, cancel := context.WithDeadlineCause(ctx, review.Deadline(), errGatewayUpstreamTimeout)
@@ -373,7 +374,9 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// Write and Flush do not observe ctx. Arm once, before the relay's
 		// cancellation watcher can shorten the deadline. On handled exits
 		// net/http owns the final buffered flush and connection reset.
-		_ = http.NewResponseController(w).SetWriteDeadline(review.Deadline())
+		if http.NewResponseController(w).SetWriteDeadline(review.Deadline()) == nil {
+			reviewDeadline = review.Deadline()
+		}
 	}
 	for dispatched := 1; dispatched <= maxAttempts; dispatched++ {
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
@@ -539,10 +542,11 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			review.Finish(ctx, false)
 			review = nil
 			if cancelRetry != nil {
-				// Clear the review deadline for handoff, never an immediate
-				// deadline the joined relay watcher already set on this wire.
-				if !st.writeExpired {
+				// Pressure stops here, even before Output exists. Keep the
+				// absolute guard through Finish and the final sink, never a retry.
+				if !last.localPressure && !st.writeExpired {
 					_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+					reviewDeadline = time.Time{}
 				}
 				cancelRetry()
 				dispatchCtx, cancelRetry = ctx, nil
@@ -596,7 +600,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		return
 	}
-	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, last, lastErr, lastHdr, lastBody, st, sink, lastNotBefore)
+	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, last, lastErr, lastHdr, lastBody, st, sink, lastNotBefore, reviewDeadline)
 	if last403 != nil && last.quota != nil {
 		last403.observe(p.codex, reqID)
 	}
@@ -747,7 +751,7 @@ func (d attemptDisposition) writeRejection(w http.ResponseWriter, st attemptStat
 
 // writeFailoverExhausted renders only the last real dispatch. A fresh lookup
 // here is response-only: it cannot change health or the recovery action.
-func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, last attemptDisposition, lastErr error, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, notBefore time.Time) {
+func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, last attemptDisposition, lastErr error, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, notBefore, reviewDeadline time.Time) {
 	lastCode, lastErrMsg := last.status, last.message
 	et := attemptErrorType(lastCode, lastErr, false)
 	then := last.then
@@ -799,7 +803,9 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 			deadline = d
 		}
-		_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+		if reviewDeadline.IsZero() || deadline.Before(reviewDeadline) {
+			_ = http.NewResponseController(w).SetWriteDeadline(deadline)
+		}
 	}
 	// 公开面只接受规则文案或本跳可公开的拒绝。兜底取原码，不读私有诊断。
 	msg, custom := rule.UnifiedMessage(then, "")

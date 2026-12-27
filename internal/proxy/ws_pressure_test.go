@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1361,6 +1362,54 @@ func TestWSPressureWriteDeadlineBeforeOpen(t *testing.T) {
 	})
 }
 
+type pressureReviewConn struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *pressureReviewConn) SetWriteDeadline(at time.Time) error {
+	c.deadlines = append(c.deadlines, at)
+	return c.Conn.SetWriteDeadline(at)
+}
+
+// Prewarm pressure stops before Output exists. The review itself armed the
+// downstream wire, so an elapsed review cannot grant the final sink more time.
+func TestWSPressureQuotaReviewBeforeOpen(t *testing.T) {
+	ws := &codexWSUpstream{last: 200, prewarmScript: pressureFrames(retryDelta)}
+	up := newCodexWSServer(t, ws)
+	base := gateReplayWrite(newFirstFrameGuardTransport(t, up.URL), false, nil)
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil {
+			resp.Body.(*replayWriteBarrier).afterClose = func() error { <-r.Context().Done(); return nil }
+		}
+		return resp, err
+	})
+	mr := miniredis.RunT(t)
+	f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "ws", codexPATExt(10, "fixture"), nil)
+	f.cfg.UpstreamStreamTimeout = 3 * time.Second
+	now := suspendForReview(t, mr, f)
+	_, flow := wireObserverHarness(t, f.Proxy)
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	wire := &pressureReviewConn{Conn: server}
+	w := &reviewPipeWriter{ResponseRecorder: httptest.NewRecorder(), conn: wire}
+	watchdog := time.AfterFunc(5*time.Second, func() { _ = client.Close() })
+	defer watchdog.Stop()
+	AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+	require.Len(t, ws.prewarmsSnapshot(), 1)
+	require.Empty(t, ws.framesSnapshot())
+	require.Equal(t, domain.ErrTimeout, f.drain(t, 1, 0).ErrorType)
+	requirePressureFlow(t, f, flow.snapshot(), 1, false, false)
+	stage, until, next := reviewRecord(t, hr)
+	require.EqualValues(t, 1, stage)
+	require.Zero(t, until)
+	require.Equal(t, now.Add(10*time.Minute).UnixMilli(), next)
+	require.Len(t, wire.deadlines, 1, "never clear or renew the elapsed pre-arm")
+	require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
+}
+
 func TestWSPressureWriteDeadlineAcrossAttempts(t *testing.T) {
 	for _, lane := range []string{"codex_http", "static", "converted"} {
 		t.Run(lane, func(t *testing.T) {
@@ -1414,7 +1463,7 @@ func TestWSPressureWriteDeadlineAcrossAttempts(t *testing.T) {
 }
 
 func TestWSPressureWriteDeadlineSink(t *testing.T) {
-	for _, mode := range []string{"json", "heartbeat", "request", "canceled", "expired", "other_failure"} {
+	for _, mode := range []string{"json", "heartbeat", "request", "review_earlier", "review_later", "canceled", "expired", "other_failure"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				f := newRetryFixture(t, roundTripperFuncProxy(func(*http.Request) (*http.Response, error) {
@@ -1429,7 +1478,14 @@ func TestWSPressureWriteDeadlineSink(t *testing.T) {
 				last := attemptDisposition{localPressure: mode != "other_failure"}
 				cause := error(io.ErrUnexpectedEOF)
 				start := time.Now()
+				var reviewDeadline time.Time
 				switch mode {
+				case "review_earlier", "review_later":
+					reviewDeadline = start.Add(3 * time.Second)
+					if mode == "review_later" {
+						reviewDeadline = start.Add(20 * time.Second)
+					}
+					require.NoError(t, w.SetWriteDeadline(reviewDeadline))
 				case "heartbeat":
 					st.delivery = &streamDelivery{committed: true}
 				case "request":
@@ -1451,7 +1507,7 @@ func TestWSPressureWriteDeadlineSink(t *testing.T) {
 				watchdog := time.AfterFunc(12*time.Second, func() { client.Close() })
 				defer watchdog.Stop()
 				before := time.Now()
-				f.writeFailoverExhausted(ctx, w, st.format, "write", 10, start, "gpt-4o", &api.Selection{AccountID: 1}, 1, last, cause, nil, nil, st, &httpSink{}, time.Time{})
+				f.writeFailoverExhausted(ctx, w, st.format, "write", 10, start, "gpt-4o", &api.Selection{AccountID: 1}, 1, last, cause, nil, nil, st, &httpSink{}, time.Time{}, reviewDeadline)
 				switch mode {
 				case "canceled", "expired":
 					require.Zero(t, time.Since(before))
@@ -1461,7 +1517,7 @@ func TestWSPressureWriteDeadlineSink(t *testing.T) {
 					require.Equal(t, 12*time.Second, time.Since(before))
 				default:
 					limit := 10 * time.Second
-					if mode == "request" {
+					if mode == "request" || mode == "review_earlier" {
 						limit = 3 * time.Second
 					}
 					require.Equal(t, limit, time.Since(before))
