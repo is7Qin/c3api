@@ -228,13 +228,15 @@ func TestResponsesProtocolPrelude(t *testing.T) {
 		name := gjson.Get(prefix, "type").Str
 		for _, tc := range []struct{ code, frame string }{
 			{"context_length_exceeded", inputStatusReject},
-			// The existing SDK still vetoes correction after any prior WS message.
 			{rejectionCode, `{"type":"error","status":400,` + reasoningRejection[1:]},
 		} {
 			t.Run(name+"/"+tc.code, func(t *testing.T) {
 				up, ws := newCodexWSScriptUpstream(t, prefix, tc.frame)
 				f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
 				f.useSIWC(t)
+				if prefix == protocolMetadataFrame && tc.code == rejectionCode {
+					f.cfg.FailoverAttempts = 1 // Even a verified correction must fit the dispatch cap.
+				}
 				w := f.serve(contResponsesReq(reasoningRequest(true)))
 				usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
 				attempts := f.attempts.snapshot()
@@ -265,6 +267,146 @@ func TestResponsesProtocolPrelude(t *testing.T) {
 		require.Equal(t, []string{"codex.response.metadata", "responsesapi.websocket_timing", "response.output_text.delta", "response.completed", ""}, sseTopLevelTypes(w.Body.String()))
 		require.EqualValues(t, 11, f.drain(t, 0, 200).TotalTokens)
 	})
+}
+
+func TestReasoningRecoveryProtocolPrelude(t *testing.T) {
+	consumed := `{"type":"error","status":400,` + reasoningRejection[1:]
+	returned := `{"type":"response.failed",` + reasoningHydration[1:]
+	for _, stream := range []bool{false, true} {
+		direct := rejectionLane{"", "/v1/responses", reasoningRequest(stream)}
+		for _, tc := range []struct {
+			name, frame string
+			lane        rejectionLane
+		}{
+			{"consumed", consumed, direct},
+			{"returned", returned, direct},
+			{"converted", returned, reasoningMessages(t, stream)},
+			{"repeat", consumed, direct},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var creates atomic.Int32
+				ws := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) {
+					frames := []string{protocolMetadataFrame, tc.frame}
+					if creates.Add(1) > 1 {
+						if tc.name == "repeat" { // A different, still-present target cannot buy a third create.
+							frames[1] = strings.Replace(tc.frame, "rs_private-marker", "rs_keep", 1)
+						} else {
+							frames = []string{responsesWSCompletedFrame}
+						}
+					}
+					for _, frame := range frames {
+						if err := c.Write(t.Context(), websocket.MessageText, []byte(frame)); err != nil {
+							t.Error(err)
+							return
+						}
+					}
+				}}
+				up := newCodexWSServer(t, ws)
+				f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 2, true)
+				f.useSIWC(t)
+				f.cfg.BillingCapture = true
+				prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-4o": proxyPricing()}}
+				f.bill = &BillingHooks{Resolver: prices, Balances: reloadBalances(t, map[int64]int64{1: domain.MoneyUnitsPerUSD})}
+				w := tc.lane.serve(f)
+				require.EqualValues(t, 2, creates.Load())
+				wires := ws.framesSnapshot()
+				require.Len(t, wires, 2)
+				for i, wire := range wires {
+					require.Equal(t, "response.create", gjson.Get(wire, "type").Str)
+					require.True(t, reasoningShape([]byte(wire), i == 1))
+				}
+				require.NotContains(t, w.Body.String(), "codex.response.metadata")
+				require.NotContains(t, w.Body.String(), "private-marker")
+				require.NotContains(t, w.Body.String(), "reflected-prompt")
+				attempts := f.attempts.snapshot()
+				if tc.name == "repeat" {
+					require.Equal(t, 400, w.Code)
+					require.Equal(t, rejectionCode, gjson.GetBytes(w.Body.Bytes(), "error.code").Str)
+					f.drain(t, 2, 400)
+					require.Equal(t, attempts[0].AccountID, attempts[1].AccountID)
+					require.Equal(t, 400, attempts[1].StatusCode)
+					return
+				}
+				require.Equal(t, 200, w.Code)
+				require.Len(t, attempts, 1)
+				require.Equal(t, 400, attempts[0].StatusCode)
+				require.Equal(t, new("upstream_responded"), attempts[0].CommitState)
+				row := f.drain(t, 1, 200)
+				require.Equal(t, attempts[0].AccountID, row.AccountID)
+				require.Equal(t, attempts[0].RequestID, row.RequestID)
+				require.EqualValues(t, 11, row.TotalTokens)
+				require.Positive(t, row.Cost)
+				require.Equal(t, 3, prices.call) // two prechecks, one settlement
+			})
+		}
+	}
+	t.Run("mapper dropped prior work", func(t *testing.T) {
+		up, ws := newCodexWSScriptUpstream(t, protocolMetadataFrame, convCodexRespInProgress, returned)
+		f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 1, true)
+		f.useSIWC(t)
+		w := reasoningMessages(t, true).serve(f)
+		wires := ws.framesSnapshot()
+		require.Len(t, wires, 1)
+		require.True(t, reasoningShape([]byte(wires[0]), false))
+		require.Equal(t, 400, w.Code)
+		require.NotContains(t, w.Body.String(), "private-marker")
+		f.drain(t, 1, 400)
+	})
+}
+
+func TestReasoningRecoveryProtocolPreludeCommitted(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{{"heartbeat", 1}, {"overflow", 65}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &gateWriter{header: make(http.Header), first: make(chan struct{}), release: make(chan struct{})}
+			close(w.release)
+			ws := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) {
+				for range tc.count {
+					if err := c.Write(t.Context(), websocket.MessageText, []byte(protocolMetadataFrame)); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if tc.name == "heartbeat" {
+					select {
+					case <-w.first:
+					case <-time.After(5 * time.Second):
+						t.Error("no downstream heartbeat")
+						return
+					}
+				}
+				if err := c.Write(t.Context(), websocket.MessageText, []byte(`{"type":"error","status":400,`+reasoningRejection[1:])); err != nil {
+					t.Error(err)
+				}
+			}}
+			up := newCodexWSServer(t, ws)
+			f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 2, true)
+			f.useSIWC(t)
+			if tc.name == "heartbeat" {
+				f.cfg.StreamKeepaliveInterval = 10 * time.Millisecond
+			}
+			AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(reasoningRequest(true)))
+			require.Len(t, ws.framesSnapshot(), 1)
+			require.Equal(t, 200, w.status)
+			requireInputErrorFrames(t, w.body.String(), rejectionCode, "upstream rejected request")
+			require.Empty(t, f.attempts.snapshot())
+			usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Len(t, errs, 1)
+			require.Equal(t, 400, errs[0].StatusCode)
+			if tc.name == "heartbeat" {
+				require.Contains(t, w.body.String(), ": keepalive")
+				require.NotContains(t, w.body.String(), "codex.response.metadata")
+				require.Empty(t, usage)
+				requireCommitState(t, errs[0], CommitUpstreamResponded)
+			} else {
+				require.Equal(t, 65, countType(sseTopLevelTypes(w.body.String()), "codex.response.metadata"))
+				require.Len(t, usage, 1)
+				requireCommitState(t, errs[0], CommitSentAmbiguous)
+			}
+		})
+	}
 }
 
 func TestResponsesProtocolPreludeWSDisconnect(t *testing.T) {
@@ -299,8 +441,11 @@ func TestReasoningRecoveryTransports(t *testing.T) {
 			{"ws-error", 2, 2, 0}, {"ws-failed", 2, 2, 0}, {"426", 1, 0, 2},
 			{"ws-binary-error", 1, 1, 0}, {"ws-binary-failed", 1, 1, 0},
 			{"1009-post", 2, 2, 2}, {"1009-event", 2, 2, 2},
+			{"sse-prelude", 0, 0, 1}, {"converted-prelude", 0, 0, 1},
+			{"426-prelude", 1, 0, 1}, {"1009-prelude", 1, 1, 1},
 		} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				prefixed := strings.HasSuffix(tc.name, "-prelude")
 				var dials, creates, posts atomic.Int32
 				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.Method == http.MethodPost {
@@ -316,15 +461,20 @@ func TestReasoningRecoveryTransports(t *testing.T) {
 							return
 						}
 						w.Header().Set("Content-Type", "text/event-stream")
+						raw := sseData("", responsesWSCompletedFrame)
 						if n == 1 {
-							_, _ = io.WriteString(w, sseData("error", reasoningHydration))
-						} else {
-							_, _ = io.WriteString(w, sseData("", responsesWSCompletedFrame))
+							raw = sseData("error", reasoningHydration)
+							if prefixed {
+								raw = sseData("", protocolMetadataFrame) + raw
+							}
+						}
+						if _, err := io.WriteString(w, raw); err != nil {
+							t.Error(err)
 						}
 						return
 					}
 					dials.Add(1)
-					if tc.name == "426" {
+					if strings.HasPrefix(tc.name, "426") {
 						w.WriteHeader(426)
 						return
 					}
@@ -382,7 +532,11 @@ func TestReasoningRecoveryTransports(t *testing.T) {
 					upstreamRejectGate.Delete(key)
 					t.Cleanup(func() { upstreamRejectGate.Delete(key) })
 				}
-				w := f.serve(contResponsesReq(reasoningRequest(stream)))
+				lane := rejectionLane{"", "/v1/responses", reasoningRequest(stream)}
+				if tc.name == "converted-prelude" {
+					lane = reasoningMessages(t, stream) // Mapper drops metadata; HTTP still vetoes correction.
+				}
+				w := lane.serve(f)
 				if fx != nil {
 					records := fx.records(t)
 					require.Len(t, records, 2)
@@ -394,8 +548,10 @@ func TestReasoningRecoveryTransports(t *testing.T) {
 				require.Equal(t, tc.creates, creates.Load())
 				require.Equal(t, tc.posts, posts.Load())
 				require.False(t, strings.Contains(w.Body.String(), "private-marker"))
-				if strings.HasPrefix(tc.name, "ws-binary-") {
+				if prefixed || strings.HasPrefix(tc.name, "ws-binary-") {
 					require.Equal(t, 400, w.Code)
+					require.NotContains(t, w.Body.String(), "codex.response.metadata")
+					require.Equal(t, rejectionCode, gjson.GetBytes(w.Body.Bytes(), "error.code").Str)
 					f.drain(t, 1, 400)
 					return
 				}
@@ -413,12 +569,18 @@ func reasoningReply(r *http.Request, status int, raw string) *http.Response {
 		Body: io.NopCloser(strings.NewReader(raw)), ContentLength: int64(len(raw))}
 }
 
-func TestReasoningRecoveryConverted(t *testing.T) {
+func reasoningMessages(t *testing.T, stream bool) rejectionLane {
+	t.Helper()
 	// Replay real Messages thinking blocks generated from the prior Responses output.
 	const dir = domain.ProtocolConvertMessToResp
 	prior, err := protoconv.ConvertResponse([]byte(`{"status":"completed","output":`+reasoningHistory+`}`), dir)
 	require.NoError(t, err)
 	content := gjson.GetBytes(prior, "content").Raw
+	body := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"max_tokens":16,"messages":[{"role":"assistant","content":%s},{"role":"user","content":"hi"}]}`, stream, content)
+	return rejectionLane{dir, "/v1/messages", body}
+}
+
+func TestReasoningRecoveryConverted(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			posts := 0
@@ -431,8 +593,7 @@ func TestReasoningRecoveryConverted(t *testing.T) {
 				}
 				return reasoningReply(r, 200, sseData("", responsesWSCompletedFrame)), nil
 			}), domain.CodexResponsesTransportHTTP, 1, true)
-			body := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"max_tokens":16,"messages":[{"role":"assistant","content":%s},{"role":"user","content":"hi"}]}`, stream, content)
-			w := (rejectionLane{dir, "/v1/messages", body}).serve(f)
+			w := reasoningMessages(t, stream).serve(f)
 			require.Equal(t, 2, posts)
 			require.Equal(t, 200, w.Code)
 			require.False(t, strings.Contains(w.Body.String(), "private-marker"))
