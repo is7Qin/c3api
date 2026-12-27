@@ -478,6 +478,40 @@ func TestWSPressureQuotaReview(t *testing.T) {
 	}
 }
 
+// An incomplete declaration vetoes disclosure but is not a refusal. The
+// SDK's follow-up Next still sees the actual pressure on the next frame.
+func TestWSPressurePartialQuota(t *testing.T) {
+	const partial = `{"type":"error","headers":{"Retry-After":"5"},"error":{"code":"usage_limit_reached","message":"private-marker"}`
+	require.Equal(t, sdkbridge.QuotaRejection{Unsafe: true}, sdkbridge.InspectResponsesFailure([]byte(partial)))
+	for _, tc := range []struct{ name, body string }{{"aggregate", replayAggregate}, {"stream", retryRequest}} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := []string{partial, strings.Repeat(" ", 8<<20) + retryDelta}
+			if tc.body == replayAggregate { // earlier aggregate veto must not mask either fact
+				frames = append([]string{strings.Replace(retryTurn, `"status":429,`, "", 1)}, frames...)
+			}
+			up, ws := newCodexWSScriptUpstream(t, frames...)
+			synctest.Test(t, func(t *testing.T) {
+				rt := gateReplayWrite(pressureUpgrade(up.Config.Handler), true, nil)
+				f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, 2, true)
+				_, flow := wireObserverHarness(t, f.Proxy)
+				w := f.serve(contResponsesReq(tc.body))
+				require.Equal(t, 502, w.Code)
+				require.Empty(t, w.Header().Values("Retry-After"))
+				require.NotContains(t, w.Body.String(), "bytes_timeout")
+				row := f.replayFailure(t, ws, 0, CommitNotSent)
+				require.Equal(t, domain.ErrNetwork, row.ErrorType)
+				require.Contains(t, *row.ErrorMessage, "bytes_timeout")
+				for _, text := range []string{w.Body.String(), *row.ErrorMessage, *f.attempts.snapshot()[0].ErrorMessage} {
+					require.NotContains(t, text, "private-marker")
+					require.NotContains(t, text, "usage_limit_reached")
+				}
+				requirePressureFlow(t, f, flow.snapshot(), 1, false, false)
+				f.requireOneReservation(t, row.AccountID)
+			})
+		})
+	}
+}
+
 // Same retirement and budget as read/pressure_first, but the first Read now
 // consumes a rejection. The deadline still vetoes replay, not attribution.
 func TestWSPressureReadRejectionAtBudget(t *testing.T) {
