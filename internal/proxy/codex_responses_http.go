@@ -637,10 +637,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				sample.sawContent = true
 			}
 			// 唯一写出前采样 seam（含 drop 帧）：TTFT 仅对**真实 payload** 计时
-			// （旧 SDK 只对真实 data 行回调——纯注释/控制帧、仅 [DONE] 不计；
-			// 保真「输出前、drop 帧也记」）。
+			// （纯注释、[DONE] 和协议帧不计，response.created 等仍计）。
 			claim := bytes.TrimSpace(ev.Data)
-			if sample.ttft == nil && len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
+			if sample.ttft == nil && !info.Protocol && len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
 				ms := time.Since(start).Milliseconds()
 				sample.ttft = &ms
 			}

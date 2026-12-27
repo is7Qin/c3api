@@ -221,7 +221,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		var gusage geminiUsageFields
 		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门与原生车道同源）。
 		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
-		// 首帧到达即记录 TTFT（写出前 seam）；用量仍按目标协议原始帧提取。
+		// TTFT 与用量均看写出前的上游原始帧。
 		var ttft *int64
 		// 异步续接（仅 resp→mess 方向）：首个可续接映射结果 id 出现时快照入队
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
@@ -249,18 +249,19 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				return mapped, lastDrop
 			},
 			OnEvent: func(ev sserelay.Event) {
-				// TTFT 与续接入队在写出前记录（含 drop 帧仍回调）。
-				if ttft == nil {
+				// 仅 Responses 的协议帧不计时，仍按源帧采样（含 mapper drop）。
+				var info responsesFrameInfo
+				if target == domain.FormatOpenAIResponses {
+					info = classifyResponsesFrame(ev)
+				}
+				if ttft == nil && !info.Protocol {
 					ms := time.Since(start).Milliseconds()
 					ttft = &ms
 				}
 				// Messages 已在上方复用事件名采样；其余协议同样只读原始帧。
 				switch target {
 				case domain.FormatOpenAIResponses:
-					// 宿主工具/图片计数 + usage：上游是 Responses，帧语义与原生
-					// 车道同构。帧分类唯一一次（spec §4.10）——禁止在本分支复制
-					// type 判据。
-					info := classifyResponsesFrame(ev)
+					// 宿主工具/图片计数和 usage 复用 TTFT 的源帧分类。
 					counts.onFrame(info.Kind, ev.Data)
 					// 终态两态都取用量：`response.incomplete`（流式截断）带的
 					// usage 是这一轮**唯一**的用量，漏掉就等于计 0（spec

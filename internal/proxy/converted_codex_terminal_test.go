@@ -124,6 +124,37 @@ func TestConvertedCodexMessToRespTerminalFrames(t *testing.T) {
 	})
 }
 
+func TestConvertedResponsesProtocolPreludeTTFT(t *testing.T) {
+	const dir = domain.ProtocolConvertChatToResp
+	for _, source := range []string{"static", "codex"} {
+		for _, tc := range []struct {
+			name, frame string
+			timed       bool
+		}{
+			{"metadata", protocolMetadataFrame, false},
+			{"timing", protocolTimingFrame, false},
+			{"progress", convCodexRespInProgress, true},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				up := newCodexNoDoneUpstream(t, tc.frame)
+				var p *Proxy
+				if source == "codex" {
+					p = convertedCodexProxyForDir(t, up.URL, dir)
+				} else {
+					p = newConvertedTestProxy(t, up.URL, []domain.RequestFormat{domain.FormatOpenAIResponses}, []domain.ProtocolConvert{dir})
+				}
+				_, flow := wireObserverHarness(t, p)
+				w := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+				require.Equal(t, 200, w.Code)
+				require.Equal(t, "data: [DONE]\n\n", w.Body.String())
+				outcomes := flow.snapshot()
+				require.Len(t, outcomes, 1)
+				require.Equal(t, tc.timed, outcomes[0].Timing.TTFTMS != nil)
+			})
+		}
+	}
+}
+
 // TestConvertedCodexTTFTPreWriteDropFrame spec §2.5：TTFT 在**唯一写出前 seam** 记录
 // （与 native 同一回调实例）——首个上游帧被 mapper drop（response.in_progress）仍
 // 计时（真值来自首个上游事件，而非首个写出帧）。

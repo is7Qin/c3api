@@ -46,6 +46,7 @@ const (
 	// 非 JSON（含 [DONE]）。同样只服务于 Content 判据——**不**等于「未知事件名」：
 	// 未知的字符串 type 落 respFrameOther（见 Content 的 fail-safe 方向）。
 	respFrameUnparsed
+	respFrameProtocol // Transport metadata/timing, distinct from lifecycle events that still start TTFT.
 
 	// 仅原生 WS 的生命周期/控制事件；不能改变 HTTP 的 Content/Terminal 语义。
 	respFrameError
@@ -56,7 +57,7 @@ const (
 	respFrameOutputDone
 )
 
-// 结构帧（Lifecycle）与不可解析载荷的字面量。**只**在本文件使用；`strip_scan.go`
+// 结构帧（Lifecycle）与协议帧（Protocol）的字面量。**只**在本文件使用；`strip_scan.go`
 // 的字节常量组不为它们扩表（那里是 usage 键与既有事件名）。
 var (
 	// 15 字节桶与 response.failed 共桶（见 respFrameKindOf 的长度桶注释）。
@@ -69,6 +70,8 @@ var (
 	outputItemAddedTypeBytes = []byte("response.output_item.added")
 	// 27 字节桶：单字面量。
 	contentPartAddedTypeBytes = []byte("response.content_part.added")
+	codexMetadataTypeBytes    = []byte("codex.response.metadata")
+	websocketTimingTypeBytes  = []byte("responsesapi.websocket_timing")
 )
 
 // terminal 三终态（completed/failed/incomplete）：客户端判据只认这三个。
@@ -107,6 +110,7 @@ type responsesFrameInfo struct {
 	ErrorEvent   bool // Explicit or inferred error, independent of content and terminal semantics.
 	Rejected     bool // Declaration only: does not change delivery or terminal semantics.
 	FailureEvent bool // SDK candidate, including escaped and unterminated declarations. Not a replay or risk signal.
+	Protocol     bool // Source kind before the blank-line gate; excludes only these events from TTFT.
 }
 
 // usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
@@ -179,6 +183,7 @@ func classifyResponsesSource(ev sserelay.Event, checkCancellation bool) (respons
 		Incomplete:   kind == respFrameIncomplete || event == respFrameIncomplete,
 		Terminal:     terminal,
 		Content:      kind == respFrameOther || kind == respFrameItemDone,
+		Protocol:     kind == respFrameProtocol,
 	}, cancelled
 }
 
@@ -390,6 +395,14 @@ func respFrameKindOf(typ []byte) respFrameKind {
 	case len(contentPartAddedTypeBytes): // 27 = "response.content_part.added"
 		if bytes.Equal(typ, contentPartAddedTypeBytes) {
 			return respFrameLifecycle
+		}
+	case len(codexMetadataTypeBytes): // 23
+		if bytes.Equal(typ, codexMetadataTypeBytes) {
+			return respFrameProtocol
+		}
+	case len(websocketTimingTypeBytes): // 29
+		if bytes.Equal(typ, websocketTimingTypeBytes) {
+			return respFrameProtocol
 		}
 	case 0:
 		if typ == nil {

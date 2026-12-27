@@ -730,8 +730,8 @@
     `TestStreamCountsOnFrameZeroAlloc` / `TestClassifyResponsesFrameZeroAlloc`；
     `BenchmarkRespOutputCounts` / `BenchmarkClassifyResponsesFrame` 是验收基准）。
   - **一帧只分类一次**：HTTP 与原生 WS 共用 `responses_frame.go` 的 wire 前缀快路，回退路径不同。
-    HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）经 `classifyResponsesFrame`
-    取 `info`，快路未命中时由 `scanResponsesFrameType` 单遍定位裸 type 与错误声明。
+    HTTP 三车道（`caller_responses` / `codex_responses_http` / `caller_converted`）经 `classifyResponsesSource`
+    （无需取消判据时用 `classifyResponsesFrame`）取 `info`，快路未命中时由 `scanResponsesFrameType` 单遍定位裸 type 与错误声明。
     原生 WS 的 `classifyResponsesWSData` 经 `responsesDataType` 取裸 type（快路或 `scanKeyValue`），
     按需识别转义键和值、控制和拒绝等事件，不套 SSE 空行门；`.delta` 不查生命周期表。
     **禁止**按消费者重复扫描 type；旧谓词定义在 `responses_frame_test.go`，仅用于测试对照。
@@ -789,17 +789,20 @@
       function_call_arguments.delta / `output_item.done` / `content_part.done` /
       `output_text.done`（`content_part.done`/`output_text.done` 落 `respFrameOther`；
       `output_item.done` 落 `respFrameItemDone`——两者都算内容），以及**未知字符串 type**；
-    - **为假**：结构帧（`respFrameLifecycle` = `in_progress` / `queued` / `metadata` /
+    - **为假**：协议帧（`respFrameProtocol`，见下）、结构帧（`respFrameLifecycle` = `in_progress` / `queued` / `metadata` /
       `output_item.added` / `content_part.added`；只报进度、不携带内容）、终态帧
       （created / completed / failed / incomplete）、以及 `respFrameUnparsed`
       （无 type / 非字符串 type / 无闭引号 / 非 JSON（含 `[DONE]`）——**没解析出 type**
       与「未知 type」是两件事，前者不算内容、后者算内容）；
     - **fail-safe 方向（I7）**：未知的字符串 type 默认「算内容」⇒ 截断时归连接级、
       不冷却账号。代价是偶尔少一次冷却，不可接受的是错罚健康账号。
-    - 空行门**只**改 `Kind`/`Terminal`，`Content` 保持门前值 ⇒ 截断的内容帧仍算内容、
-      截断的结构帧仍不算（这是「末帧无结尾空行」用例的判别点）。
-    - 消费者只有两条车道的 `OnEvent` 闭包（`caller_responses` /
-      `codex_responses_http`，累积 `sawContent`）；`caller_converted` 不产截断错误
+    - `respFrameProtocol` **只认** `codex.response.metadata` 和 `responsesapi.websocket_timing`（HTTP 裸 type，原生 WS 解码）。
+      HTTP 空行门只改 `Kind`/`Terminal`，`Content` 与 `Protocol` 均由门前源 kind 派生。协议帧不触发 TTFT，
+      不单独释放直连暂存；`response.created`、`response.metadata` 仍计时。转换照常映射、不暂存。
+      原生 WS 先按原未知帧路径检查载荷错误及 SDK 拒绝；无错误才按非业务帧走既有 ACK 和透传，
+      不认领 create、不计时。协议帧不证明未发送，也不授权重放或输入更正。
+    - 只有 `caller_responses` 的 `OnEvent` 和 `codex_responses_http` 的 `ProcessFrame`
+      从 `Content` 累积 `sawContent`；`caller_converted` 不产截断错误
       （`*streamTruncated`），不累积。归因见 `stream_failure.go`：`classifyTruncation(content)` 是唯一表
       （有内容 ⇒ `ErrNetwork`/Kind 0 不投递健康；零内容 ⇒ `Err5xx`/`Kind5xx` 10m），
       未提交路径的 `zeroStatusFailureClass` 对截断**恒** `Kind5xx`（永不 0）。
@@ -894,11 +897,11 @@
     probe 面的两张码集（`domain.declRequestCodes` / `probe.probeErrorCodes`）回答的是
     「端点可用性/可回显白名单」，与本码表**不合并、不互相引用**（具体配额码**不进**
     probe `detail`：`probeErrorCodes` 是回显白名单，不是归类表）。
-  - **Codex Responses REST 输入拒绝**（含转换和 WS 出站）：仅此车道在 `BeforeEvent` 用 `classifyResponsesFrame` 分类一次，`OnEvent` 复用标量。完整 `error` / `response.failed` 候选（含只有事件名或转义选择器）才交 `sdkbridge.ResponsesStreamRejection`；未命中和缺空行沿用原语义。命中时在消费、映射、释放暂存前停止，只用固定码和安全文案。SDK 已消费的错误由 `sdkbridge.ResponsesCallRejection` 投影；真实 POST（含回退）精确命中目标拒绝时，在通用观测、规则和日志之前同样抹去原文，即使不可更正也不例外。未提交交原 4xx 规则及写出，心跳后只补一组协议错误，已有业务交付按原失败口径结算。Messages 由 mapper 关闭未闭合的块，Gemini 数组由错误写出器闭合；不调用成功收尾。早先接受的终态优先。拒绝帧不采 usage / 工具、不推进身份、不授权重发；SDK 已接受的 turn-state 不回滚。
+  - **Codex Responses REST 输入拒绝**（含转换和 WS 出站）：此车道在 `ProcessFrame` 用 `classifyResponsesSource` 分类一次，拒绝拦截和映射后采样复用标量。完整 `error` / `response.failed` 候选（含只有事件名或转义选择器）才交 `sdkbridge.ResponsesStreamRejection`；未命中和缺空行沿用原语义。命中时在消费、映射、释放暂存前停止，只用固定码和安全文案。SDK 已消费的错误由 `sdkbridge.ResponsesCallRejection` 投影；真实 POST（含回退）精确命中目标拒绝时，在通用观测、规则和日志之前同样抹去原文，即使不可更正也不例外。未提交交原 4xx 规则及写出，心跳后只补一组协议错误，已有业务交付按原失败口径结算。Messages 由 mapper 关闭未闭合的块，Gemini 数组由错误写出器闭合；不调用成功收尾。早先接受的终态优先。拒绝帧不采 usage / 工具、不推进身份、不授权重发；SDK 已接受的 turn-state 不回滚。
   - **前置交接（spec `sse-predelivery-failover`）：未交付业务内容可以交回骨架，但不等于允许换号。**
     两条 Responses 流式车道（`codex_responses_http.go` 的**直连** plan、
     `caller_responses.go`）在 `sserelay.Config.HoldPrelude` 开前导帧暂存，判据闭包 =
-    `!sawContent && !terminalSeen`（复用 `OnEvent` 已维护的两个事实，**禁止**二次解析帧）；
+    `!sawContent && !terminalSeen`（复用帧回调已维护的两个事实，**禁止**二次解析帧）；
     `codexStreamPlan.holdPrelude` **只**由 `codexDirectStreamPlan()` 置 true（判据是 **plan
     身份**，不是 `mapper == nil`——原生车道的 Mapper 可能是 model_rewriter）。转换 plan
     （含 codex converted）、其它格式、WS 一律不开。
@@ -1006,10 +1009,8 @@
       - **M4（文案截断面差异，登记不修）**：`writeCommittedStreamError` 经
         `domain.TruncateErrMsg`（500 字），车道错误面 `streamErrMessage` 对
         `*streamTruncated` 不截断 ⇒ 同类失败的客户端文案长度上限取决于走哪个面。
-      - **M6（hold 每帧 copy 分配，登记接受）**：hold 开启时每个被暂存的前导帧一次
-        `append([]byte(nil), out...)` copy 分配（Responses 流默认开 hold，通常 2–4 次
-        小分配/流）——反模式 #8 的正确代价；`TestRelayHoldOffZeroAllocs` 只约束 hold 关闭
-        路径，详见 `pkg/sserelay/AGENTS.md`。
+      - **暂存仍须复制**，使用 `relayBufio` 自有的有界可复用槽；冷启动、扩容与大帧成本见
+        `pkg/sserelay/AGENTS.md`「前导帧暂存」。
     - 用例锚：`responses_predelivery_failover_test.go`（A2/A3/A4/A5/A6/A7/A9/A12/A13 +
       A15 `TestResponsesPreludeHoldLimitStopsFailover`，钉住 codex 交接条件的
       `!out.BusinessFrameSent()` 守卫；**A16** `TestResponsesKnownCodePreludeUncommitted`
@@ -1264,6 +1265,8 @@ go test ./internal/proxy/ -run 'TestCodexSkipsContinuation|TestCodexConvertedCon
 go test ./internal/proxy/ -run 'TestCodexInvalidBodyIsClientError|TestConversationWorker|TestCodexConversation|TestCodexClientIdentityNeverEgress|TestConversationIdentifierPrecedence|TestAffinityPrefersSessionHeaders|TestFormatEntryConversationNoNewAllocs|TestCodexWSPrewarmFailureIsPreCommit' -count=1
 # 热路径 debug 守卫（F2）：AST 门——每个 `p.log.Debug` 必须落在 `if … DebugEnabled()` 体内
 go test ./internal/proxy/ -run 'TestHotPathDebugLogsAreGuarded' -count=1
+# Responses 协议帧：分类、暂存、换号、TTFT、原生 WS 透传与混合错误优先级
+go test -count=1 -run 'ProtocolPrelude|ResponsesFrameContent|TTFTOnlyOnRealPayload' ./internal/proxy/
 # 前置交接（spec sse-predelivery-failover A2–A15）：换号 / 已提交错误面 / 本地拒绝面 / 两列口径
 go test ./internal/proxy/ -run 'TestResponsesPreDeliveryFailover|TestResponsesPreDeliveryFailoverAfterCommit|TestResponsesSemanticDeliveredNoFailover|TestResponsesExhausted|TestResponsesCommitted4xx|TestNativeResponsesPreDeliveryFailover|TestResponsesPreludeEOFNoTerminalFailover|TestResponsesUnknownMetadataDisarmsHold|TestResponsesCommittedLocalReject|TestResponsesPreludeHoldLimitStopsFailover' -count=1
 # 流预算 ctx 测试缝（spec h7-budget-determinism）：8 调用点 AST 门 + 事件触发的 0b 出口

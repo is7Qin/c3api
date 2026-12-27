@@ -323,6 +323,7 @@ func TestWSRoundOutcomes(t *testing.T) {
 					require.Zero(t, e[0].TotalTokens)
 					require.Zero(t, e[0].Cost)
 					if created {
+						require.NotNil(t, e[0].TTFTMS)
 						require.Equal(t, e[0].RequestID, roundRowOf(t, u, 2).RequestID)
 						require.Equal(t, "sent_ambiguous", *e[0].CommitState)
 					} else {
@@ -1438,6 +1439,44 @@ func TestWSRoundEscapedSelectors(t *testing.T) {
 	require.Equal(t, int64(7), roundRowOf(t, u, 2).OutputTokens)
 	require.EqualValues(t, 1, roundRowOf(t, u, 2).CallCount)
 	require.Zero(t, s.p.sched.RuleEventsSubmitted())
+}
+
+func TestWSRoundProtocolPrelude(t *testing.T) {
+	for _, frame := range []string{protocolMetadataFrame, protocolTimingFrame} {
+		name := gjson.Get(frame, "type").Str
+		for _, mixed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mixed=%t", name, mixed), func(t *testing.T) {
+				testHealthSink.reset()
+				s := startWSRounds(t, credential.TypeSIWC)
+				if mixed {
+					s.reply(t, `{"type":"`+name+`","error":{"message":"synthetic","code":"usage_limit_reached"}}`)
+				} else {
+					s.reply(t, frame)
+					s.reply(t, wsRoundLimit)
+				}
+				s.waitIdleFailure(t)
+				u, errs := s.finish(t, ResultFailed)
+				require.Empty(t, u)
+				require.Len(t, errs, 1)
+				require.Equal(t, 429, errs[0].StatusCode)
+				requireCommitState(t, errs[0], CommitUpstreamResponded)
+				require.Nil(t, errs[0].TTFTMS)
+			})
+		}
+	}
+	t.Run("successor ticket", func(t *testing.T) {
+		ctx, p, sel := t.Context(), &Proxy{}, selForWSReport()
+		sel.CredentialType = credential.TypeSIWC
+		r := newRound("ws", time.Time{})
+		require.True(t, r.observeWSFrame(p, ctx, sel, sel.Model, 10, roundWireCompleted("a", 1, 1)))
+		require.NoError(t, r.writeNextWSCreate(ctx, &fakeTransport{}, sel, []byte(wsRoundCreate)))
+		for _, frame := range []string{protocolMetadataFrame, protocolTimingFrame} {
+			require.False(t, r.observeWSFrame(p, ctx, sel, sel.Model, 10, []byte(frame)))
+			require.Equal(t, 1, r.index)
+		}
+		require.True(t, r.observeWSFrame(p, ctx, sel, sel.Model, 10, roundWireCompleted("b", 2, 3)))
+		require.Equal(t, 2, r.index)
+	})
 }
 
 func TestWSRoundDeliveredError(t *testing.T) {
