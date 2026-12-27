@@ -1080,9 +1080,9 @@ func respItemDoneCounts(data []byte, imgOn bool) outputCounts {
 // imgOn 是连接/请求级不变量：reset() **不清**它（WS 翻轮后图片门仍在，
 // R5.2/R2.6）。
 type respStreamCounts struct {
-	imgOn                      bool  // 检测门（连接级，reset 不清）
 	doneWeb, doneFile, doneImg int64 // output_item.done 累加
 	cWeb, cFile, cImg          int64 // 最近一次定位成功的 completed 取代值
+	imgOn                      bool  // 检测门（连接级，reset 不清）
 	hasCompleted               bool  // 仅当 response.output 定位成功
 }
 

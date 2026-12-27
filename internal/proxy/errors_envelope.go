@@ -69,6 +69,18 @@ func writeGeminiEnvelope(w http.ResponseWriter, status int, msg string) {
 	}})
 }
 
+func quotaErrorDetail() map[string]string {
+	return map[string]string{"type": "rate_limit_error", "message": domain.ResponsesQuotaMessage}
+}
+
+func quotaEnvelope(format domain.RequestFormat) map[string]any {
+	body := map[string]any{"error": quotaErrorDetail()}
+	if format == domain.FormatAnthropic {
+		body["type"] = "error"
+	}
+	return body
+}
+
 // writeMessageOnlyError 形状 1：`{"error":{"message":M}}`（读体校验/转换失败）。
 func writeMessageOnlyError(w http.ResponseWriter, format domain.RequestFormat, status int, msg string) {
 	if format == domain.FormatGemini {

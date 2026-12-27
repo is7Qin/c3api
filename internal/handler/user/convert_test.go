@@ -158,6 +158,19 @@ func TestUserErrLogSanitizeTransmitRule(t *testing.T) {
 	require.Equal(t, "upstream rejected request", *view.ErrorMessage)
 }
 
+// Quota rows are already safe at birth. User logs still apply the same public
+// 429 fallback to them and to old private diagnostics, without rewriting either.
+func TestUserQuotaLog(t *testing.T) {
+	pass := newTestUserAPI(t, domain.Rule{Name: "pass", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429")}})
+	for _, h := range []*UserAPI{{}, pass} {
+		for _, stored := range []string{domain.ResponsesQuotaMessage, "historical usage limit detail"} {
+			row := errRow(domain.Err429, 429, stored)
+			require.Equal(t, "rate limited", *h.toAPIErrLog(row).ErrorMessage)
+			require.Equal(t, stored, *row.ErrorMessage)
+		}
+	}
+}
+
 // TestUserErrLogSanitizeAccountScoped 行级脱敏与响应归一同一策略：账号条件
 // 规则只命中该账号行（其余账号 401 行仍归一）。
 func TestUserErrLogSanitizeAccountScoped(t *testing.T) {

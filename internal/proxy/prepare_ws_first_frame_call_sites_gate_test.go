@@ -19,16 +19,16 @@ import (
 // prepareWSFirstFrame 调用点 AST 门禁。
 //
 // 目的：WS 首帧预处理已收敛为**唯一函数**（模型改写 → stripTier → 强制档位
-// 注入）。三处生产调用点（codex / BPS / typed）的 applyStrip 实参是车道现状的
+// 注入）。四处生产调用点（复核 / codex / BPS / typed）的 applyStrip 实参是车道现状的
 // 机械编码：codex 面无 strip 执行点（false）；BPS/typed 为 true。漏传/传错
 // applyStrip 或绕开 helper 自行拼首帧，行为测试不一定红（例如 strip 策略在
 // codex 车道本就不执行）——本门禁把错位变成机械红：
 //
 //  1. 每次 prepareWSFirstFrame(...) 必须传满 4 个实参，前三实参是 st / sel /
 //     reqModel 三个标识符（不得传别的表达式）；
-//  2. 第 4 实参必须是 true/false 字面量，且 golden = codex 一处 false、
+//  2. 第 4 实参必须是 true/false 字面量，且 golden = codex 两处 false、
 //     BPS/typed 两处 true；
-//  3. 生产调用点计数 golden（今天 3 处，且全部位于 wsAttempt.call）；
+//  3. 生产调用点计数 golden（HandleResponsesWS 一处复核，wsAttempt.call 三处普通派发）；
 //     新增/删除调用点必须同步本门禁。
 //
 // 与 relayws_call_sites_gate_test.go 同款结构：实仓扫描 + 合成源码自证。
@@ -45,13 +45,15 @@ type prepareWSFirstFrameCallSite struct {
 const prepareWSFirstFrameWantArity = 4
 
 // prepareWSFirstFrameCallSitesGolden 生产调用点的 applyStrip golden（按源码顺序）：
-// codex=false / BPS=true / typed=true。
-var prepareWSFirstFrameCallSitesGolden = []string{"false", "true", "true"}
+// 到期复核与普通 Codex 均不 strip；BPS / typed 保持 strip。
+var prepareWSFirstFrameCallSitesGolden = []struct{ fn, strip string }{
+	{"HandleResponsesWS", "false"}, {"call", "false"}, {"call", "true"}, {"call", "true"},
+}
 
-// prepareWSFirstFrameWantFile 三处调用必须同住的首帧预处理文件。
+// prepareWSFirstFrameWantFile 四处调用必须同住的首帧预处理文件。
 const prepareWSFirstFrameWantFile = "caller_responses_ws.go"
 
-// prepareWSFirstFrameWantFn 三处调用必须同住的函数（wsAttempt.call）。
+// 自证样例使用普通派发调用点（wsAttempt.call）。
 const prepareWSFirstFrameWantFn = "call"
 
 // TestPrepareWSFirstFrameCallSites 门禁主体：实仓扫描 + 节点数/实参/车道 golden。
@@ -65,8 +67,8 @@ func TestPrepareWSFirstFrameCallSites(t *testing.T) {
 
 	for i, site := range sites {
 		require.Equal(t, prepareWSFirstFrameWantFile, site.file, "调用点文件漂移")
-		require.Equal(t, prepareWSFirstFrameWantFn, site.fn, "调用点函数漂移")
-		require.Equal(t, prepareWSFirstFrameCallSitesGolden[i], site.args[3].(*ast.Ident).Name,
+		require.Equal(t, prepareWSFirstFrameCallSitesGolden[i].fn, site.fn, "调用点函数漂移")
+		require.Equal(t, prepareWSFirstFrameCallSitesGolden[i].strip, site.args[3].(*ast.Ident).Name,
 			"第 %d 处调用 applyStrip golden（codex=false / BPS=true / typed=true）", i+1)
 	}
 }

@@ -8,11 +8,9 @@
 // 了一条 RETRY_AFTER 冷却，但这条判决没有绝对截止」——补拉就是把那条判决的
 // **时长**补全到窗口 reset。因此：
 //
-//   - 判决种类/时长全部由 LatchSink 的既有写入决定，本 worker **不调用
-//     MarkResult**（R3 第 1 条：不得产生第二条 rule 事件）；
-//   - 唯一写入面是 health.ExtendCooldown（绝对 until + 原子 max ⇒ 只延长，且
-//     只延长仍然存在/状态相同/未过截止的那一条），键与状态由入队方（sink）
-//     算好的四个分量原样带回；
+//   - 只补全既有判决，不调用 MarkResult，不产生第二条 rule 事件；
+//   - 普通 429 只延长现有冷却；已确认额度暂停的同轮可信窗口只替代估算，
+//     不影响其它独立下界。键取入队时冻结的四个分量；
 //   - 凭据族无关：凭据类型 → QuotaResolver 的映射由注册表在装配期定，worker
 //     不认识 codex。
 //
@@ -94,13 +92,10 @@ func (r *QuotaResolvers) Resolve(t credential.Type) (QuotaResolver, bool) {
 
 var _ QuotaResolverRegistry = (*QuotaResolvers)(nil)
 
-// QuotaHealthWriter 补拉结论的唯一写入口（*RuntimeHealth 满足）。只暴露
-// ExtendCooldown：补拉是「对既有判决的时长补全」，不是新判决——记录不存在/
-// 状态已被别的判决改写/已过截止 ⇒ Lua 拒绝（返回 0），补拉不得重建或改写。
-// 故不给 Throttle/ThrottleUntil/MarkReady 等其它写入面（编译期钉死，写得少
-// 就错得少）。
+// QuotaHealthWriter 只允许补全既有判决：普通冷却只延长，额度窗口仅替代同轮估算。
 type QuotaHealthWriter interface {
 	ExtendCooldown(ctx context.Context, key HealthKey, state HealthState, until time.Time) (int64, error)
+	CompleteQuotaWindow(ctx context.Context, task QuotaTask, until time.Time) (int64, error)
 }
 
 var _ QuotaHealthWriter = (*RuntimeHealth)(nil)
@@ -108,8 +103,8 @@ var _ QuotaHealthWriter = (*RuntimeHealth)(nil)
 // quotaEnqueuer LatchSink 侧的投递面（*QuotaQueue 满足；nil = 未装配 ⇒ no-op）。
 type quotaEnqueuer interface{ Enqueue(QuotaTask) }
 
-// QuotaTask 一条补拉任务：入队只带**健康键的全部四个分量**与判决状态——不含
-// 凭据、不含 Selection（请求结束即失效；执行时按 K 重新解析并比对）。
+// QuotaTask 冻结健康键与判决状态；额度暂停额外带确认轮和 E。不含凭据或
+// Selection，执行时再从选号快照解析账号。
 //
 // 为什么键要在入队时定死：补拉回来时若重新推导 Quality/指纹，算出来的可能
 // 已经是"另一个键"（模板/映射在途中改过），写进去的就是一条没人会查询的记录。
@@ -119,6 +114,20 @@ type QuotaTask struct {
 	Fingerprint      string // 候选身份指纹 I（HealthKey.Identity）
 	Quality          string // 质量类 hex 或 "*"（HealthKey.Quality）
 	State            HealthState
+	Origin           *QuotaOrigin // 非 nil：已确认的额度轮，不携带复核权
+	FailureEpoch     int64
+}
+
+func (t QuotaTask) key() HealthKey {
+	return HealthKey{t.AccountID, t.Quality, t.Fingerprint, t.IdentityRevision}
+}
+
+func (t QuotaTask) matchesQuotaAccount(a *domain.Account) bool {
+	if a == nil || a.IdentityRevision != t.IdentityRevision || a.FailureEpoch != t.FailureEpoch {
+		return false
+	}
+	fp, err := candidateFingerprint(a)
+	return err == nil && fp == t.Fingerprint
 }
 
 // QuotaWorkerConfig 构造参数（零值字段取内部默认）。队列容量归 QuotaQueue，
@@ -253,6 +262,10 @@ func (w *QuotaWorker) handle(ctx context.Context, task QuotaTask) {
 		w.unsupported.Add(1) // 无模板 = 无凭据族 = 无人能补拉
 		return
 	}
+	if task.Origin != nil && !task.matchesQuotaAccount(acct) {
+		w.stale.Add(1)
+		return
+	}
 	resolver, ok := w.registry.Resolve(acct.Template.CredentialType)
 	if !ok {
 		w.unsupported.Add(1)
@@ -262,31 +275,28 @@ func (w *QuotaWorker) handle(ctx context.Context, task QuotaTask) {
 	if err != nil {
 		w.failed.Add(1)
 		// Debug：补拉失败含上游 429/网络抖动，属预期面；可见性交给 failed 计数。
-		w.log.Debug("quota-deadline resolve failed",
-			logx.Int64("account_id", task.AccountID),
-			logx.Error(err))
+		w.log.Debug("quota-deadline resolve failed", logx.Int64("account_id", task.AccountID))
 		return
 	}
 	if !ok {
 		w.empty.Add(1)
 		return
 	}
-	// 唯一写健康通道：把**既有的**这条判决延长到窗口 reset 的绝对截止。只延长
-	// 由 Lua 的原子 max 保证；而「既有」由 ExtendCooldown 的存在性/状态/截止闸门
-	// 保证——迟到的任务是补全它自己那条判决，不得重建/改写/复活别人的记录。
-	// 不 MarkResult——补拉不产生第二条 rule 事件（R3 第 1 条）。
-	key := HealthKey{
-		AccountID:        task.AccountID,
-		Quality:          task.Quality,
-		Identity:         task.Fingerprint,
-		IdentityRevision: task.IdentityRevision,
+	var gen int64
+	if task.Origin == nil {
+		gen, err = w.health.ExtendCooldown(cctx, task.key(), task.State, until)
+	} else {
+		// The resolver may outlive a reload. Never enrich a superseded identity.
+		current, ok := w.lookup(task.AccountID)
+		if !ok || !task.matchesQuotaAccount(current) {
+			w.stale.Add(1)
+			return
+		}
+		gen, err = w.health.CompleteQuotaWindow(cctx, task, until)
 	}
-	gen, err := w.health.ExtendCooldown(cctx, key, task.State, until)
 	if err != nil {
 		w.failed.Add(1)
-		w.log.Debug("quota-deadline extend failed",
-			logx.Int64("account_id", task.AccountID),
-			logx.Error(err))
+		w.log.Debug("quota-deadline extend failed", logx.Int64("account_id", task.AccountID))
 		return
 	}
 	if gen == 0 {

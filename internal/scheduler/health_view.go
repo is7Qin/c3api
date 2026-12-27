@@ -7,19 +7,55 @@ import (
 	"maps"
 )
 
-// The record's own epoch survives a restart until Redis resolves that key.
-// It is deliberately not part of the wire record or the public HealthKey.
+// The map already owns the key and revision. Keep ordinary records inline;
+// StateReady means that only the independent wildcard quota is present.
 type healthRow struct {
-	healthEntry
-	epoch healthEpoch
+	State                                   HealthState
+	Generation, UpdatedAt, TTLms, ExpiresAt int64
+	epoch                                   healthEpoch
+	quota                                   *quotaRecord
+	origin                                  *QuotaOrigin // prebuilt even for completion fences; never a lease
+	isolated                                bool
+	pending                                 *pendingQuota // unconfirmed local evidence, never a Redis record
+}
+
+func ordinaryRow(f healthEntry, epoch healthEpoch) healthRow {
+	return healthRow{State: f.State, Generation: f.Generation, UpdatedAt: f.UpdatedAt, TTLms: f.TTLms, ExpiresAt: f.ExpiresAt, epoch: epoch}
+}
+
+// Project each key once. Tied constraints on one key must both expire.
+func (r healthRow) projection(k HealthKey, now int64) (healthEntry, bool) {
+	entry := healthEntry{Key: k, Revision: k.IdentityRevision, State: r.State, Generation: r.Generation,
+		UpdatedAt: r.UpdatedAt, TTLms: r.TTLms, ExpiresAt: r.ExpiresAt}
+	if q := r.quota; q != nil && (q.Stage != 0 || r.isolated) {
+		state, until := StateRetryAfter, q.NextCheckAt
+		if r.isolated {
+			until = 0
+		} else if now >= until {
+			state, until = StateProbing, 0
+		}
+		if state.severity() > r.State.severity() || (state == r.State && until > r.ExpiresAt) {
+			entry = healthEntry{Key: k, Revision: k.IdentityRevision, State: state, Generation: q.Generation, ExpiresAt: until}
+		}
+	}
+	if r.pending != nil && entry.State > StateRetryAfter {
+		entry = healthEntry{Key: k, Revision: k.IdentityRevision, State: StateRetryAfter}
+	}
+	return entry, entry.State != StateReady
 }
 
 type healthShard struct {
 	entries map[HealthKey]healthRow
+	// A lone quota has no ordinary route siblings. Point directly at the
+	// same immutable evidence so a retained completion needs neither hash.
+	loneKey    HealthKey
+	loneQuota  *quotaRecord
+	loneOrigin *QuotaOrigin
 	// Negative facts protect against delayed receipts until the next sweep
 	// covers them. A shard from a prior epoch has no applicable fences.
 	fenceEpoch healthEpoch
 	deleted    map[HealthKey]int64
+	retired    map[HealthKey]int64 // quota retirement, independent of MarkReady
 	cleared    map[int64]int64
 }
 
@@ -28,6 +64,7 @@ type healthView struct {
 	epoch  healthEpoch
 	gen    int64 // completed coverage, not the highest observed generation
 	high   int64
+	origin *QuotaOrigin // shared immutable dispatch fence; never retains a root
 }
 
 func (v *healthView) lookup(k HealthKey) (healthRow, bool) {
@@ -60,6 +97,7 @@ func (v *healthView) edit(stamp healthStamp) *healthEdit {
 	e := &healthEdit{healthView: *v}
 	if stamp.healthEpoch != v.epoch {
 		e.epoch, e.gen, e.high = stamp.healthEpoch, 0, 0
+		e.origin = &QuotaOrigin{seen: healthStamp{healthEpoch: e.epoch}}
 	}
 	e.high = max(e.high, stamp.gen)
 	return e
@@ -72,8 +110,10 @@ func (e *healthEdit) touch(id uint8) *healthShard {
 	s := &healthShard{fenceEpoch: e.epoch}
 	if old := e.shards[id]; old != nil {
 		s.entries = maps.Clone(old.entries)
+		s.loneKey, s.loneQuota, s.loneOrigin = old.loneKey, old.loneQuota, old.loneOrigin
 		if old.fenceEpoch == e.epoch {
 			s.deleted = maps.Clone(old.deleted)
+			s.retired = maps.Clone(old.retired)
 			s.cleared = maps.Clone(old.cleared)
 		}
 	}
@@ -81,32 +121,79 @@ func (e *healthEdit) touch(id uint8) *healthShard {
 	return s
 }
 
+func (e *healthEdit) put(k HealthKey, row healthRow) {
+	s := e.touch(uint8(k.AccountID))
+	if row.State == StateReady && row.quota == nil && row.pending == nil {
+		delete(s.entries, k)
+		if len(s.entries) == 1 {
+			for k, row = range s.entries {
+				break
+			}
+		}
+	} else {
+		if s.entries == nil {
+			s.entries = make(map[HealthKey]healthRow)
+		}
+		s.entries[k] = row
+	}
+	if len(s.entries) == 1 && row.State == StateReady && row.quota != nil && !row.isolated && row.pending == nil {
+		s.loneKey, s.loneQuota, s.loneOrigin = k, row.quota, row.origin
+	} else {
+		s.loneKey, s.loneQuota, s.loneOrigin = HealthKey{}, nil, nil
+	}
+}
+
+func (r healthRow) withoutOrdinary() healthRow {
+	return healthRow{State: StateReady, quota: r.quota, origin: r.origin, isolated: r.isolated, pending: r.pending}
+}
+
+func (r healthRow) withoutQuota() healthRow {
+	r.quota, r.origin, r.isolated = nil, nil, false
+	return r
+}
+
 // A live fact is ordered by record gen. Only absence is ordered by the read
 // generation (including equality: TTL expiration need not increment gen).
 type healthFact struct {
-	entry    healthEntry
-	observed int64
-	tomb     healthStamp
-	clear    bool
+	entry         healthEntry
+	observed      int64
+	tomb          healthStamp
+	clear         bool
+	quota         *quotaRecord
+	quotaRaw      string // exact bytes for guarded cleanup, never published
+	quotaObserved int64  // an ordinary orphan recheck does not cover quota
 }
 
 // Field and account deletions follow the same ordering. A current-epoch
 // deletion supersedes retained state. A restored marker can only resolve an
 // earlier row of its own origin; bare HASH counters never cross epochs.
-func (t healthStamp) resolves(row healthRow, current healthEpoch) bool {
+func (t healthStamp) resolves(row healthStamp, current healthEpoch) bool {
 	switch {
 	case t.gen == 0:
 		return false
 	case t.token == "":
-		return row.epoch == current && row.Generation <= t.gen
+		return row.healthEpoch == current && row.gen <= t.gen
 	case t.healthEpoch == current:
-		return row.epoch != current || row.Generation <= t.gen
+		return row.healthEpoch != current || row.gen <= t.gen
 	default:
-		return row.epoch == t.healthEpoch && row.Generation < t.gen
+		return row.healthEpoch == t.healthEpoch && row.gen < t.gen
 	}
 }
 
+type healthClearSource uint8
+
+const (
+	ordinaryClear healthClearSource = iota
+	quotaClearReceipt
+	quotaClearSweep
+)
+
 func (e *healthEdit) clearAccounts(clears map[int64]healthStamp) {
+	e.applyClears(clears, ordinaryClear)
+}
+
+// The durable quota watermark does not extend the ordinary 30s tombstone.
+func (e *healthEdit) applyClears(clears map[int64]healthStamp, source healthClearSource) {
 	var visited [256]bool
 	for accountID, stamp := range clears {
 		id := uint8(accountID)
@@ -126,8 +213,32 @@ func (e *healthEdit) clearAccounts(clears map[int64]healthStamp) {
 		}
 		visited[id] = true
 		for key, row := range s.entries {
-			if stamp, ok := clears[key.AccountID]; ok && stamp.resolves(row, e.epoch) {
-				delete(e.touch(id).entries, key)
+			stamp, ok := clears[key.AccountID]
+			if !ok {
+				continue
+			}
+			next := row
+			if source == ordinaryClear && row.State != StateReady && stamp.resolves(healthStamp{row.epoch, row.Generation}, e.epoch) {
+				next = next.withoutOrdinary()
+			}
+			if source != ordinaryClear && row.pending != nil {
+				o := row.pending.Origin
+				if (stamp.healthEpoch == e.epoch && stamp.token != o.seen.token) ||
+					(stamp.token == o.seen.token && stamp.gen > o.observed(key.AccountID)) {
+					next.pending = nil
+				}
+			}
+			if source != ordinaryClear && row.quota != nil {
+				prior := row.origin.seen
+				// The sweep verified the marker against this token and counter;
+				// only that proof can bridge runs. A late receipt cannot.
+				ordered := stamp.healthEpoch == prior.healthEpoch || (source == quotaClearSweep && stamp.token == prior.token)
+				if (stamp.healthEpoch == e.epoch && prior.healthEpoch != e.epoch) || (ordered && stamp.gen > prior.gen) {
+					next = next.withoutQuota()
+				}
+			}
+			if next != row {
+				e.put(key, next)
 			}
 		}
 	}
@@ -136,7 +247,9 @@ func (e *healthEdit) clearAccounts(clears map[int64]healthStamp) {
 func (e *healthEdit) merge(f healthFact, now int64) {
 	k := f.entry.Key
 	if f.clear {
-		e.clearAccounts(map[int64]healthStamp{k.AccountID: f.tomb})
+		proof := map[int64]healthStamp{k.AccountID: f.tomb}
+		e.clearAccounts(proof)
+		e.applyClears(proof, quotaClearReceipt)
 		return
 	}
 	id := uint8(k.AccountID)
@@ -146,16 +259,15 @@ func (e *healthEdit) merge(f healthFact, now int64) {
 		deleted, cleared = s.deleted[k], s.cleared[k.AccountID]
 	}
 	old, found := e.lookup(k)
+	found = found && old.State != StateReady
 	if gen := f.entry.Generation; gen > 0 {
 		if gen <= max(deleted, cleared) || (found && old.epoch == e.epoch && old.Generation >= gen) {
 			return
 		}
-		s = e.touch(id)
-		if s.entries == nil {
-			s.entries = make(map[HealthKey]healthRow)
-		}
-		s.entries[k] = healthRow{f.entry, e.epoch}
-		delete(s.deleted, k)
+		next := ordinaryRow(f.entry, e.epoch)
+		next.quota, next.origin, next.isolated, next.pending = old.quota, old.origin, old.isolated, old.pending
+		e.put(k, next)
+		delete(e.shards[id].deleted, k)
 		return
 	}
 	if found && old.epoch == e.epoch && old.Generation > f.observed {
@@ -175,14 +287,14 @@ func (e *healthEdit) merge(f healthFact, now int64) {
 	// A restart can lose data: retain missing keys independently, even in a
 	// partial restore. A restored old tomb cannot clear a known later row.
 	restart := old.epoch.runID != e.epoch.runID
-	if !f.tomb.resolves(old, e.epoch) && (restart || old.State == StateProbing) {
+	if !f.tomb.resolves(healthStamp{old.epoch, old.Generation}, e.epoch) && (restart || old.State == StateProbing) {
 		if old.State != StateProbing && now >= old.ExpiresAt {
 			old.State = StateProbing
-			e.touch(id).entries[k] = old
+			e.put(k, old)
 		}
 		return
 	}
-	delete(e.touch(id).entries, k)
+	e.put(k, old.withoutOrdinary())
 }
 
 // Coverage now filters late receipts at or below e.gen, so old negative facts
@@ -195,6 +307,11 @@ func (e *healthEdit) prune() {
 		for k, gen := range shard.deleted {
 			if gen <= e.gen || shard.fenceEpoch != e.epoch {
 				delete(e.touch(uint8(i)).deleted, k)
+			}
+		}
+		for k, gen := range shard.retired {
+			if gen <= e.gen || shard.fenceEpoch != e.epoch {
+				delete(e.touch(uint8(i)).retired, k)
 			}
 		}
 		for id, gen := range shard.cleared {
@@ -231,7 +348,7 @@ func (h *RuntimeHealth) publishReceipt(ctx context.Context, stamp healthStamp, f
 		// Account clears already check resolves per row in merge.
 		if !f.clear {
 			row, ok := v.lookup(f.entry.Key)
-			if !ok || !f.tomb.resolves(row, v.epoch) {
+			if !ok || !f.tomb.resolves(healthStamp{row.epoch, row.Generation}, v.epoch) {
 				return nil
 			}
 		}
@@ -250,13 +367,27 @@ func (h *RuntimeHealth) publishReceipt(ctx context.Context, stamp healthStamp, f
 		// only for the same incarnation (even if Sync advanced it to PROBING).
 		id := f.entry.Key.AccountID
 		for k, old := range beforeClear.entries {
-			if k.AccountID != id || old.epoch == f.tomb.healthEpoch {
-				continue // merge already ordered rows from B by generation
+			if k.AccountID != id {
+				continue
 			}
-			if row, ok := e.lookup(k); ok && row.epoch == old.epoch && row.Generation == old.Generation {
-				delete(e.touch(uint8(id)).entries, k)
+			row, ok := e.lookup(k)
+			if !ok {
+				continue
+			}
+			next := row
+			if old.epoch != f.tomb.healthEpoch && row.epoch == old.epoch && row.Generation == old.Generation {
+				next = next.withoutOrdinary()
+			}
+			if old.origin != nil && old.origin.seen.healthEpoch != f.tomb.healthEpoch && row.origin == old.origin {
+				next = next.withoutQuota()
+			}
+			if next != row {
+				e.put(k, next)
 			}
 		}
+	}
+	if f.clear && !retired {
+		e.freezeOrigin(map[int64]healthStamp{f.entry.Key.AccountID: f.tomb})
 	}
 	h.view.Store(&e.healthView)
 	return nil

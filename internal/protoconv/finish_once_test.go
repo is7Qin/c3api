@@ -12,6 +12,47 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
+func TestAbortOnce(t *testing.T) {
+	t.Run("only open client blocks", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertMessToResp)
+		m.Map("response.output_item.added", []byte(`{"output_index":3,"item":{"type":"reasoning"}}`))
+		m.Map("response.output_text.delta", []byte(`{"output_index":1,"delta":"done"}`))
+		m.Map("response.output_text.done", []byte(`{"output_index":1}`))
+		m.Map("response.output_item.added", []byte(`{"output_index":2,"item":{"type":"function_call","name":"f","call_id":"c"}}`))
+		m.Map("response.output_text.delta", []byte(`{"output_index":0,"delta":"open"}`))
+
+		frames := parseSSEFrames(t, m.AbortOnce())
+		require.Len(t, frames, 3)
+		for i, index := range []float64{0, 2, 3} {
+			require.Equal(t, "content_block_stop", frames[i].event)
+			require.Equal(t, "content_block_stop", frameType(frames[i]))
+			require.Equal(t, index, frameIndexOf(t, frames[i]))
+		}
+		require.True(t, m.Done())
+		require.Empty(t, m.AbortOnce())
+		require.Empty(t, m.FinishOnce())
+	})
+	t.Run("after terminal", func(t *testing.T) {
+		m := NewStreamMapper(domain.ProtocolConvertMessToResp)
+		m.Map("response.output_text.delta", []byte(`{"delta":"hi"}`))
+		frame, _ := m.Map("response.failed", []byte(`{"response":{"error":{"message":"failed"}}}`))
+		require.Contains(t, string(frame), "event: error")
+		require.Empty(t, m.AbortOnce())
+	})
+	t.Run("no client blocks", func(t *testing.T) {
+		for _, dir := range domain.AllProtocolConverts() {
+			m := NewStreamMapper(dir)
+			if dir == domain.ProtocolConvertRespToMess {
+				// 源块不是客户端块，不能给 Responses 发 Messages 的 stop。
+				m.Map("content_block_start", []byte(`{"index":0,"content_block":{"type":"text","text":""}}`))
+			}
+			require.Empty(t, m.AbortOnce(), dir)
+			require.True(t, m.Done(), dir)
+			require.Empty(t, m.FinishOnce(), dir)
+		}
+	})
+}
+
 // TestFinishOnceTwelveDirections A1：**十二方向 × FinishOnce 产/不产字节** + 幂等。
 //
 // S1 之后「某方向干净 EOF 要不要补终态」**不再有第二张需求表**（代理侧的

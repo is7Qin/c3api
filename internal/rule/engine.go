@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -96,17 +97,6 @@ type Event struct {
 	// 与 ExpectedIdentityRevision **同源冻结**（同一份快照里的两个字段）：现读会让
 	// "同一事件的 E"随到达时刻漂移，围栏等于没有。0 = 未携带 ⇒ 落库侧 fail-closed。
 	ExpectedFailureEpoch int64
-	// CooldownFloor 是本次失败的**相对冷却下限**（0 = 无下限，按规则档位冷却）。
-	//
-	// 载体是「时长」而不是绝对时刻，且只有唯一消费者（`scheduler/sink.go` 的
-	// `Health.Throttle(ttl)` 通道）：健康面只有一套时钟，事件里塞绝对时刻会造出
-	// 第二套。规则表仍决定"要不要罚/罚多久"，下限只把**相对 TTL** 抬到不低于它
-	// （`ResetAt` 已带的绝对截止与 `Open` 档位都不受影响）——所以「不改规则档位」
-	// 与「耗尽族至少 10m」两条裁决可以同时成立。
-	//
-	// 生产者只有耗尽族（`internal/proxy` 的 `quotaCooldownFloor`）：额度耗尽的
-	// 账号不会在 `seed-429` 的 30s 兜底内恢复，按 30s 重拨只是白打上游。
-	CooldownFloor time.Duration
 }
 
 // HealthSink typed health action sink.
@@ -491,7 +481,31 @@ func matchBasic(ev Event, r compiledRule) bool {
 	if r.containsSet != nil && !r.containsSet.contains(ev.ErrorMessage) {
 		return false
 	}
+	if th := r.Then.Throttle; th != nil && th.Scope == domain.ThrottleScopeAccountRoute {
+		return ev.RouteClassID != "" && ev.QualityClassID != ""
+	}
 	return true
+}
+
+// QuotaFloor 只读首条适用的无窗口规则，提取账号级显式时长。
+// 不预判窗口、不计数、不执行动作；即使首中没有下界也不再看后续规则。
+func (e *RuleEngine) QuotaFloor(ev Event) time.Duration {
+	e.rulesMu.RLock()
+	rules := e.rules
+	e.rulesMu.RUnlock()
+	for _, r := range rules {
+		if ruleNeedsWindow(r.When) || !matchBasic(ev, r) {
+			continue
+		}
+		th := r.Then.Throttle
+		if th == nil || th.Scope != domain.ThrottleScopeAccount ||
+			(th.Mode != domain.ThrottleModeOpen && th.Mode != domain.ThrottleModeRetryAfter) ||
+			th.DurationMs == nil || *th.DurationMs <= 0 || *th.DurationMs > math.MaxInt64/int64(time.Millisecond) {
+			return 0
+		}
+		return time.Duration(*th.DurationMs) * time.Millisecond
+	}
+	return 0
 }
 
 // matchWindow 窗口条件判定（非热路径，次数/比例）。
@@ -546,12 +560,6 @@ func (e *RuleEngine) HandleEvent(ctx context.Context, ev Event) {
 		}
 		if !matchWindow(r.When, wc) {
 			continue
-		}
-		// Typed Throttle account_route requires both IDs or rule does not match.
-		if r.Then.Throttle != nil && r.Then.Throttle.Scope == domain.ThrottleScopeAccountRoute {
-			if ev.RouteClassID == "" || ev.QualityClassID == "" {
-				continue
-			}
 		}
 		if r.Then.Throttle != nil {
 			sink := e.healthSink
@@ -634,12 +642,6 @@ func (e *RuleEngine) Classify(ev Event) (then domain.RuleThen, punish bool) {
 	for _, r := range rules {
 		if !matchBasic(ev, r) {
 			continue
-		}
-		// account_route typed throttle: missing IDs → not matched (same as HandleEvent)
-		if r.Then.Throttle != nil && r.Then.Throttle.Scope == domain.ThrottleScopeAccountRoute {
-			if ev.RouteClassID == "" || ev.QualityClassID == "" {
-				continue
-			}
 		}
 		hasPunish := r.Then.Throttle != nil || r.Then.FailAccount
 		return r.Then, hasPunish

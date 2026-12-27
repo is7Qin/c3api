@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
+	"time"
 
+	"github.com/coder/websocket"
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
 
@@ -85,6 +89,7 @@ func TestReasoningRejectionSource(t *testing.T) {
 		[]byte(`{"model":"gpt-4o","input":"hi"}`), codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
 	r := ResponsesCallRejection(nil, err)
 	require.True(t, r.Status == 400 && r.Correction.Available())
+	require.Zero(t, ResponsesRejectionOf(err))
 	resp := &http.Response{Request: &http.Request{Method: http.MethodPost}, StatusCode: 200, Body: http.NoBody}
 	for _, borrowed := range []error{err, errors.Unwrap(err), fmt.Errorf("wrapped: %w", err)} {
 		require.Zero(t, ResponsesCallRejection(resp, borrowed).Status)
@@ -94,6 +99,149 @@ func TestReasoningRejectionSource(t *testing.T) {
 	require.True(t, ResponsesStreamRejection(resp, []byte("error"), []byte(body)).Correction.Available())
 	resp.Request.Response = &http.Response{}
 	require.Zero(t, ResponsesStreamRejection(resp, []byte("error"), []byte(body)).Status)
+}
+
+func TestResponsesQuotaOrigin(t *testing.T) {
+	const reason = "subscription_sharing_usage_limit_exceeded"
+	const frame = `{"type":"error","error":{"type":"invalid_request_error","code":"subscription_sharing_usage_limit_exceeded"}}`
+	cred := transportTestCred()
+	cred.IdentityRevision, cred.FailureEpoch = 7, 3
+	var prior *codexsdk.HTTPError
+	until := time.Date(2099, 8, 2, 0, 0, 0, 0, time.UTC)
+	a := NewCodex(nil, testEgressPool(roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		status := 426
+		if !isWebsocketUpgrade(r) {
+			_ = r.Body.Close()
+			if prior != nil {
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(prior)), ContentLength: -1}, nil
+			}
+			status = 402
+		}
+		return &http.Response{Request: r, StatusCode: status, Body: io.NopCloser(strings.NewReader(frame)), ContentLength: int64(len(frame)),
+			Header: http.Header{"Retry-After": {until.Format(http.TimeFormat)}}}, nil
+	})), nil, RotationDeps{})
+	p := mustPrepare(t, a, cred)
+	body := []byte(`{"model":"gpt-5.6","input":"hello"}`)
+	_, rejected := a.StreamBodyPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
+	require.ErrorAs(t, rejected, &prior)
+	want := QuotaRejection{QuotaReason: reason, RetryNotBefore: until}
+	t.Run("http-rejection", func(t *testing.T) {
+		var env *EnvelopeError
+		require.ErrorAs(t, rejected, &env)
+		require.Equal(t, 402, env.StatusCode())
+		require.Zero(t, ResponsesCallRejection(nil, rejected))
+		require.Empty(t, prior.Code, "Code 仅是首帧守卫标记，不能据它判断非 2xx 拒绝")
+		require.Equal(t, want, ResponsesRejectionOf(rejected))
+	})
+	t.Run("upgrade-426", func(t *testing.T) {
+		_, err := a.DialPrepared(t.Context(), p, a.DirectEgress(), codexsdk.Identity{})
+		var dial *codexsdk.DialError
+		require.ErrorAs(t, err, &dial)
+		require.Equal(t, 426, dial.StatusCode)
+		require.Equal(t, want, ResponsesRejectionOf(err))
+	})
+	t.Run("raw-http-read-is-not-a-new-rejection", func(t *testing.T) {
+		resp := wsReuseStream(t, a, cred, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
+		defer resp.Body.Close()
+		_, err := io.ReadAll(resp.Body)
+		require.ErrorIs(t, err, prior)
+		require.Equal(t, want, ResponsesRejectionOf(err), "读错链里仍能看到上次调用的真实拒绝")
+		require.Zero(t, ResponsesReadRejection(resp.Body, MarkWSReadError(resp.Body, err)))
+
+		// 聚合读错由 SDK 隔离；翻译信封时不能跳过外层的来源否决。
+		_, err = a.ResponsesPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
+		require.ErrorIs(t, err, prior)
+		require.Zero(t, ResponsesRejectionOf(err))
+	})
+
+	const failed = `{"type":"response.failed","response":{"error":{"type":"Usage_Limit_Reached"}}}`
+	upstream := func(t *testing.T, fallback bool) *Codex {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isWebsocketUpgrade(r) {
+				if fallback {
+					w.WriteHeader(402)
+					_, _ = io.WriteString(w, frame)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = io.WriteString(w, "data: "+failed+"\n\n")
+				return
+			}
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			if _, _, err = c.Read(r.Context()); err != nil {
+				return
+			}
+			if fallback {
+				_ = c.Close(websocket.StatusMessageTooBig, "too large")
+				return
+			}
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(failed))
+		}))
+		t.Cleanup(srv.Close)
+		return transportTestCodex(t, srv.URL)
+	}
+	client := upstream(t, false)
+	prepared := mustPrepare(t, client, cred)
+	t.Run("first-frame-guard", func(t *testing.T) {
+		siwc := siwcTestCred()
+		siwc.IdentityRevision, siwc.FailureEpoch = 7, 3
+		_, err := client.StreamBodyPrepared(t.Context(), mustPrepare(t, client, siwc), client.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
+		_, guardCode, _ := ResponsesCallEvent(err)
+		require.Equal(t, "Usage_Limit_Reached", guardCode)
+		require.Equal(t, QuotaRejection{QuotaReason: "usage_limit_reached"}, ResponsesRejectionOf(err))
+	})
+	t.Run("prewarm", func(t *testing.T) {
+		id := newWSReuseSess("inst").identity()
+		id.Turn.First = true
+		_, err := client.StreamBodyPrepared(t.Context(), prepared, client.DirectEgress(), body, id, domain.CodexResponsesTransportWS)
+		require.Error(t, err)
+		require.Equal(t, QuotaRejection{QuotaReason: "usage_limit_reached"}, ResponsesRejectionOf(err))
+	})
+	for _, tr := range []domain.CodexResponsesTransport{domain.CodexResponsesTransportHTTP, domain.CodexResponsesTransportWS} {
+		t.Run("aggregate-"+string(tr), func(t *testing.T) {
+			_, err := client.ResponsesPrepared(t.Context(), prepared, client.DirectEgress(), body, codexsdk.Identity{}, tr)
+			require.Error(t, err)
+			require.Equal(t, QuotaRejection{QuotaReason: "usage_limit_reached"}, ResponsesRejectionOf(err))
+		})
+	}
+	for _, tc := range []struct {
+		name, want string
+		fallback   bool
+	}{
+		{"ws-read", "usage_limit_reached", false},
+		{"lazy-http-read", reason, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := wsReuseStream(t, upstream(t, tc.fallback), cred, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+			defer resp.Body.Close()
+			raw, err := io.ReadAll(resp.Body)
+			require.Empty(t, raw)
+			require.Error(t, err)
+			err = MarkWSReadError(resp.Body, err)
+			payload, fallback := ResponsesReadPayload(err)
+			require.NotEmpty(t, payload)
+			require.Equal(t, tc.fallback, fallback)
+			require.Equal(t, QuotaRejection{QuotaReason: tc.want}, ResponsesReadRejection(resp.Body, err))
+		})
+	}
+	t.Run("declared-failure", func(t *testing.T) {
+		require.Equal(t, QuotaRejection{QuotaReason: "usage_limit_reached"}, InspectResponsesFailure([]byte(failed)))
+		require.Equal(t, QuotaRejection{Unsafe: true}, InspectResponsesFailure([]byte(failed+"junk")))
+		require.Empty(t, QuotaReason("invalid_prompt", "usage_limit_reached"))
+		require.Empty(t, QuotaReason("invalid_encrypted_content", "usage_limit_reached"))
+		require.Equal(t, reason, QuotaReason(reason, "invalid_request_error"))
+	})
+	t.Run("generation", func(t *testing.T) {
+		const format, tr = domain.FormatOpenAIResponses, domain.CodexResponsesTransportHTTP
+		face := cred.CredentialType.UpstreamFace()
+		require.True(t, IsNewGeneration(body, face, tr, format))
+		require.False(t, IsNewGeneration([]byte(`{"model":"gpt-5.6","input":"hello","generate":false}`), face, tr, format))
+	})
 }
 
 func TestResponsesWSReadMarker(t *testing.T) {
@@ -251,8 +399,6 @@ func TestUpstreamStatusFromDelegatesToSDK(t *testing.T) {
 }
 
 // upstreamExhaustionCodes 耗尽族码集（SDK `quotaExhaustionCodes` 的**断言副本**）：
-// 配额/限流族里「额度真正用完」的子集，恢复要等重置/充值（小时计），宿主据此给出更长
-// 的冷却下限。与 upstreamQuotaCodes 同一把尺子——只用于断言，生产表在 SDK。
 var upstreamExhaustionCodes = []string{
 	"subscription_sharing_usage_limit_exceeded",
 	"usage_limit_reached",
@@ -260,12 +406,9 @@ var upstreamExhaustionCodes = []string{
 	"billing_hard_limit_reached",
 }
 
-// TestQuotaExhaustionCodes 耗尽族枚举与判据（宿主冷却下限的唯一数据源）：
-// 枚举内容 = SDK 的 `quotaExhaustionCodes`、与配额族构成**划分**（不交、并集为全族）、
-// 判据大小写不敏感，且普通限流四码**不在**其中（它们秒级恢复，不该被按 10 分钟）。
 func TestQuotaExhaustionCodes(t *testing.T) {
-	got := QuotaExhaustionCodes()
-	require.ElementsMatch(t, upstreamExhaustionCodes, got, "转发的键集必须与 SDK 耗尽族逐码相同")
+	got := codexsdk.QuotaExhaustionCodes()
+	require.ElementsMatch(t, upstreamExhaustionCodes, got, "SDK 耗尽族键集必须与既有形状相同")
 	require.IsIncreasing(t, got, "顺序必须是字典序（与 QuotaCodes 同一口径）")
 
 	t.Run("与配额族构成划分", func(t *testing.T) {
@@ -279,14 +422,14 @@ func TestQuotaExhaustionCodes(t *testing.T) {
 
 	t.Run("判据", func(t *testing.T) {
 		for _, code := range got {
-			require.True(t, IsQuotaExhaustion(code), "耗尽码 %q 必须判真", code)
+			require.Equal(t, code, QuotaReason(code, ""), "耗尽码 %q 必须判真", code)
 		}
-		require.True(t, IsQuotaExhaustion("Usage_Limit_Reached"), "大小写不敏感（判据在 SDK）")
+		require.Equal(t, "usage_limit_reached", QuotaReason("Usage_Limit_Reached", ""), "大小写不敏感（判据在 SDK）")
 		for _, code := range []string{"rate_limit", "rate_limit_exceeded", "rate_limit_error", "too_many_requests"} {
-			require.False(t, IsQuotaExhaustion(code), "普通限流码 %q 不是耗尽（恢复只有秒级）", code)
+			require.Empty(t, QuotaReason(code, ""), "普通限流码 %q 不是耗尽（恢复只有秒级）", code)
 		}
 		for _, code := range []string{"", "no_such_code", "usage_not_included", "server_is_overloaded"} {
-			require.False(t, IsQuotaExhaustion(code), "%q 不属于耗尽族", code)
+			require.Empty(t, QuotaReason(code, ""), "%q 不属于耗尽族", code)
 		}
 	})
 }

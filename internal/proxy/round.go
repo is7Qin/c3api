@@ -152,7 +152,7 @@ func (r *round) roll(now time.Time) {
 	if r.ws.active.size != 0 {
 		r.ws.last = r.ws.active
 	}
-	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy = wsResponseID{}, false, ResultUnknown, nil
+	r.ws.active, r.ws.created, r.ws.result, r.ws.legacy, r.ws.origin = wsResponseID{}, false, ResultUnknown, nil, nil
 	r.ws.lifecycleID, r.ws.unsolicited, r.ws.riskExcluded, r.ws.started = false, false, false, 0
 	r.index++
 	r.StartedAt = now

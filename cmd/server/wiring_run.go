@@ -346,7 +346,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	subscriptionSweep := service.NewSubscriptionSweepWorker(svc, repos, log)
 	// health 启动适配：真 probe 在 Start 期一次性交接（位置与 Name 不变——
 	// 注册序=反序排空语义与 worker_order_test 的 ident 断言依赖）。
-	healthW := healthWorker{h: runtimeHealth, probe: probe}
+	healthW := healthWorker{h: runtimeHealth, probe: probe, retryQuota: sched.RetryPendingQuota}
 	// 编译源启动适配（双 setter 已删）：同一位置同一顺序注册 schedW
 	// （Name="scheduler" 不变）——反序排空语义与 worker_order_test 断言依赖。
 	schedW := schedWorker{s: sched, src: schedSrc}

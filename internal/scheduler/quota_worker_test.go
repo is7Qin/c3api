@@ -103,6 +103,52 @@ func (h *fakeQuotaHealth) ExtendCooldown(_ context.Context, key HealthKey, state
 	return 1, nil
 }
 
+func (h *fakeQuotaHealth) CompleteQuotaWindow(context.Context, QuotaTask, time.Time) (int64, error) {
+	return 0, errors.New("unexpected quota window for ordinary cooldown")
+}
+
+func TestQuotaWorkerWindow(t *testing.T) {
+	for _, typ := range []credential.Type{credential.TypeCodexOAuth, credential.TypeCodexPAT} {
+		t.Run(string(typ), func(t *testing.T) {
+			s, sel, a, now, _ := quotaScheduler(t, typ, domain.RuleThen{})
+			ctx := t.Context()
+			key := HealthKey{a.ID, "*", sel.CandidateFingerprint, a.IdentityRevision}
+			s.ReportQuota(ctx, sel, QuotaSource(sel), 20, "usage_limit_reached", now.Add(3*time.Minute))
+			q := s.cfg.QuotaQueue
+			require.Len(t, q.ch, 1)
+			task := <-q.ch
+			require.NotNil(t, task.Origin)
+			require.Equal(t, a.FailureEpoch, task.FailureEpoch)
+			resolver := &fakeQuotaResolver{}
+			reg := NewQuotaResolvers()
+			reg.Register(typ, resolver)
+			w := NewQuotaWorker(q, s.health, reg, s.ProbeAccount, nil, QuotaWorkerConfig{})
+			w.handle(ctx, task)
+			require.EqualValues(t, 1, w.Empty())
+			require.Equal(t, now.Add(10*time.Minute).UnixMilli(), s.health.View()[key].ExpiresAt)
+			for _, tc := range []struct{ reset, want time.Duration }{
+				{32 * 24 * time.Hour, 10 * time.Minute}, {time.Minute, 3 * time.Minute}, {2 * time.Hour, 2 * time.Hour}, {time.Hour, 2 * time.Hour},
+			} {
+				resolver.fn = func(context.Context, *domain.Account) (time.Time, bool, error) { return now.Add(tc.reset), true, nil }
+				w.handle(ctx, task)
+				require.Equal(t, now.Add(tc.want).UnixMilli(), s.health.View()[key].ExpiresAt)
+			}
+			calls := resolver.callCount()
+			bad := task
+			bad.FailureEpoch++
+			w.handle(ctx, bad)
+			bad = task
+			bad.Fingerprint = "other"
+			w.handle(ctx, bad)
+			require.Equal(t, calls, resolver.callCount())
+			_, err := s.health.ClearAccount(ctx, a.ID)
+			require.NoError(t, err)
+			w.handle(ctx, task)
+			require.Empty(t, s.health.View(), "a cleared round cannot be revived by a late usage lookup")
+		})
+	}
+}
+
 func (h *fakeQuotaHealth) count() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()

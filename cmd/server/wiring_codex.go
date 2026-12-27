@@ -236,7 +236,7 @@ func newCodexFace(d codexDeps) *codexFace {
 	quotaResolvers.Register(credential.TypeBPS, sdkbridge.BPSNoWindowQuotaResolver{})
 	// 补拉 worker 在此构造（sched 与 codex 适配器均已就绪）：账号解析面直接是
 	// sched.ProbeAccount（与健康 probe 同一选号快照视图），resolver 注册也已完成。
-	// 队列早已建好并被 sink 持有，此处只是交给消费者——仍早于 wm.StartAll，
+	// 队列早已建好并由普通规则 sink 与额度暂停共用，此处只交给消费者——早于 wm.StartAll，
 	// 不含任何回填。
 	quotaW := scheduler.NewQuotaWorker(quotaQueue, d.runtimeHealth, quotaResolvers, sched.ProbeAccount, log, scheduler.QuotaWorkerConfig{})
 	f.quotaW = quotaW

@@ -239,7 +239,7 @@ func buildCompletedFrame(ev *domain.ImageStreamEvent) []byte {
 // 自相矛盾。
 func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTerminal bool) []byte {
 	message := e.message
-	if format == domain.FormatAnthropic {
+	if format == domain.FormatAnthropic && !e.rateLimit {
 		buf := bytes.NewBuffer(make([]byte, 0, len("event: error\ndata: ")+len(message)+64))
 		buf.WriteString(`event: error` + "\ndata: ")
 		buf.WriteString(`{"type":"error","error":{"type":"api_error","message":`)
@@ -250,7 +250,14 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, len("event: error\ndata: ")+len(message)+192))
 	buf.WriteString(`event: error` + "\ndata: ")
-	if format == domain.FormatOpenAIResponses && e.code != "" {
+	if e.rateLimit {
+		event := quotaEnvelope(format)
+		if format == domain.FormatOpenAIResponses {
+			event["type"] = "error"
+		}
+		data, _ := json.Marshal(event)
+		buf.Write(data)
+	} else if format == domain.FormatOpenAIResponses && e.code != "" {
 		event := e.inputEnvelope()
 		event.Type = "error"
 		data, _ := json.Marshal(event)
@@ -270,6 +277,11 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 	// response.{id,created_at,status,output,error} 是 openai-go 的 required），
 	// 严格客户端解码不会炸；顺序保持 error 在前（openai-go 首帧即失败，pi-ai
 	// 忽略它继续读到 failed，两者拿到同一条 message）。
+	detail := map[string]string{"code": emOr(e.code, "upstream_error"), "message": message}
+	if e.rateLimit {
+		detail = quotaErrorDetail()
+		detail["code"] = "rate_limit_exceeded"
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"type":            "response.failed",
 		"sequence_number": 0,
@@ -280,10 +292,7 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 			"status":     "failed",
 			"model":      "",
 			"output":     []any{},
-			"error": map[string]any{
-				"code":    emOr(e.code, "upstream_error"),
-				"message": message,
-			},
+			"error":      detail,
 		},
 	})
 	buf.WriteString("event: response.failed" + "\ndata: ")

@@ -1127,12 +1127,13 @@ func TestCodexRetryPrewarmWaitCapacity(t *testing.T) {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			up, ws := newCodexWSScriptUpstream(t, responsesWSCompletedFrame)
 			refusal := strings.Replace(retryTurn, `"message"`, `"headers":{"Retry-After":2},"message"`, 1)
-			refusal = strings.Replace(refusal, "busy", strings.Repeat("x", 1<<20), 1)
+			refusal = strings.Replace(refusal, "busy", strings.Repeat("x", 128<<10), 1)
 			ws.prewarmScript = []string{refusal}
 			ws.prewarmScriptLimit = 1
 			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportWS, 2, false)
-			// Room for the tiny request, not for its 1 MiB refusal.
-			other := f.waiting.Begin(2, 2, 1, 1, (64<<20)-(512<<10))
+			// Room for the tiny request, not the 128 KiB refusal. Stay below
+			// the SDK's safety bound so the original response is retained.
+			other := f.waiting.Begin(2, 2, 1, 1, (64<<20)-(64<<10))
 			require.NotNil(t, other)
 			w := f.serve(contResponsesReq(fmt.Sprintf(`{"model":"gpt-4o","input":"hi","stream":%t}`, stream)))
 			other.Close()

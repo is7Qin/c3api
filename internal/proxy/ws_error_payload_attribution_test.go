@@ -58,7 +58,7 @@ const wsRoundCreatedFrame = `{"type":"response.created","response":{"id":"rsp_in
 
 // TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose（V6）：上游先发配额
 // 错误帧、再以 1011 异常关闭 ⇒ **载荷优先**：客户端 429 语义 + `StateRetryAfter`
-// 且冷却 ≥10m + err_logs 上游原文 + 客户端关闭码 1000。
+// 且静态 key 按普通规则 30s + err_logs 上游原文 + 客户端关闭码 1000。
 //
 // BASE 对照（鉴别力）：BASE 只在 `end == relayEndUpstreamClosed` 时改判，1011
 // 落在 `relayEndUpstreamError` ⇒ 载荷被丢弃 ⇒ 归因 **network + 5s**
@@ -89,25 +89,13 @@ func TestWSErrorPayloadAttributionQuotaWithUpstreamErrorClose(t *testing.T) {
 	events := testHealthSink.eventsFor(1)
 	require.Len(t, events, 1, "失败账号恰一条规则事件；events=%+v", events)
 	require.Equal(t, rule.Kind429, events[0].kind, "健康 kind 必须来自载荷（429），不是关闭码（network）")
-	require.Equal(t, 10*time.Minute, events[0].floor, "耗尽族 10m 相对冷却下限必须随事件走")
 
 	states := hr.statesFor(t, 1)
 	require.Len(t, states, 1, "失败账号必须有一条 health 记录")
-	for _, st := range states {
-		require.Equal(t, scheduler.StateRetryAfter, st, "seed-429 ⇒ RetryAfter（BASE 的 seed-network 是 OPEN）")
+	for key, st := range states {
+		require.Equal(t, scheduler.StateRetryAfter, st)
+		require.EqualValues(t, 30000, hr.h.View()[key].TTLms, "non-Codex status follows seed-429")
 	}
-	var until time.Duration
-	for key, e := range hr.h.View() {
-		if key.AccountID != 1 {
-			continue
-		}
-		if d := time.UnixMilli(e.ExpiresAt).Sub(time.Now()); d > until {
-			until = d
-		}
-	}
-	require.GreaterOrEqualf(t, until, 10*time.Minute-5*time.Second,
-		"耗尽族下限必须生效（实际 %s）", until)
-	require.Lessf(t, until, 15*time.Minute, "下限是 10m 常量而不是被别的档位放大（实际 %s）", until)
 }
 
 func TestWSErrorPayloadAttributionNonCodexInput(t *testing.T) {
@@ -159,7 +147,7 @@ func TestWSErrorPayloadAttributionCompletedRoundGate(t *testing.T) {
 		env.p.sched.FlushRules()
 		// 回归钉（本 fixture 下**恒真**，不要当成鉴别力）：已完成轮走的是
 		// `relayEndUpstreamClosed` 成功分支（`wsOutcomeForSuccess` ⇒ `KindOK`），
-		// 而无 ok 规则时 `MarkResultWithCooldownFloor` 直接不投递——即便删掉
+		// 而无 ok 规则时 `MarkResult` 直接不投递——即便删掉
 		// `reportWSOutcome` 的已完成轮门，这里也照样为空（那条门本就是
 		// unreachable-by-construction 的防御）。V7 ①② 真正的鉴别面在本 helper 开头的
 		// 关闭传播断言（`closeCodeN`/`closeNow`）：**上游关闭传播** `up.Close(1000)`
@@ -234,7 +222,6 @@ func TestWSErrorPayloadAttributionCompletedRoundGate(t *testing.T) {
 		require.Len(t, events, 1, "失败账号恰一条规则事件；events=%+v", events)
 		require.Equal(t, rule.KindNetwork, events[0].kind,
 			"健康 kind 必须来自关闭帧（network）而不是跨轮陈旧载荷（429）")
-		require.Zero(t, events[0].floor, "network 不带耗尽族下限")
 		states := hr.statesFor(t, 1)
 		require.Len(t, states, 1)
 		for _, st := range states {

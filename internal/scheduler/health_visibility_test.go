@@ -20,7 +20,7 @@ func fixtureHealthView(gen int64, entries map[HealthKey]healthEntry) *healthView
 		if s.entries == nil {
 			s.entries = make(map[HealthKey]healthRow)
 		}
-		s.entries[k] = healthRow{healthEntry: entry}
+		s.entries[k] = ordinaryRow(entry, healthEpoch{})
 	}
 	return &e.healthView
 }

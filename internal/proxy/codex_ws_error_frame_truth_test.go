@@ -9,10 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
@@ -25,10 +25,8 @@ import (
 
 // --- WS 错误帧真实性（spec-ws-error-truth-2026-11-11 r2 §5.1） ---
 //
-// 判据面 = 客户端拿到的状态码 + 规则文案 + 账号惩罚投递 + 上游 create 条数 +
-// 日志分表成员资格（err_logs 含上游 message）。这些都与"帧被当成流内容"直接对立：
-//   - 帧被当内容 ⇒ 200 + SSE 事件字节（客户端无从得知本轮失败，账号无冷却）；
-//   - 帧被翻译 ⇒ 未提交读失败 ⇒ pipeline 写真状态码 + seed-429 节流 + 失败行落 err_logs。
+// 未提交读到明确耗尽时，pipeline 写安全的 429 并直接暂停账号；
+// 不把错误当作 SSE 内容，也不把上游原文交给规则或日志。
 //
 // 上游形态取"发一帧就 1000 关闭"（repro 报告 Case D）：错误帧之后上游不再说话，
 // 所以没有"挂住"这个中间态，基线红也立刻可见。
@@ -109,7 +107,8 @@ func (s dualHealthSink) FailAccount(ev rule.Event) error {
 // healthReadback 装配一个真实的 *scheduler.RuntimeHealth（miniredis 后端）并把它
 // 接到规则 sink 与调度器上；cleanup 复位包级钩子。
 type healthReadback struct {
-	h *scheduler.RuntimeHealth
+	h      *scheduler.RuntimeHealth
+	client *redis.Client
 }
 
 func newHealthReadback(t *testing.T) *healthReadback {
@@ -120,11 +119,12 @@ func newHealthReadback(t *testing.T) *healthReadback {
 	t.Cleanup(func() { _ = redisx.Close(c) })
 
 	h := scheduler.NewRuntimeHealth(c, "self-test", nil, nil)
+	require.NoError(t, h.Sync(t.Context())) // freeze the real health epoch before selection
 	prevSink, prevHealth := testRuleSink, testRuntimeHealth
 	testRuleSink = dualHealthSink{rec: testHealthSink, latch: scheduler.NewLatchSink(h, nil, nil, nil)}
 	testRuntimeHealth = h
 	t.Cleanup(func() { testRuleSink, testRuntimeHealth = prevSink, prevHealth })
-	return &healthReadback{h: h}
+	return &healthReadback{h: h, client: c}
 }
 
 // statesFor 读回某账号在健康视图里的全部条目（视图按
@@ -141,10 +141,7 @@ func (hr *healthReadback) statesFor(t *testing.T, accountID int64) map[scheduler
 	return out
 }
 
-// TestCodexWSErrorFrameStreamIs429（T2）：codex 流式车道，上游一到 create 就回
-// 429 错误帧、计划只给 1 个候选。断言客户端 429 + 规则文案 + **账号进
-// StateRetryAfter（真实 health 读回）** + create 恰 1 + err_logs 恰 1 行且含上游
-// message + usage_logs 0 行 + 无 abort 行。
+// 单候选只发送一次 create，客户端与 err_logs 都用安全文案，账号进入暂停。
 func TestCodexWSErrorFrameStreamIs429(t *testing.T) {
 	testHealthSink.reset()
 	hr := newHealthReadback(t)
@@ -164,9 +161,9 @@ func TestCodexWSErrorFrameStreamIs429(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
 		"上游 429 错误帧必须变成客户端 429；body=%q", body)
 	require.NotContains(t, string(body), "data:", "错误帧不得再渲染成 SSE 字节")
-	require.Equal(t, "rate limited", gjson.GetBytes(body, "error.message").String(),
-		"客户端应拿到规则文案（seed-429）；body=%q", body)
-	require.Equal(t, "upstream_error", gjson.GetBytes(body, "error.type").String(), "body=%q", body)
+	require.Equal(t, domain.ResponsesQuotaMessage, gjson.GetBytes(body, "error.message").String())
+	require.Equal(t, "rate_limit_error", gjson.GetBytes(body, "error.type").String())
+	require.Empty(t, resp.Header.Values("Retry-After"))
 
 	require.Equal(t, 1, mock.upgradesN(), "只该拨一次号")
 	require.Len(t, mock.framesSnapshot(), 1, "上游收到的 create 恰 1（不得重发）")
@@ -181,8 +178,7 @@ func TestCodexWSErrorFrameStreamIs429(t *testing.T) {
 			hr.h.EffectiveState(10, key.Quality, key.Identity, key.IdentityRevision),
 			"取用准入门必须判定为不可用（EffectiveState != StateReady）")
 	}
-	// 附加断言：typed throttle 对失败账号恰一次投递。
-	require.Len(t, testHealthSink.throttlesFor(10), 1, "429 惩罚恰一次投递")
+	require.Empty(t, testHealthSink.throttlesFor(10), "明确耗尽不重复投递普通节流")
 
 	// usage 批次是攒批的（BatchSize 100 / FlushInterval 1h），断言前必须显式 flush。
 	require.NoError(t, p.rec.Close(context.Background()))
@@ -191,8 +187,7 @@ func TestCodexWSErrorFrameStreamIs429(t *testing.T) {
 	require.Equal(t, logTracks{usage: 0, errs: 1, abort: 0}, trackRows(rows),
 		"429 失败行只进 err_logs：usage_logs 0 行（无 abort 行=没走 recordStreamAbort）")
 	require.NotNil(t, rows[0].ErrorMessage, "err_logs 行必须带错误文本")
-	require.Contains(t, *rows[0].ErrorMessage, "You've reached your usage limit.",
-		"err_logs 行必须含上游 message（否则'看不到为什么'原样残留）")
+	require.Equal(t, domain.ResponsesQuotaMessage, *rows[0].ErrorMessage)
 }
 
 // TestCodexWSErrorFrameFailoverStaysOnePerAccount（T2b）：两个候选 ⇒ 429 按既有
@@ -200,6 +195,7 @@ func TestCodexWSErrorFrameStreamIs429(t *testing.T) {
 // 次选各 create 恰 1，两个账号各被节流一次。
 func TestCodexWSErrorFrameFailoverStaysOnePerAccount(t *testing.T) {
 	testHealthSink.reset()
+	hr := newHealthReadback(t)
 	up, mock := newCodexWSScriptUpstream(t, wsErrFrame429)
 	defer up.Close()
 	store := &captureLogStore{}
@@ -224,8 +220,9 @@ func TestCodexWSErrorFrameFailoverStaysOnePerAccount(t *testing.T) {
 	require.Equal(t, "Bearer pat-20", mock.header(1).Get("Authorization"), "次选 = 账号 20（不重发 10）")
 
 	p.sched.FlushRules()
-	require.Len(t, testHealthSink.throttlesFor(10), 1, "首选 429 恰一次惩罚")
-	require.Len(t, testHealthSink.throttlesFor(20), 1, "次选 429 恰一次惩罚")
+	require.Zero(t, p.sched.RuleEventsSubmitted())
+	hr.requireQuota(t, 10, 1)
+	hr.requireQuota(t, 20, 1)
 
 	require.NoError(t, p.rec.Close(context.Background()))
 	waitStoreLogs(t, store, 1)
@@ -251,14 +248,14 @@ func TestCodexWSErrorFrameNonStreamIs429(t *testing.T) {
 
 	require.Equal(t, http.StatusTooManyRequests, resp.StatusCode,
 		"非流式同一帧必须是 429（不是 200 空体、也不是截断 502）；body=%q", body)
-	require.Equal(t, "rate limited", gjson.GetBytes(body, "error.message").String(), "body=%q", body)
+	require.Equal(t, domain.ResponsesQuotaMessage, gjson.GetBytes(body, "error.message").String(), "body=%q", body)
 	require.Len(t, mock.framesSnapshot(), 1, "create 恰 1")
 
-	// err_logs 同样带上游 message（L6 的收益在两臂都成立）。
+	// 聚合臂也只记安全文案。
 	require.NoError(t, p.rec.Close(context.Background()))
 	waitStoreLogs(t, store, 1)
 	rows := storeRows(store)
 	require.Len(t, rows, 1)
 	require.NotNil(t, rows[0].ErrorMessage)
-	require.True(t, strings.Contains(*rows[0].ErrorMessage, "usage limit"), "ErrorMessage=%q", *rows[0].ErrorMessage)
+	require.Equal(t, domain.ResponsesQuotaMessage, *rows[0].ErrorMessage)
 }

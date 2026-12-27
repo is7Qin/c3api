@@ -21,6 +21,7 @@ import (
 // search, countTokens and WS have exactly one route. No ticket retains this input.
 type firstRoute struct {
 	ctx              context.Context // ingress metadata and client cancellation, never an attempt deadline
+	entered          time.Time       // ingress before any permit wait, body read or WS upgrade
 	r                *http.Request
 	rm               *reqMeta
 	ref              api.RouteRef
@@ -73,7 +74,8 @@ type firstDispatch struct {
 	binding    *continuation.Binding
 	err        error // selection errors retain the original protocol/capability handling
 	local      *formatError
-	wait       *admissionWait // remains live through conversion, binding and final handoff
+	wait       *admissionWait        // remains live through conversion, binding and final handoff
+	check      *scheduler.QuotaCheck // only the winning review; guard handoff failures and panic
 	rejected   scheduler.RejectionSet
 	promoted   bool
 }
@@ -95,6 +97,9 @@ func (d *firstDispatch) finishWait() {
 func (d *firstDispatch) release() {
 	d.releaseReservation()
 	d.finishWait()
+	if d.check != nil {
+		d.check.Finish(context.Background(), false)
+	}
 }
 
 func (d *firstDispatch) releaseReservation() {
@@ -230,7 +235,12 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 				if d.conversion == domain.ProtocolConvertChatToResp {
 					in.applyChatPrefix(&d.plan)
 				}
-				if p.waiting == nil && in.pin == nil && in.direct.Scope.Mode != domain.TemplateOnly {
+				first.Entered = time.Time{}
+				if (ref.Format == string(domain.FormatOpenAIResponses) || ref.Format == string(domain.FormatOpenAIResponsesWS)) &&
+					!in.nonInference && in.prevID == "" && !in.prevAmbiguous && in.pin == nil && len(in.media.files) == 0 {
+					first.Entered = in.entered
+				}
+				if p.waiting == nil && first.Entered.IsZero() && in.pin == nil && in.direct.Scope.Mode != domain.TemplateOnly {
 					d.sel, d.attempt, d.err = p.selectNextWithPlan(&d.plan)
 				} else {
 					first.Prefer = prefer && !mayRequireBinding(in.prevID, &d.plan)
@@ -468,7 +478,7 @@ func (p *Proxy) promoteFirst(in *firstRoute, d *firstDispatch) bool {
 		if scheduler.FinalizeEgress(&d.plan, d.sel, hint) != nil {
 			d.local = errFileUnavailable
 		}
-	} else {
+	} else if d.check == nil { // a winning review already froze its own line before CAS
 		d.local = p.finalizeEgress(in.ctx, &d.plan, d.sel)
 	}
 	if d.local != nil {
@@ -509,6 +519,10 @@ func (p *Proxy) rejectFirst(w http.ResponseWriter, in *firstRoute, d *firstDispa
 	case nil:
 		p.handleSelectError(w, d.err, rm.format, d.rejected)
 		p.recordRejected(ctx, reqID, rm.meta.GroupID, 0, model, "", rm.format, statusFor(d.err), domain.ErrNoAccount, 0, usageTuple{}, start, selectErrorMessage(d.err))
+	case errNoPrice: // failoverPrecheckPrice already recorded the rejection
+		if w != nil {
+			writePrecheckError(w, rm.format)
+		}
 	case errFileNotFound, errFileStale, errFileUnavailable:
 		if w != nil {
 			writeErr(w, e)

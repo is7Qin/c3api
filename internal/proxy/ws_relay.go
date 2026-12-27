@@ -20,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/scheduler"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -120,7 +121,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	// `<-upLoopDone` 之后读快照（close 建 happens-before）——与旧 businessN/
 	// roundCompleted 同款，故 billingSettled 用普通 bool（无跨 goroutine 结算者）。
 	cur := newRound(reqID, start)
+	cur.ws.origin = scheduler.QuotaSource(sel)
 	creates := cur.ws.creates // 只有这份连接级证据与写者共享；轮快照回退不改它。
+	creates.accountID = sel.AccountID
 	endMu := &creates.mu
 	// 图片检测门是**连接级**不变量（R5.2）：赋值一次，roll 只 reset 计数不清它。
 	cur.counts.imgOn = respImageDetectOn(sel)
@@ -139,15 +142,10 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	}
 	// recordClose 记录上游关闭帧（仅 CloseError，仅上游读循环写入）。关闭帧优先级最高，
 	// 不设取消守卫，确保真实关闭帧不被并发写失败覆盖。
-	recordClose := func(err error) {
-		var ce websocket.CloseError
-		if !errors.As(err, &ce) {
-			return
-		}
+	recordClose := func(ce websocket.CloseError) {
 		endMu.Lock()
 		if upClose == nil {
-			c := ce
-			upClose = &c
+			upClose = &ce
 		}
 		endMu.Unlock()
 	}
@@ -190,6 +188,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
 		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
+		codex := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
 		// 已停泊的连接先接管已有的 Reader；其余消息同步取头再读载荷。
 		pending := pendingWSRead(r.Context())
 		for {
@@ -231,14 +230,30 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				if create {
 					f = wsFirstFrameForSel(f, sel, reqModel)
 				}
-			} else if credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex {
+			} else if codex {
 				// OAuth/PAT 的 Send 除 interrupt 外，一切成功写出均被整形成 create。
 				create = !modelStringEquals(wsClientType(f), "response.interrupt")
 			} else {
 				create = modelStringEquals(wsClientType(f), "response.create")
 			}
 			if create {
-				err = creates.write(relayCtx, up, typ, f, started)
+				var origin *scheduler.QuotaOrigin
+				if codex {
+					var allowed bool
+					origin, allowed = p.sched.NextQuotaRound(sel)
+					if !allowed {
+						// Like creates.write, distinguish our own pending terminal
+						// refusal from a suspension reported on another socket.
+						endMu.Lock()
+						stopping := creates.refusal != nil
+						endMu.Unlock()
+						if !stopping {
+							_ = client.Write(relayCtx, websocket.MessageText, wsErrorFrame(selectErrorMessage(api.ErrNoAvailable)))
+						}
+						continue
+					}
+				}
+				err = creates.write(relayCtx, up, typ, f, started, origin)
 			} else {
 				err = up.Write(relayCtx, typ, f)
 			}
@@ -286,6 +301,18 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				resolveRaced(<-early.verdict) // 写者已取消，只等该次写的最终结果。
 			}
 		}()
+		// The absolute opening budget extends through delivery of round one,
+		// never through the lifetime of a healthy connection.
+		review := scheduler.QuotaCheckFor(sel)
+		var reviewTimer *time.Timer
+		if review != nil {
+			reviewTimer = time.AfterFunc(time.Until(review.Deadline()), func() {
+				setErr(&upErr, errGatewayUpstreamTimeout)
+				exit()
+			})
+			defer reviewTimer.Stop()
+		}
+		var withheld bool
 		var contLastID wsResponseID
 		var contPendingN int
 		for {
@@ -321,6 +348,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				select {
 				case sent := <-early.verdict:
 					resolveRaced(sent)
+					if creates.refusal != nil {
+						relayCancel() // unblock the outstanding Read
+					}
 					read, ok = <-early.reply
 				case read, ok = <-early.reply:
 				}
@@ -342,10 +372,17 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if readCancel != nil {
 				readCancel()
 			}
+			if early != nil && creates.refusal != nil {
+				exit()
+				return
+			}
 			if err != nil {
 				// 读失败分类：关闭帧进独立槽优先级最高，其余网络错误进 upErr，槽位分离避免覆盖
-				if _, ok := errors.AsType[websocket.CloseError](err); ok {
-					recordClose(err)
+				if ce, ok := errors.AsType[websocket.CloseError](err); ok {
+					if withheld {
+						ce.Reason = "" // a withheld declaration can be repeated on close
+					}
+					recordClose(ce)
 				} else {
 					setErr(&upErr, err)
 					if contTag != "" && !contAcked && relayCtx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
@@ -365,7 +402,16 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			if contTag != "" {
 				ack = &wsContObservation{}
 			}
-			business := cur.observeWS(p, relayCtx, sel, reqModel, groupID, f, ack)
+			decision := cur.observeWS(p, relayCtx, sel, reqModel, groupID, f, ack)
+			switch decision.action {
+			case wsDrop:
+				withheld = true
+				continue
+			case wsReject:
+				exit()
+				return
+			}
+			business := decision.business
 			if business {
 				cur.noteFirstBusinessFrame()
 			}
@@ -432,6 +478,11 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 			// 上游错误载荷帧是失败信号而非模型产出，同样不计。
 			if business {
 				cur.businessN++
+			}
+			if review != nil && cur.state != RoundOpen {
+				reviewTimer.Stop()
+				review.Finish(relayCtx, decision.completed && sdkbridge.ResponsesCompletionStatusOK(f))
+				review = nil
 			}
 		}
 	})
@@ -506,7 +557,25 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		p.relayWSContFail(client, up, &wg, logCtx, contFail, contAcked, cur, sel, groupID, reqModel, start)
 		return true, nil
 	}
-	for range creates.remaining() {
+	if refusal := creates.refusal; refusal != nil {
+		// Cover direct and raced settlements, including a verdict during EOF.
+		// relayCtx has been cancelled to stop both relay directions.
+		if refusal.QuotaReason != "" {
+			_ = writeWSLocalErrorFrame(r.Context(), client, http.StatusTooManyRequests, quotaErrorDetail())
+		} else {
+			_ = writeWSLocalError(r.Context(), client, http.StatusBadGateway, errUnsafeResponsesFailure.Error())
+		}
+	}
+	for pending := creates.remaining(); ; pending-- {
+		if creates.refusal != nil && cur.state == RoundOpen {
+			// A further pipelined write was already sent, but the refusal
+			// belongs only to its predecessor. Record the cut, not another
+			// account failure or an invented client cancellation.
+			cur.abortWSRound(p, logCtx, sel, reqModel, groupID, streamFailure{ET: domain.ErrNetwork, Message: "upstream connection closed"}, downstreamWriteFailed)
+		}
+		if pending == 0 {
+			break
+		}
 		if cur.state == RoundOpen {
 			end, cause := cur.classifyClose(uc, ue, ce, pe)
 			failure := streamFailure{ET: domain.ErrAbort}
@@ -519,6 +588,9 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 		downstreamWriteFailed = false
 	}
 	end, endErr := cur.classifyClose(uc, ue, ce, pe)
+	if creates.refusal != nil {
+		end, endErr = relayEndUpstreamError, nil
+	}
 	p.relayWSPropagate(client, up, logCtx, sel, cur, groupID, reqModel, start, downstreamWriteFailed, end, endErr)
 	wg.Wait() // client-loop 的阻塞 Read 已被上方关闭传播/直拆解除
 	return true, nil
@@ -726,7 +798,7 @@ func (p *Proxy) relayWSPropagate(client *websocket.Conn, up wsRelayTransport, lo
 		code := wsCloseStatus(endErr)
 		// 流内错误载荷（spec-inband-error-truth §3-3）：上游**确实**是正常关闭
 		// （发完错误帧后 1000），客户端观感不得变——关闭码保持 1000，不虚构 1011。
-		if _, ok := errors.AsType[*sserelay.PayloadError](endErr); ok || rd.ws.result == ResultFailed {
+		if _, ok := errors.AsType[*sserelay.PayloadError](endErr); ok || rd.ws.result == ResultFailed || rd.ws.creates.refusal != nil {
 			code = websocket.StatusNormalClosure
 		}
 		_ = client.Close(code, "")

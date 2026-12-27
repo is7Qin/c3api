@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/risk"
@@ -236,11 +235,8 @@ type streamFailure struct {
 	// Message 可读原因（上游信封 message 优先，退 err.Error()）：日志
 	// error_message 与健康事件 message 同源，空 = 无原因（落库保持 NULL）。
 	Message string
-	// CooldownFloor 本次失败的**相对冷却下限**（nil = 不加下限，按规则档位冷却）。
-	// 只有耗尽族的码带它（`quotaCooldownFloor` 是唯一判据）；载体是相对时长而不是
-	// 绝对时刻——健康面只有一套时钟（`sink.go` 的 `Throttle(ttl)`）。
-	CooldownFloor *time.Duration
 	// Only a WS claim surviving its write verdict can publish this rejection.
+	wsRefusal *sdkbridge.QuotaRejection
 	riskEvent *risk.Event // timestamp and release watermark only; no frame storage
 }
 
@@ -264,65 +260,6 @@ func upstreamStatusOf(err error) int {
 		}
 	}
 	return statusOf(err)
-}
-
-// quotaExhaustionCooldown 是耗尽族的**相对冷却下限**（§5.3 的保守取值）。
-//
-// 为什么需要下限：耗尽族走的仍是 `seed-429`（throttle retry_after + use_reset），而
-// 该档位的兜底 TTL 只有 30s。额度耗尽不会在 30s 内恢复 ⇒ 30s 重拨只是白打上游。仓库内
-// 没有该族的 `Retry-After` / `x-ratelimit-*` / 带内 reset 正面样本，所以取一个保守的
-// 常量下限，而不是去猜一个绝对 reset 时刻。
-const quotaExhaustionCooldown = 10 * time.Minute
-
-// quotaCooldownFloor 给出这次失败的相对冷却下限（nil = 不加下限）。
-//
-// 唯一判据是 SDK 的耗尽族枚举（`sdkbridge.IsQuotaExhaustion`，大小写不敏感）：普通
-// 限流码（`rate_limit` / `rate_limit_exceeded` / …）**不在**耗尽族 ⇒ nil，保持 30s
-// 兜底——它们确实是瞬态的，10m 会把一个快速恢复的账号按住十分钟。宿主不持有任何
-// 「哪些码算耗尽」的码集副本。
-//
-// `code` 与 `typ` 都要看：上游可能把耗尽码放在 `error.type` 里（`error.code` 为空），
-// 与 `sdkbridge.UpstreamStatusFrom` 的归因口径同源——同一帧在「状态」与「冷却」两处
-// 不得给出不同结论。
-func quotaCooldownFloor(code, typ string) *time.Duration {
-	if !sdkbridge.IsQuotaExhaustion(code) && !sdkbridge.IsQuotaExhaustion(typ) {
-		return nil
-	}
-	floor := quotaExhaustionCooldown
-	return &floor
-}
-
-// cooldownFloorValue 把「可空下限」折成事件/调度器接受的 0 值口径（nil ⇒ 0 = 无下限）。
-//
-// 只在两处载体边界使用：健康事件（`AttemptHealthEvent.CooldownFloor`）与调度器
-// （`MarkResultWithCooldownFloor` 的形参）。它们用 `time.Duration` 而不是指针，是因为
-// 零值恰好就是"无下限"——多一层指针只会让两个调用点各自判空。
-func cooldownFloorValue(floor *time.Duration) time.Duration {
-	if floor == nil {
-		return 0
-	}
-	return *floor
-}
-
-// quotaCooldownFloorOf 从错误链上取下限（未提交出口用）。
-//
-// 码有两个来源，都只经同一个 `quotaCooldownFloor` 判据（不复制码集）：
-//   - 流内载荷（`*sserelay.PayloadError`）：上游把失败声明投在数据帧里；
-//   - 首帧守卫折算出的 `*HTTPError`：siwc 守卫在承诺 200 之前把失败声明翻成了
-//     typed status，错误链上没有载荷——但码还在（`HTTPError.Code`，经
-//     `sdkbridge.HTTPErrorCode` 回读）。只看载荷会把「码已折算成状态」误当成
-//     「没有码」，同一账号同一个耗尽码因此在未提交面落回 30s、已提交面 10m。
-//
-// 其余（传输层失败 / 真实 HTTP 429 响应没有载荷码）⇒ nil：那些路径确实没有"码"这个
-// 事实，按规则档位冷却就是 BASE 行为，不给它们编一个下限。
-func quotaCooldownFloorOf(err error) *time.Duration {
-	if pe, ok := errors.AsType[*sserelay.PayloadError](err); ok {
-		return quotaCooldownFloor(pe.Code, pe.Type)
-	}
-	if code := sdkbridge.HTTPErrorCode(err); code != "" {
-		return quotaCooldownFloor(code, "")
-	}
-	return nil
 }
 
 // failureFromStatus 是「状态码 → 归类档」的**唯一**映射（序 2–5 与序 1 的码表命中
@@ -387,15 +324,7 @@ func classifyStreamFailure(cause error) streamFailure {
 	// 族）。码表是**两族**（spec-siwc-quota-error-semantics D2/D3），两族的结论不同，
 	// 别把这里读成"码表 = 输入内容类"：
 	//   - **输入内容族** ⇒ 400/4xx ⇒ 不换号、不冷却（同一请求换任何账号都会同样失败）；
-	//   - **配额/限流族** ⇒ 429 ⇒ **换号照旧**：pipeline 的 429 分支先 Classify +
-	//     MarkResult 再继续 failover（与 5xx 在"换不换号"上等价）。状态与失败种类两项
-	//     都变了，事实口径是：客户端可见状态从 5xx/502 变成 429，事件 kind 从 5xx 变成
-	//     429 ⇒ 命中的是 `seed-429`（`internal/rule/engine.go`：throttle retry_after +
-	//     use_reset）。相对冷却 = **max(规则档位, `quotaCooldownFloor` 给出的下限)**：
-	//     耗尽族（额度用完，30s 内不会恢复）带 **10m** 下限，普通限流码不带 ⇒ 仍是
-	//     `seed-429` 的 30s 兜底。下限经 `Health.Throttle(ttl)` 的相对 TTL 通道生效，
-	//     `ResetAt` 保持 nil ⇒ 异步额度补拉（`sink.go` 的 `use_reset && ResetAt == nil`
-	//     那一支）照旧能把真实 reset 时刻补进来。
+	//   - 普通配额/限流码 ⇒ 429，照常交规则。Codex 明确耗尽走独立的额度证据。
 	//
 	// 码与类型都未知 ⇒ 维持 5xx + 状态 0 并**直接返回**，绝不回落 statusOf（未知即
 	// "上游坏了"，保留换号）。状态只经 failureFromStatus 这一张表，不在本函数里另写
@@ -420,7 +349,6 @@ func classifyPayloadFailure(pe *sserelay.PayloadError, status int, msg string) s
 	}
 	f := failureFromStatus(status)
 	f.Message = msg
-	f.CooldownFloor = quotaCooldownFloor(pe.Code, pe.Type)
 	return f
 }
 
@@ -432,10 +360,9 @@ func streamFailureHealth(f streamFailure) *AttemptHealthEvent {
 		return nil
 	}
 	return &AttemptHealthEvent{
-		Kind:          f.Kind,
-		Status:        f.Status,
-		ErrorMessage:  f.Message,
-		CooldownFloor: cooldownFloorValue(f.CooldownFloor),
+		Kind:         f.Kind,
+		Status:       f.Status,
+		ErrorMessage: f.Message,
 	}
 }
 

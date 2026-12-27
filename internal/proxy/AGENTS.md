@@ -541,12 +541,12 @@
   仍是 `4xx`——`statusOf` 反射读 `StatusCode`）。用例锚：`stream_fatal_report_test.go` 的
   `TestStreamFatalIneligibleZeroContent`（V1 零内容）/ `...AfterContent`（V2 内容之后）/
   `...WithStatus403`（V3 SDK `errors.As` 形状 + 上报 + err_logs 4xx）/
-  `TestStreamFatalQuotaFrameNotReported`（V4 配额帧不上报、仍 429+10m）/
+  `TestStreamFatalQuotaFrameNotReported`（V4 明确耗尽不判死、按 429 暂停）/
   `TestStreamFatalNoReportOnClose1011Only`（V5 仅 1011：零内容 ⇒ 5xx+10m，内容之后 ⇒
   network + 无健康事件）。
 - **原生 Responses WS 一轮一结算**（`ws_relay.go` / `ws_rounds.go` / `round.go` / `ws_report.go`）：
-  - `relayWS` 上游读循环单写轮状态，先 `round.observeWS` 再过续接 ACK 闸门。返回值只决定
-    交付资格，不是丢帧指令；只有合格且实际写出的帧计入 `businessN`（包括 `response.created`，
+  - `relayWS` 上游读循环单写轮状态，先 `round.observeWS` 再过续接 ACK 闸门。`wsFrameDecision`
+    分开决定交付资格和透传、丢弃或安全拒绝；只有合格且实际写出的帧计入 `businessN`（包括 `response.created`，
     不含错误、中断回执、陈旧尾帧）。首轮已打开，包括 `first=nil` 的首帧已发送路径。
   - **静态 key 硬续接**：复用生命周期或首 delta 的 ID 投影；其余帧只在启用 ACK 时探测选择器。
     `response_id` 与 `response.id` 按解码值核对（含转义，null 视为缺省）；重复、冲突、非法 ID
@@ -565,6 +565,12 @@
     回复早于 Write 返回时，`resolveRaced` 按写结果确认或回退：替换未终结的活动轮必须有已确认
     的第二次写；待定时原绑定的终态仍可被认领。可暂留一个独立后继轮，再多则等写结果或取消；
     不持锁等 I/O、不跨帧留用缓冲。
+  - Codex 首轮沿用 `scheduler.QuotaSource(sel)`，后继仅在 create 发布前由 `NextQuotaRound` 复核
+    本地额度资格。暂停时只报本地无号，不出票、不打断已派发轮或拦截控制帧。普通限流不重审既有连接。
+    FIFO 的时间戳继续供风险计价；只有未消费票跨来源围栏时才记边界。耗尽事实在 `reportWSOutcome`
+    按实际认领轮（含 `resolveRaced` 的保留/回退轮）报告；不借用合成 K，不占普通规则队列。
+    `sdkbridge.InspectResponsesFailure` 仅检查失败声明；敏感的冲突、陈旧或待定帧不透传。确认耗尽
+    后停止派发，只回一帧固定的 `rate_limit_error` 后关闭；不安全的声明不作额度证据或风险标记。
   - `completed` / `incomplete` 按本轮真实 usage 结算；`error` / `response.failed` / `response.rejected`
     一经确认即 `abortWSRound`，不等关闭。仅 Codex 车道在确认有接收轮后、提取 `response.error`
     前将完整的 `error` / `response.failed` 消息交 `sdkbridge.ResponsesInputRejection(nil, f)`。
@@ -573,17 +579,17 @@
     命中按 `failureFromStatus` 归因 400，健康与日志只留固定码；照常原样转发，待定写仍等裁决，
     不采失败帧用量、不重发或重拨。其余沿用 `classifyPayloadFailure`：优先 SDK 码表，**仅原生 WS**
     允许顶层整数 `status` 400..599 兜底；超过 SSE 4 KiB 解析上限的 WS 错误声明只提取有界的
-    code/type，不读 message 猜状态，不改 SSE。耗尽族 429 才有 10 分钟下限。
+    code/type，不读 message 猜状态，不改 SSE。
     非 Codex 首轮无法定性的无状态码 `error` 仍由 `ws.legacy` 留待关闭判定。已归因的流内失败
     胜过后续关闭码，关闭时客户端仍收 1000；`response.cancelled` 是轮取消，不是中断回执。
     `reportWSOutcome` 对即时和留待关闭的错误声明统一处理：先在完整解码文案中替换回显 key，
-    再替换 NUL，最后按 `domain.ErrMsgMaxLen` 截断，健康事件与错误日志同源，原始帧不改写。
+    再替换 NUL，最后按 `domain.ErrMsgMaxLen` 截断，普通错误健康事件与错误日志同源。
   - `round.roll` 更新 `#rN` 轮号，清 usage、工具计数、TTFT、交付和结算状态。TTFT 取首个合格业务
     帧到达时刻，直接成功终态也在结算前记录。`round.settle` → `routeLog` 仍是唯一轮级记录路径：
     计价和配额均由 `logBillable` 与 usage 入队同判。零交付拒绝只记 `err_logs`；已交付失败按
     `commitStateFor` 同 ID 进两表，不重复计费。ACK 失败同样排空已确认的 create，不罚账号。
     已发新 create 无回复即断也独立记录，零交付客户端断开记 499、
-    不罚账号。`reportWSOutcome` 对确认的失败调用 `markDispatchHealth` 一次，连接收尾只完成一次
+    不罚账号。`reportWSOutcome` 对普通失败调用 `markDispatchHealth` 一次，连接收尾只完成一次
     派发观测，不重报失败或用 OK 覆盖；租约按连接释放，后续成功轮仍按正常策略处理。
   - **分配口径**：普通已开轮 delta 不做额外扫描、同步或分配。前轮已结算且新写已确认但缺 created
     的首 delta 需要区分旧 ID，单列匿名 / 具名基准，两者同样零分配。TTFT、派生 ID 与日志构造是
@@ -605,7 +611,7 @@
   规则出口优先用自定义文案；否则按协议使用原状态非零、非账号级终止的真实拒绝或明确的公开协议拒绝。
   无可公开内容时零状态用 `Upstream request failed`，非零用 `upstream rejected request`。
   无匹配或调度视图缺失用 502/`upstream rejected request`。已提交的合成错误帧不从判死错误提取原文或输入码。
-  获准透传的 HTTP 拒绝原体、已建立原生 WS 的逐帧中继及正常映射的业务终态不改写。
+  获准透传的 HTTP 拒绝原体、非敏感原生 WS 帧及正常映射的业务终态不改写。
   管理日志、逐跳与管理账号保留脱敏诊断；个人错误日志只给公开文案，供应商面隐藏 `LastError`。
 - Codex WS 面不喂任何客户端头（握手头只来自 SDK）。**Codex 后端面**不转发客户端会话类头与体中的对话标识、`client_metadata` 原值
   （`TestCodexClientIdentityNeverEgress`）；与平台面显式 body key 的区别见 `TestChatCacheExplicitWire`。
@@ -819,31 +825,14 @@
     `inband-input-error-kind` + `siwc-quota-error-semantics`）：上游在流内投递的载荷带
     **已知码**时，状态一律取自 SDK 码表，两族的结论不同——**输入内容族**（13 码，含订阅能力拒绝和
     6 个音频输入码，如 `invalid_audio_format`）⇒ 4xx/400，同一请求换任何账号都会同样失败，故不换号、
-    不冷却；**配额/限流族**（8 码，如 `subscription_sharing_usage_limit_exceeded` /
-    `usage_limit_reached` / `insufficient_quota`）⇒ 429，换号照旧（pipeline 的 429 分支
-    Classify + MarkResult 后继续 failover，与 5xx 在"换不换号"上等价），变的是**状态与
-    kind**：客户端可见状态 5xx/502 → 429，事件 kind 5xx → 429 ⇒ 命中 `seed-429`
-    （throttle retry_after + use_reset）而非 `seed-5xx`（open **10m**）。
-    **冷却下限（配额族内的耗尽族专属）**：`sink` 的 retry_after 档位在无 `ResetAt` 时
-    用 **30s 兜底**，而**耗尽族**（`sdkbridge.IsQuotaExhaustion`）另带**相对下限 10m**：
-    `stream_failure.go` 的 `quotaCooldownFloor` 给出
-    `max(30s, floor)`，经 `AttemptHealthEvent.CooldownFloor` / `rule.Event.CooldownFloor`
-    进 `MarkResultWithCooldownFloor`（`pipeline.go` 的未提交失败与 `pipeline_observer.go`
-    的已提交面各一个调用点；仅配额耗尽时带非零下限，其他情况等价于六参 `MarkResult`）。
-    `rate_limit*` 等普通限流码仍走 30s 兜底。**两个码来源、一个判据**：流内载荷
-    （`*sserelay.PayloadError` 的 `Code`/`Type`）与首帧守卫折算出的 `*HTTPError`（siwc
-    守卫把失败声明翻成 typed status 后错误链上没有载荷，码只能经
-    `sdkbridge.HTTPErrorCode` 回读 `HTTPError.Code`）都由 `quotaCooldownFloorOf` 收口，
-    且只调 `quotaCooldownFloor` 这一个判据——未提交出口不因「码已被折算成状态」而丢掉
-    耗尽族下限。`HTTPError.Code` 只在守卫路径非空；非 2xx / WS 升级失败 / 错误事件帧 /
-    合成失败终态的构造点仍留空，按「无码」回落规则档位。三条边界：`ResetAt` **仍为
-    nil**（`sink.go` 的异步补拉 `wham/usage` 照旧生效，可 `ExtendCooldown`）／`Open` 档位
-    的 `DurationMs` 由规则必填、不受下限影响／冷却只延长不缩短 ⇒ 该下限是"至少 10m"。
+    不冷却；**配额/限流族**（8 码）⇒ 429。普通限流和非 Codex 同码只走普通规则；`seed-429`
+    在没有真实 `ResetAt` 时兜底 30s，显式规则时长、绝对窗口及 `ExtendCooldown` 不变。
+    只有 Codex Responses 的 SDK 确认耗尽才走独立的 `reportQuota`。首档 10min，后续按周期复核；
+    未提交回 429，已提交只补安全失败，不写上游原文，不推算 `Retry-After`，不因耗尽同号重放。
     三条硬约束：
     ① **码表只有一份**，在 SDK 的 `codexsdk.UpstreamStatusForCode`；网关唯一入口是
     `sdkbridge.UpstreamStatusFrom`（仅查码时传空 `typ`）。本包**不** import SDK
     （`internal/sdkbridge/boundary_gate_test.go` 守门），**也禁止**复制码集或写第二套 switch。
-    `sdkbridge.QuotaExhaustionCodes()` 只供测试遍历耗尽族。
     ② `sserelay.PayloadError` 带 `Code`（内层 `error.code` 优先，缺失回退顶层
     `code`）与 `Type`（`error.type`）；归类入口是 `sdkbridge.UpstreamStatusFrom(code, typ)`
     ——`code` 查两张既有表，`typ` **只查耗尽族**（`usage_limit_reached` 的实证承载就是
@@ -859,7 +848,7 @@
     `codex_responses_http`）一律 `upstreamStatusOf(err)`（码表状态，否则 `statusOf`；
     `caller_images_stream` 外层仍经 `streamUpstreamStatus` 归一，状态来源同为
     `upstreamStatusOf`），
-    **body 口径**（F2 修正）：两条 Responses 流式车道（`caller_responses` 与
+    **普通错误 body 口径**（不含明确耗尽或不安全声明）：两条 Responses 流式车道（`caller_responses` 与
     `codex_responses_http`）的未提交出口都透传 `PayloadError.RawJSON`
     （`upstreamBody(err)`；原生车道 `streamExitUncommitted` 与 codex 同契约）给规则与日志；
     其余 6 处未提交出口仍是既有信封/既有 body。`classifyFailoverAttempt` 的私有诊断在
@@ -880,7 +869,7 @@
     除下述目标拒绝外，标准 HTTP 400 未提交原样透传；当跳心跳或前跳已提交时只取
     `error.code` 和同层 `error.message`，不从 `type` 猜来源；合成文案在截断前脱敏，
     静态 `PayloadError` 复用 relay 出口已脱敏的文案。判死及其他读错不投影，
-    正常交付的 `response.failed` 不拦截。
+    不含受保护失败的 `response.failed` 仍按原终态处理。
     转换、其他协议、其他错误仍用各自既有形状。见 `TestResponsesInputError*`。
     用例锚：`inband_input_code_test.go` 的 `TestInbandInputCodeNoFailover`（A10 已知码
     ⇒ 1 次尝试/4xx|400/不冷却/400+上游 message；A11 无码子用例 ⇒ 仍 5xx 且仍换号）、
@@ -891,14 +880,10 @@
     **`TestStreamFailureQuotaCode`**（遍历 `sdkbridge.QuotaCodes()`：每码 ⇒
     `rule.Kind429`+429）与 **`TestStreamFailureUncommittedQuotaStatus`**（未提交出口：真
     Proxy + 首帧配额错误 ⇒ 客户端 **429**（BASE 是 502）且换号照旧）、
-    **`TestStreamFailureExhaustionFace`**（`typ` 承载的耗尽码 ⇒ seed-429 档 +
-    `Retry-After: 1` + `err_logs` 429/`upstream_responded` + 真 health 读回冷却
-    ≥10m）、**`TestSIWCFirstFrameGuardCooldownFloor`**（siwc 守卫命中耗尽码 ⇒ 真
-    health 读回 ≥10m；普通限流码 ⇒ <2m 档——守卫 `*HTTPError.Code` 与载荷同一判据）、
-    **`TestSIWCFirstFrameGuardWiring`**（守卫作用域：siwc 命中 ⇒ 未提交 429/换号；
-    codex-oauth/pat 同形 `event: error` 在 main 的 pre-delivery hold 下也落未提交 429
-    换号（恰 2 次上游尝试）；`response.failed` 载荷是守卫开/关的可观察差异——
-    siwc 守卫 ⇒ 429，无守卫 ⇒ 流内终态帧 200 已交付、不换号）、
+    **`TestStreamFailureExhaustionFace`**（`typ` 承载的耗尽码 ⇒ 安全 429，不虚构等待提示）、
+    **`TestSIWCFirstFrameGuardQuota`** / **`TestSIWCFirstFrameGuardWiring`**（首帧守卫和 relay
+    对明确耗尽的 `error` 与 `response.failed` 同判；普通限流仍保留原协议行为）、
+    `TestCodexQuotaNativeWS` / `TestQuotaWS*` / `TestOrdinaryQuotaIsolation`、
     `pkg/sserelay/payload_test.go` 的 `TestPayloadCode`。
     **非目标**（配额族进表后**收窄**为下列这些）：
     过载族（`overloaded_error` / `server_is_overloaded` / `service_unavailable_error`
@@ -1288,8 +1273,8 @@ go test ./internal/proxy/ -run 'TestStreamFailureH7' -count=100
 go test ./internal/proxy/ -run 'TestUpstreamRejectObserve' -count=1 -v
 # 平台面 generic-400 ⇒ 账号失效全链路（真实 PG；spec siwc-expired-token-refresh V5）
 TEST_DATABASE_URL=... go test ./internal/proxy/ -run TestSIWCPlatformGeneric400PG -count=1 -v
-# 上游失败面（spec upstream-failure-faces）：耗尽族 429 归因/冷却下限/两面连带 + 首帧守卫作用域
-go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuardWiring|TestSIWCFirstFrameGuardCooldownFloor' -count=1
+# Codex 明确耗尽与普通限流隔离、首帧守卫、原生 WS 跨轮归属
+go test ./internal/proxy/ -run 'TestStreamFailureQuotaCode|TestStreamFailureUncommittedQuotaStatus|TestStreamFailureExhaustionFace|TestSIWCFirstFrameGuard|TestCodexQuotaNativeWS|TestQuotaWS|TestOrdinaryQuotaIsolation' -count=1
 # 流内 fatal 上报、原生 WS 轮归属/结算、排队交接与 SIWC 客户端合同
 go test -count=1 -run 'TestStreamFatal|TestNativeWSInputRejection|TestWSErrorPayloadAttribution|TestWSRound|TestAdmissionWSSIWCRounds|TestSIWC(Native|Reject)' ./internal/proxy/
 # 普通 delta / 完整轮次 / 省略 created 的首 delta / 静态 ACK 选择器（不含 Redis）
