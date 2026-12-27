@@ -31,7 +31,6 @@ func TestSIWCWrappedLocalReject(t *testing.T) {
 	}{
 		{codexsdk.ErrPlatformChoiceConflict, "invalid request body: siwc_choice_conflict", "unsupported_request", unsupported},
 		{codexsdk.ErrPlatformSearchHistory, "invalid request body: siwc_search_history", "unsupported_request", unsupported},
-		{codexsdk.ErrPlatformLegacyHistory, "invalid request body: siwc_legacy_history", "unsupported_request", unsupported},
 		{codexsdk.ErrPlatformPreviousResponseNotFound, "invalid request body: previous_response_not_found", "previous_response_not_found", "Previous response was not found."},
 		{codexsdk.ErrPlatformUnsupportedRequest, "", "unsupported_request", unsupported},
 		{codexsdk.ErrInvalidRequestBody, "", "", ""},
@@ -246,9 +245,12 @@ func TestSIWCPlatformBodyFiltersUnsupportedItemsAndTools(t *testing.T) {
 	orphanInput := strings.Replace(inputJSON, trigger, orphan+`,`+trigger, 1)
 	payload := `{"model":"gpt-5","stream":true,"input":` + inputJSON + `,"tools":` + toolsJSON + `}`
 
-	// —— siwc 臂：孤立旧调用不得静默丢弃，显式指定已过滤工具不得放宽成 auto。——
+	// —— siwc 臂：剔除孤立旧调用，保留末尾触发项；显式指定已过滤工具不得放宽成 auto。——
 	send := newPlatformBodySender(t, siwcTestCred())
-	send(t, strings.Replace(payload, inputJSON, orphanInput, 1), true)
+	orphanBody := send(t, strings.Replace(payload, inputJSON, orphanInput, 1), false)
+	require.Equal(t, `[`+strings.Join(keepItems, ",")+`]`, gjson.Get(orphanBody, "input").Raw)
+	require.Equal(t, wantToolsJSON, gjson.Get(orphanBody, "tools").Raw)
+	require.Equal(t, trigger, gjson.Get(orphanBody, "input").Array()[len(keepItems)-1].Raw)
 	send(t, payload[:len(payload)-1]+`,"tool_choice":{"type":"mcp"}}`, true)
 	siwcBody := send(t, payload, false)
 

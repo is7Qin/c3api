@@ -50,8 +50,6 @@ func CodexLocalRejectDiagnostic(err error) string {
 		return "invalid request body: siwc_choice_conflict"
 	case errors.Is(err, codexsdk.ErrPlatformSearchHistory):
 		return "invalid request body: siwc_search_history"
-	case errors.Is(err, codexsdk.ErrPlatformLegacyHistory):
-		return "invalid request body: siwc_legacy_history"
 	}
 	return ""
 }
