@@ -123,6 +123,106 @@ func TestReasoningRecovery(t *testing.T) {
 	}
 }
 
+func TestReasoningRecoverySIWCHistory(t *testing.T) {
+	// Both originals project to the same first POST. Only the original with
+	// a unique reasoning ID may be corrected after an upstream rejection.
+	const marker = `{"type":"agent_message","content_unavailable":true}`
+	wantFirst := fmt.Sprintf(`[{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]},%s`, marker, reasoningHistory[1:])
+	duplicate := `{"id":"rs_private-marker",` + siwcEncryptedAgent[1:]
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, agent      string
+			failures, status int
+			accounts         []int64
+		}{
+			{"direct", siwcEncryptedAgent, 0, 200, []int64{1}},
+			{"corrected", siwcEncryptedAgent, 1, 200, []int64{1, 1}},
+			{"ambiguous", duplicate, 1, 400, []int64{1}},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				var posts atomic.Int32
+				inputs := make(chan string, 2)
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" {
+						t.Error("expected SIWC Responses POST")
+						w.WriteHeader(400)
+						return
+					}
+					n := posts.Add(1)
+					if n > 2 {
+						t.Error("unexpected third SIWC POST")
+						w.WriteHeader(400)
+						return
+					}
+					body := readFakeUpstreamBody(r)
+					if gjson.GetBytes(body, "model").Str != "gpt-5" || gjson.GetBytes(body, "service_tier").Str != "priority" {
+						t.Error("missing model mapping or forced tier")
+					}
+					inputs <- gjson.GetBytes(body, "input").Raw
+					if n == 1 && tc.failures != 0 {
+						w.WriteHeader(400)
+						_, _ = io.WriteString(w, reasoningHydration)
+						return
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, sseData("", responsesWSCompletedFrame))
+				}))
+				defer up.Close()
+				f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportHTTP, 2, true)
+				f.accounts[0].Template.ModelMapping = map[string]domain.ModelMappingEntry{"gpt-4o": {MappedModel: "gpt-5", Mode: domain.ModelMappingModeExplicit}}
+				f.useSIWC(t)
+				pinWSRoute(f.Proxy, 1, 2)
+				m := activeKey(1, 1, 10)
+				m.UserMaxConc, m.KeyMaxConc, m.HasQuota, m.Quota = 1, 1, true, domain.MoneyUnitsPerUSD
+				m.ServiceTierForce = domain.ServiceTierForce{"priority": {"gpt-4o"}}.Compile()
+				f.auth.Upsert("ck-1", m)
+				f.cfg.BillingCapture = true
+				prices := &fakePriceLookup{entries: map[string]*domain.PriceEntry{"gpt-5": proxyPricing()}, variants: map[string][]*domain.PriceVariant{"gpt-5": proxyPricingVariants()}}
+				f.bill = &BillingHooks{Resolver: prices, Balances: reloadBalances(t, map[int64]int64{1: domain.MoneyUnitsPerUSD})}
+				_, tap := wireObserverHarness(t, f.Proxy)
+				body := strings.Replace(reasoningRequest(stream), reasoningHistory, `[`+tc.agent+`,`+reasoningHistory[1:], 1)
+				before := ConvLocalRejects()
+				w := f.serve(contResponsesReq(body))
+				require.Equal(t, len(tc.accounts), int(posts.Load()), "SIWC POST count (HTTP %d, local rejects +%d)", w.Code, ConvLocalRejects()-before)
+				require.Equal(t, before, ConvLocalRejects())
+				require.Equal(t, tc.status, w.Code)
+				row := f.drain(t, tc.failures, tc.status)
+				obs := tap.snapshot()
+				require.Len(t, obs, len(tc.accounts))
+				for i, account := range tc.accounts {
+					require.Equal(t, account, obs[i].AccountID)
+					require.EqualValues(t, i+1, obs[i].Ordinal)
+					require.Equal(t, i == len(tc.accounts)-1, obs[i].Terminal)
+					require.Equal(t, i == 0 && len(tc.accounts) == 2, obs[i].RevisedInput)
+				}
+				first := <-inputs
+				require.True(t, first == wantFirst, "unexpected SIWC history projection")
+				if len(tc.accounts) == 2 {
+					second := <-inputs
+					require.True(t, second == strings.Replace(first, `,"encrypted_content":"omit-me"`, "", 1), "correction must change only the targeted reasoning field")
+					require.Equal(t, &obs[0].ID, obs[1].PreviousAttemptID)
+				}
+				if tc.failures != 0 {
+					require.Equal(t, ResultFailed, obs[0].Result)
+					require.EqualValues(t, 400, obs[0].HTTPStatus)
+					require.Equal(t, CommitUpstreamResponded, obs[0].Commit)
+					attempt := f.attempts.snapshot()[0]
+					require.Equal(t, row.RequestID, attempt.RequestID)
+					require.EqualValues(t, 1, attempt.Ordinal)
+					require.Equal(t, 400, attempt.StatusCode)
+					require.Equal(t, new("upstream_responded"), attempt.CommitState)
+				}
+				require.Equal(t, row.Cost, f.auth.gate.store.Load().quotas[1].consumed.Load())
+				if tc.status == 200 {
+					require.Equal(t, ResultSuccess, obs[len(obs)-1].Result)
+					require.Positive(t, row.Cost)
+					require.Equal(t, len(tc.accounts)+1, prices.call) // precheck each POST, settle once
+				}
+			})
+		}
+	}
+}
+
 func TestReasoningRecoveryTransports(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, tc := range []struct {
