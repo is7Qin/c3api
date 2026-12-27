@@ -789,7 +789,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 			// body 保留上游拒绝内容；空体时 pipeline 从 cause 取私有诊断，不作为公开文案。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			if sample.seenData {
+			// Only a managed WS correction already accounts for prior messages.
+			// Check after reading: a 1009 can switch this same body to HTTP.
+			if sample.seenData && correction.Available() && !sdkbridge.ManagedWSBody(resp.Body) {
 				correction = sdkbridge.InputCorrection{}
 			}
 			// Only this relay event or an SDK-managed read can establish quota.

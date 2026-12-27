@@ -47,8 +47,16 @@ func ResponsesReadAdvice(body io.ReadCloser, err error, hostReadFailure bool) Re
 type ResponsesRejection = codexsdk.ResponsesRejection
 type InputCorrection = codexsdk.InputCorrection
 
+// ManagedWSBody checks the actual transport after reading, excluding HTTP fallback.
+func ManagedWSBody(body io.ReadCloser) bool {
+	fallback, managed := codexsdk.ResponsesWSBody(body)
+	return managed && !fallback
+}
+
 // ResponsesStreamRejection checks the actual source after reading a complete
-// REST event. Earlier data and downstream commitment are the caller's facts.
+// REST event. The caller vetoes correction on downstream commitment for all
+// transports and on earlier data for HTTP (including fallback). The SDK tracks
+// prior messages for managed WS.
 func ResponsesStreamRejection(resp *http.Response, event, data []byte) ResponsesRejection {
 	return codexsdk.ResponsesStreamRejection(resp, event, data)
 }
