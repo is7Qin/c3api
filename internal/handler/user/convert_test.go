@@ -133,10 +133,10 @@ func TestUserErrLogSanitize(t *testing.T) {
 			require.Equal(t, tc.want, *e.ErrorMessage)
 		})
 	}
-	t.Run("SIWC 本地拒绝只向管理员显示诊断", func(t *testing.T) {
+	t.Run("SIWC 本地拒绝和历史诊断只向管理员显示", func(t *testing.T) {
 		for _, diagnostic := range []string{
 			"invalid request body: siwc_choice_conflict", "invalid request body: siwc_search_history",
-			"invalid request body: siwc_legacy_history", "invalid request body: previous_response_not_found",
+			"invalid request body: previous_response_not_found", "historical rejection detail",
 		} {
 			row := errRow(domain.Err4xx, 400, diagnostic)
 			view := h.toAPIErrLog(row)

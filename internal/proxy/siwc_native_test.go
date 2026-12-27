@@ -24,17 +24,18 @@ import (
 )
 
 const (
-	siwcBadAgent    = `"input":[{"type":"agent_message","encrypted_content":"private"}]`
-	siwcBadChoice   = `"tools":[{"type":"mcp"}],"tool_choice":"required"`
-	siwcBadSearch   = `"input":[{"type":"tool_search_output","execution":"client","call_id":"c1","tools":[]}]`
-	siwcStale       = `"previous_response_id":"private-id","input":[]`
-	siwcUnsupported = `{"type":"invalid_request_error","code":"unsupported_request","message":"Unsupported request content or tool choice."}`
-	siwcNotFound    = `{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response was not found."}`
+	siwcEncryptedAgent = `{"type":"agent_message","encrypted_content":"private"}`
+	siwcBadChoice      = `"tools":[{"type":"mcp"}],"tool_choice":"required"`
+	siwcAgentChoice    = `"input":[` + siwcEncryptedAgent + `],` + siwcBadChoice
+	siwcBadSearch      = `"input":[{"type":"tool_search_output","execution":"client","call_id":"c1","tools":[]}]`
+	siwcStale          = `"previous_response_id":"private-id","input":[]`
+	siwcUnsupported    = `{"type":"invalid_request_error","code":"unsupported_request","message":"Unsupported request content or tool choice."}`
+	siwcNotFound       = `{"type":"invalid_request_error","code":"previous_response_not_found","message":"Previous response was not found."}`
 )
 
 func TestSIWCRejectBeforeDispatch(t *testing.T) {
 	for _, tc := range []struct{ name, body, want, diagnostic string }{
-		{"agent", siwcBadAgent, siwcUnsupported, "invalid request body: siwc_legacy_history"},
+		{"agent_and_choice", siwcAgentChoice, siwcUnsupported, "invalid request body: siwc_choice_conflict"},
 		{"choice", siwcBadChoice, siwcUnsupported, "invalid request body: siwc_choice_conflict"},
 		{"search", siwcBadSearch, siwcUnsupported, "invalid request body: siwc_search_history"},
 		{"stale", siwcStale, siwcNotFound, "invalid request body: previous_response_not_found"},
@@ -191,6 +192,7 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	const pin = `"reasoning":{"effort":"medium","summary":"auto","context":"all_turns"},"stream_options":{"include_usage":true},"lite":true,`
 	const alias = `"type":"response.create","model":"gpt-4o",`
 	const low = `"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]`
+	const historyID = "history"
 	create := func(selector, input, prev, effort, id string) gjson.Result {
 		t.Helper()
 		write(c, `{`+selector+pin+input+`}`)
@@ -212,7 +214,7 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 		require.Equal(t, "all_turns", got.Get("reasoning.context").Str)
 		require.True(t, got.Get("lite").Bool() && got.Get("stream_options.include_usage").Bool())
 		require.Equal(t, gjson.False, got.Get("store").Type)
-		for _, f := range (sessionWSStep{id: id}).frames() {
+		for _, f := range (sessionWSStep{id: id, usage: id == historyID}).frames() {
 			reply(f)
 		}
 		return got
@@ -239,7 +241,7 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 		{alias + `"previous_response_id":"tool","input":[]`, siwcNotFound},
 		{`"type":"response.create","input":[]`, `{"type":"invalid_request_error","message":"invalid request body"}`},
 		{`"model":null,"input":[]`, `{"type":"invalid_request_error","message":"invalid request body"}`},
-		{alias + siwcBadAgent, siwcUnsupported},
+		{alias + siwcAgentChoice, siwcUnsupported},
 		{alias + siwcBadChoice, siwcUnsupported},
 		{alias + siwcBadSearch, siwcUnsupported},
 		// SDK 会把非 interrupt 的其它 type 重写成 create，不能借此绕过冻结映射。
@@ -274,6 +276,9 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	reply(`{"type":"response.interrupt.accepted","response_id":"active"}`)
 	reply(`{"type":"response.incomplete","response":{"id":"active","incomplete_details":{"reason":"interrupted"}}}`)
 	create(alias, `"previous_response_id":"active","input":[]`, "active", "medium", "after")
+	// 同连接继续：密文任务只留缺失标记，无键旧 shell 删除，仍按上游终态结算。
+	history := create(alias, `"previous_response_id":"after","input":[`+siwcEncryptedAgent+`,{"type":"local_shell_call"}]`, "after", "medium", historyID)
+	require.JSONEq(t, `[{"type":"message","role":"user","content":[{"type":"input_text","text":"{\"type\":\"agent_message\",\"content_unavailable\":true}"}]}]`, history.Get("input").Raw)
 	_ = c.CloseNow()
 	_ = peer.CloseNow()
 	barrier.waitHandlers(t, 2, "second connection")
@@ -282,8 +287,11 @@ func TestSIWCNativeRejectAndAlias(t *testing.T) {
 	require.Empty(t, attempts.snapshot())
 	rows, errRows := drainSurface(t, p, logs, errs)
 	require.Empty(t, errRows)
-	require.Len(t, rows, 7, "只结算两条连接的四轮和三轮成功请求")
-	for i, want := range []int{1, 2, 3, 4, 1, 2, 3} {
+	require.Len(t, rows, 8, "两条连接各结算四轮成功请求")
+	require.Equal(t, int64(3), rows[7].InputTokens)
+	require.Equal(t, int64(2), rows[7].OutputTokens)
+	require.Equal(t, int64(5), rows[7].TotalTokens)
+	for i, want := range []int{1, 2, 3, 4, 1, 2, 3, 4} {
 		require.Equal(t, http.StatusOK, rows[i].StatusCode)
 		require.Equal(t, domain.ErrNone, rows[i].ErrorType)
 		require.Equal(t, want, roundIndexSuffix(rows[i].RequestID), "拒绝不占轮号")

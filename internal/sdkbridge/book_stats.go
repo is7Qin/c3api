@@ -66,7 +66,8 @@ type ShapeStats struct {
 	ShapeSIWCHarnessConversions int64 `json:"shape_siwc_harness_conversions"`
 	ShapeSIWCChoiceRejects      int64 `json:"shape_siwc_choice_rejects"`
 	ShapeSIWCSearchRejects      int64 `json:"shape_siwc_search_rejects"`
-	ShapeSIWCLegacyRejects      int64 `json:"shape_siwc_legacy_rejects"`
+	ShapeSIWCAgentHistoryLosses int64 `json:"shape_siwc_agent_history_losses"`
+	ShapeSIWCShellHistoryLosses int64 `json:"shape_siwc_shell_history_losses"`
 }
 
 // WSFallbackStats 进程级 WS → HTTP 决策计数，不代表实际发送次数或成功次数。
@@ -145,6 +146,7 @@ func ShapeStatsSnapshot() ShapeStats {
 		ShapeSIWCHarnessConversions: s.SIWCHarnessConversions,
 		ShapeSIWCChoiceRejects:      s.SIWCChoiceRejects,
 		ShapeSIWCSearchRejects:      s.SIWCSearchRejects,
-		ShapeSIWCLegacyRejects:      s.SIWCLegacyRejects,
+		ShapeSIWCAgentHistoryLosses: s.SIWCAgentHistoryLosses,
+		ShapeSIWCShellHistoryLosses: s.SIWCShellHistoryLosses,
 	}
 }

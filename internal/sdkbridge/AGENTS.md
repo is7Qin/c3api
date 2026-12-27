@@ -326,8 +326,10 @@
     计数所有权在 proxy 的转发面，经 `ConversationWorkerConfig.LocalRejects` 注入）；
   - `shape_*` = SDK 进程级整形计数（`ShapeStats`）。`shape_siwc_tool_drops`、
     `shape_siwc_harness_conversions` 分别记录工具过滤、输入转换；`shape_siwc_choice_rejects`、
-    `shape_siwc_search_rejects`、`shape_siwc_legacy_rejects` 分别记录工具选择、工具发现历史、
-    旧历史拒绝。五键逐项读 SDK 快照，零值也返回，不按请求总数或 `conv_local_rejects` 推算；
+    `shape_siwc_search_rejects` 分别记录工具选择、工具发现历史拒绝。`shape_siwc_agent_history_losses`
+    记录智能体消息被剔除或只留标记，`shape_siwc_shell_history_losses` 记录旧 shell 历史被剔除。
+    两种损失只在整形成功时各计至多一次，可同时发生；标记也算转换，单纯删除不算转换。
+    六键逐项读同一份 SDK 快照，零值也返回，不等于请求、派发、计费次数或 `conv_local_rejects`；
   - `ws_fallback_*` = SDK 进程级 WS → HTTP 决策（`WSFallbackStatsSnapshot`，零值也返回）。
     每次选用 WS 的 `StreamBody` / `Responses` 调用至多计一次：`local_oversize` 写前
     本地判定超限，`peer_1009` 本条消息首个文本帧前对端以 1009 关闭，`upgrade_426`
@@ -366,9 +368,11 @@
   同连接后续 create 只沿用首帧的客户端模型与映射，`response.interrupt` 由 SDK 校验。
   `CodexLocalReject` 只将两种 SDK 本地拒绝转成固定码与文案（`previous_response_not_found`
   / `unsupported_request`），均仍满足 `IsInvalidBody`，其它错误不按文本推断。
-  SDK 将合法明文任务与可配对旧历史转作 user 数据，处理 namespace 子工具的 `defer_loading`；
-  不可表示的历史、无法保真的显式工具约束一律本地拒绝，不再默删。未重发工具定义时不删
-  支持的选择。优先于下述历史版本的工具选择与 namespace 说明。
+- 2026-12（SIWC 历史兼容）：SDK 将合法明文任务与可配对旧 shell 历史转作 user 数据，处理
+  namespace 子工具的 `defer_loading`。密文任务仅留 `content_unavailable` 标记，畸形消息和
+  无法表示的旧 shell 历史剔除；标记不能还原任务，仍可能调用工具或计费。非法工具发现历史和
+  无法保真的显式工具约束仍本地拒绝；未重发工具定义时不删支持的选择。优先于下述历史版本的
+  工具选择与 namespace 说明。
 - 2026-12（`siwc-platform-normalization` 的 c3api 重钉片，SDK pin → `fcb18446`）：
   - **平台体归一化全家桶落在 SDK**：`platformBody` 按冻结顺序做 N1 字符串 `input`
     包装（用原 token 拼接，不解码重编码；空串同样包装）、N2 剥 item 顶层 `id`
