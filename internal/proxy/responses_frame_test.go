@@ -21,6 +21,11 @@ import (
 
 // --- fixtures ---
 
+const (
+	protocolMetadataFrame = `{"type":"codex.response.metadata","headers":{}}`
+	protocolTimingFrame   = `{"type":"responsesapi.websocket_timing"}`
+)
+
 // 普通增量帧（计数/分类的主体；热路径快路命中但 type 不在关心集合内）。
 var (
 	frameDeltaData      = []byte(`{"type":"response.output_text.delta","delta":"hello world","item_id":"msg_1","output_index":0}`)
@@ -176,8 +181,9 @@ func baseItemDone(data []byte) bool {
 // 独立性红线（spec §D1c，A-M4）：这里只用 scanKeyValue + bytes.Equal + **oracle
 // 自带字面量**，**禁止**改成调用 classifyResponsesData / respFrameKindOf，也禁止
 // 引用生产的 `*TypeBytes` 常量；否则「等价性断言」与「快路正确性」同时退化成
-// 同义反复。映射必须与 §D1 的 15/17/20/26/27 桶逐项一致：
+// 同义反复。映射必须与长度桶逐项一致：
 //   - in_progress / queued / metadata / output_item.added / content_part.added → Lifecycle；
+//   - codex.response.metadata / responsesapi.websocket_timing → Protocol；
 //   - 无 type / 非字符串 type / 无闭引号 / 非 JSON（含 [DONE]）→ Unparsed。
 func baseKindOf(data []byte) respFrameKind {
 	start, end, ok := scanKeyValue(data, oracleTypeKey)
@@ -195,6 +201,8 @@ func baseKindOf(data []byte) respFrameKind {
 		return respFrameFailed
 	case bytes.Equal(typ, oracleIncompleteType):
 		return respFrameIncomplete
+	case bytes.Equal(typ, []byte("codex.response.metadata")), bytes.Equal(typ, []byte("responsesapi.websocket_timing")):
+		return respFrameProtocol
 	case bytes.Equal(typ, oracleQueuedType),
 		bytes.Equal(typ, oracleMetadataType),
 		bytes.Equal(typ, oracleInProgressType),
@@ -374,12 +382,19 @@ func TestResponsesFrameContentTruthTable(t *testing.T) {
 		{"output_item.done", dataOnlyFrame(frameDoneData), true},
 		{"content_part.done（26 桶落 Other）", dataOnlyFrame(frameContentPartDoneData), true},
 		{"未知字符串 type（fail-safe：算内容）", dataOnlyFrame(frameUnknownTypeData), true},
+		{"rate limits", dataOnlyFrame([]byte(`{"type":"codex.rate_limits"}`)), true},
+		{"case sensitive", dataOnlyFrame([]byte(`{"type":"Codex.response.metadata"}`)), true},
+		{"near timing", dataOnlyFrame([]byte(`{"type":"responsesapi.websocket_timing.extra"}`)), true},
+		{"empty delta", dataOnlyFrame([]byte(`{"type":"response.output_text.delta","delta":""}`)), true},
+		{"HTTP literal selector", dataOnlyFrame([]byte(`{"type":"codex.response.metadat\u0061"}`)), true},
 		{"半截帧但 type 值已完整", truncatedFrame("response.output_text.delta", frameHalfAfterTypeData), true},
 		// 为假：结构帧。
 		{"created", namedFrame("response.created", frameCreatedData), false},
 		{"in_progress", dataOnlyFrame(frameInProgressData), false},
 		{"queued", dataOnlyFrame(frameQueuedData), false},
 		{"metadata", dataOnlyFrame(frameMetadataData), false},
+		{"codex metadata", dataOnlyFrame([]byte(protocolMetadataFrame)), false},
+		{"websocket timing", dataOnlyFrame([]byte(protocolTimingFrame)), false},
 		{"output_item.added", dataOnlyFrame(frameOutputItemAddedData), false},
 		{"content_part.added", dataOnlyFrame(frameContentPartAddedData), false},
 		// 为假：终态帧（它们本身不携带内容）。
@@ -399,7 +414,33 @@ func TestResponsesFrameContentTruthTable(t *testing.T) {
 			require.Equal(t, tc.want, info.Content, "Content 判据（门前源 kind）")
 			// 独立口径同向：谁都不许把 Content 写成 Kind 的门后投影。
 			require.Equal(t, baseContent(tc.ev.Data), info.Content, "与独立 oracle 一致")
+			require.Equal(t, baseKindOf(tc.ev.Data) == respFrameProtocol, info.Protocol)
 		})
+	}
+}
+
+func TestResponsesProtocolPreludeSelectors(t *testing.T) {
+	for _, data := range [][]byte{
+		[]byte(`{"ty\u0070e":"codex.response.metadata"}`),
+		[]byte(`{"type":"responsesapi.websocket_\u0074iming"}`),
+	} {
+		require.Equal(t, respFrameProtocol, classifyResponsesWSData(data))
+		require.False(t, classifyResponsesFrame(dataOnlyFrame(data)).Protocol, "HTTP selector stays literal")
+	}
+	for _, frame := range []string{protocolMetadataFrame, protocolTimingFrame} {
+		data := []byte(frame)
+		require.Equal(t, respFrameProtocol, classifyResponsesWSData(data))
+		info := classifyResponsesFrame(truncatedFrame("", data))
+		require.True(t, info.Protocol)
+		require.False(t, info.Content)
+		require.Equal(t, respFrameOther, info.Kind)
+		for _, name := range []string{"error", "response.failed", "response.rejected"} {
+			info := classifyResponsesFrame(namedFrame(name, data))
+			require.True(t, info.FailureEvent)
+			require.Equal(t, name == "error", info.ErrorEvent)
+			require.Equal(t, name == "response.failed", info.Terminal)
+			require.Equal(t, name == "response.rejected", info.Rejected)
+		}
 	}
 }
 
@@ -468,6 +509,8 @@ func TestClassifyResponsesFrameZeroAlloc(t *testing.T) {
 		{"非法载荷", dataOnlyFrame([]byte("not-json"))},
 		// spec ws-close-truth §3 D1b：新增的 Lifecycle / Unparsed 分支与 26 桶判别
 		// 字节都必须零分配（26 桶里主流 delta 走判别字节早退，不付 memequal）。
+		{"protocol metadata", dataOnlyFrame([]byte(protocolMetadataFrame))},
+		{"protocol timing", dataOnlyFrame([]byte(protocolTimingFrame))},
 		{"lifecycle in_progress", dataOnlyFrame(frameInProgressData)},
 		{"lifecycle queued", dataOnlyFrame(frameQueuedData)},
 		{"lifecycle output_item.added（26 桶命中）", dataOnlyFrame(frameOutputItemAddedData)},

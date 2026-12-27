@@ -990,6 +990,84 @@ func requirePreDeliveryTriedAccount(t *testing.T, u *preDeliveryUpstream, key fu
 	return 0
 }
 
+func TestResponsesProtocolPreludeFailover(t *testing.T) {
+	for _, lane := range preDeliveryLanes() {
+		for _, frame := range []string{protocolMetadataFrame, protocolTimingFrame} {
+			name := gjsonString([]byte(frame), "type")
+			for _, tc := range []struct {
+				name, last string
+				status     int
+			}{
+				{"429", preDeliveryRateLimitFrame, 429},
+				{"EOF", "", 502},
+			} {
+				t.Run(lane.name+"/"+name+"/"+tc.name, func(t *testing.T) {
+					testHealthSink.reset()
+					up, u := newPreDeliveryUpstream(t, lane.path, preDeliveryReply{200, sseData("", frame) + tc.last})
+					store := &captureLogStore{}
+					p, sink := lane.newProxy(t, up.URL, store)
+					_, flow := wireObserverHarness(t, p)
+					resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+					require.Equal(t, 2, u.attempts())
+					require.Len(t, u.authSet(), 2)
+					require.Len(t, sink.snapshot(), 2)
+					require.Equal(t, tc.status, resp.StatusCode)
+					require.NotContains(t, body, name)
+					require.Equal(t, logTracks{errs: 1}, inbandTracks(lane.rows(t, p, store, 1)))
+					outcomes := flow.snapshot()
+					require.Len(t, outcomes, 2)
+					for _, o := range outcomes {
+						require.Nil(t, o.Timing.TTFTMS)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestResponsesProtocolPreludeDelivery(t *testing.T) {
+	metadata := sseData("", protocolMetadataFrame)
+	prefix := metadata + sseData("", protocolTimingFrame)
+	for _, lane := range preDeliveryLanes() {
+		for _, tc := range []struct {
+			name, script string
+			status       int
+			tracks       logTracks
+		}{
+			{"400", prefix + inbandCtxLenFrame, 400, logTracks{errs: 1}},
+			{"success", prefix + preDeliveryOKScript, 200, logTracks{usage: 1}},
+			{"heartbeat", prefix + preDeliveryPingFrame + preDeliveryRateLimitFrame, 200, logTracks{errs: 1}},
+			{"overflow", strings.Repeat(metadata, 65) + preDeliveryOverloadFrame, 200, logTracks{errs: 1, usage: 1}},
+		} {
+			t.Run(lane.name+"/"+tc.name, func(t *testing.T) {
+				testHealthSink.reset()
+				up, u := newPreDeliveryUpstream(t, lane.path, preDeliveryReply{200, tc.script})
+				store := &captureLogStore{}
+				p, _ := lane.newProxy(t, up.URL, store)
+				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+				require.Equal(t, 1, u.attempts())
+				require.Equal(t, tc.status, resp.StatusCode)
+				rows := lane.rows(t, p, store, tc.tracks.usage+tc.tracks.errs)
+				require.Equal(t, tc.tracks, inbandTracks(rows))
+				switch tc.name {
+				case "success":
+					require.Equal(t, tc.script, body)
+				case "overflow":
+					require.Equal(t, 65, strings.Count(body, metadata))
+					require.Equal(t, 1, strings.Count(body, "event: error"))
+				case "heartbeat":
+					require.Contains(t, body, ": keepalive")
+					require.Equal(t, 1, strings.Count(body, "event: error"))
+					fallthrough
+				case "400":
+					require.NotContains(t, body, "codex.response.metadata")
+					require.NotContains(t, body, "responsesapi.websocket_timing")
+				}
+			})
+		}
+	}
+}
+
 func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 	for _, lane := range preDeliveryLanes() {
 		t.Run(lane.name, func(t *testing.T) {
@@ -1126,7 +1204,11 @@ func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 					preDeliveryReply{status: http.StatusOK, body: preDeliveryDoneScript})
 				store := &captureLogStore{}
 				p, _ := lane.newProxy(t, up.URL, store)
+				_, flow := wireObserverHarness(t, p)
 				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+				outcomes := flow.snapshot()
+				require.Len(t, outcomes, 2)
+				require.NotNil(t, outcomes[0].Timing.TTFTMS, "response.created still starts TTFT")
 
 				require.Equal(t, 2, u.attempts(), "零语义截断 ⇒ 换号（[DONE] 无 type/无终态，暂存丢弃）")
 				require.Len(t, u.authSet(), 2, "auths=%v", u.authList())
