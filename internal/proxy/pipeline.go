@@ -403,7 +403,17 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// (handled=false classification). openDispatch tracks the unfinished one
 		// for the deferred owner cleanup.
 		if dispatched > 1 {
-			if ok, local := p.retryReady(ctx, st.retryDeadline); !ok {
+			ok, local := p.retryReady(ctx, st.retryDeadline)
+			// An idle review watcher may expire an unused wire. Only a real
+			// successor can reclaim it; pressure stops and failed writes cannot.
+			if ok && st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
+				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
+					reviewDeadline, st.writeExpired = time.Time{}, false
+				} else if wsRejected {
+					ok = false // settle the rejection, not the unused reservation
+				}
+			}
+			if !ok {
 				sel.HandleOrDetached().Release()
 				sel = nil
 				if local != nil {
@@ -411,17 +421,6 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 					return
 				}
 				break
-			}
-			// An idle review watcher may expire an unused wire. Only a real
-			// successor can reclaim it; pressure stops and failed writes cannot.
-			if st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
-				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
-					reviewDeadline, st.writeExpired = time.Time{}, false
-				} else if wsRejected {
-					sel.HandleOrDetached().Release()
-					sel = nil
-					break // settle the rejection, not the unused reservation
-				}
 			}
 			wsRejected = false
 		}
