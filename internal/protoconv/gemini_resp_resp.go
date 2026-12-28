@@ -118,7 +118,9 @@ func respOutputToGeminiParts(msg map[string]any, dir domain.ProtocolConvert) []a
 				thoughts = append(thoughts, map[string]any{"text": s, "thought": true})
 			}
 		case "function_call":
-			calls = append(calls, respFunctionCallToGeminiPart(m, dir))
+			if part := respFunctionCallToGeminiPart(m, dir, msg["status"] == "incomplete"); part != nil {
+				calls = append(calls, part)
+			}
 		case "":
 			// 无 type 的 item 无法归类：计数后丢（不猜）。
 			noteRespDrop(dir, "output_item")
@@ -200,20 +202,23 @@ func respReasoningSummaries(m map[string]any) []string {
 
 // respFunctionCallToGeminiPart function_call item → `{"functionCall":{name,args}}`。
 // `arguments` 是 JSON **字符串**（Gemini 的 args 是 Struct 对象）⇒ 解成对象；
-// 非对象/非法 JSON → `{}` 并计数（与 chat 目标 chatToolToGeminiPart 同口径）。
-func respFunctionCallToGeminiPart(m map[string]any, dir domain.ProtocolConvert) map[string]any {
+// 非法参数通常回退为 `{}`；截断轮不能凭空构造可执行调用。
+func respFunctionCallToGeminiPart(m map[string]any, dir domain.ProtocolConvert, incomplete bool) map[string]any {
+	args := map[string]any{}
+	if raw, _ := str(m, "arguments"); incomplete || raw != "" {
+		if err := json.Unmarshal([]byte(raw), &args); err != nil || (incomplete && args == nil) {
+			noteRespDrop(dir, "tool_arguments_nonjson")
+			if incomplete {
+				return nil
+			}
+			args = map[string]any{}
+		}
+	}
 	name, _ := str(m, "name")
 	if id, ok := str(m, "call_id"); ok && id != "" {
 		// Gemini 的 functionCall 没有 call id（请求面按 name + 出现序回配）：
 		// 丢弃必须可见。
 		noteRespDrop(dir, "call_id")
-	}
-	args := map[string]any{}
-	if raw, ok := str(m, "arguments"); ok && raw != "" {
-		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			noteRespDrop(dir, "tool_arguments_nonjson")
-			args = map[string]any{}
-		}
 	}
 	return map[string]any{"functionCall": map[string]any{"name": name, "args": args}}
 }

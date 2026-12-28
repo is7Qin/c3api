@@ -180,7 +180,7 @@ func TestWSReplayBoundary(t *testing.T) {
 		{"aggregate", replayAggregate, ""}, {"stream", retryRequest, ""},
 		{"native", "", ""}, {"converted", "", ""},
 		{"held_prelude", retryRequest, t6RespCreated}, {"no_close_frame", retryRequest, ""},
-		{"incomplete", replayAggregate, `{"type":"response.incomplete","response":{"id":"resp_t6","status":"incomplete","usage":{"input_tokens":1,"output_tokens":2}}}`},
+		{"incomplete_missing_status", replayAggregate, `{"type":"response.incomplete","response":{"id":"resp_t6","usage":{"input_tokens":1,"output_tokens":2}}}`},
 		{"multiline_terminal", retryRequest, "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_\ninvalid\"}}"},
 		{"aggregate_marshal", replayAggregate, "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"detail\":\"bad\nfield\"}}}"},
 	} {
@@ -210,7 +210,7 @@ func TestWSReplayBoundary(t *testing.T) {
 			switch tc.name {
 			case "held_prelude", "stream", "aggregate":
 				require.Contains(t, *row.ErrorMessage, "ws close 1011")
-			case "incomplete":
+			case "incomplete_missing_status":
 				require.Contains(t, *row.ErrorMessage, "未收到 response.completed")
 				require.NotContains(t, *row.ErrorMessage, "ws close")
 			case "multiline_terminal":
@@ -360,10 +360,15 @@ func testWSReplayTransport(t *testing.T) {
 	// Valid JSON passes the SDK aggregate but overflows float64 during conversion.
 	const overflow = `{"type":"response.completed","response":{"id":"resp_t6","model":"gpt-4o","status":"completed","usage":{"input_tokens":1,"output_tokens":2,"detail":1e1000}}}`
 	for _, leg := range []string{"ws", "http", "fallback_1009"} {
-		for _, phase := range []string{"budget", "render"} {
+		for _, phase := range []string{"budget", "render", "render_partial"} {
 			t.Run(leg+"/"+phase, func(t *testing.T) {
 				var budget atomic.Pointer[h7BudgetCtx]
-				ws := &codexWSUpstream{last: 200, frameScript: []string{t6RespCreated, overflow}}
+				terminal, attempts := overflow, 2
+				if phase == "render_partial" {
+					terminal, attempts = strings.ReplaceAll(overflow, "completed", "incomplete"), 1
+				}
+				events := []string{t6RespCreated, terminal}
+				ws := &codexWSUpstream{last: 200, frameScript: events}
 				if leg == "fallback_1009" {
 					ws.frameScript, ws.closeCode = []string{}, websocket.StatusMessageTooBig
 				} else if phase == "budget" {
@@ -375,7 +380,7 @@ func testWSReplayTransport(t *testing.T) {
 				if leg == "ws" {
 					f = newReplayFixture(t, rt)
 				} else {
-					post, httpUp := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespCreated, overflow}})
+					post, httpUp := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: events})
 					httpRT := newProxyOfficialRewriteTransportWithAssert(t, post.URL)
 					transport := domain.CodexResponsesTransportHTTP
 					if leg == "fallback_1009" {
@@ -391,7 +396,7 @@ func testWSReplayTransport(t *testing.T) {
 						}
 						return resp, err
 					}), transport, 2, true)
-					defer func() { require.Equal(t, 2, httpUp.callsN()) }()
+					defer func() { require.Equal(t, attempts, httpUp.callsN(), "HTTP POSTs") }()
 				}
 				var w *httptest.ResponseRecorder
 				var status int
@@ -402,6 +407,8 @@ func testWSReplayTransport(t *testing.T) {
 					require.NoError(t, r.Context().Err())
 				} else {
 					status = 500
+					f.cfg.BillingCapture = true
+					f.bill = riskHooks(t)
 					f.key("ck-1", 1, domain.ProtocolConvertMessToResp)
 					w = postAnthropicConv(t, f.Proxy, `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, nil)
 				}
@@ -410,23 +417,23 @@ func testWSReplayTransport(t *testing.T) {
 				switch leg {
 				case "ws":
 					commit := CommitNotSent
-					if phase == "render" {
+					if phase != "budget" {
 						commit = CommitUpstreamResponded
 					}
 					row = f.replayFailure(t, ws, status, commit)
 				case "http":
 					require.Zero(t, ws.upgradesN())
-					row = f.drain(t, 2, status)
+					row = f.drain(t, attempts, status)
 				case "fallback_1009":
-					require.Len(t, ws.framesSnapshot(), 2)
-					row = f.drain(t, 2, status)
+					require.Len(t, ws.framesSnapshot(), attempts)
+					row = f.drain(t, attempts, status)
 				}
 				if phase == "budget" {
 					require.Equal(t, domain.ErrTimeout, row.ErrorType)
 				} else {
 					require.NotNil(t, row.ErrorMessage)
 					require.Contains(t, *row.ErrorMessage, "protocol response conversion failed")
-					require.NotContains(t, w.Body.String(), "protocol response conversion failed")
+					require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, w.Body.String())
 					for _, a := range f.attempts.snapshot() {
 						require.Equal(t, row.ErrorMessage, a.ErrorMessage)
 					}
