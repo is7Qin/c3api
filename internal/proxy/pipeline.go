@@ -367,6 +367,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	// opening and first round separately so the relay can outlive the check.
 	dispatchCtx := ctx
 	var reviewDeadline time.Time
+	var wsRejected bool // last real dispatch, through the successor's deadline check
 	review := scheduler.QuotaCheckFor(sel)
 	if review != nil && st.client == nil {
 		bounded, cancel := context.WithDeadlineCause(ctx, review.Deadline(), errGatewayUpstreamTimeout)
@@ -416,8 +417,13 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			if st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
 				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
 					reviewDeadline, st.writeExpired = time.Time{}, false
+				} else if wsRejected {
+					sel.HandleOrDetached().Release()
+					sel = nil
+					break // settle the rejection, not the unused reservation
 				}
 			}
+			wsRejected = false
 		}
 		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
@@ -458,7 +464,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			latency = time.Since(callStart)
 			// Capture authorization only from the direct handoff, before any unwrap.
 			correction = currentCorrection(callErr)
-			var committed, wsRejected bool
+			var committed bool
 			if dispatch != nil && dispatch.handoff != nil {
 				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
 				wsRejected = dispatch.handoff.wsRejected
@@ -466,6 +472,11 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 			callErr = unwrapPreDelivery(callErr, st, committed)
 			callErr, advice = unwrapRecoveryEvidence(callErr)
+			// A verified WS refusal can hand off an expired wire only for
+			// an armed, still idle review. Late budget expiry alone is not proof.
+			if wsRejected && st.writeExpired && (reviewDeadline.IsZero() || st.deliveredCommitted()) {
+				advice.veto = true
+			}
 			last403, _ = callErr.(*codex403Failure)
 			if last403 != nil {
 				callErr = last403.err
