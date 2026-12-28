@@ -513,6 +513,83 @@ func TestWSPressurePartialQuota(t *testing.T) {
 	}
 }
 
+func TestWSPressureQuotaReviewStatuslessFatal(t *testing.T) {
+	up, ws := newCodexWSScriptUpstream(t, codexWSIneligibleFrame, strings.Repeat(" ", 8<<20)+retryDelta)
+	base := gateReplayWrite(newFirstFrameGuardTransport(t, up.URL), true, nil)
+	var budget pressureReadBudget
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil {
+			resp.Body.(*replayWriteBarrier).afterClose = func() error { budget.retired.Store(true); return nil }
+		}
+		return resp, err
+	})
+	mr := miniredis.RunT(t)
+	f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "ws", codexPATExt(10, "fixture"), nil)
+	f.cfg.UpstreamStreamTimeout = 3 * time.Second
+	suspendForReview(t, mr, f)
+	var review context.Context
+	f.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
+		review = parent
+		budget.h7BudgetCtx = newH7BudgetCtx(parent)
+		budget.expired = parent.Done() // both budgets must expire before returning the consumed fatal
+		return &budget, budget.trigger
+	}
+	_, flow := wireObserverHarness(t, f.Proxy)
+	w := f.serve(contResponsesReq(retryRequest))
+	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+	f.requireReleased(t)
+	require.True(t, budget.retired.Load())
+	require.ErrorIs(t, context.Cause(review), errGatewayUpstreamTimeout)
+	require.ErrorIs(t, context.Cause(&budget), errGatewayUpstreamTimeout)
+	require.Equal(t, 502, w.Code)
+	require.Len(t, ws.framesSnapshot(), 1)
+	require.Zero(t, f.sched.RuleEventsSubmitted())
+	require.Empty(t, us)
+	require.Len(t, es, 2) // account audit + exhaustion
+	attempts, obs := f.attempts.snapshot(), flow.snapshot()
+	require.Len(t, attempts, 1)
+	require.Len(t, obs, 1)
+	require.True(t, obs[0].AccountFatal)
+	require.Equal(t, obs[0].AccountID, attempts[0].AccountID)
+	require.Zero(t, attempts[0].StatusCode)
+	// Fatal disables this candidate. Its receipt may no longer mutate quota state.
+	ri, ok := f.sched.Runtime(obs[0].AccountID)
+	require.True(t, ok)
+	require.Equal(t, domain.StatusDisabled, ri.Status)
+	stage, until, _ := reviewRecord(t, hr)
+	require.EqualValues(t, 1, stage)
+	require.Positive(t, until)
+	for _, row := range es {
+		require.Equal(t, attempts[0].RequestID, row.RequestID)
+	}
+	require.Equal(t, []string{"network", "network", "network"}, []string{attempts[0].ErrorType, string(es[0].ErrorType), string(es[1].ErrorType)})
+}
+
+func TestWSPressureReadRejectionRetryAfter(t *testing.T) {
+	const limit = `{"type":"error","status":429,"headers":{"Retry-After":"37"},"error":{"code":"rate_limit_exceeded","message":"slow down"}}`
+	for _, atBudget := range []bool{false, true} {
+		t.Run(fmt.Sprintf("budget=%t", atBudget), func(t *testing.T) {
+			ws := &codexWSUpstream{last: 200}
+			up := newCodexWSServer(t, ws)
+			synctest.Test(t, func(t *testing.T) {
+				f, body := pressureBudgetFixture(t, ws, pressureUpgrade(up.Config.Handler), "read", false, limit)
+				if !atBudget {
+					f.streamBudget, f.cfg.FailoverAttempts = nil, 1
+				}
+				w := f.serve(contResponsesReq(body))
+				require.Equal(t, 429, w.Code)
+				require.Len(t, ws.framesSnapshot(), 1)
+				row := f.drain(t, 1, 429)
+				require.Equal(t, domain.Err429, row.ErrorType)
+				require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+				f.requireOneReservation(t, row.AccountID)
+				require.Equal(t, "37", w.Header().Get("Retry-After"))
+			})
+		})
+	}
+}
+
 // Same retirement and budget as read/pressure_first, but the first Read now
 // consumes a rejection. The deadline still vetoes replay, not attribution.
 func TestWSPressureReadRejectionAtBudget(t *testing.T) {
@@ -807,6 +884,81 @@ func (w *pressureFlushGate) Flush() {
 	default:
 		close(w.first)
 		<-w.release
+	}
+}
+
+type pressureHeartbeatWriter struct {
+	*filesBlockedWriter
+	started chan struct{}
+	stall   bool
+}
+
+func (w *pressureHeartbeatWriter) Write(p []byte) (int, error) {
+	select {
+	case <-w.started:
+	default:
+		close(w.started)
+	}
+	if w.stall {
+		return w.filesBlockedWriter.Write(p)
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+// The WS read delivers a real rejection while the heartbeat owns the writer.
+// Its side effect must survive the join, not replace the downstream abort.
+func TestWSPressureHeartbeatRejection(t *testing.T) {
+	for _, tc := range []struct{ name, frame string }{{"fatal", codexWSIneligibleFrame}, {"quota", wsErrFrame429}} {
+		for _, stall := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stall=%t", tc.name, stall), func(t *testing.T) {
+				server, peer := net.Pipe()
+				defer server.Close()
+				defer peer.Close()
+				watchdog := time.AfterFunc(16*time.Second, func() { _ = peer.Close() })
+				defer watchdog.Stop()
+				w := &pressureHeartbeatWriter{&filesBlockedWriter{ResponseRecorder: httptest.NewRecorder(), filesDeadlineConn: &filesDeadlineConn{Conn: server}}, make(chan struct{}), stall}
+				ws := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) {
+					select {
+					case <-w.started:
+					case <-time.After(3 * time.Second):
+						t.Error("heartbeat missing")
+						return
+					}
+					if err := c.Write(t.Context(), websocket.MessageText, []byte(tc.frame)); err != nil {
+						t.Error(err)
+					}
+					_, _, _ = c.Read(t.Context())
+				}}
+				up := newCodexWSServer(t, ws)
+				rt := newFirstFrameGuardTransport(t, up.URL)
+				var f *retryFixture
+				var hr *healthReadback
+				if tc.name == "quota" {
+					f, hr, _ = newQuotaProxyTransport(t, rt, "ws", codexPATExt(10, "fixture"))
+				} else {
+					f = newRetryFixture(t, rt, "ws", 1, true)
+				}
+				f.cfg.StreamKeepaliveInterval = 100 * time.Millisecond
+				AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+				us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				f.requireReleased(t)
+				require.Len(t, ws.framesSnapshot(), 1)
+				require.Empty(t, us)
+				require.Zero(t, f.sched.RuleEventsSubmitted())
+				if stall {
+					require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
+					require.Empty(t, f.attempts.snapshot())
+					require.Len(t, es, 1)
+					require.Equal(t, 200, es[0].StatusCode)
+					require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+				}
+				if hr != nil {
+					hr.requireQuota(t, 10, 7)
+				} else {
+					require.Equal(t, 1, recorderCalls(&f.failures))
+				}
+			})
+		}
 	}
 }
 
@@ -1365,11 +1517,186 @@ func TestWSPressureWriteDeadlineBeforeOpen(t *testing.T) {
 type pressureReviewConn struct {
 	net.Conn
 	deadlines []time.Time
+	expired   chan struct{}
 }
 
 func (c *pressureReviewConn) SetWriteDeadline(at time.Time) error {
 	c.deadlines = append(c.deadlines, at)
-	return c.Conn.SetWriteDeadline(at)
+	err := c.Conn.SetWriteDeadline(at)
+	if err == nil && c.expired != nil && !at.IsZero() && !at.After(time.Now()) {
+		close(c.expired)
+		c.expired = nil
+	}
+	return err
+}
+
+// Read the entire chunked body: a 200 and a complete event alone do not prove
+// net/http could write the final chunk after the handler returned.
+func pressureH1(t *testing.T, p *Proxy, status int, expired chan struct{}) (string, error) {
+	t.Helper()
+	server, client := net.Pipe()
+	defer client.Close()
+	srv := http.Server{Handler: AIRouter(p)}
+	wire := &pressureReviewConn{Conn: server, expired: expired}
+	require.ErrorIs(t, srv.Serve(&filesPipeListener{conn: wire}), net.ErrClosed)
+	require.NoError(t, client.SetDeadline(time.Now().Add(8*time.Second)))
+	r := contResponsesReq(retryRequest)
+	r.Close = true
+	require.NoError(t, r.Write(client))
+	resp, err := http.ReadResponse(bufio.NewReader(client), r)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	require.Equal(t, status, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	return string(body), err
+}
+
+func TestWSPressureWriteDeadlineSuccessFooter(t *testing.T) {
+	for _, mode := range []string{"http", "ws", "lazy_1009", "lazy_1009_tail"} {
+		t.Run(mode, func(t *testing.T) {
+			ws := &codexWSUpstream{last: 200, frameScript: []string{responsesWSCompletedFrame}}
+			if strings.HasPrefix(mode, "lazy_1009") {
+				ws.closeCode, ws.frameScript = websocket.StatusMessageTooBig, []string{}
+			}
+			up := newCodexWSServer(t, ws)
+			synctest.Test(t, func(t *testing.T) {
+				transport := domain.CodexResponsesTransportWS
+				if mode == "http" {
+					transport = domain.CodexResponsesTransportHTTP
+				}
+				closed := 0
+				rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					if r.Method == http.MethodGet {
+						return pressureUpgrade(up.Config.Handler).RoundTrip(r)
+					}
+					defer r.Body.Close()
+					var stream io.Reader = strings.NewReader(sseData("response.completed", responsesWSCompletedFrame))
+					if mode == "lazy_1009_tail" {
+						stream = io.MultiReader(stream, iotest.ErrReader(io.ErrUnexpectedEOF))
+					}
+					body := quotaCloseBody{stream, func() {
+						closed++
+						<-time.After(3 * time.Second) // lazy fallback cleanup can outlive the budget too
+					}}
+					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: body}, nil
+				})
+				f := newRetryFixture(t, rt, transport, 1, true)
+				f.cfg.UpstreamStreamTimeout = 2 * time.Second
+				q, flow := wireObserverHarness(t, f.Proxy)
+				f.pipelineFlowAppend = func(o AttemptOutcome) {
+					flow.append(o)
+					if o.Result == ResultSuccess {
+						<-time.After(3 * time.Second) // bookkeeping outlives the stream budget
+					}
+				}
+				body, err := pressureH1(t, f.Proxy, http.StatusOK, nil)
+				if mode != "ws" {
+					require.Equal(t, 1, closed)
+				}
+				require.Equal(t, mode != "http", len(ws.framesSnapshot()) == 1)
+				require.Contains(t, body, "response.completed")
+				require.Len(t, flow.snapshot(), 1)
+				require.Equal(t, ResultSuccess, flow.snapshot()[0].Result)
+				require.Zero(t, q.GlobalInflight())
+				require.EqualValues(t, 11, f.drain(t, 0, 200).TotalTokens)
+				require.NoError(t, err, "net/http must still send the successful response's final chunk")
+			})
+		})
+	}
+}
+
+// No Output existed during the HTTP open. An ordinary review timeout must
+// release the pre-arm even if the final error is the only downstream write.
+func TestWSPressureQuotaReviewNoSuccessor(t *testing.T) {
+	var posts atomic.Int32
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		posts.Add(1)
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(4 * time.Second):
+			t.Error("review did not cancel the HTTP open")
+			return nil, http.ErrHandlerTimeout
+		}
+	})
+	mr := miniredis.RunT(t)
+	f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "http", codexPATExt(10, "fixture"), nil)
+	f.cfg.UpstreamStreamTimeout = time.Second
+	suspendForReview(t, mr, f)
+	body, err := pressureH1(t, f.Proxy, http.StatusBadGateway, nil)
+	require.EqualValues(t, 1, posts.Load())
+	require.Equal(t, domain.ErrTimeout, f.drain(t, 1, 0).ErrorType)
+	stage, until, _ := reviewRecord(t, hr)
+	require.EqualValues(t, 1, stage)
+	require.Zero(t, until)
+	require.NoError(t, err, "the final 502 must not inherit the review deadline")
+	require.NotEmpty(t, body)
+}
+
+func TestWSPressureQuotaReviewHeartbeatHandoff(t *testing.T) {
+	w := &reviewWriteDeadline{ResponseRecorder: httptest.NewRecorder()}
+	posts := 0
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		posts++
+		if posts == 1 {
+			return reasoningReply(r, 200, preDeliveryPingFrame+preDeliveryPreludeFrames), nil
+		}
+		require.True(t, w.onWrite.After(time.Now()), "the first provider wrote a heartbeat under a live guard")
+		return reasoningReply(r, 200, sseData("response.completed", responsesWSCompletedFrame)), nil
+	})
+	mr := miniredis.RunT(t)
+	_, other := preDeliveryCodexAccount(11)
+	f, _, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "http", codexPATExt(10, "fixture"), []*domain.Account{other})
+	pinWSRoute(f.Proxy, 10)
+	suspendForReview(t, mr, f)
+	pinWSRoute(f.Proxy, 10, 11)
+	AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+	require.Equal(t, 2, posts)
+	require.Contains(t, w.Body.String(), ": keepalive")
+	require.Contains(t, w.Body.String(), "response.completed")
+	require.EqualValues(t, 11, f.drain(t, 1, 200).AccountID)
+	require.True(t, w.onWrite.IsZero(), "the successor inherited a live review deadline")
+}
+
+func TestWSPressureQuotaReviewIdleHandoff(t *testing.T) {
+	expired := make(chan struct{})
+	var posts atomic.Int32
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		if posts.Add(1) == 1 {
+			body, writer := io.Pipe()
+			go func() {
+				select {
+				case <-expired: // idle relay actually expired the review wire
+				case <-time.After(4 * time.Second):
+					t.Error("review watcher never expired the idle wire")
+				}
+				_ = writer.CloseWithError(context.DeadlineExceeded)
+			}()
+			return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: body}, nil
+		}
+		return reasoningReply(r, 200, sseData("response.completed", responsesWSCompletedFrame)), nil
+	})
+	mr := miniredis.RunT(t)
+	_, other := preDeliveryCodexAccount(11)
+	f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "http", codexPATExt(10, "fixture"), []*domain.Account{other})
+	f.cfg.UpstreamStreamTimeout = time.Second
+	pinWSRoute(f.Proxy, 10)
+	now := suspendForReview(t, mr, f)
+	pinWSRoute(f.Proxy, 10, 11)
+	body, err := pressureH1(t, f.Proxy, http.StatusOK, expired)
+	require.EqualValues(t, 2, posts.Load())
+	stage, until, next := reviewRecord(t, hr)
+	require.EqualValues(t, 1, stage)
+	require.Zero(t, until)
+	require.Equal(t, now.Add(10*time.Minute).UnixMilli(), next)
+	require.NoError(t, err, "the unused review wire must be writable for the healthy provider")
+	require.Contains(t, body, "response.completed")
+	require.EqualValues(t, 11, f.drain(t, 1, 200).AccountID)
 }
 
 // Prewarm pressure stops before Output exists. The review itself armed the

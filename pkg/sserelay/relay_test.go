@@ -507,6 +507,32 @@ func TestRelayReaderErrorPropagates(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRelayHeartbeatMasksOnlyRead(t *testing.T) {
+	cause := errors.New("upstream rejection")
+	for _, from := range []string{"read", "processor"} {
+		t.Run(from, func(t *testing.T) {
+			w := &errorWriter{}
+			out := NewOutput(w, 0, OutputOptions{})
+			defer out.Release()
+			wireErr := out.Heartbeat()
+			require.Error(t, wireErr)
+			var src io.Reader = &errorReader{err: cause}
+			cfg := Config{Output: out}
+			if from == "processor" {
+				src = strings.NewReader("data: x\n\n")
+				cfg.ProcessFrame = func(Event) ([]byte, bool, error) { return nil, false, cause }
+			}
+			err, masked := RelayWithReadCause(t.Context(), w, src, cfg)
+			require.ErrorIs(t, err, wireErr)
+			if from == "read" {
+				require.ErrorIs(t, masked, cause)
+			} else {
+				require.NoError(t, masked)
+			}
+		})
+	}
+}
+
 func TestRelayDeadlineBeforeReadHasNoCause(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 0)
 	defer cancel()

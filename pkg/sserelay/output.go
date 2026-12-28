@@ -63,6 +63,9 @@ type OutputOptions struct {
 	// EmptyHeartbeat 用空分隔符 `\n\n` 代替默认的 `: keepalive\n` 注释。
 	EmptyHeartbeat bool
 	// WriteTimeout limits one continuous downstream write, not stream silence.
+	// Writes are sampled once per second; cancellation is observed immediately.
+	// With a positive budget, Relay requires Ctx and its own context to share
+	// a non-nil Done channel. Standalone writes do not require Ctx.
 	// Zero disables it. The writer must support SetWriteDeadline or Unwrap.
 	WriteTimeout time.Duration
 }
@@ -155,7 +158,7 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 }
 
 // The ordinary relay owns this watcher until its terminal drain. With a write
-// budget Output owns it through Release, including writes after StopTimer.
+// budget Output owns it until Finish or Release, including writes after StopTimer.
 func (o *Output) startDeadlineWatcher(ctx context.Context) {
 	o.stopWatch = make(chan struct{})
 	o.watchWG.Add(1)
@@ -491,12 +494,17 @@ func (o *Output) StopTimer() {
 	o.timerWG.Wait()
 }
 
-// Finish 禁一切写（先确保定时器已汇合）。
+// Finish ends all writes and joins the budget watcher. The owner may still
+// inspect delivery state until Release, but cancellation can no longer expire
+// the wire while the caller cleans up the upstream stream.
 func (o *Output) Finish() {
 	o.StopTimer()
 	o.mu.Lock()
 	o.finished = true
 	o.mu.Unlock()
+	if o.writeTimeout > 0 && o.stopWatch != nil {
+		o.stopWatcher()
+	}
 }
 
 // Release 归还 Output 到池（先 StopTimer/Finish 语义；解除 wire/缓冲引用）。
@@ -517,6 +525,8 @@ func (o *Output) ReleaseAndReportDeadline() bool {
 		o.mu.Unlock()
 		o.stopWatcher()
 		o.mu.Lock()
+	}
+	if o.writeTimeout > 0 {
 		o.writeEpoch = time.Time{}
 		o.writeStamp, o.writeTimeout = 0, 0
 		o.inFlight.Store(0)

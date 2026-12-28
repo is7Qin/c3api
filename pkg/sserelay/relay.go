@@ -167,7 +167,8 @@ type relay struct {
 	frame      *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
 	cfg        Config
 	hold       *hold // 前导帧暂存（归属 relayBufio；on=false 时热路径只多一次判定）
-	maskedRead error // only when normalize substituted ctx.Err() for a read error
+	maskedRead error // source read displaced by context or a failed heartbeat
+	directRead bool  // run returned the unmodified source error, not a callback error
 }
 
 // holdMaxFrames / holdMaxBytes 前导帧暂存的硬上限（spec sse-predelivery-failover
@@ -390,10 +391,18 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 	return err
 }
 
-// RelayWithReadCause returns Relay's result and, only when a read error was
-// replaced by ctx.Err(), the error before normalization. A stop before another
-// Read or a downstream write failure does not supply a read cause.
+// RelayWithReadCause also returns the source error if ctx.Err() or a failed
+// heartbeat displaced it. A stop before Read, a callback, or a write failure
+// alone never supplies a read cause.
 func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) (error, error) {
+	out := cfg.Output
+	if out != nil && out.writeTimeout > 0 {
+		// Output owns the only watcher. A different cancellation signal
+		// could leave a blocked write waiting for the entire write budget.
+		if out.ctx == nil || ctx == nil || ctx.Done() == nil || ctx.Done() != out.ctx.Done() {
+			return errors.New("sserelay: WriteTimeout requires the same non-nil Done channel for Output and Relay"), nil
+		}
+	}
 	if cfg.FlushBytes <= 0 {
 		cfg.FlushBytes = 4096
 	}
@@ -407,7 +416,6 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 	rb.frame.Reset()
 	rb.hold.on = cfg.HoldPrelude != nil
 
-	out := cfg.Output
 	if out == nil {
 		out = NewOutput(dst, cfg.Interval, OutputOptions{Ctx: ctx, Cancel: cfg.Cancel, FlushBytes: cfg.FlushBytes})
 		defer out.Release()
@@ -457,7 +465,10 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 	// 但出现写/心跳失败而当前无其他错误时同样返回）。「I/O 错传播」与「是否自
 	// 取消」解耦。
 	if le := out.IOErr(); le != nil && (err == nil || out.SelfCanceled()) {
-		err, r.maskedRead = le, nil
+		if r.directRead {
+			r.maskedRead = err
+		}
+		err = le
 	}
 	if out.writeTimeout <= 0 {
 		out.stopWatcher()
@@ -693,6 +704,7 @@ func (r *relay) normalize(err error) error {
 		}
 		return cause
 	}
+	r.directRead = true
 	return err
 }
 

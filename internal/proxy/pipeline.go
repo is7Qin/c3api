@@ -411,6 +411,13 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 				}
 				break
 			}
+			// An idle review watcher may expire an unused wire. Only a real
+			// successor can reclaim it; pressure stops and failed writes cannot.
+			if st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
+				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
+					reviewDeadline, st.writeExpired = time.Time{}, false
+				}
+			}
 		}
 		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
@@ -451,9 +458,10 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			latency = time.Since(callStart)
 			// Capture authorization only from the direct handoff, before any unwrap.
 			correction = currentCorrection(callErr)
-			var committed bool
+			var committed, restoredFatal bool
 			if dispatch != nil && dispatch.handoff != nil {
 				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
+				restoredFatal = dispatch.handoff.restoredFatal
 				st.writeExpired = st.writeExpired || dispatch.handoff.writeExpired
 			}
 			callErr = unwrapPreDelivery(callErr, st, committed)
@@ -471,7 +479,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 			// The loop owns the shared HTTP budget across providers, including
 			// preparation and stream opens that return only the transport error.
-			if cancelRetry != nil && code == 0 && !errors.Is(callErr, errGatewayUpstreamTimeout) {
+			if cancelRetry != nil && code == 0 && !restoredFatal && !errors.Is(callErr, errGatewayUpstreamTimeout) {
 				callErr = markGatewayBudget(dispatchCtx, callErr)
 			}
 		}

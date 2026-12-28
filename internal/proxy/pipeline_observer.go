@@ -41,6 +41,7 @@ type dispatchHandoff struct {
 	pressure           wsPressure
 	heartbeatCommitted bool
 	writeExpired       bool
+	restoredFatal      bool // statusless, direct WS rejection recovered from this read
 }
 
 func (d *dispatchObservation) abandon() {

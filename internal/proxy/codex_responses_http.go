@@ -697,6 +697,20 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			return frame, drop, nil
 		},
 	})
+	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
+	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
+	sawContent, terminalSeen := sample.sawContent, direct && sample.terminal.seen
+	clientTerminalSeen := terminalSeen
+	if terminalDone != nil {
+		clientTerminalSeen = terminalDone()
+	}
+	// A late cancellation during Body.Close or accounting must not truncate
+	// net/http's final chunk. A converted array on a trailing read error
+	// still needs its guarded closing bracket below; clean EOF ran finish.
+	arrayTail := relayErr != nil && plan.gw != nil && plan.gw.array
+	if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && relayErr == nil) {
+		out.Finish()
+	}
 	closed = true // Close itself must not be retried on panic.
 	_ = resp.Body.Close()
 	// A consumed WS rejection survives a concurrent gateway deadline. Keep the
@@ -706,6 +720,17 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		sdkbridge.IsWSReadRejection(resp.Body, maskedRead) && !out.WriteFailed()
 	if rejectedAtBudget {
 		err = maskedRead
+	}
+	// A failed heartbeat wins the wire. Only a rejection already consumed
+	// on this managed WS read can additionally affect the account.
+	verdict := err
+	writerWon := err != nil && (out.SelfCanceled() || maskedRead != nil && out.WriteFailed())
+	if writerWon {
+		verdict = nil // the writer's error is not a read verdict
+		if sdkbridge.IsWSReadRejection(resp.Body, maskedRead) {
+			verdict = maskedRead
+			_ = p.canceledCodexCall(ctx, sel, groupID, sdkbridge.ResponsesReadRejection(resp.Body, verdict))
+		}
 	}
 	// 流内账号级终止的失效上报（spec upstream-error-attribution §2 A1）：SDK 的
 	// WS→SSE 适配层在读期把 error 帧翻成 `*AccountDisabledError` /
@@ -717,20 +742,17 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// 用原始 relay 错误上报一次；CAS 双源去重由 sdkbridge 保证，与
 	// StreamBody 返回路径的 translateError 不双报。prep 是本次请求的 Prepared
 	// 句柄（空句柄/未装配时 FatalPrepared 自带 no-op 防御，故这里不再另判 nil）。
-	if err != nil && sdkbridge.IsFatal(err) {
-		p.codex.FatalPrepared(prep, err)
-	}
-	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
-	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
-	sawContent, terminalSeen := sample.sawContent, direct && sample.terminal.seen
-	clientTerminalSeen := terminalSeen
-	if terminalDone != nil {
-		clientTerminalSeen = terminalDone()
+	fatal := verdict != nil && sdkbridge.IsFatal(verdict)
+	if fatal {
+		p.codex.FatalPrepared(prep, verdict)
 	}
 	// 终态之后尾块读错/多垃圾：客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态，
 	// 按成功收口（写失败是客户端侧事实，仍走失败出口）。
 	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
 		err = plan.gw.closeArrayIfNeeded(out)
+		if arrayTail && opts.WriteTimeout > 0 {
+			out.Finish()
+		}
 	}
 	// 截断归一会替换 SDK 原因，须先冻结本跳建议。成功路径不查询。
 	var advice sdkbridge.RetryAdvice
@@ -740,7 +762,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		advice = codexReadAdvice(ctx, resp.Body, relayErr)
 		if sample.quota != nil {
 			quota = *sample.quota
-		} else {
+		} else if !writerWon {
 			// Freeze the original managed-read verdict before any WS event projection.
 			quota = sdkbridge.ResponsesReadRejection(resp.Body, err)
 		}
@@ -845,11 +867,19 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			if sample.seenData && correction.Available() && !sdkbridge.ManagedWSBody(resp.Body) {
 				correction = sdkbridge.InputCorrection{}
 			}
-			pressure.carry(ctx, false)
 			// Only this relay event or an SDK-managed read can establish quota.
 			code := upstreamStatusOf(err)
-			if !rejectedAtBudget { // A fatal frame without a status is still not a timeout.
+			if !rejectedAtBudget {
+				pressure.carry(ctx, false)
 				err = markGatewayBudget(ctx, err)
+			} else if code == 0 && fatal {
+				// A shared dispatch deadline must not relabel this rejection either.
+				if d := dispatchFromContext(ctx); d != nil {
+					d.handoff = &dispatchHandoff{restoredFatal: true}
+				}
+			} else if code == http.StatusTooManyRequests && quota == (sdkbridge.QuotaRejection{}) {
+				// Restore only the ordinary 429 hint, never the permission to retry.
+				advice.NotBefore = sdkbridge.ResponsesReadAdvice(resp.Body, maskedRead, true).NotBefore
 			}
 			rb, err := codexAttemptFailure(err, advice, quota)
 			return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)

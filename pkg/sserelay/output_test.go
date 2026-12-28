@@ -114,6 +114,64 @@ func (w *pendingDeadline) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
+func TestOutputWriteBudgetRelayContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, tc := range []struct {
+		name       string
+		relay, out context.Context
+	}{
+		{"missing", ctx, nil},
+		{"different", ctx, t.Context()},
+		{"no_signal", context.Background(), context.Background()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			src := strings.NewReader("data: x\n\n")
+			o := NewOutput(w, 0, OutputOptions{Ctx: tc.out, WriteTimeout: 10 * time.Second})
+			defer o.Release()
+			require.Error(t, Relay(tc.relay, w, src, Config{Output: o}))
+			require.Equal(t, src.Size(), int64(src.Len()), "invalid ownership must fail before reading")
+			require.Empty(t, w.Body.String())
+		})
+	}
+	t.Run("same_signal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wrapped := struct {
+				context.Context
+				_ []byte // intentionally not comparable
+			}{Context: ctx}
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}, block: "write"}
+			o := NewOutput(w, 0, OutputOptions{Ctx: wrapped, WriteTimeout: time.Minute})
+			defer o.Release()
+			start := time.Now()
+			time.AfterFunc(100*time.Millisecond, cancel)
+			require.Error(t, Relay(wrapped, w, strings.NewReader("data: x\n\n"), Config{Output: o}))
+			require.Equal(t, 100*time.Millisecond, time.Since(start))
+			require.True(t, o.WriteFailed())
+		})
+	})
+}
+
+func TestOutputWriteBudgetFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+		_, err := o.WriteFrame([]byte("completed"))
+		require.NoError(t, err)
+		o.Finish()
+		cancel()
+		synctest.Wait()
+		require.True(t, o.BusinessFrameSent())
+		require.False(t, o.ReleaseAndReportDeadline())
+		require.Empty(t, w.deadlines, "a finished output must not expire the wire during cleanup")
+	})
+}
+
 func TestOutputWriteBudgetPanicRelease(t *testing.T) {
 	for _, owner := range []string{"caller", "relay"} {
 		t.Run(owner, func(t *testing.T) {
