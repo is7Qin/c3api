@@ -541,9 +541,207 @@ func TestRelayDeadlineBeforeReadHasNoCause(t *testing.T) {
 	require.NoError(t, masked)
 }
 
-type errorReader struct{ err error }
+type errorReader struct {
+	err    error
+	data   string
+	onRead func()
+	reads  int
+}
 
-func (r *errorReader) Read([]byte) (int, error) { return 0, r.err }
+func (r *errorReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.onRead != nil {
+		r.onRead()
+	}
+	return copy(p, r.data), r.err
+}
+
+func TestRelayReadEvidence(t *testing.T) {
+	cause := errors.New("upstream rejection")
+	const frame = "data: x\n\n"
+	for _, tc := range []struct {
+		name, data string
+		processErr error
+		consumed   bool
+	}{
+		{"direct", "", nil, true},
+		{"frame then error", frame, nil, true},
+		{"processor stops before error", frame, cause, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &errorReader{data: tc.data, err: cause}
+			w := httptest.NewRecorder()
+			var processed string
+			res := RelayWithResult(t.Context(), w, src, Config{ProcessFrame: func(e Event) ([]byte, bool, error) {
+				processed += string(e.Raw)
+				return e.Raw, false, tc.processErr
+			}})
+			require.Equal(t, 1, src.reads)
+			require.Equal(t, tc.data, processed)
+			require.ErrorIs(t, res.Err, cause)
+			if tc.consumed {
+				require.Equal(t, tc.data, w.Body.String())
+				require.ErrorIs(t, res.ReadErr, cause)
+			} else {
+				require.Empty(t, w.Body.String())
+				require.Nil(t, res.ReadErr)
+			}
+		})
+	}
+	t.Run("legacy direct", func(t *testing.T) {
+		primary, legacyDirectMasked := RelayWithReadCause(t.Context(), httptest.NewRecorder(), &errorReader{err: cause}, Config{})
+		require.ErrorIs(t, primary, cause)
+		require.NoError(t, legacyDirectMasked)
+	})
+	t.Run("writer stops before error", func(t *testing.T) {
+		w := &errorOnceWriter{err: cause}
+		src := &errorReader{data: frame, err: cause}
+		res := RelayWithResult(t.Context(), w, src, Config{})
+		require.Equal(t, 1, src.reads)
+		require.Equal(t, 1, w.calls)
+		require.ErrorIs(t, res.Err, cause)
+		require.Nil(t, res.ReadErr)
+	})
+	t.Run("cancel stops before error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		src := &errorReader{data: frame, err: cause, onRead: cancel}
+		w := httptest.NewRecorder()
+		res := RelayWithResult(ctx, w, src, Config{})
+		require.Equal(t, 1, src.reads)
+		require.Empty(t, w.Body.String())
+		require.ErrorIs(t, res.Err, context.Canceled)
+		require.Nil(t, res.ReadErr)
+	})
+
+	wireErr := errors.New("heartbeat failed")
+	for _, tc := range []struct {
+		name              string
+		source            error
+		heartbeat, cancel bool
+		want, masked      error
+	}{
+		{"cancel", cause, false, true, context.Canceled, cause},
+		{"heartbeat", cause, true, false, wireErr, cause},
+		{"heartbeat and cancel", cause, true, true, wireErr, cause},
+		{"source canceled", context.Canceled, false, true, context.Canceled, nil},
+		{"source canceled and heartbeat", context.Canceled, true, true, wireErr, nil},
+		{"source no progress", io.ErrNoProgress, false, false, io.ErrNoProgress, nil},
+		{"source line limit", ErrLineTooLong, false, false, ErrLineTooLong, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, legacy := range []bool{true, false} {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := &errorOnceWriter{err: wireErr}
+				out := NewOutput(w, 0, OutputOptions{Ctx: ctx})
+				defer out.Release()
+				src := &errorReader{err: tc.source, onRead: func() {
+					if tc.heartbeat {
+						require.ErrorIs(t, out.Heartbeat(), wireErr)
+					}
+					if tc.cancel {
+						cancel()
+					}
+				}}
+				if legacy {
+					primary, masked := RelayWithReadCause(ctx, w, src, Config{Output: out})
+					require.ErrorIs(t, primary, tc.want)
+					require.ErrorIs(t, masked, tc.masked)
+				} else {
+					res := RelayWithResult(ctx, w, src, Config{Output: out})
+					require.ErrorIs(t, res.Err, tc.want)
+					require.ErrorIs(t, res.ReadErr, tc.source)
+				}
+				require.Equal(t, 1, src.reads)
+			}
+		})
+	}
+	t.Run("cancel before read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		src := &errorReader{err: context.Canceled}
+		res := RelayWithResult(ctx, httptest.NewRecorder(), src, Config{})
+		require.Zero(t, src.reads)
+		require.ErrorIs(t, res.Err, context.Canceled)
+		require.Nil(t, res.ReadErr)
+	})
+	t.Run("line limit", func(t *testing.T) {
+		src := strings.NewReader(strings.Repeat("x", 65))
+		res := RelayWithResult(t.Context(), httptest.NewRecorder(), src, Config{MaxLineBytes: 64})
+		require.Equal(t, 1, src.Len())
+		require.ErrorIs(t, res.Err, ErrLineTooLong)
+		require.Nil(t, res.ReadErr)
+	})
+	t.Run("empty read limit", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		src := &errorReader{}
+		res := RelayWithResult(ctx, httptest.NewRecorder(), src, Config{})
+		require.Equal(t, 100, src.reads)
+		require.ErrorIs(t, res.Err, io.ErrNoProgress)
+		require.Nil(t, res.ReadErr)
+	})
+	t.Run("heartbeat masks local guard only for legacy", func(t *testing.T) {
+		for _, legacy := range []bool{true, false} {
+			w := &errorOnceWriter{err: wireErr}
+			out := NewOutput(w, 0, OutputOptions{})
+			defer out.Release()
+			require.ErrorIs(t, out.Heartbeat(), wireErr)
+			src := strings.NewReader(strings.Repeat("x", 65))
+			cfg := Config{Output: out, MaxLineBytes: 64}
+			if legacy {
+				primary, masked := RelayWithReadCause(t.Context(), w, src, cfg)
+				require.ErrorIs(t, primary, wireErr)
+				require.ErrorIs(t, masked, ErrLineTooLong)
+			} else {
+				res := RelayWithResult(t.Context(), w, src, cfg)
+				require.ErrorIs(t, res.Err, wireErr)
+				require.Nil(t, res.ReadErr)
+			}
+			require.Equal(t, 1, src.Len())
+		}
+	})
+	t.Run("non comparable source error", func(t *testing.T) {
+		original := readErrorBytes("upstream rejection")
+		res := RelayWithResult(t.Context(), httptest.NewRecorder(), &errorReader{err: original}, Config{})
+		require.Equal(t, original, res.Err)
+		require.Equal(t, original, res.ReadErr)
+	})
+	for _, tc := range []struct {
+		name string
+		end  error
+		want []string
+	}{
+		{"split lines EOF", io.EOF, []string{"a\nb", "tail"}},
+		{"split lines error", cause, []string{"a\nb"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tail := &errorReader{data: "ta: b\n\ndata: tail", err: tc.end}
+			src := io.MultiReader(strings.NewReader("data: a\nda"), tail)
+			var got []string
+			w := httptest.NewRecorder()
+			res := RelayWithResult(t.Context(), w, src, Config{OnEvent: func(e Event) {
+				got = append(got, string(e.Data))
+			}})
+			require.Equal(t, 1, tail.reads)
+			require.Equal(t, tc.want, got)
+			if tc.end == io.EOF {
+				require.NoError(t, res.Err)
+				require.Nil(t, res.ReadErr)
+				require.Equal(t, "data: a\ndata: b\n\ndata: tail", w.Body.String())
+			} else {
+				require.ErrorIs(t, res.Err, cause)
+				require.ErrorIs(t, res.ReadErr, cause)
+				require.Equal(t, "data: a\ndata: b\n\n", w.Body.String())
+			}
+		})
+	}
+}
+
+type readErrorBytes []byte
+
+func (e readErrorBytes) Error() string { return string(e) }
 
 func TestRelayWriterErrorPropagates(t *testing.T) {
 	wr := &errorWriter{}
@@ -604,9 +802,8 @@ type blockingReader struct{ ch chan struct{} }
 
 func (r *blockingReader) Read(p []byte) (int, error) { <-r.ch; return 0, io.EOF }
 
-// ctxBlockingReader 阻塞直到 ctx 结束或 release 关闭（ctxReader 只在本层
-// Read 入口查 ctx，无法中断已阻塞的下层 Read——模拟"上游停滞"必须由本层
-// 感知 ctx 取消）。
+// ctxBlockingReader 阻塞直到 ctx 结束或 ch 关闭。fill 只在 Read 前查 ctx，
+// 无法中断已阻塞的 Read——模拟"上游停滞"必须由本层感知 ctx 取消。
 type ctxBlockingReader struct {
 	ctx context.Context
 	ch  chan struct{}
