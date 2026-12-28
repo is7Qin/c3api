@@ -458,10 +458,10 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			latency = time.Since(callStart)
 			// Capture authorization only from the direct handoff, before any unwrap.
 			correction = currentCorrection(callErr)
-			var committed, restoredFatal bool
+			var committed, wsRejected bool
 			if dispatch != nil && dispatch.handoff != nil {
 				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
-				restoredFatal = dispatch.handoff.restoredFatal
+				wsRejected = dispatch.handoff.wsRejected
 				st.writeExpired = st.writeExpired || dispatch.handoff.writeExpired
 			}
 			callErr = unwrapPreDelivery(callErr, st, committed)
@@ -479,7 +479,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 			// The loop owns the shared HTTP budget across providers, including
 			// preparation and stream opens that return only the transport error.
-			if cancelRetry != nil && code == 0 && !restoredFatal && !errors.Is(callErr, errGatewayUpstreamTimeout) {
+			if cancelRetry != nil && code == 0 && !wsRejected && !errors.Is(callErr, errGatewayUpstreamTimeout) {
 				callErr = markGatewayBudget(dispatchCtx, callErr)
 			}
 		}
