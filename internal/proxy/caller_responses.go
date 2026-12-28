@@ -102,7 +102,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		}
 		writeSSEHeaders(w)
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
-		defer out.Release()
+		defer releaseStreamOutput(ctx, out)
 		var it, ot, cr, cc int64
 		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：帧入口 counts.onFrame 只用
 		// **已分类**的帧种类（classifyResponsesFrame 一帧一次解析），BPS 与 rawJSON
@@ -226,8 +226,8 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			// 与已交付形态维持既有终态。
 			if !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
 				exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
-				carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
-				return 0, nil, false, preDeliveryFailure{err: withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead), committed: out.Committed()}
+				carryPreDelivery(ctx, out.Committed(), wsPressure{}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
+				return 0, nil, false, preDeliveryFailure{err: withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)}
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5），出口只提供事实。
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))

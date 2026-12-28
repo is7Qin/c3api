@@ -92,6 +92,7 @@ type replayWriteBarrier struct {
 	closeBeforeWrite bool
 	read             <-chan struct{}
 	closed           chan struct{}
+	afterClose       func() error // inject a later deadline or write failure before returning
 }
 
 func (b *replayWriteBarrier) Write(p []byte) (int, error) {
@@ -108,6 +109,9 @@ func (b *replayWriteBarrier) Write(p []byte) (int, error) {
 	case <-b.read:
 		return n, net.ErrClosed
 	case <-b.closed:
+		if b.afterClose != nil {
+			return n, b.afterClose()
+		}
 		return n, nil
 	case <-time.After(5 * time.Second):
 		return n, fmt.Errorf("WS write barrier timed out")
@@ -244,12 +248,19 @@ func TestWSReplayBoundary(t *testing.T) {
 			require.NoError(t, err)
 			_, err = f.codex.ResponsesCall(t.Context(), prep, sel.Egress, call, sel.CodexResponsesTransport)
 			require.ErrorIs(t, err, domain.ErrUpstreamBackpressure)
+			pressure := sdkbridge.ResponsesWSBackpressure(err)
+			require.Equal(t, "frames_timeout", pressure.Reason)
+			require.Equal(t, 256, pressure.Frames)
+			require.Positive(t, pressure.Wait)
+			require.Zero(t, sdkbridge.ResponsesWSBackpressure(fmt.Errorf("borrowed: %w", err)))
 			if phase == "aggregate" {
 				require.True(t, sdkbridge.ResponsesRetryAdvice(err).Forbidden)
 				require.Len(t, ws.framesSnapshot(), 1)
 			} else {
 				require.False(t, sdkbridge.ResponsesRetryAdvice(err).Forbidden)
+				require.Zero(t, sdkbridge.ResponsesRetryAdvice(err))
 				require.Empty(t, ws.framesSnapshot())
+				testBorrowedPressure(t, err)
 			}
 		})
 	}
@@ -320,6 +331,7 @@ func testWSReadAdvice(t *testing.T) {
 	resp, err := f.codex.StreamBodyCall(t.Context(), prep, sel.Egress, call, sel.CodexResponsesTransport)
 	require.NoError(t, err)
 	defer resp.Body.Close()
+	require.True(t, sdkbridge.ManagedWSBody(resp.Body))
 	err = sserelay.Relay(t.Context(), httptest.NewRecorder(), resp.Body, sserelay.Config{MaxLineBytes: 32})
 	require.ErrorIs(t, err, sserelay.ErrLineTooLong)
 	require.Len(t, ws.framesSnapshot(), 1)

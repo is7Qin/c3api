@@ -394,7 +394,7 @@ func TestCodex403EvidenceHandoff(t *testing.T) {
 			if code == 403 {
 				require.Equal(t, env.Error(), err.Error())
 				require.Equal(t, tc.budget, errors.Is(err, errGatewayUpstreamTimeout))
-				err = errors.Unwrap(unwrapPreDelivery(err, attemptState{}))
+				err = errors.Unwrap(unwrapPreDelivery(err, attemptState{}, false))
 			}
 			if tc.budget {
 				require.IsType(t, gatewayBudgetError{}, err)

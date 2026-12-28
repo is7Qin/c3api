@@ -29,6 +29,32 @@ func ResponsesRetryAdvice(err error) RetryAdvice {
 		InvalidHint: a.InvalidHint, NotBefore: a.NotBefore}
 }
 
+type WSBackpressure = codexsdk.WSBackpressure
+
+// ResponsesWSBackpressure accepts only the current translateError result.
+func ResponsesWSBackpressure(err error) WSBackpressure {
+	e, _ := err.(backpressureError)
+	return e.pressure
+}
+
+// IsWSBackpressure identifies the transport error, not its provenance.
+// Only a current call or the actual response body can prove local pressure.
+func IsWSBackpressure(err error) bool { return errors.Is(err, codexsdk.ErrWSBackpressure) }
+
+func ResponsesWSBodyBackpressure(body io.ReadCloser) WSBackpressure {
+	return codexsdk.ResponsesWSBodyBackpressure(body)
+}
+
+// IsWSReadRejection accepts only direct business-frame errors from the current
+// WS body. Transport errors can wrap earlier SDK errors; never search the chain.
+func IsWSReadRejection(body io.ReadCloser, err error) bool {
+	switch err.(type) {
+	case *codexsdk.HTTPError, *codexsdk.AccountDisabledError, *codexsdk.AuthPermanentlyRevokedError:
+		return ManagedWSBody(body)
+	}
+	return false
+}
+
 // ResponsesReadAdvice cannot grant replay. Only the SDK's WS view (including
 // its lazy HTTP fallback) isolates foreign read errors from the current hint.
 // Raw HTTP bodies may return a wrapped error from an entirely different call.

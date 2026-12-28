@@ -1678,7 +1678,10 @@ func (a *Codex) FatalPrepared(p Prepared, fatal error) {
 
 // Keep a single Unwrap chain to the SDK's attempt-local advice. The domain
 // sentinel classifies the cause but says nothing about business submission.
-type backpressureError struct{ error }
+type backpressureError struct {
+	error
+	pressure WSBackpressure // frozen at this SDK call, never recovered from a later read error
+}
 
 func (e backpressureError) Error() string {
 	return domain.ErrUpstreamBackpressure.Error() + ": " + e.error.Error()
@@ -1698,8 +1701,8 @@ func (e backpressureError) Is(target error) bool { return target == domain.ErrUp
 //     *HTTPError 自身已有 RawJSON()，包装保留是为了 StatusCode() 方法面与 Unwrap 链）
 //   - 其余（网络/解析等）原样透传（code 0 连接级分类）
 func (a *Codex) translateError(e *codexEntry, srcRev, failureEpoch int64, err error) error {
-	if errors.Is(err, codexsdk.ErrWSBackpressure) {
-		return backpressureError{err}
+	if IsWSBackpressure(err) {
+		return backpressureError{err, codexsdk.ResponsesWSBackpressure(err)}
 	}
 	if f := asFatal(err); f != nil {
 		a.reportCredentialEvent(e, srcRev, failureEpoch, f)

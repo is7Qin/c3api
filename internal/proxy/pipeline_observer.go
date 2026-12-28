@@ -33,6 +33,15 @@ type dispatchObservation struct {
 	base       AttemptOutcome
 	pin        domain.EgressPin // frozen for sync, queued, and every WS round
 	wsFallback sdkbridge.WSFallbackEvent
+	handoff    *dispatchHandoff // cold: keep the common owner in the 352-byte size class
+}
+
+// One writer and one loop on this dispatch, independent of the quality recorder.
+type dispatchHandoff struct {
+	pressure           wsPressure
+	heartbeatCommitted bool
+	writeExpired       bool
+	restoredFatal      bool // statusless, direct WS rejection recovered from this read
 }
 
 func (d *dispatchObservation) abandon() {

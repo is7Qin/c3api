@@ -20,6 +20,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Preserve the public cleanup contract, including method values used as func().
+var _ interface{ Release() } = (*Output)(nil)
+
 // safeWriter 是并发安全的 ResponseWriter+Flusher：心跳 goroutine 与测试线程
 // 并发读写（-race 下同步）。
 type safeWriter struct {
@@ -70,6 +73,260 @@ func (w *safeWriter) WriteCalls() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.writeN
+}
+
+type stalledOutput struct {
+	*deadClientWriter
+	block     string
+	deadlines []time.Time
+}
+
+func (w *stalledOutput) Write(p []byte) (int, error) {
+	switch w.block {
+	case "write":
+		return w.deadClientWriter.Write(p)
+	case "slow":
+		<-time.After(6 * time.Second)
+	}
+	return len(p), nil
+}
+
+func (w *stalledOutput) FlushError() error {
+	if w.block == "flush" || w.block == "slow" {
+		_, _ = w.deadClientWriter.Write(nil)
+	}
+	return nil // even a late success must lose to the claimed timeout
+}
+
+func (w *stalledOutput) SetWriteDeadline(when time.Time) error {
+	w.deadlines = append(w.deadlines, when)
+	return w.deadClientWriter.SetWriteDeadline(when)
+}
+
+type pendingDeadline struct {
+	*httptest.ResponseRecorder
+	entered, resume chan struct{}
+}
+
+func (w *pendingDeadline) SetWriteDeadline(time.Time) error {
+	close(w.entered)
+	<-w.resume
+	return nil
+}
+
+func TestOutputWriteBudgetRelayContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for _, tc := range []struct {
+		name       string
+		relay, out context.Context
+	}{
+		{"missing", ctx, nil},
+		{"different", ctx, t.Context()},
+		{"no_signal", context.Background(), context.Background()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			src := strings.NewReader("data: x\n\n")
+			o := NewOutput(w, 0, OutputOptions{Ctx: tc.out, WriteTimeout: 10 * time.Second})
+			defer o.Release()
+			require.Error(t, Relay(tc.relay, w, src, Config{Output: o}))
+			require.Equal(t, src.Size(), int64(src.Len()), "invalid ownership must fail before reading")
+			require.Empty(t, w.Body.String())
+		})
+	}
+	t.Run("same_signal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wrapped := struct {
+				context.Context
+				_ []byte // intentionally not comparable
+			}{Context: ctx}
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}, block: "write"}
+			o := NewOutput(w, 0, OutputOptions{Ctx: wrapped, WriteTimeout: time.Minute})
+			defer o.Release()
+			start := time.Now()
+			time.AfterFunc(100*time.Millisecond, cancel)
+			require.Error(t, Relay(wrapped, w, strings.NewReader("data: x\n\n"), Config{Output: o}))
+			require.Equal(t, 100*time.Millisecond, time.Since(start))
+			require.True(t, o.WriteFailed())
+		})
+	})
+}
+
+func TestOutputWriteBudgetFinish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+		_, err := o.WriteFrame([]byte("completed"))
+		require.NoError(t, err)
+		o.Finish()
+		cancel()
+		synctest.Wait()
+		require.True(t, o.BusinessFrameSent())
+		require.False(t, o.ReleaseAndReportDeadline())
+		require.Empty(t, w.deadlines, "a finished output must not expire the wire during cleanup")
+	})
+}
+
+func TestOutputWriteBudgetPanicRelease(t *testing.T) {
+	for _, owner := range []string{"caller", "relay"} {
+		t.Run(owner, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &pendingDeadline{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan any, 1)
+				go func() {
+					defer func() { done <- recover() }()
+					var out *Output
+					if owner == "caller" {
+						out = NewOutput(w, 0, OutputOptions{Ctx: ctx})
+						defer out.Release()
+					}
+					_ = Relay(ctx, w, strings.NewReader(""), Config{Output: out, Terminal: func() []byte {
+						cancel()
+						<-w.entered
+						panic("terminal")
+					}})
+				}()
+				<-w.entered
+				synctest.Wait()
+				early := len(done) != 0
+				close(w.resume)
+				require.Equal(t, "terminal", <-done)
+				require.False(t, early, "returned while the watcher still owned the writer")
+			})
+		})
+	}
+}
+
+func TestOutputWriteBudget(t *testing.T) {
+	for _, op := range []string{"first", "auto", "slow_then_flush", "drain", "commit", "heartbeat", "terminal", "after_relay", "cancel"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				interval := time.Duration(0)
+				if op == "heartbeat" {
+					interval, w.block = time.Second, "write"
+				}
+				o := NewOutput(w, interval, OutputOptions{Ctx: ctx, Cancel: cancel, FlushBytes: 1 << 20, WriteTimeout: 10 * time.Second})
+				defer o.Release()
+				start := time.Now().Add(interval)
+				watchdog := time.AfterFunc(13*time.Second, func() { w.deadClientWriter.SetWriteDeadline(time.Now()) })
+				defer watchdog.Stop()
+				var err error
+				switch op {
+				case "auto", "drain":
+					_, err = o.WriteFrame([]byte("first"))
+					require.NoError(t, err)
+					_, err = o.WriteFrame(make([]byte, 4096)) // exactly full, still buffered
+					require.NoError(t, err)
+					w.block = "write"
+					if op == "auto" {
+						_, err = o.WriteFrame([]byte("x"))
+					} else {
+						err = o.DrainFlush()
+					}
+				case "commit":
+					w.block = "flush"
+					err = o.Commit()
+				case "heartbeat":
+					select {
+					case <-ctx.Done():
+					case <-time.After(14 * time.Second):
+						t.Fatal("heartbeat did not cancel upstream")
+					}
+					o.StopTimer()
+					err = o.IOErr()
+				case "terminal":
+					w.block = "write"
+					err = Relay(ctx, w, strings.NewReader(""), Config{Output: o, Terminal: func() []byte { return []byte("]") }})
+				case "after_relay":
+					require.NoError(t, Relay(ctx, w, strings.NewReader("data: a\n\n"), Config{Output: o}))
+					w.block = "write"
+					err = o.WriteError([]byte("error"))
+				case "slow_then_flush":
+					w.block = "slow"
+					var ok bool
+					ok, err = o.WriteFrame(make([]byte, 8192))
+					require.False(t, ok)
+				default:
+					if op == "cancel" {
+						time.AfterFunc(250*time.Millisecond, cancel)
+					}
+					w.block = "write"
+					_, err = o.WriteFrame([]byte("first"))
+				}
+				synctest.Wait()
+				require.Len(t, w.deadlines, 1)
+				require.Equal(t, time.Now(), w.deadlines[0])
+				if op == "cancel" {
+					require.Equal(t, 250*time.Millisecond, time.Since(start))
+				} else {
+					require.GreaterOrEqual(t, time.Since(start), 10*time.Second)
+					require.LessOrEqual(t, time.Since(start), 11*time.Second)
+				}
+				require.Error(t, err)
+				require.ErrorIs(t, ctx.Err(), context.Canceled)
+				require.True(t, o.WriteFailed())
+				require.Equal(t, op != "cancel", o.SelfCanceled())
+				require.Equal(t, op == "auto" || op == "drain" || op == "slow_then_flush" || op == "after_relay", o.BusinessFrameSent())
+				ok, _ := o.WriteFrame([]byte("late"))
+				require.False(t, ok)
+			})
+		})
+	}
+	t.Run("stale_sample_same_tick", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// Suspend the watcher between load and CAS, cycling the writer
+			// without advancing the clock, then resume with an expired sample.
+			o := &Output{writeEpoch: time.Now(), writeTimeout: 10 * time.Second}
+			var err error
+			o.beginWriteLocked()
+			stale := o.inFlight.Load()
+			o.endWriteLocked(&err)
+			o.beginWriteLocked()
+			<-time.After(11 * time.Second)
+			require.False(t, o.claimExpired(stale))
+			o.endWriteLocked(&err)
+			require.NoError(t, err)
+			require.False(t, o.WriteFailed())
+		})
+	})
+	t.Run("allocs", func(t *testing.T) {
+		w := &holdSink{}
+		o := NewOutput(w, 0, OutputOptions{WriteTimeout: 10 * time.Second})
+		defer o.Release()
+		frame := make([]byte, 8192)
+		var err error
+		n := testing.AllocsPerRun(100, func() { _, err = o.WriteFrame(frame) })
+		require.NoError(t, err)
+		require.NotZero(t, w.n)
+		require.Zero(t, n)
+	})
+	t.Run("quiet_and_reuse", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			for _, limit := range []time.Duration{10 * time.Second, 0, 10 * time.Second} {
+				w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+				o := NewOutput(w, 0, OutputOptions{WriteTimeout: limit})
+				for range 2 {
+					_, err := o.WriteFrame([]byte("x"))
+					require.NoError(t, err)
+				}
+				<-time.After(20 * time.Second)
+				require.NoError(t, o.DrainFlush())
+				require.False(t, o.WriteFailed())
+				o.Release()
+				require.Empty(t, w.deadlines)
+			}
+		})
+	})
 }
 
 // TestOutputHeartbeatShapeAndCadence：静默 ≥3 周期均发 `: keepalive\n`（单换行，

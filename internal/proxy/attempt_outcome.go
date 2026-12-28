@@ -187,7 +187,6 @@ type AttemptOutcome struct {
 	MappedModel    string
 	CallerCategory CallerCategory
 	OperationTag   OperationTag
-	Ordinal        uint8
 	// IdentityRevision carries K on dispatched outcomes (plan-canonical, copied
 	// from api.Attempt). Values built by the synthetic caller/WS/retry
 	// constructors are a placeholder (1): those outcomes never dispatched through
@@ -203,6 +202,7 @@ type AttemptOutcome struct {
 	Timing            AttemptTiming
 	Usage             AttemptUsage
 	PreviousAttemptID *AttemptID
+	Ordinal           uint8 // pack with flags; dispatchObservation embeds this value
 	Terminal          bool
 	HardContinuation  bool
 	BusinessFrameSent bool
@@ -214,6 +214,8 @@ type AttemptOutcome struct {
 	// RevisedInput marks the rejected dispatch whose input was changed for
 	// Previous. It never permits replay of that dispatch's original body.
 	RevisedInput bool
+	// The dispatch failed, but local WS pressure is not a sample of account quality.
+	localPressure bool
 }
 
 func (o AttemptOutcome) inputCorrectionSource() bool {
@@ -231,23 +233,11 @@ func (o AttemptOutcome) IsDispatched() bool {
 }
 
 func (o AttemptOutcome) IsCountedForQuality() bool {
-	if !o.IsDispatched() {
-		return false
-	}
-	if o.Result == ResultClientCancel {
-		return false
-	}
-	if o.Result == ResultUnknown {
-		return false
-	}
-	return true
+	return o.IsDispatched() && o.Result != ResultClientCancel && !o.localPressure
 }
 
 func (o AttemptOutcome) IsFailed() bool {
-	if !o.IsCountedForQuality() {
-		return false
-	}
-	return o.Result == ResultFailed
+	return o.IsDispatched() && o.Result == ResultFailed
 }
 
 func (o AttemptOutcome) HasPossiblyWrittenBytes() bool {

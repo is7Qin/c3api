@@ -75,7 +75,7 @@ func (o *AttemptObserver) Complete(outcome AttemptOutcome, health *AttemptHealth
 	}
 	defer o.releaseOnce()
 
-	if outcome.Result == ResultClientCancel {
+	if !outcome.IsCountedForQuality() {
 		if o.quality != nil {
 			o.quality.Cancel()
 		}

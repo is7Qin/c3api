@@ -255,9 +255,32 @@ func (s responseErrorSource) withDiagnostics(err error) error {
 	return err
 }
 
+// Keep only the confirmed axis and accumulated wait, not an error chain or the body.
+type wsPressure struct {
+	reason string
+	wait   time.Duration
+}
+
+func (s wsPressure) carry(ctx context.Context, committed bool) {
+	if s.reason == "" && !committed {
+		return
+	}
+	if d := dispatchFromContext(ctx); d != nil {
+		d.handoff = &dispatchHandoff{pressure: s, heartbeatCommitted: committed}
+	}
+}
+
+// Only append to the private diagnostic after rule classification.
+func (s wsPressure) diagnostic(msg string) string {
+	return domain.TruncateErrMsg(fmt.Sprintf("%s (%s wait_ms=%d)", msg, s.reason, s.wait.Milliseconds()))
+}
+
 // Read advice and any correction from the direct bridge handoff before
 // narrowing an event to its selected diagnostic or exposing an HTTP body.
 func codexCallFailure(ctx context.Context, err error) (error, sdkbridge.RetryAdvice, sdkbridge.InputCorrection, sdkbridge.QuotaRejection) {
+	if s := sdkbridge.ResponsesWSBackpressure(err); s.Reason != "" {
+		wsPressure{s.Reason, s.Wait}.carry(ctx, false)
+	}
 	advice := sdkbridge.ResponsesRetryAdvice(err)
 	if r := sdkbridge.ResponsesCallRejection(nil, err); r.Status != 0 {
 		return newCodexInputRejection(r), advice, r.Correction, sdkbridge.QuotaRejection{}
@@ -446,6 +469,8 @@ func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbrid
 	return sdkbridge.ResponsesReadAdvice(body, err, hostReadFailure)
 }
 
+const managedWSWriteTimeout = 10 * time.Second
+
 // streamCodexResponsesCore 流式 codex resp core（渲染经注入 plan——core 体内无
 // 转换分支）：setModel 改写 → 适配层 StreamBody 取上游 raw body → 复用 native
 // 字节级 relay（sserelay.Relay + Output：完整帧转发 / 自适应批量 flush / 静默
@@ -512,14 +537,24 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
 		return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 	}
+	// A panic during setup or relay still leaves us owning the SDK's borrowed frame.
+	closed := false
+	defer func() {
+		if !closed {
+			_ = resp.Body.Close()
+		}
+	}()
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {
-		rb := readUpstreamBody(resp)
-		_ = resp.Body.Close()
-		return streamUpstreamStatus(resp.StatusCode), rb, false, nil
+		return streamUpstreamStatus(resp.StatusCode), readUpstreamBody(resp), false, nil
 	}
-	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
-	defer out.Release()
+	opts := sserelay.OutputOptions{Ctx: ctx, Cancel: cancel}
+	// Inspect the actual stream before the first Read can switch to HTTP.
+	if sdkbridge.ManagedWSBody(resp.Body) {
+		opts.WriteTimeout = managedWSWriteTimeout
+	}
+	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, opts)
+	defer releaseStreamOutput(ctx, out)
 	// Retain only SDK facts on failure, never the relay's pooled event bytes.
 	var sample struct {
 		it, ot, cr, cc int64
@@ -558,7 +593,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if plan.holdPrelude {
 		holdPrelude = func(sserelay.Event) bool { return !sample.sawContent && !sample.terminal.seen }
 	}
-	err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+	relayErr, maskedRead := sserelay.RelayWithReadCause(ctx, w, resp.Body, sserelay.Config{
 		Output:      out,
 		Terminal:    plan.finish,
 		HoldPrelude: holdPrelude,
@@ -662,7 +697,41 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			return frame, drop, nil
 		},
 	})
+	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
+	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
+	sawContent, terminalSeen := sample.sawContent, direct && sample.terminal.seen
+	clientTerminalSeen := terminalSeen
+	if terminalDone != nil {
+		clientTerminalSeen = terminalDone()
+	}
+	// A late cancellation during Body.Close or accounting must not truncate
+	// net/http's final chunk. A converted array on a trailing read error
+	// still needs its guarded closing bracket below; clean EOF ran finish.
+	arrayTail := relayErr != nil && plan.gw != nil && plan.gw.array
+	if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && relayErr == nil) {
+		out.Finish()
+	}
+	closed = true // Close itself must not be retried on panic.
 	_ = resp.Body.Close()
+	// A consumed WS rejection survives a concurrent gateway deadline. Keep the
+	// relay result for replay advice: recovering the event must not grant a retry.
+	err = relayErr
+	rejectedAtBudget := relayErr == context.DeadlineExceeded && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) &&
+		sdkbridge.IsWSReadRejection(resp.Body, maskedRead) && !out.WriteFailed()
+	if rejectedAtBudget {
+		err = maskedRead
+	}
+	// A failed heartbeat wins the wire. Only a rejection already consumed
+	// on this managed WS read can additionally affect the account.
+	verdict := err
+	writerWon := err != nil && (out.SelfCanceled() || maskedRead != nil && out.WriteFailed())
+	if writerWon {
+		verdict = nil // the writer's error is not a read verdict
+		if sdkbridge.IsWSReadRejection(resp.Body, maskedRead) {
+			verdict = maskedRead
+			_ = p.canceledCodexCall(ctx, sel, groupID, sdkbridge.ResponsesReadRejection(resp.Body, verdict))
+		}
+	}
 	// 流内账号级终止的失效上报（spec upstream-error-attribution §2 A1）：SDK 的
 	// WS→SSE 适配层在读期把 error 帧翻成 `*AccountDisabledError` /
 	// `*AuthPermanentlyRevokedError`（如无 status 的
@@ -673,31 +742,35 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// 用原始 relay 错误上报一次；CAS 双源去重由 sdkbridge 保证，与
 	// StreamBody 返回路径的 translateError 不双报。prep 是本次请求的 Prepared
 	// 句柄（空句柄/未装配时 FatalPrepared 自带 no-op 防御，故这里不再另判 nil）。
-	if err != nil && sdkbridge.IsFatal(err) {
-		p.codex.FatalPrepared(prep, err)
-	}
-	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
-	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
-	sawContent, terminalSeen := sample.sawContent, direct && sample.terminal.seen
-	clientTerminalSeen := terminalSeen
-	if terminalDone != nil {
-		clientTerminalSeen = terminalDone()
+	fatal := verdict != nil && sdkbridge.IsFatal(verdict)
+	if fatal {
+		p.codex.FatalPrepared(prep, verdict)
 	}
 	// 终态之后尾块读错/多垃圾：客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态，
 	// 按成功收口（写失败是客户端侧事实，仍走失败出口）。
 	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
 		err = plan.gw.closeArrayIfNeeded(out)
+		if arrayTail && opts.WriteTimeout > 0 {
+			out.Finish()
+		}
 	}
 	// 截断归一会替换 SDK 原因，须先冻结本跳建议。成功路径不查询。
 	var advice sdkbridge.RetryAdvice
 	var quota sdkbridge.QuotaRejection
+	var pressure wsPressure
 	if err != nil {
-		advice = codexReadAdvice(ctx, resp.Body, err)
+		advice = codexReadAdvice(ctx, resp.Body, relayErr)
 		if sample.quota != nil {
 			quota = *sample.quota
-		} else {
+		} else if !writerWon {
 			// Freeze the original managed-read verdict before any WS event projection.
 			quota = sdkbridge.ResponsesReadRejection(resp.Body, err)
+		}
+		// The pump can fail on the tail of an accepted event or rendering
+		// error. Only transport failure or a later relay stop can use its cause.
+		if s := sdkbridge.ResponsesWSBodyBackpressure(resp.Body); s.Reason != "" && !clientTerminalSeen &&
+			(sdkbridge.IsWSBackpressure(err) || errors.Is(err, context.DeadlineExceeded) || out.WriteFailed()) {
+			pressure = wsPressure{s.Reason, s.Wait}
 		}
 	}
 	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口；上游把这次
@@ -796,7 +869,19 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 			// Only this relay event or an SDK-managed read can establish quota.
 			code := upstreamStatusOf(err)
-			rb, err := codexAttemptFailure(markGatewayBudget(ctx, err), advice, quota)
+			if !rejectedAtBudget {
+				pressure.carry(ctx, false)
+				err = markGatewayBudget(ctx, err)
+			} else if code == 0 && fatal {
+				// A shared dispatch deadline must not relabel this rejection either.
+				if d := dispatchFromContext(ctx); d != nil {
+					d.handoff = &dispatchHandoff{restoredFatal: true}
+				}
+			} else if code == http.StatusTooManyRequests && quota == (sdkbridge.QuotaRejection{}) {
+				// Restore only the ordinary 429 hint, never the permission to retry.
+				advice.NotBefore = sdkbridge.ResponsesReadAdvice(resp.Body, maskedRead, true).NotBefore
+			}
+			rb, err := codexAttemptFailure(err, advice, quota)
 			return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 		}
 		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
@@ -807,8 +892,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// body 契约（上游原文）与「未提交」语义都不同。
 		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
 			exit == streamExitCommitted && quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0 {
-			carryStreamUsage(ctx, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(markGatewayBudget(ctx, err), advice), committed: out.Committed()}
+			carryPreDelivery(ctx, out.Committed(), pressure, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
+			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(markGatewayBudget(ctx, err), advice)}
+		}
+		if rejectedAtBudget {
+			// Only the deadline (not a write failure) made classifyStreamExit
+			// forbid more output. Keep the rejection; WriteError still checks ctx.
+			exit = streamExitCommitted
 		}
 		// Freeze real delivery before any error write, which may itself fail.
 		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
@@ -854,7 +944,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 互相喂值（见 helper 注释）。
 		o.Commit, o.BusinessFrameSent = typeLayerTerminalFailure()
 		o.Terminal = true
+		o.localPressure = pressure.reason != "" && f.Status == 0
 		emitCodexOutcome(ctx, p, sel, o, health)
+		if o.localPressure {
+			f.Message = pressure.diagnostic(f.Message)
+		}
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
 		l.TTFTMS = ttft
 		l.ErrorMessage = f.message()

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -61,6 +62,12 @@ type OutputOptions struct {
 	FlushBytes int
 	// EmptyHeartbeat 用空分隔符 `\n\n` 代替默认的 `: keepalive\n` 注释。
 	EmptyHeartbeat bool
+	// WriteTimeout limits one continuous downstream write, not stream silence.
+	// Writes are sampled once per second; cancellation is observed immediately.
+	// With a positive budget, Relay requires Ctx and its own context to share
+	// a non-nil Done channel. Standalone writes do not require Ctx.
+	// Zero disables it. The writer must support SetWriteDeadline or Unwrap.
+	WriteTimeout time.Duration
 }
 
 // Output 是统一下行 owner：持真实 wire、唯一串行锁与自有写缓冲，负责完整帧
@@ -86,6 +93,7 @@ type Output struct {
 	finished        bool // 禁一切写
 	released        bool // 已归还池（Release 幂等）
 	emptyHeartbeat  bool // 心跳只写空分隔符
+	writeExpired    bool // watcher writes; Release reads only after join
 	lastErr         error
 
 	flushBytes    int
@@ -96,6 +104,14 @@ type Output struct {
 
 	stopCh  chan struct{}
 	timerWG sync.WaitGroup
+
+	stopWatch    chan struct{}
+	watchWG      sync.WaitGroup
+	writeTimeout time.Duration
+	writeTimer   *time.Timer
+	writeEpoch   time.Time
+	writeStamp   int64
+	inFlight     atomic.Int64 // 0 = idle, positive = current write stamp, writeClaimed = watcher won
 }
 
 // outputPool 池化 Output 本体（含写缓冲与状态），使 Interval<=0 路径相对迁移前零新增
@@ -103,7 +119,7 @@ type Output struct {
 var outputPool = sync.Pool{New: func() any { return &Output{bw: bufio.NewWriterSize(nil, 4096)} }}
 
 // NewOutput 构造一个下行 Output（复用池）。w 为真实 wire；interval<=0 关闭通用
-// 定时保活（零新增分配——不建 timer/goroutine）。opts.Ctx/Cancel 见 OutputOptions。
+// 定时保活。未启用保活和 WriteTimeout 时不建 timer/goroutine。
 func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions) *Output {
 	o := outputPool.Get().(*Output)
 	o.w = w
@@ -126,6 +142,11 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 	o.interval = interval
 	o.ctx = opts.Ctx
 	o.cancel = opts.Cancel
+	o.writeTimeout = opts.WriteTimeout
+	if o.writeTimeout > 0 {
+		o.writeEpoch = time.Now()
+		o.startDeadlineWatcher(o.ctx)
+	}
 	o.nextHeartbeat = time.Time{}
 	o.stopCh = nil
 	if interval > 0 {
@@ -134,6 +155,92 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 		go o.heartbeatLoop(o.stopCh)
 	}
 	return o
+}
+
+// The ordinary relay owns this watcher until its terminal drain. With a write
+// budget Output owns it until Finish or Release, including writes after StopTimer.
+func (o *Output) startDeadlineWatcher(ctx context.Context) {
+	o.stopWatch = make(chan struct{})
+	o.watchWG.Add(1)
+	go o.watchDeadline(ctx)
+}
+
+func (o *Output) stopWatcher() {
+	close(o.stopWatch)
+	o.watchWG.Wait()
+	o.stopWatch = nil
+}
+
+// Never take mu: a stalled Write or Flush holds it. After breaking the write
+// leave the deadline in place through net/http's final buffered flush.
+func (o *Output) watchDeadline(ctx context.Context) {
+	defer o.watchWG.Done()
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	var tick <-chan time.Time
+	timer := o.writeTimer
+	if o.writeTimeout > 0 {
+		// Only pool timers on the process monotonic clock. A synctest
+		// timer channel belongs to its clock and cannot cross bubbles.
+		if o.writeEpoch == o.writeEpoch.Round(0) {
+			timer = time.NewTimer(time.Second)
+		} else if timer == nil {
+			timer = time.NewTimer(time.Second)
+			o.writeTimer = timer
+		} else {
+			timer.Reset(time.Second)
+		}
+		defer timer.Stop()
+		tick = timer.C
+	}
+	for {
+		select {
+		case <-o.stopWatch:
+			return
+		case <-done:
+		case <-tick:
+			if !o.claimExpired(o.inFlight.Load()) {
+				timer.Reset(time.Second)
+				continue
+			}
+			// Settle the upstream cause before waking the writer: it can
+			// return after the stream budget even when this timeout won.
+			if o.cancel != nil {
+				o.cancel()
+			}
+		}
+		o.writeExpired = http.NewResponseController(o.w).SetWriteDeadline(time.Now()) == nil
+		return
+	}
+}
+
+// Stamp only the outer write. Strictly advancing even on the same clock tick
+// prevents a stale sample from claiming a later write (zero is reserved).
+func (o *Output) beginWriteLocked() {
+	o.writeStamp = max(o.writeStamp+1, time.Since(o.writeEpoch).Nanoseconds()+1)
+	o.inFlight.Store(o.writeStamp)
+}
+
+const writeClaimed = -1
+
+func (o *Output) claimExpired(stamp int64) bool {
+	return stamp > 0 && time.Since(o.writeEpoch)-time.Duration(stamp-1) >= o.writeTimeout &&
+		(o.ctx == nil || o.ctx.Err() == nil) && o.inFlight.CompareAndSwap(stamp, writeClaimed)
+}
+
+func (o *Output) endWriteLocked(err *error) {
+	if o.inFlight.CompareAndSwap(o.writeStamp, 0) {
+		return
+	}
+	// A writer can report success concurrently with SetWriteDeadline.
+	// Wire accounting is already settled; do not allow another write.
+	if *err == nil {
+		*err = context.DeadlineExceeded
+		o.failLocked(*err)
+	}
+	o.inFlight.Store(0)
 }
 
 // heartbeatLoop 定时保活：每到点持 mu 复核（now>=nextHeartbeat 且未写失败/未
@@ -169,7 +276,7 @@ func (o *Output) fireHeartbeat() {
 // WriteFrame 完整帧同步消费/复制进自有写缓冲（不必已可见）。返回是否写入及
 // 错误。映射帧复用切片由 Mapper 返回前复制（见 relay）。finished/writeFailed
 // 后拒绝写。
-func (o *Output) WriteFrame(frame []byte) (bool, error) {
+func (o *Output) WriteFrame(frame []byte) (ok bool, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.finished || o.writeFailed {
@@ -182,7 +289,15 @@ func (o *Output) WriteFrame(frame []byte) (bool, error) {
 	//（首帧即隐式提交 200）。业务字节按「真正到达底层写边界」核算——不得把
 	// bufio.Write 的 n 当作已下行（大帧可能直写底层，小帧仅入缓冲）。
 	buffered := o.bw.Buffered()
-	if len(frame) > o.bw.Available() {
+	auto := len(frame) > o.bw.Available()
+	if o.writeTimeout > 0 && (auto || !o.firstFlushed || o.pending+len(frame) >= o.flushBytes) {
+		o.beginWriteLocked()
+		defer func() {
+			o.endWriteLocked(&err)
+			ok = err == nil
+		}()
+	}
+	if auto {
 		o.committed = true
 	}
 	n, err := o.bw.Write(frame)
@@ -229,7 +344,11 @@ func (o *Output) Heartbeat() error {
 // writeHeartbeatLocked 独立心跳写：先排空残余业务（使心跳字节不与业务字节混批）
 // → 写保活字节 → flush → 结算（businessBefore 恒为 0，心跳字节不计业务）→ 重置
 // nextHeartbeat。flush 失败不得视为可见成功（不更新 nextHeartbeat）。须持 mu。
-func (o *Output) writeHeartbeatLocked() error {
+func (o *Output) writeHeartbeatLocked() (err error) {
+	if o.writeTimeout > 0 {
+		o.beginWriteLocked()
+		defer o.endWriteLocked(&err)
+	}
 	// 心跳字节不计业务：先排空残余业务（若有），使本次心跳写入即便触发隐式 flush
 	// 也不含业务字节，业务/心跳字节在结算时界限分明。
 	if o.bw.Buffered() > 0 {
@@ -267,13 +386,17 @@ func (o *Output) writeHeartbeatLocked() error {
 
 // Commit 写 SSE 头三件套 + WriteHeader(200)；committed 在实际上层回调前置位；
 // flush 失败即失败（不更新可见性）。
-func (o *Output) Commit() error {
+func (o *Output) Commit() (err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.finished || o.writeFailed || o.committed {
 		return nil
 	}
 	SetSSEHeaders(o.w.Header())
+	if o.writeTimeout > 0 {
+		o.beginWriteLocked()
+		defer o.endWriteLocked(&err)
+	}
 	o.committed = true
 	o.w.WriteHeader(http.StatusOK)
 	if err := o.flushWireLocked(); err != nil {
@@ -289,7 +412,7 @@ func (o *Output) Commit() error {
 // WriteError 写终态错误帧（须已提交且未写失败/未 finish）。写成功后关闭写
 // 生命周期（此后业务帧/心跳不得再写）、结算缓冲业务状态。写 deadline 已失效
 // （ctx 已取消/超时）时禁补写。
-func (o *Output) WriteError(frame []byte) error {
+func (o *Output) WriteError(frame []byte) (err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.finished || o.writeFailed || !o.committed {
@@ -299,6 +422,10 @@ func (o *Output) WriteError(frame []byte) error {
 		// 写 deadline 已失效（取消/总超时后 relay 设立即过期写 deadline）：
 		// 不承诺 SSE error 必达，禁补写。
 		return nil
+	}
+	if o.writeTimeout > 0 {
+		o.beginWriteLocked()
+		defer o.endWriteLocked(&err)
 	}
 	// 错误帧字节不计业务：先排空残余业务（若有），使错误帧写入即便触发隐式 flush
 	// 也不含业务字节。
@@ -315,7 +442,7 @@ func (o *Output) WriteError(frame []byte) error {
 		return werr
 	}
 	o.committed = true
-	err := o.bw.Flush()
+	err = o.bw.Flush()
 	o.settleWireLocked(businessBefore, businessBefore+n, o.bw.Buffered())
 	if err != nil {
 		o.failLocked(err)
@@ -333,7 +460,7 @@ func (o *Output) WriteError(frame []byte) error {
 // DrainFlush flush-on-drain：即将从上游读（可能阻塞）之前调用，flush 已写入
 // 的完整帧（同一读批多帧 = 一次写系统调用）。空 pending / 已 finish / 写失败为
 // no-op（禁写一致）。
-func (o *Output) DrainFlush() error {
+func (o *Output) DrainFlush() (err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.finished || o.writeFailed {
@@ -346,6 +473,10 @@ func (o *Output) DrainFlush() error {
 		// 字节已由首帧即时 flush 写出，仅清账不再触发空 Flush。
 		o.pending = 0
 		return nil
+	}
+	if o.writeTimeout > 0 {
+		o.beginWriteLocked()
+		defer o.endWriteLocked(&err)
 	}
 	return o.flushLocked()
 }
@@ -363,33 +494,54 @@ func (o *Output) StopTimer() {
 	o.timerWG.Wait()
 }
 
-// Finish 禁一切写（先确保定时器已汇合）。
+// Finish ends all writes and joins the budget watcher. The owner may still
+// inspect delivery state until Release, but cancellation can no longer expire
+// the wire while the caller cleans up the upstream stream.
 func (o *Output) Finish() {
 	o.StopTimer()
 	o.mu.Lock()
 	o.finished = true
 	o.mu.Unlock()
+	if o.writeTimeout > 0 && o.stopWatch != nil {
+		o.stopWatcher()
+	}
 }
 
 // Release 归还 Output 到池（先 StopTimer/Finish 语义；解除 wire/缓冲引用）。
-// 幂等：重复调用不再二次 Put（防同对象双入池并发复用）。
-func (o *Output) Release() {
+func (o *Output) Release() { o.ReleaseAndReportDeadline() }
+
+// ReleaseAndReportDeadline 替代 Release，同时返回 watcher 是否已成功设置立即过期的
+// 写期限。续用同一 wire 时不可重置。两种释放方式归池后都不得再访问该 Output。
+func (o *Output) ReleaseAndReportDeadline() bool {
 	o.StopTimer()
 	o.mu.Lock()
 	if o.released {
 		o.mu.Unlock()
-		return
+		return false
 	}
 	o.released = true
 	o.finished = true
+	if o.stopWatch != nil { // also a plain relay that panicked before stopWatcher
+		o.mu.Unlock()
+		o.stopWatcher()
+		o.mu.Lock()
+	}
+	if o.writeTimeout > 0 {
+		o.writeEpoch = time.Time{}
+		o.writeStamp, o.writeTimeout = 0, 0
+		o.inFlight.Store(0)
+	}
 	o.bw.Reset(nil)
 	o.w = nil
 	o.ctx = nil
 	o.cancel = nil
 	o.pending = 0
 	o.pendingBusiness = 0
+	expired := o.writeExpired
+	o.writeExpired = false
 	o.mu.Unlock()
 	outputPool.Put(o)
+	return expired
 }
 
 // Committed 报告响应头/字节是否已实际下行。
@@ -439,6 +591,10 @@ func (o *Output) failLocked(err error) {
 	o.writeFailed = true
 	if o.lastErr == nil {
 		o.lastErr = err
+	}
+	if o.inFlight.Load() == writeClaimed {
+		o.selfCanceled = true // watcher owns cancellation at the claim, not on write return
+		return
 	}
 	if o.ctx == nil || o.ctx.Err() == nil {
 		o.selfCanceled = true

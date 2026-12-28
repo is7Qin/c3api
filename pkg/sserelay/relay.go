@@ -161,15 +161,14 @@ type Config struct {
 }
 
 type relay struct {
-	ctx   context.Context
-	out   *Output // 统一下行 owner（写缓冲/保活/提交态）
-	rb    *readBuf
-	frame *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
-	cfg   Config
-	hold  *hold // 前导帧暂存（归属 relayBufio；on=false 时热路径只多一次判定）
-
-	stopWatch chan struct{}  // 关闭后 deadline watcher 退出
-	wg        sync.WaitGroup // deadline watcher 汇合（替代 deadlineDone chan；spec 2026-08-15-gc-opt-ab）
+	ctx        context.Context
+	out        *Output // 统一下行 owner（写缓冲/保活/提交态）
+	rb         *readBuf
+	frame      *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
+	cfg        Config
+	hold       *hold // 前导帧暂存（归属 relayBufio；on=false 时热路径只多一次判定）
+	maskedRead error // source read displaced by context or a failed heartbeat
+	directRead bool  // run returned the unmodified source error, not a callback error
 }
 
 // holdMaxFrames / holdMaxBytes 前导帧暂存的硬上限（spec sse-predelivery-failover
@@ -388,6 +387,22 @@ var relayBufioPool = sync.Pool{
 // 读错误 / ctx 取消。cfg.Output 非 nil 时使用调用方构造的 Output（不 Release）；
 // nil 时自建一个（用 cfg.Interval/Cancel）并在结束时 Release。
 func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) error {
+	err, _ := RelayWithReadCause(ctx, dst, src, cfg)
+	return err
+}
+
+// RelayWithReadCause also returns the source error if ctx.Err() or a failed
+// heartbeat displaced it. A stop before Read, a callback, or a write failure
+// alone never supplies a read cause.
+func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) (error, error) {
+	out := cfg.Output
+	if out != nil && out.writeTimeout > 0 {
+		// Output owns the only watcher. A different cancellation signal
+		// could leave a blocked write waiting for the entire write budget.
+		if out.ctx == nil || ctx == nil || ctx.Done() == nil || ctx.Done() != out.ctx.Done() {
+			return errors.New("sserelay: WriteTimeout requires the same non-nil Done channel for Output and Relay"), nil
+		}
+	}
 	if cfg.FlushBytes <= 0 {
 		cfg.FlushBytes = 4096
 	}
@@ -401,24 +416,20 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 	rb.frame.Reset()
 	rb.hold.on = cfg.HoldPrelude != nil
 
-	out := cfg.Output
-	owned := false
 	if out == nil {
 		out = NewOutput(dst, cfg.Interval, OutputOptions{Ctx: ctx, Cancel: cfg.Cancel, FlushBytes: cfg.FlushBytes})
-		owned = true
+		defer out.Release()
 	}
 
 	r := &relay{
 		ctx: ctx, cfg: cfg,
-		out:       out,
-		rb:        &rb.rb,
-		frame:     &rb.frame,
-		hold:      &rb.hold,
-		stopWatch: make(chan struct{}),
+		out: out, rb: &rb.rb, frame: &rb.frame,
+		hold: &rb.hold,
 	}
-	// goroutine 启动前 Add——此后 wg.Wait 恒安全（无 Add/Wait 竞态）
-	r.wg.Add(1)
-	r.startDeadlineWatcher()
+	// 有写预算时，唯一 watcher 已由 Output 启动，且要覆盖 Relay 返回后的补写。
+	if out.writeTimeout <= 0 {
+		out.startDeadlineWatcher(ctx)
+	}
 
 	err := r.run()
 	// 前导帧暂存**只**由首个非前导帧（flushFrame 内 emit）释放：错误 / 取消 /
@@ -454,11 +465,13 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 	// 但出现写/心跳失败而当前无其他错误时同样返回）。「I/O 错传播」与「是否自
 	// 取消」解耦。
 	if le := out.IOErr(); le != nil && (err == nil || out.SelfCanceled()) {
+		if r.directRead {
+			r.maskedRead = err
+		}
 		err = le
 	}
-	r.stopWatcher()
-	if owned {
-		out.Release()
+	if out.writeTimeout <= 0 {
+		out.stopWatcher()
 	}
 	// 归还池（先解除对 src 的引用，防池内残留大对象引用链）；帧缓冲
 	// Reset 保容量复用，但单次超长帧（>64KB，如大 base64 图）不把池容量
@@ -469,7 +482,7 @@ func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Conf
 		rb.frame = bytes.Buffer{}
 	}
 	relayBufioPool.Put(rb)
-	return err
+	return err, r.maskedRead
 }
 
 // ctxReader 在每次 Read 前检查 ctx 是否已取消，避免已取消的 ctx 下阻塞在 src 上。
@@ -685,9 +698,13 @@ func (r *relay) normalize(err error) error {
 	if err == context.Canceled {
 		return context.Canceled
 	}
-	if r.ctx.Err() != nil {
-		return r.ctx.Err()
+	if cause := r.ctx.Err(); cause != nil {
+		if err != cause { // ctxReader can stop before calling src.Read.
+			r.maskedRead = err
+		}
+		return cause
 	}
+	r.directRead = true
 	return err
 }
 
@@ -698,33 +715,4 @@ func (r *relay) checkCancel() error {
 	default:
 		return nil
 	}
-}
-
-func (r *relay) stopWatcher() {
-	close(r.stopWatch) // 唤醒阻塞在 select 上的 deadline watcher
-	r.wg.Wait()        // 汇合后才允许释放 writer（close 保证 select 必然唤醒退出；退出路径唯一——select 任一分支 return 即 Done 恰好一次）
-}
-
-// startDeadlineWatcher 写侧 deadline 与 ctx.Done 联动（方案 1）：
-// "取消 = 写失败 = 正常退出"——半开客户端上阻塞的写（bw.Flush 持 out.mu、
-// 无 ctx 感知，全库无 SetWriteDeadline）在 deadline 处失败返回，flushFrame
-// 传播 → run 正常退出；无此联动则 run + watcher 永久泄漏（每流 1 goroutine
-// + 池化读缓冲）。
-// 本 goroutine 永不触碰 out.mu，取消必然可达。设置后即退出；流正常结束时由
-// stopWatch 唤醒退出（net/http 在 handler 返回后自行复位 conn 写 deadline，
-// 无残留影响 keep-alive 复用）。
-func (r *relay) startDeadlineWatcher() {
-	go func() {
-		defer r.wg.Done()
-		select {
-		case <-r.ctx.Done():
-			// dst 可能被中间件包装（accessLog 的 statusWriter）——
-			// ResponseController 沿 Unwrap 链下探到真实 writer 才能生效
-			// （无 Unwrap 的包装层 = ErrNotSupported 前置修复：
-			// middleware.statusWriter.Unwrap）。
-			// watcher 汇合后才 Release，out.w 在此期间不变。
-			_ = http.NewResponseController(r.out.w).SetWriteDeadline(time.Now())
-		case <-r.stopWatch:
-		}
-	}()
 }

@@ -13,7 +13,7 @@ package proxy
 // 必须区分「已提交」——已提交只能写 SSE 错误帧（§5.4）。
 
 import (
-	"errors"
+	"context"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -57,26 +57,39 @@ func (st attemptState) deliveredCommitted() bool {
 // Error() 委托原错误：chatAttempt 的连接级 Warn 文案因此逐字不变。
 type preDeliveryFailure struct {
 	err error // 原始失败（*sserelay.PayloadError / *streamTruncated / …）
-	// committed 交接前 wire 是否已提交（out.Committed()）。**恒真**（M2 登记）：
-	// 交接条件已要求 exit == streamExitCommitted，而 classifyStreamExit 只在
-	// out.Committed() 为真时返回它。字段保留是与 shape/解包口径对齐；读起来像有
-	// false 分支，但 unwrapPreDelivery 的 `cf.committed` 判据实际只会走 true 腿。
-	committed bool
 }
 
 func (e preDeliveryFailure) Error() string { return e.err.Error() }
 
 func (e preDeliveryFailure) Unwrap() error { return e.err }
 
-// unwrapPreDelivery 解包前置交接事实（§5.2 分支 3 的骨架侧唯一出口）：
-// committed 记进 per-request 交付态（st.delivery 为 nil 时丢弃——非 Responses
-// 流式车道不会产生该包装器），返回原错误供后续单点分类。
-func unwrapPreDelivery(callErr error, st attemptState) error {
-	cf, ok := errors.AsType[preDeliveryFailure](callErr)
-	if !ok {
+// A later Responses attempt can use the same wire, even across providers.
+// Only a joined watcher can attest a deadline; ctx expiry alone cannot.
+func releaseStreamOutput(ctx context.Context, out *sserelay.Output) {
+	if !out.ReleaseAndReportDeadline() {
+		return
+	}
+	if d := dispatchFromContext(ctx); d != nil {
+		if d.handoff == nil {
+			d.handoff = &dispatchHandoff{}
+		}
+		d.handoff.writeExpired = true
+	}
+}
+
+// Only the current writer can attest the heartbeat. A reader can return an
+// old preDeliveryFailure verbatim, including the advice hidden inside it.
+func carryPreDelivery(ctx context.Context, committed bool, pressure wsPressure, usage AttemptUsage, ttft *int64) {
+	carryStreamUsage(ctx, usage, ttft)
+	pressure.carry(ctx, committed)
+}
+
+func unwrapPreDelivery(callErr error, st attemptState, committed bool) error {
+	cf, ok := callErr.(preDeliveryFailure)
+	if !committed || !ok {
 		return callErr
 	}
-	if st.delivery != nil && cf.committed {
+	if st.delivery != nil {
 		st.delivery.committed = true
 	}
 	return cf.err
