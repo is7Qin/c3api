@@ -754,11 +754,29 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 		}
 	}
-	// A late cancellation during Body.Close or accounting must not truncate
-	// net/http's final chunk. A converted array on a trailing read error
-	// still needs its guarded closing bracket below; clean EOF ran finish.
+	ttft := sample.ttft
+	ut := usageTuple{it: sample.it, ot: sample.ot, cr: sample.cr, cc: sample.cc, calls: counts.imageCount(), tools: counts.toolCounts()}
+	classify := func() streamExitKind {
+		return classifyStreamExit(ctx, out, err, wsUsageFromTuple(ut), ttft)
+	}
+	preDelivery := func() bool {
+		return plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
+			quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0
+	}
+	// A verified refusal can yield an unused wire or a heartbeat-only wire.
+	// Decide once after the heartbeat joins, before Close or account reporting
+	// can expire that wire. This ends our writes, not the request's retry checks.
+	var exit streamExitKind
+	early := wsRejected && !clientTerminalSeen && (!out.Committed() || preDelivery())
 	arrayTail := err != nil && plan.gw != nil && plan.gw.array
-	if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && err == nil) {
+	if early {
+		exit = classify()
+		if exit == streamExitUncommitted || exit == streamExitCommitted {
+			out.Finish()
+		}
+	} else if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && err == nil) {
+		// A converted array on a trailing read error still needs its guarded
+		// closing bracket below; clean EOF ran finish.
 		out.Finish()
 	}
 	closed = true // Close itself must not be retried on panic.
@@ -801,9 +819,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err == nil && sample.usageTaken {
 		sel.HandleOrDetached().StepIdentity()
 	}
-	ttft := sample.ttft
-	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
-	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		readErr := err
 		var source responseErrorSource
@@ -834,22 +849,39 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && backend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
 			advice.Forbidden = true
 		}
-		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
-		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-		// Only uncommitted failures are reported by the pipeline. A deadline or
-		// cancel during Body.Close can prevent a write, not revoke a read refusal.
+		if !early {
+			exit = classify()
+		}
+		// A derived timeout can mask a later disconnect during Close or either
+		// account callback. Recheck the transport, not the frozen write decision;
+		// a real failed write keeps its own cancellation/timeout precedence.
+		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
+		checkIngress := func() {
+			if !wsRejected || writeFailed {
+				return
+			}
+			switch r.Context().Err() {
+			case context.Canceled:
+				exit = streamExitClientCancel
+			case context.DeadlineExceeded:
+				if exit == streamExitCommitted {
+					exit = streamExitWriteFailed
+				}
+			}
+		}
+		checkIngress()
+		// Only uncommitted failures still going to the pipeline are reported there.
 		confirmed := quota.QuotaReason != ""
 		if confirmed && exit != streamExitUncommitted {
 			q := &quotaRefusal{reason: quota.QuotaReason, notBefore: quota.RetryNotBefore}
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, q)
 			err, readErr = q, nil
+			checkIngress()
 		}
 		switch exit {
 		case streamExitClientCancel:
 			// 0a 客户端断开：上游已消费请求（成功），仍须记录用量（成功请求丢日志
 			// 防线）；按 abort 收尾不 MarkResult、不投递健康事件。
-			// 交付事实快照：本分支不补写 error 帧，仍按统一时点先取事实。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 			o.Result = ResultClientCancel
 			o.HTTPStatus = 0
@@ -892,13 +924,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 已交付形态不在此列——它们维持既有终态（分支 2/4）。
 		// 与 streamExitUncommitted 同款 carry/mark，但**不合并**两条：那条的
 		// body 契约（上游原文）与「未提交」语义都不同。
-		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
-			exit == streamExitCommitted && quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0 {
-			carryPreDelivery(ctx, out.Committed(), pressure, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
+		if exit == streamExitCommitted && (early || !wsRejected && preDelivery()) {
+			carryPreDelivery(ctx, out.Committed(), pressure, wsUsageFromTuple(ut), ttft)
 			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(codexHandoffError(ctx, err, wsRejected), advice)}
 		}
-		// Freeze real delivery before any error write, which may itself fail.
-		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 		var f streamFailure
 		var health *AttemptHealthEvent
 		redact := quota.RedactBody(err)
@@ -936,7 +965,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			// would target the current account even when K/E fences rejected it.
 			health = timeoutHealth(f, framesSent)
 		}
-		if exit == streamExitCommitted {
+		// Quota reporting can consume the remaining budget. Do not even start
+		// protocol finalization then; WriteError checks again under the lock.
+		if exit == streamExitCommitted && (!wsRejected || ctx.Err() == nil) {
 			if redact {
 				plan.writeRejection(out, clientStreamError{message: err.Error(), rateLimit: confirmed}, geminiErrorStatus(f), clientTerminalSeen)
 			} else if plan.logFormat == domain.FormatOpenAIResponses {
