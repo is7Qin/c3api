@@ -216,7 +216,7 @@ func (s *mediaScan) walk(raw []byte, scope mediaScope, depth int) (ok, duplicate
 }
 
 // Type and role may follow content. Check each enclosing item once, keeping
-// file authorization separate from the ability to preserve nested audio.
+// file authorization separate from route eligibility for nested audio.
 type mediaCarrier struct {
 	typ          []byte
 	role         bool

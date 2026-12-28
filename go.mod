@@ -13,7 +13,7 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.5.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/is7Qin/bps-sdk v0.0.0-20261226065103-f059e6496f8e
-	github.com/is7Qin/codex-sdk v0.0.0-20261227220233-e58990c76644
+	github.com/is7Qin/codex-sdk v0.0.0-20261228074022-4d24447a19b2
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/klauspost/compress v1.20.5
 	github.com/knadh/koanf/parsers/toml/v2 v2.2.2

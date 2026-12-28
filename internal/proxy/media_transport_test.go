@@ -126,9 +126,30 @@ func TestMediaFailureAndContinuation(t *testing.T) {
 	}
 }
 
+const mediaAudioPart = `{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`
+const mediaMixedAudio = `{"model":"gpt-4o","input":[` +
+	`{"type":"message","role":"user","content":[` + mediaAudioPart + `,{"type":"input_text","text":"typed"}]},` +
+	`{"role":"user","content":[{"type":"input_text","text":"implicit"},` + mediaAudioPart + `]}]}`
+const mediaMixedText = `[{"type":"message","role":"user","content":[{"type":"input_text","text":"typed"}]},` +
+	`{"role":"user","content":[{"type":"input_text","text":"implicit"}]}]`
+
+func requireMediaInput(t *testing.T, wire []byte, want string) {
+	t.Helper()
+	require.True(t, gjson.ValidBytes(wire), "invalid upstream JSON")
+	got := gjson.GetBytes(wire, "input").Raw
+	require.True(t, got == want, "unexpected upstream input (input_audio present: %t)", strings.Contains(got, `"type":"input_audio"`))
+}
+
 func TestMediaSDKLoopback(t *testing.T) {
-	const audio = `{"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="}`
-	const nested = `{"model":"gpt-4o","input":[{"role":"user","content":[` + audio + `]},{"type":"function_call_output","call_id":"a","output":[` + audio + `]},{"type":"custom_tool_call_output","call_id":"b","output":[` + audio + `]}]}`
+	const nested = `{"model":"gpt-4o","input":[{"role":"user","content":[` + mediaAudioPart + `]},` +
+		`{"type":"function_call","name":"f","arguments":"{}","call_id":"a"},` +
+		`{"type":"function_call_output","call_id":"a","output":[` + mediaAudioPart + `]},` +
+		`{"type":"custom_tool_call","name":"c","input":"x","call_id":"b"},` +
+		`{"type":"custom_tool_call_output","call_id":"b","output":[` + mediaAudioPart + `]}]}`
+	const paired = `[{"type":"function_call","name":"f","arguments":"{}","call_id":"a"},` +
+		`{"type":"function_call_output","call_id":"a","output":""},` +
+		`{"type":"custom_tool_call","name":"c","input":"x","call_id":"b"},` +
+		`{"type":"custom_tool_call_output","call_id":"b","output":""}]`
 	for _, tc := range []struct {
 		kind credential.Type
 		ext  *domain.AccountExt
@@ -142,29 +163,37 @@ func TestMediaSDKLoopback(t *testing.T) {
 			testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 			t.Cleanup(func() { testEgressRoundTripper = nil })
 			p, _ := newTestCodexRespProxy(t, tc.kind, map[int64]*domain.AccountExt{10: tc.ext}, up.URL, nil, nil, &captureLogStore{})
-			for _, body := range []string{
-				mediaUserAudio, nested, mediaClientVideo,
-				strings.Replace(mediaUserAudio, `"message"`, `"media_user_message"`, 1),
-				`{"model":"gpt-4o","input":[` + audio + `]}`,
-				`{"model":"gpt-4o","input":[{"type":"other","content":[` + audio + `]}]}`,
+			for _, test := range []struct{ name, body, siwcInput string }{
+				{"audio only", mediaUserAudio, `[]`},
+				{"paired outputs", nested, paired},
+				{"mixed messages", mediaMixedAudio, mediaMixedText},
+				{"video", mediaClientVideo, ""},
+				{"envelope", strings.Replace(mediaUserAudio, `"message"`, `"media_user_message"`, 1), ""},
+				{"standalone", `{"model":"gpt-4o","input":[` + mediaAudioPart + `]}`, ""},
+				{"unknown carrier", `{"model":"gpt-4o","input":[{"type":"other","content":[` + mediaAudioPart + `]}]}`, ""},
 			} {
-				before, rules := hooks.callsN(), p.sched.RuleEventsSubmitted()
-				w := postMedia(p, "/v1/responses", `{"stream":true,`+body[1:])
-				if tc.kind == credential.TypeSIWC && body != mediaUserAudio && body != nested {
-					require.Equal(t, 400, w.Code)
-					require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
-					require.Equal(t, before, hooks.callsN())
-					require.Equal(t, rules, p.sched.RuleEventsSubmitted())
-					continue
-				}
-				require.Equal(t, 200, w.Code)
-				require.Equal(t, before+1, hooks.callsN())
-				got := hooks.body(before)
-				for _, key := range []string{"input", "tools"} {
-					if want := gjson.Get(body, key); want.Exists() {
-						require.JSONEq(t, want.Raw, gjson.GetBytes(got, key).Raw)
+				t.Run(test.name, func(t *testing.T) {
+					before, rules := hooks.callsN(), p.sched.RuleEventsSubmitted()
+					w := postMedia(p, "/v1/responses", `{"stream":true,`+test.body[1:])
+					if tc.kind == credential.TypeSIWC && test.siwcInput == "" {
+						require.Equal(t, 400, w.Code)
+						require.Equal(t, "invalid_request_error", gjson.GetBytes(w.Body.Bytes(), "error.type").String())
+						require.Equal(t, before, hooks.callsN())
+						require.Equal(t, rules, p.sched.RuleEventsSubmitted())
+						return
 					}
-				}
+					require.Equal(t, 200, w.Code)
+					require.Equal(t, before+1, hooks.callsN())
+					got := hooks.body(before)
+					want := gjson.Get(test.body, "input").Raw
+					if tc.kind == credential.TypeSIWC {
+						want = test.siwcInput
+					}
+					requireMediaInput(t, got, want)
+					if tools := gjson.Get(test.body, "tools"); tools.Exists() {
+						require.True(t, tools.Raw == gjson.GetBytes(got, "tools").Raw, "upstream tools changed")
+					}
+				})
 			}
 		})
 	}
@@ -175,7 +204,11 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 	testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 	t.Cleanup(func() { testEgressRoundTripper = nil })
 	logs := &captureLogStore{}
-	p, _ := newTestCodexWSProxy(t, credential.TypeSIWC, map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-demo", "rt-demo")}, up.URL, nil, logs)
+	bill := &BillingHooks{
+		Resolver: fixedToolPrices{"gpt-4o": *proxyPricingResolved()},
+		Balances: reloadBalances(t, map[int64]int64{1: 1000}),
+	}
+	p, _ := newTestCodexWSProxy(t, credential.TypeSIWC, map[int64]*domain.AccountExt{10: siwcGuardExt(10, "at-demo", "rt-demo")}, up.URL, bill, logs)
 	f := &admissionFixture{Proxy: p}
 	video := `{"type":"response.create",` + mediaClientVideo[1:]
 	check := func(t *testing.T, c *websocket.Conn) {
@@ -184,7 +217,7 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 		require.Equal(t, "error", gjson.GetBytes(b, "type").String())
 		require.EqualValues(t, 400, gjson.GetBytes(b, "status").Int())
 		require.Equal(t, "invalid_request_error", gjson.GetBytes(b, "error.type").String())
-		require.NotContains(t, string(b), "private-video")
+		require.False(t, strings.Contains(string(b), "private-video"), "media error exposed a video ID")
 	}
 	t.Run("first", func(t *testing.T) {
 		c, done := f.openWS(t, video)
@@ -194,7 +227,7 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 		require.Zero(t, hooks.upgradesN())
 	})
 	t.Run("later", func(t *testing.T) {
-		c, done := f.openWS(t, admissionWSFirst)
+		c, done := f.openWS(t, `{"type":"response.create",`+mediaMixedAudio[1:])
 		for _, kind := range []string{"response.created", "response.output_text.delta", "response.completed", "echo"} {
 			require.Equal(t, kind, gjson.GetBytes(readResponsesWSFrame(t, c), "type").String())
 		}
@@ -204,15 +237,19 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 			check(t, c)
 		}
 		require.EqualValues(t, 1, p.rec.Pending(), "local media rejections must not settle another round")
-		got := relayedFrame(t, c, []byte(`{"type":"response.create",`+mediaUserAudio[1:]))
-		require.JSONEq(t, gjson.Get(mediaUserAudio, "input").Raw, gjson.GetBytes(got, "input").Raw)
+		got := relayedFrame(t, c, []byte(`{"type":"response.create","previous_response_id":"rsp_ws_1",`+mediaUserAudio[1:]))
+		require.Equal(t, "response.create", gjson.GetBytes(got, "type").Str)
+		require.Equal(t, "rsp_ws_1", gjson.GetBytes(got, "previous_response_id").Str)
+		requireMediaInput(t, got, `[]`)
 		terminal := readResponsesWSFrame(t, c)
 		require.Equal(t, "response.completed", gjson.GetBytes(terminal, "type").Str)
 		require.Equal(t, "rsp_ws_2", gjson.GetBytes(terminal, "response.id").Str)
 		readResponsesWSClose(t, c, websocket.StatusNormalClosure)
 		waitAdmissionWSDone(t, done)
 		require.Equal(t, 1, hooks.upgradesN())
-		require.Len(t, hooks.framesSnapshot(), 2)
+		frames := hooks.framesSnapshot()
+		require.Equal(t, 2, len(frames))
+		requireMediaInput(t, []byte(frames[0]), mediaMixedText)
 		require.Equal(t, before, p.sched.RuleEventsSubmitted())
 		rows := drainRows(t, p, logs)
 		require.Len(t, rows, 2, "first create and accepted audio followup")
@@ -221,6 +258,7 @@ func TestMediaWSProviderAndFollowup(t *testing.T) {
 			require.Equal(t, domain.ErrNone, row.ErrorType)
 			require.Equal(t, 200, row.StatusCode)
 			require.EqualValues(t, 11, row.TotalTokens)
+			require.EqualValues(t, 120, row.Cost) // (6 - 1 cached - 3 cache writes) × 10 + 5 × 20
 		}
 	})
 }
