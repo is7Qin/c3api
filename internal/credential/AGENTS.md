@@ -11,8 +11,9 @@
   加列前的判断句写在 `caps.go` 的治理注释里：**它是否由通道唯一决定？** 是 ⇒ 进
   `channelCapsTable`；否 ⇒ 进 `typeCapsTable`。`face` 走后者——`ChannelCodex` 里就有
   两个面。
-- `Type.MediaCapabilities` 从已知凭据的上游面派生保真能力，供静态传输投影与 WS 后续帧共用：
-  静态与 Codex 后端支持三类已知特性，SIWC 只支持普通音频，BPS 和未知类型不证明任何媒体能力。
+- `Type.MediaCapabilities` 从已知凭据的上游面派生路由资格，供静态传输投影与 WS 后续帧共用，不保证保真：
+  静态与 Codex 后端允许三类已知特性，SIWC 仅允许普通嵌套音频（其中 `input_audio` 块由 SDK 在出站前剔除），
+  BPS 和未知类型不具备媒体资格。
   `SupportsManagedFiles` 是独立的逐类型资格，只有 `api_key` 支持。
 - **五条正交轴，别互相推导**：通道（`ChannelOf`：谁鉴权，今天 codex/bps/static）≠
   上游面（`UpstreamFace`：打哪个上游面，static-key / codex 后端 / BPS / SIWC 平台面）≠

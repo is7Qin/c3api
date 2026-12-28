@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package credential
 
-// Media identifies the input features a native route must preserve.
+// Media identifies input features used to select eligible native routes.
 type Media uint8
 
 const (
@@ -13,7 +13,8 @@ const (
 // SupportsManagedFiles reports eligibility for the dedicated Files namespace.
 func SupportsManagedFiles(t Type) bool { return typeCapsTable[t].managedFiles }
 
-// MediaCapabilities describes transport fidelity, not model entitlement.
+// MediaCapabilities describes route eligibility, not fidelity or model entitlement.
+// SIWC admits ordinary nested audio, but the SDK strips input_audio parts.
 func (t Type) MediaCapabilities() Media {
 	caps, ok := typeCapsTable[t]
 	if !ok { // The zero face is also FaceStaticKey.
