@@ -698,40 +698,34 @@ func TestConvertedCodexStepIdentityDrivesWindow(t *testing.T) {
 // 无终态」当失败收口（那条仍不推进，见同文件 `terminalCloseOut` 之前的截断判定）
 // 是两件事。若未来把门收回 `Completed` 单条，本用例会红（window 恒为初始值）。
 func TestConvertedCodexIncompleteStepsIdentity(t *testing.T) {
-	up, upc := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
-		convCodexRespCreated, convCodexRespDelta, convCodexRespIncomplete,
-	}})
-	defer up.Close()
-	tpl := &domain.Template{
-		ID: 1, Name: "t", BaseURL: "",
-		CredentialType:   credential.TypeCodexOAuth,
-		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses},
-		Models:           []string{"gpt-4o"},
+	for _, tc := range []struct {
+		name, stream, terminal string
+		step                   bool
+	}{
+		{"stream", "true", convCodexRespIncomplete, true},
+		{"aggregate", "false", convCodexRespIncomplete, true},
+		{"aggregate_no_usage", "false", strings.Replace(convCodexRespIncomplete, convCodexRespUsage, "null", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, calls := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{
+				convCodexRespCreated, convCodexRespDelta, tc.terminal,
+			}})
+			p, _ := newConvertedCodexTestProxy(t, credential.TypeCodexOAuth,
+				map[int64]*domain.AccountExt{10: codexOAuthExt(10, "at-10", "rt-10")},
+				up.URL, nil, []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}, &captureLogStore{}, withCodexIdentitySlots(1))
+			const n = 100 // windowSpan ∈ [48,96]：单槽 100 轮有 usage 必跨至少一窗
+			seen := map[string]struct{}{}
+			for i := range n {
+				rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":`+tc.stream+`}`, nil)
+				require.Equal(t, http.StatusOK, rec.Code, "第 %d 次请求 body=%s", i, rec.Body.String())
+				id := gjson.GetBytes(calls.body(i), "client_metadata.x-codex-window-id").Str
+				require.NotEmpty(t, id)
+				seen[id] = struct{}{}
+			}
+			require.Equal(t, n, calls.callsN())
+			require.Equal(t, tc.step, len(seen) > 1)
+		})
 	}
-	accs := map[int64][]*domain.Account{10: {{
-		ID: 10, TemplateID: tpl.ID, Template: tpl, UpstreamKey: "",
-		Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1,
-		MaxConcurrency: 1, // 单槽：window 槽位推进才可观测
-		Ext:            codexOAuthExt(10, "at-10", "rt-10"),
-	}}}
-	key := activeKey(1, 1, 10)
-	key.ProtocolConverts = []domain.ProtocolConvert{domain.ProtocolConvertChatToResp}
-	p := newConvertedCodexTestProxyAccs(t, accs, key, up.URL)
-
-	const n = 100 // windowSpan ∈ [48,96]：100 轮必跨至少一窗
-	for i := range n {
-		// **流式**请求：A9 的 usage 门与 StepIdentity 都在流式收尾路径上
-		// （非流式 codex 车道是另一条聚合路径，见报告影响面）。
-		rec := postChatConv(t, p, `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
-		require.Equal(t, http.StatusOK, rec.Code, "第 %d 次请求 body=%s", i, rec.Body.String())
-	}
-	require.Equal(t, n, upc.callsN())
-	seen := map[string]struct{}{}
-	for i := 0; i < upc.callsN(); i++ {
-		seen[gjson.GetBytes(upc.body(i), "client_metadata").Get("x-codex-window-id").String()] = struct{}{}
-	}
-	require.GreaterOrEqual(t, len(seen), 2,
-		"incomplete 终态也推进身份（门收回 Completed 单条 ⇒ window 恒为初始值）")
 }
 
 // newConvertedCodexTestProxyAccs 单槽/自定义并发变体（成功轮推进用例用）：
@@ -766,6 +760,129 @@ func newConvertedCodexTestProxyAccs(t *testing.T, accs map[int64][]*domain.Accou
 // convCodexRespIncomplete 终态为 response.incomplete 的 codex 事件（流式截断：
 // 上游把 usage 挂在这个终态事件上，之后不再有 completed）。
 const convCodexRespIncomplete = `{"type":"response.incomplete","response":{"id":"resp_cc","object":"response","status":"incomplete","model":"gpt-5.6","incomplete_details":{"reason":"max_output_tokens"},"usage":` + convCodexRespUsage + `}}`
+
+const siwcPartial = `{"type":"response.incomplete","response":{"id":"resp_t6","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[` + t6RespItem + `],"usage":{"input_tokens":29,"output_tokens":16,"total_tokens":45}}}`
+
+func TestSIWCResponsesTerminal(t *testing.T) {
+	const completed = `{"type":"response.completed","response":{"id":"resp_t6","status":"completed","usage":{"input_tokens":29,"output_tokens":51,"total_tokens":80}}}`
+	const filtered = `{"type":"response.incomplete","response":{"id":"resp_t6","status":"incomplete","incomplete_details":{"reason":"content_filter"},"metadata":{"token":"private-marker"}}}`
+	const details = `"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":4}`
+	withDetails := func(fields string) string {
+		return strings.Replace(siwcPartial, `"total_tokens"`, fields+`,"total_tokens"`, 1)
+	}
+	for _, tc := range []struct {
+		name, limit, terminal, status, reason string
+		in, out, total, cost, read, write     int64
+	}{
+		{"limit", "16", siwcPartial, "incomplete", "max_output_tokens", 29, 16, 45, 610, 0, 0},
+		{"escaped_input", "16", strings.Replace(siwcPartial, `"input_tokens"`, `"inpu\u0074_tokens"`, 1), "incomplete", "max_output_tokens", 29, 16, 45, 610, 0, 0},
+		{"escaped_output", "16", strings.Replace(siwcPartial, `"output_tokens"`, `"outpu\u0074_tokens"`, 1), "incomplete", "max_output_tokens", 29, 16, 45, 610, 0, 0},
+		{"cache", "16", withDetails(details), "incomplete", "max_output_tokens", 23, 16, 45, 568, 2, 4},
+		{"escaped_cache", "16", withDetails(strings.ReplaceAll(details, "_tokens", `_\u0074okens`)), "incomplete", "max_output_tokens", 23, 16, 45, 568, 2, 4},
+		{"stream", "16", siwcPartial, "incomplete", "max_output_tokens", 29, 16, 45, 610, 0, 0},
+		{"control", "512", completed, "completed", "", 29, 51, 80, 1310, 0, 0},
+		{"filter_no_usage", "16", filtered, "incomplete", "content_filter", 0, 0, 0, 0, 0, 0},
+		{"disconnect", "16", "", "", "", 0, 0, 0, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := []string{t6RespCreated, t6RespDelta, t6RespItemEv}
+			if tc.terminal != "" {
+				frames = append(frames, tc.terminal)
+			}
+			up, ws := newCodexWSScriptUpstream(t, frames...)
+			f := newReplayFixture(t, newFirstFrameGuardTransport(t, up.URL))
+			f.useSIWC(t)
+			f.bill = riskHooks(t) // 10 per input token, 20 per output token
+			quota := enableKeyQuota(t, f.Proxy, domain.MoneyUnitsPerUSD)
+			body := `{"model":"gpt-4o","input":"hi","max_output_tokens":` + tc.limit
+			if tc.name == "stream" {
+				body += `,"stream":true`
+			}
+			w := f.serve(contResponsesReq(body + `}`))
+			creates := ws.framesSnapshot()
+			require.Len(t, creates, 1)
+			require.Equal(t, "response.create", gjson.Get(creates[0], "type").Str)
+			require.Equal(t, tc.limit, gjson.Get(creates[0], "max_output_tokens").Raw)
+			require.NotContains(t, w.Body.String(), "private-marker")
+			require.NotContains(t, w.Body.String(), "Bearer ")
+			if tc.terminal == "" {
+				require.Equal(t, 502, w.Code)
+				require.NotContains(t, w.Body.String(), "ws close")
+				require.Zero(t, quota.consumed())
+				f.replayFailure(t, ws, 0, CommitNotSent)
+				return
+			}
+			require.Equal(t, 200, w.Code, w.Body.String())
+			if tc.name == "stream" {
+				require.Equal(t, 1, countType(sseTopLevelTypes(w.Body.String()), "response.incomplete"))
+				require.Contains(t, w.Body.String(), tc.terminal)
+			} else {
+				resp := gjson.ParseBytes(w.Body.Bytes())
+				require.Equal(t, "resp_t6", resp.Get("id").Str)
+				require.Equal(t, "response", resp.Get("object").Str)
+				require.Equal(t, tc.status, resp.Get("status").Str)
+				require.Equal(t, tc.reason, resp.Get("incomplete_details.reason").Str)
+				require.JSONEq(t, `[`+t6RespItem+`]`, resp.Get("output").Raw)
+				require.Equal(t, tc.total != 0, resp.Get("usage").Exists())
+				require.Equal(t, tc.total, resp.Get("usage.total_tokens").Int())
+			}
+			row := f.drain(t, 0, 200)
+			require.Equal(t, tc.cost, quota.consumed(), "in=%d out=%d total=%d cost=%d", row.InputTokens, row.OutputTokens, row.TotalTokens, row.Cost)
+			require.Equal(t, tc.in, row.InputTokens)
+			require.Equal(t, tc.out, row.OutputTokens)
+			require.Equal(t, tc.read, row.CacheReadTokens)
+			require.Equal(t, tc.write, row.CacheCreationTokens)
+			require.Equal(t, tc.total, row.TotalTokens)
+			require.Equal(t, tc.cost, row.Cost)
+			require.False(t, row.Billed)
+		})
+	}
+}
+
+func TestSIWCAggregateToolDelivery(t *testing.T) {
+	const search = `{"type":"web_search_call","id":"ws_1","status":"completed"}`
+	const output = `[` + t6RespItem + `,` + search + `,` +
+		`{"type":"function_call","call_id":"cut","name":"lookup","arguments":"{\"q\":"},` +
+		`{"type":"function_call","call_id":"v","name":"valid","arguments":"{\"q\": 1}"},` +
+		`{"type":"function_call","call_id":"e","name":"empty","arguments":"{}"}]`
+	partial := strings.Replace(siwcPartial, `[`+t6RespItem+`]`, output, 1)
+	for _, lane := range rejectionLanes(false) {
+		t.Run(strings.TrimPrefix(lane.path, "/"), func(t *testing.T) {
+			up, ws := newCodexWSScriptUpstream(t, t6RespCreated, `{"type":"response.output_item.done","item":`+search+`}`, partial)
+			f := newReplayFixture(t, newFirstFrameGuardTransport(t, up.URL))
+			f.useSIWC(t)
+			f.cfg.BillingCapture = true
+			f.bill = &BillingHooks{Resolver: &fakePriceLookup{entries: toolBillingPrices(t)}, Balances: reloadBalances(t, map[int64]int64{1: domain.MoneyUnitsPerUSD})}
+			w := lane.serve(f)
+			require.Equal(t, 200, w.Code, w.Body.String())
+			require.Len(t, ws.framesSnapshot(), 1)
+			row := f.drain(t, 0, 200)
+			require.EqualValues(t, 45, row.TotalTokens)
+			require.EqualValues(t, 1, row.CallCount)
+			require.Equal(t, domain.DefaultWebSearchToolCallPriceMillis+610, row.Cost)
+			resp := gjson.ParseBytes(w.Body.Bytes())
+			switch lane.dir {
+			case "":
+				require.JSONEq(t, output, resp.Get("output").Raw)
+			case domain.ProtocolConvertChatToResp:
+				require.Equal(t, "length", resp.Get("choices.0.finish_reason").Str)
+				require.Equal(t, "Hello", resp.Get("choices.0.message.content").Str)
+				require.JSONEq(t, `["{\"q\":","{\"q\": 1}","{}"]`, resp.Get("choices.0.message.tool_calls.#.function.arguments").Raw)
+				require.EqualValues(t, 45, resp.Get("usage.total_tokens").Int())
+			case domain.ProtocolConvertMessToResp:
+				require.Equal(t, "max_tokens", resp.Get("stop_reason").Str)
+				require.Equal(t, "Hello", resp.Get("content.0.text").Str)
+				require.JSONEq(t, `[{"q":1},{}]`, resp.Get("content.#.input").Raw)
+				require.EqualValues(t, 16, resp.Get("usage.output_tokens").Int())
+			case domain.ProtocolConvertGeminiToResp:
+				require.Equal(t, "MAX_TOKENS", resp.Get("candidates.0.finishReason").Str)
+				require.Equal(t, "Hello", resp.Get("candidates.0.content.parts.0.text").Str)
+				require.JSONEq(t, `[{"q":1},{}]`, resp.Get("candidates.0.content.parts.#.functionCall.args").Raw)
+				require.EqualValues(t, 45, resp.Get("usageMetadata.totalTokenCount").Int())
+			}
+		})
+	}
+}
 
 // TestConvertedCodexIncompleteUsageRecorded spec gemini-to-resp §6.3（A9 第二车道）：
 // `response.incomplete` 是终态，它的 usage 是这一轮**唯一**的用量——codex HTTP 车道

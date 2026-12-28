@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -40,6 +41,40 @@ const respIncompleteFilterFrame = `{"type":"response.incomplete","response":{"id
 
 // respCompletedFrame 正常终态（incomplete 之后再来的那一帧必须是空操作）。
 const respCompletedFrame = `{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":99,"output_tokens":99,"total_tokens":198}}}`
+
+// Incomplete arguments must not become executable empty calls in object-only formats.
+func TestRespSourceIncompleteToolArguments(t *testing.T) {
+	const body = `{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":29,"output_tokens":16},"output":[
+		{"type":"function_call","name":"cut","arguments":"{\"q\":"},
+		{"type":"function_call","name":"missing"},
+		{"type":"function_call","name":"null","arguments":null},
+		{"type":"function_call","name":"json_null","arguments":"null"},
+		{"type":"function_call","name":"array","arguments":"[]"},
+		{"type":"function_call","name":"scalar","arguments":"42"},
+		{"type":"message","content":[{"type":"output_text","text":"kept"}]},
+		{"type":"function_call","name":"valid","call_id":"v","arguments":"{\"q\":1}"},
+		{"type":"function_call","name":"empty","call_id":"e","arguments":"{}"}]}`
+	for _, tc := range []struct {
+		dir               domain.ProtocolConvert
+		parts, want, drop string
+	}{
+		{domain.ProtocolConvertMessToResp, "content", `[{"type":"text","text":"kept"},{"type":"tool_use","name":"valid","id":"v","input":{"q":1}},{"type":"tool_use","name":"empty","id":"e","input":{}}]`, "bad_tool_arguments"},
+		{domain.ProtocolConvertGeminiToResp, "candidates.0.content.parts", `[{"text":"kept"},{"functionCall":{"name":"valid","args":{"q":1}}},{"functionCall":{"name":"empty","args":{}}}]`, "tool_arguments_nonjson"},
+	} {
+		t.Run(string(tc.dir), func(t *testing.T) {
+			ResetDropCounts()
+			t.Cleanup(ResetDropCounts)
+			out, err := ConvertResponse([]byte(body), tc.dir)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, gjson.GetBytes(out, tc.parts).Raw)
+			require.EqualValues(t, 6, DropCounts()[string(tc.dir)+"|resp|"+tc.drop])
+
+			out, err = ConvertResponse([]byte(strings.Replace(body, `"incomplete"`, `"completed"`, 1)), tc.dir)
+			require.NoError(t, err)
+			require.Len(t, gjson.GetBytes(out, tc.parts).Array(), 9, "completed keeps the old fallback")
+		})
+	}
+}
 
 // TestRespSourceTerminalTable 判据表：三个终态事件 + 非终态（含 `[DONE]`、
 // 空事件名、大小写不符、前缀相同但不同的名字）。

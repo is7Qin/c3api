@@ -872,20 +872,24 @@ func TestQuotaHalfOpenRedirectedCompletion(t *testing.T) {
 
 func TestQuotaHalfOpenAggregateProof(t *testing.T) {
 	const done = "data: " + t6RespDone
+	const partial = "data: " + siwcPartial + "\n\n"
 	for _, tc := range []struct {
-		name, wire string
-		stage      int64
+		name, wire, status string
+		stage              int64
 	}{
-		{"EOF before delimiter", done + "\n", 1},
-		{"undelimited DONE", done + "\ndata: [DONE]\n\n", 1},
-		{"incomplete first", "data: {\"type\":\"response.incomplete\"}\n\n" + done + "\n\n", 1},
-		{"conflicting event", done + "\nevent: response.incomplete\n\n", 1},
-		{"ambiguous object", `data: {"type":"response.completed","response":{"id":"a","id":"b"}}` + "\n\n", 1},
-		{"completed first", done + "\n\ndata: {\"type\":\"response.incomplete\"}\n\n", 0},
-		{"WS invalid", `{"type":"response.completed","response":`, 1},
-		{"WS valid", t6RespDone, 0},
-		{"lazy incomplete", "data: {\"type\":\"response.incomplete\"}\n\n" + done + "\n\n", 1},
-		{"lazy valid", done + "\n\n", 0},
+		{"EOF before delimiter", done + "\n", "completed", 1},
+		{"undelimited DONE", done + "\ndata: [DONE]\n\n", "completed", 1},
+		{"incomplete first", "data: {\"type\":\"response.incomplete\"}\n\n" + done + "\n\n", "completed", 1},
+		{"conflicting event", done + "\nevent: response.incomplete\n\n", "completed", 1},
+		{"ambiguous object", `data: {"type":"response.completed","response":{"id":"a","id":"b"}}` + "\n\n", "completed", 1},
+		{"completed first", done + "\n\n" + partial, "completed", 0},
+		{"partial first", partial + done + "\n\n", "incomplete", 1},
+		{"WS invalid", `{"type":"response.completed","response":`, "completed", 1},
+		{"WS valid", t6RespDone, "completed", 0},
+		{"WS partial", siwcPartial, "incomplete", 1},
+		{"lazy incomplete", "data: {\"type\":\"response.incomplete\"}\n\n" + done + "\n\n", "completed", 1},
+		{"lazy partial", partial, "incomplete", 1},
+		{"lazy valid", done + "\n\n", "completed", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tr := domain.CodexResponsesTransportHTTP
@@ -915,7 +919,11 @@ func TestQuotaHalfOpenAggregateProof(t *testing.T) {
 			now := suspendForReview(t, mr, f)
 			w := f.serve(contResponsesReq(`{"model":"gpt-4o","input":"new"}`))
 			require.Equal(t, 200, w.Code, w.Body.String())
-			require.Equal(t, "completed", gjson.Get(w.Body.String(), "status").Str, "the compatible aggregate stays on the wire")
+			require.Equal(t, tc.status, gjson.Get(w.Body.String(), "status").Str)
+			if tc.status == "incomplete" {
+				require.EqualValues(t, 45, gjson.Get(w.Body.String(), "usage.total_tokens").Int())
+				require.EqualValues(t, 45, f.drain(t, 0, 200).TotalTokens)
+			}
 			stage, until, next := reviewRecord(t, hr)
 			require.Equal(t, tc.stage, stage)
 			require.Zero(t, until)

@@ -111,10 +111,20 @@ func respOutputToMessBlocks(r map[string]any, dir domain.ProtocolConvert) []any 
 				if _, ok := mapsTo(dirRespToMessResp, shYFunctionCall, roleAssistant); !ok {
 					continue
 				}
+				var input any
+				if r["status"] == "incomplete" {
+					input, ok = parseArgsObject(im["arguments"])
+					if !ok {
+						noteRespDrop(dir, "bad_tool_arguments")
+						continue
+					}
+				} else {
+					input = parseJSON(im["arguments"])
+				}
 				id := toolCallID(im) // call_id 优先（tool_result.tool_use_id 匹配键）
 				name, _ := str(im, "name")
 				rest = append(rest, map[string]any{
-					"type": "tool_use", "id": id, "name": name, "input": parseJSON(im["arguments"]),
+					"type": "tool_use", "id": id, "name": name, "input": input,
 				})
 			default:
 				// 宿主（hosted）工具 item（spec 2026-11-29 §4.8）：只对三类归因，

@@ -422,8 +422,9 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
 	delivered, err := out.Body(raw)
 	if err != nil {
-		// Rendering failed after aggregation. An actual WS result cannot be replayed.
-		return http.StatusInternalServerError, nil, false, withRetryAdvice(err, sdkbridge.RetryAdvice{Forbidden: sdkbridge.ConvertedWSResponse(ctx)})
+		// A partial result cannot be replayed, even over HTTP (including fallback).
+		forbidden := sdkbridge.ConvertedWSResponse(ctx) || gjson.GetBytes(raw, "status").Str == "incomplete"
+		return http.StatusInternalServerError, nil, false, withRetryAdvice(err, sdkbridge.RetryAdvice{Forbidden: forbidden})
 	}
 	if check != nil && delivered {
 		// A successful Write can still be sitting in net/http's buffer. A
