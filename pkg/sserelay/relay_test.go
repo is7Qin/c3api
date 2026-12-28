@@ -667,8 +667,8 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Nil(t, res.ReadErr)
 	})
 	t.Run("line limit", func(t *testing.T) {
-		src := strings.NewReader(strings.Repeat("x", 65))
-		res := RelayWithResult(t.Context(), httptest.NewRecorder(), src, Config{MaxLineBytes: 64})
+		src := strings.NewReader(strings.Repeat("x", readBufInit+1))
+		res := RelayWithResult(t.Context(), httptest.NewRecorder(), src, Config{MaxLineBytes: readBufInit})
 		require.Equal(t, 1, src.Len())
 		require.ErrorIs(t, res.Err, ErrLineTooLong)
 		require.Nil(t, res.ReadErr)
@@ -688,8 +688,8 @@ func TestRelayReadEvidence(t *testing.T) {
 			out := NewOutput(w, 0, OutputOptions{})
 			defer out.Release()
 			require.ErrorIs(t, out.Heartbeat(), wireErr)
-			src := strings.NewReader(strings.Repeat("x", 65))
-			cfg := Config{Output: out, MaxLineBytes: 64}
+			src := strings.NewReader(strings.Repeat("x", readBufInit+1))
+			cfg := Config{Output: out, MaxLineBytes: readBufInit}
 			if legacy {
 				primary, masked := RelayWithReadCause(t.Context(), w, src, cfg)
 				require.ErrorIs(t, primary, wireErr)
