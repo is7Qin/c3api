@@ -926,7 +926,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				return 0, nil, true, nil
 			}
 		}
-		if confirmed && !writeFailed {
+		// Only a direct WS read can lose attribution to an independent stalled
+		// write. An accepted HTTP/SSE refusal retains its existing 429 policy.
+		if confirmed && (!wsRejected || !writeFailed) {
 			f = failureFromStatus(http.StatusTooManyRequests)
 			f.Message = err.Error()
 		} else if !wsRejected || fatal == nil || writeFailed {

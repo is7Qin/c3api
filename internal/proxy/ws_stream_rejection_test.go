@@ -196,6 +196,57 @@ func TestWSFinalReadAction(t *testing.T) {
 	})
 }
 
+// For HTTP, the complete SSE event, not a direct WS read, proved exhaustion.
+// Hold only its terminating blank line until the heartbeat owns the writer.
+func TestWSFinalHTTPQuotaHeartbeat(t *testing.T) {
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	w := &pressureHeartbeatWriter{&filesBlockedWriter{ResponseRecorder: httptest.NewRecorder(), filesDeadlineConn: &filesDeadlineConn{Conn: server}}, make(chan struct{}), true}
+	line, send := io.Pipe()
+	defer line.Close()
+	defer send.Close()
+	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+		_ = r.Body.Close()
+		body := io.MultiReader(strings.NewReader("data: "+quotaFailedFrame+"\n"), line)
+		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(body)}, nil
+	})
+	f, hr, _ := newQuotaProxyTransport(t, rt, "http", codexPATExt(10, "fixture"))
+	var budget atomic.Pointer[h7BudgetCtx]
+	f.streamBudget = replayBudget(&budget)
+	f.cfg.StreamKeepaliveInterval = 100 * time.Millisecond
+	var evals atomic.Int32
+	hr.client.AddHook(&filesAfterEval{after: func() error { evals.Add(1); return nil }})
+	watchdog := time.AfterFunc(6*time.Second, func() { _ = peer.Close(); _ = line.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+	}()
+	waitAdmissionWSDone(t, w.started)
+	_, err := io.WriteString(send, "\n") // the relay took the complete event before cancellation
+	require.NoError(t, err)
+	budget.Load().trigger()
+	waitAdmissionWSDone(t, done)
+	require.True(t, watchdog.Stop())
+	require.ErrorIs(t, context.Cause(budget.Load()), errGatewayUpstreamTimeout)
+	require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
+	writes := evals.Load() // health readback below performs its own Lua calls
+	require.EqualValues(t, 1, writes)
+	hr.requireQuota(t, 10, 7)
+	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+	f.requireReleased(t)
+	require.Empty(t, us)
+	require.Empty(t, f.attempts.snapshot())
+	require.Len(t, es, 1)
+	requireCommitState(t, es[0], CommitUpstreamResponded)
+	t.Logf("gateway unblocked heartbeat: quota writes=%d status=%d type=%s rules=%d", writes, es[0].StatusCode, es[0].ErrorType, f.sched.RuleEventsSubmitted())
+	require.Equal(t, domain.Err429, es[0].ErrorType)
+	require.Equal(t, 429, es[0].StatusCode)
+	require.Equal(t, domain.ResponsesQuotaMessage, *es[0].ErrorMessage)
+	require.Zero(t, f.sched.RuleEventsSubmitted())
+}
+
 // Only storage is a double: HandleFailure has to use the original K/E,
 // with a read fence on K and a conditional write on E.
 type finalFailureStore struct {
