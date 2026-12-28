@@ -41,8 +41,13 @@ func (w finalWire) SetWriteDeadline(at time.Time) error {
 	return err
 }
 
-// Return at headers so the peer can synchronize with a real client read.
 func finalH1(t *testing.T, p *Proxy, expired chan struct{}) (*http.Response, <-chan struct{}, error) {
+	t.Helper()
+	return finalH1Post(t, p, expired, "/v1/responses", retryRequest)
+}
+
+// Return at headers so the peer can synchronize with a real client read.
+func finalH1Post(t *testing.T, p *Proxy, expired chan struct{}, path, body string) (*http.Response, <-chan struct{}, error) {
 	t.Helper()
 	done := make(chan struct{})
 	h := AIRouter(p)
@@ -53,9 +58,9 @@ func finalH1(t *testing.T, p *Proxy, expired chan struct{}) (*http.Response, <-c
 	t.Cleanup(peer.Close)
 	client := peer.Client()
 	client.Timeout = 6 * time.Second
-	req, err := http.NewRequest(http.MethodPost, peer.URL+"/v1/responses", strings.NewReader(retryRequest))
+	req, err := http.NewRequest(http.MethodPost, peer.URL+path, strings.NewReader(body))
 	require.NoError(t, err)
-	req.Header = contResponsesReq(retryRequest).Header
+	req.Header = contResponsesReq(body).Header
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	return resp, done, err
@@ -144,19 +149,30 @@ func TestWSFinalErrorFooter(t *testing.T) {
 	}
 }
 
-// Delay the refusal until the client has actually read the promised prefix.
 func finalRefusal(t *testing.T, frame, prefix string, read <-chan struct{}) (http.RoundTripper, *codexWSUpstream) {
+	t.Helper()
+	if prefix == "delta" {
+		return finalRefusalAfter(t, frame, read, retryDelta)
+	}
+	if prefix == "empty" {
+		read = nil
+	}
+	return finalRefusalAfter(t, frame, read)
+}
+
+// Delay the refusal until the client has actually read the promised prefix.
+func finalRefusalAfter(t *testing.T, frame string, read <-chan struct{}, prefix ...string) (http.RoundTripper, *codexWSUpstream) {
 	t.Helper()
 	first := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) {
 		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
-		if prefix == "delta" {
-			if err := c.Write(ctx, websocket.MessageText, []byte(retryDelta)); err != nil {
+		for _, event := range prefix {
+			if err := c.Write(ctx, websocket.MessageText, []byte(event)); err != nil {
 				t.Error(err)
 				return
 			}
 		}
-		if prefix != "empty" {
+		if read != nil {
 			select {
 			case <-read:
 			case <-ctx.Done():
@@ -201,6 +217,141 @@ func finalActionFixture(t *testing.T, rt http.RoundTripper, n int, quota bool, a
 		ri, ok := f.sched.Runtime(1)
 		require.True(t, ok)
 		require.Equal(t, domain.StatusDisabled, ri.Status)
+	}
+}
+
+func TestWSFinalMessagesRefusalH1(t *testing.T) {
+	const request = `{"model":"gpt-4o","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+	for _, tc := range []struct {
+		name, frame, block string
+		status             int
+		et                 domain.ErrorType
+	}{
+		{"ordinary", wsRoundLimit, "open", 429, domain.Err429},
+		{"fatal", codexWSIneligibleFrame, "open", 0, domain.ErrNetwork},
+		{"fatal403", codexWSIneligible403Frame, "open", 403, domain.Err4xx},
+		{"no_block", wsRoundLimit, "none", 429, domain.Err429},
+		{"already_closed", wsRoundLimit, "closed", 429, domain.Err429},
+		{"expired", codexWSIneligibleFrame, "expire", 0, domain.ErrNetwork},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := []string{t6RespCreated}
+			want := []string{"message_start"}
+			if tc.block != "none" {
+				prior = append(prior, t6RespDelta)
+				want = append(want, "content_block_start", "content_block_delta")
+			}
+			if tc.block == "closed" {
+				prior = append(prior, `{"type":"response.output_text.done","item_id":"msg_1","output_index":0,"text":"Hello"}`)
+				want = append(want, "content_block_stop")
+			}
+			read := make(chan struct{})
+			rt, ws := finalRefusalAfter(t, tc.frame, read, prior...)
+			expired := make(chan struct{}, 1)
+			var budget atomic.Pointer[h7BudgetCtx]
+			var crossed bool
+			f, checkFatal := finalActionFixture(t, rt, 2, false, func() {
+				if tc.block != "expire" {
+					return
+				}
+				b := budget.Load()
+				if b.Err() == nil {
+					b.trigger() // synchronous credential action, before any error write
+					select {
+					case <-expired:
+						crossed = b.Err() == context.DeadlineExceeded && context.Cause(b) == errGatewayUpstreamTimeout
+					case <-time.After(3 * time.Second):
+						t.Error("no write deadline during account action")
+					}
+				}
+			})
+			f.key("ck-1", 1, domain.ProtocolConvertMessToResp)
+			f.streamBudget = replayBudget(&budget)
+			q, flow := wireObserverHarness(t, f.Proxy)
+			resp, done, err := finalH1Post(t, f.Proxy, expired, "/v1/messages", request)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, "HTTP/1.1", resp.Proto)
+			require.Equal(t, 200, resp.StatusCode)
+			require.Equal(t, []string{"chunked"}, resp.TransferEncoding)
+			r := bufio.NewReader(resp.Body)
+			prefix := strings.Join(readSSEFrames(t, r, len(want)), "\n") + "\n"
+			require.Equal(t, want, sseTopLevelTypes(prefix))
+			if tc.block != "none" {
+				delta := frameOfType(t, sseFrames(t, prefix), "content_block_delta")
+				require.Equal(t, "Hello", delta.Get("delta.text").Str)
+				require.Equal(t, "0", delta.Get("index").Raw)
+			}
+			close(read)
+			tail, readErr := io.ReadAll(r)
+			waitAdmissionWSDone(t, done)
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			f.requireReleased(t)
+			require.Equal(t, 1, ws.upgradesN())
+			require.Len(t, ws.prewarmsSnapshot(), 1)
+			creates := ws.framesSnapshot()
+			require.Len(t, creates, 1)
+			require.Equal(t, "response.create", gjsonString([]byte(creates[0]), "type"))
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, q.GlobalInflight())
+			require.Zero(t, f.observationRejected.Load())
+			require.EqualValues(t, 1, snapshotQualityAttempts(q))
+			obs := flow.snapshot()
+			require.Len(t, obs, 1)
+			require.Equal(t, ResultFailed, obs[0].Result)
+			require.Len(t, us, 1)
+			require.Len(t, es, 1)
+			require.NotEmpty(t, us[0].RequestID)
+			require.Equal(t, us[0].RequestID, es[0].RequestID)
+			for _, row := range []*domain.UsageLog{us[0], es[0]} {
+				requireCommitState(t, row, CommitSentAmbiguous)
+				require.Equal(t, domain.FormatAnthropic, row.Format)
+				require.Equal(t, tc.status, row.StatusCode)
+				require.Equal(t, tc.et, row.ErrorType)
+				require.NotNil(t, row.TTFTMS)
+				require.Zero(t, row.TotalTokens)
+				require.Zero(t, row.CallCount)
+				require.Zero(t, row.Cost)
+			}
+			msg := "upstream rejected request"
+			if tc.frame == wsRoundLimit {
+				msg = "slow down"
+				require.Zero(t, recorderCalls(&f.failures))
+				require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			} else {
+				checkFatal()
+				require.Zero(t, f.sched.RuleEventsSubmitted())
+			}
+			t.Logf("H1 prefix=%q tail=%q readErr=%v deadline=%t create=1 status=%d commit=%s usage=1 errors=1 fatal=%d rules=%d", want, tail, readErr, crossed, tc.status, *es[0].CommitState, recorderCalls(&f.failures), f.sched.RuleEventsSubmitted())
+			require.Equal(t, tc.block == "expire", crossed)
+			if crossed {
+				require.NotErrorIs(t, readErr, context.DeadlineExceeded)
+				require.Empty(t, tail)
+				return
+			}
+			require.NoError(t, readErr, "complete H1 footer")
+			require.Empty(t, expired)
+			if tc.block == "open" {
+				want = append(want, "content_block_stop")
+			}
+			want = append(want, "error")
+			wire := prefix + string(tail)
+			require.Equal(t, want, sseTopLevelTypes(wire))
+			frames := sseFrames(t, wire)
+			require.Len(t, frames, len(want))
+			blocks := strings.Split(wire, "\n\n")
+			require.Len(t, blocks, len(want)+1)
+			require.Empty(t, blocks[len(want)])
+			for i, event := range want {
+				require.Equal(t, "event: "+event+"\ndata: "+frames[i].Raw, blocks[i])
+				if strings.HasPrefix(event, "content_block_") {
+					require.Equal(t, "0", frames[i].Get("index").Raw)
+				}
+			}
+			require.JSONEq(t, `{"type":"error","error":{"type":"api_error","message":"`+msg+`"}}`, frames[len(frames)-1].Raw)
+			require.NotContains(t, wire, "message_stop")
+			require.NotContains(t, wire, "[DONE]")
+		})
 	}
 }
 
@@ -520,6 +671,9 @@ func runFinalCancel(t *testing.T, frame, prefix, mode string) {
 		requireCommitState(t, es[0], CommitResponseStarted)
 	} else {
 		require.Equal(t, prefix == "heartbeat", strings.HasPrefix(w.Body.String(), ": keepalive\n"))
+		if prefix == "empty" {
+			require.Empty(t, w.Body.String())
+		}
 		require.Empty(t, us)
 		requireCommitState(t, es[0], CommitNotSent)
 	}

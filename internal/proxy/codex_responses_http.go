@@ -974,6 +974,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				writeResponsesStreamError(out, err, f.Status, clientTerminalSeen)
 			} else if rejection, ok := err.(*codexInputRejection); ok && plan.logFormat == domain.FormatAnthropic {
 				plan.writeRejection(out, rejection.clientStreamError, f.Status, clientTerminalSeen)
+			} else if wsRejected && plan.logFormat == domain.FormatAnthropic {
+				plan.writeRejection(out, clientStreamError{message: streamErrMessage(err)}, f.Status, clientTerminalSeen)
 			} else {
 				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
 			}

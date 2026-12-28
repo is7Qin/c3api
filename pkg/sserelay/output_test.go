@@ -360,6 +360,7 @@ func TestOutputSeal(t *testing.T) {
 			require.NoError(t, o.WriteError([]byte("again")))
 			require.ErrorIs(t, o.IOErr(), boom)
 			require.True(t, o.WriteFailed())
+			require.False(t, o.finished)
 			require.False(t, o.BusinessFrameSent())
 		})
 	}

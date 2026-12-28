@@ -582,6 +582,7 @@ func TestRelayReadEvidence(t *testing.T) {
 			if tc.consumed {
 				require.Equal(t, tc.data, w.Body.String())
 				require.ErrorIs(t, res.ReadErr, cause)
+				require.Same(t, cause, res.ReadErr)
 			} else {
 				require.Empty(t, w.Body.String())
 				require.Nil(t, res.ReadErr)
@@ -652,6 +653,7 @@ func TestRelayReadEvidence(t *testing.T) {
 					res := RelayWithResult(ctx, w, src, Config{Output: out})
 					require.ErrorIs(t, res.Err, tc.want)
 					require.ErrorIs(t, res.ReadErr, tc.source)
+					require.Same(t, tc.source, res.ReadErr)
 				}
 				require.Equal(t, 1, src.reads)
 			}
