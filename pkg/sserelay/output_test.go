@@ -106,12 +106,25 @@ func (w *stalledOutput) SetWriteDeadline(when time.Time) error {
 type pendingDeadline struct {
 	*httptest.ResponseRecorder
 	entered, resume chan struct{}
+	setErr          error
+	onFlush         func()
+}
+
+func newPendingDeadline() *pendingDeadline {
+	return &pendingDeadline{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), resume: make(chan struct{})}
 }
 
 func (w *pendingDeadline) SetWriteDeadline(time.Time) error {
 	close(w.entered)
 	<-w.resume
-	return nil
+	return w.setErr
+}
+
+func (w *pendingDeadline) Flush() {
+	w.ResponseRecorder.Flush()
+	if w.onFlush != nil {
+		w.onFlush()
+	}
 }
 
 func TestOutputWriteBudgetRelayContext(t *testing.T) {
@@ -172,11 +185,220 @@ func TestOutputWriteBudgetFinish(t *testing.T) {
 	})
 }
 
+type delayedWatchContext struct {
+	context.Context
+	ready <-chan struct{}
+}
+
+func (c delayedWatchContext) Done() <-chan struct{} {
+	<-c.ready
+	return c.Context.Done()
+}
+
+func TestOutputSeal(t *testing.T) {
+	t.Run("stop_and_cancel_both_ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+			ready, done := make(chan struct{}), make(chan struct{})
+			o := NewOutput(w, 0, OutputOptions{Ctx: delayedWatchContext{ctx, ready}, WriteTimeout: time.Minute})
+			go func() { o.Finish(); close(done) }()
+			synctest.Wait() // stop published; watcher still fetching its signal
+			cancel()
+			close(ready)
+			<-done
+			require.False(t, o.ReleaseAndReportDeadline())
+			require.Empty(t, w.deadlines)
+		})
+	})
+	t.Run("error_before_cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+			_, err := o.WriteFrame([]byte("delta"))
+			require.NoError(t, err)
+			require.NoError(t, o.WriteError([]byte("error")))
+			cancel() // bookkeeping after the complete error group
+			synctest.Wait()
+			require.True(t, o.BusinessFrameSent())
+			require.False(t, o.ReleaseAndReportDeadline())
+			require.Empty(t, w.deadlines)
+		})
+	})
+	for _, tc := range []struct {
+		name      string
+		terminal  bool
+		installed bool
+	}{
+		{"finish_after_setter", false, true}, {"finish_unsupported", false, false},
+		{"error_after_setter", true, true}, {"error_unsupported", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newPendingDeadline()
+				if !tc.installed {
+					w.setErr = http.ErrNotSupported
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+				require.NoError(t, o.Commit())
+				// WriteError must pass its live-ctx gate first. Hold its real
+				// flush until the watcher is inside the setter, then return nil.
+				enterSetter := func() { cancel(); <-w.entered }
+				done := make(chan error, 1)
+				if tc.terminal {
+					w.onFlush = enterSetter
+					go func() { done <- o.WriteError([]byte("error")) }()
+				} else {
+					enterSetter()
+					go func() { o.Finish(); done <- nil }()
+				}
+				synctest.Wait()
+				earlyReturn := len(done) != 0
+				unlocked := o.mu.TryLock()
+				if unlocked {
+					o.mu.Unlock()
+				}
+				close(w.resume)
+				require.NoError(t, <-done)
+				require.Equal(t, tc.installed, o.ReleaseAndReportDeadline())
+				require.False(t, earlyReturn)
+				require.True(t, unlocked, "waited for setter while holding the output lock")
+				if tc.terminal {
+					require.Equal(t, "error", w.Body.String())
+				}
+			})
+		})
+	}
+	t.Run("claimed_flush_returns_nil", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := newPendingDeadline()
+			close(w.resume)
+			resumeCancel := make(chan struct{})
+			o := NewOutput(w, time.Minute, OutputOptions{Ctx: ctx, WriteTimeout: 10 * time.Second, Cancel: func() {
+				cancel()
+				<-resumeCancel // claimed, but the setter has not run yet
+			}})
+			require.NoError(t, o.Commit())
+			o.StopTimer()
+			w.onFlush = func() {
+				select {
+				case <-ctx.Done():
+				case <-time.After(13 * time.Second):
+					t.Fatal("error flush not protected after StopTimer")
+				}
+			}
+			start := time.Now()
+			err := o.WriteError([]byte("error"))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, o.IOErr(), err)
+			require.True(t, o.SelfCanceled())
+			require.False(t, o.BusinessFrameSent())
+			require.GreaterOrEqual(t, time.Since(start), 10*time.Second)
+			require.LessOrEqual(t, time.Since(start), 11*time.Second)
+			done := make(chan struct{})
+			go func() { o.Finish(); close(done) }()
+			synctest.Wait()
+			close(resumeCancel)
+			<-done
+			require.True(t, o.ReleaseAndReportDeadline(), "stop cannot revoke a claimed write")
+		})
+	})
+	t.Run("uncommitted_and_canceled", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newPendingDeadline()
+			close(w.resume)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+			require.NoError(t, o.WriteError([]byte("uncommitted")))
+			ok, err := o.WriteFrame([]byte("delta"))
+			require.NoError(t, err)
+			require.True(t, ok)
+			cancel()
+			require.NoError(t, o.WriteError([]byte("canceled")))
+			synctest.Wait()
+			require.NoError(t, o.IOErr())
+			require.True(t, o.ReleaseAndReportDeadline())
+			require.Equal(t, "delta", w.Body.String())
+		})
+	})
+	t.Run("panic_does_not_seal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := newPendingDeadline()
+			close(w.resume)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+			require.NoError(t, o.Commit())
+			w.onFlush = func() { panic("flush") }
+			require.PanicsWithValue(t, "flush", func() { _ = o.WriteError([]byte("error")) })
+			cancel()
+			synctest.Wait()
+			require.True(t, o.ReleaseAndReportDeadline())
+		})
+	})
+	for _, stage := range []string{"write", "flush"} {
+		t.Run(stage+"_error", func(t *testing.T) {
+			boom := errors.New(stage)
+			flush := &flushErrWriter{}
+			var w http.ResponseWriter = flush
+			if stage == "write" {
+				w = &errorOnceWriter{err: boom}
+			}
+			o := NewOutput(w, 0, OutputOptions{WriteTimeout: time.Minute})
+			defer o.Release()
+			require.NoError(t, o.Commit())
+			flush.err = boom
+			require.ErrorIs(t, o.WriteError([]byte("error")), boom)
+			require.NoError(t, o.WriteError([]byte("again")))
+			require.ErrorIs(t, o.IOErr(), boom)
+			require.True(t, o.WriteFailed())
+			require.False(t, o.BusinessFrameSent())
+		})
+	}
+	t.Run("old_cancel_after_reuse", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+			leases := make(map[*Output]context.CancelFunc)
+			for range 64 { // sync.Pool may discard individual returns, especially under -race
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: time.Minute})
+				if prev := leases[o]; prev != nil {
+					prev()
+					synctest.Wait()
+					require.Empty(t, w.deadlines)
+					ok, err := o.WriteFrame([]byte("new"))
+					require.NoError(t, err)
+					require.True(t, ok)
+					cancel()
+					synctest.Wait()
+					require.True(t, o.ReleaseAndReportDeadline())
+					require.Len(t, w.deadlines, 1)
+					return
+				}
+				leases[o] = cancel
+				require.NoError(t, o.Commit())
+				require.NoError(t, o.WriteError([]byte("error")))
+				o.Release()
+			}
+			t.Fatal("no actual output reuse observed")
+		})
+	})
+}
+
 func TestOutputWriteBudgetPanicRelease(t *testing.T) {
 	for _, owner := range []string{"caller", "relay"} {
 		t.Run(owner, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				w := &pendingDeadline{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
+				w := newPendingDeadline()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				done := make(chan any, 1)
