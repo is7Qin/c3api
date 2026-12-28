@@ -148,6 +148,8 @@ github.com/is7Qin/codex-sdk v0.0.0-20261227220233-e58990c76644 h1:4nY6/un7uzfm9d
 github.com/is7Qin/codex-sdk v0.0.0-20261227220233-e58990c76644/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
 github.com/is7Qin/codex-sdk v0.0.0-20261228074022-4d24447a19b2 h1:JIolsDLbdTplBrjUsPqn8h587cZMSlWOYAL0rvLlFu0=
 github.com/is7Qin/codex-sdk v0.0.0-20261228074022-4d24447a19b2/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
+github.com/is7Qin/codex-sdk v0.0.0-20261228090243-583a01e50376 h1:bS1k/shR7J605+mUPECNdepr6+4CO0n2bG1UO26DHMU=
+github.com/is7Qin/codex-sdk v0.0.0-20261228090243-583a01e50376/go.mod h1:O+OpbrNhAHkAxdrAyaRwBwFd3FSMl4b9aSmd/0giIj4=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=
