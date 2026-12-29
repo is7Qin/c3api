@@ -5,6 +5,7 @@
 package sdkbridge
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -84,6 +85,12 @@ type InputCorrection = codexsdk.InputCorrection
 func ManagedWSBody(body io.ReadCloser) bool {
 	fallback, managed := codexsdk.ResponsesWSBody(body)
 	return managed && !fallback
+}
+
+// ManagedWSReadCancellation is for a consumed Read error, before Close. Only
+// the managed WS arm may add the SDK's single replay-veto wrapper.
+func ManagedWSReadCancellation(body io.ReadCloser, readErr error) bool {
+	return ManagedWSBody(body) && (readErr == context.Canceled || errors.Unwrap(readErr) == context.Canceled)
 }
 
 // ResponsesStreamRejection checks the actual source after reading a complete

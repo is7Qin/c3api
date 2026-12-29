@@ -7,11 +7,11 @@ package repository
 // err_logs 错误明细审计（分表设计：独立于 usage_logs 的瘦表——拒绝/
 // 异常路径的 status_code/error_message 等审计字段由本表承载）。写入来源：
 // usage.ErrLogWorker（有界队列 + 背压采样丢弃；recordRejected 本地拒绝 + 401
-// 鉴权失败 + record/finish 错误行半异常双轨）。分区表 DDL 由 partition.go
-// 的 EnsureErrLogPartitioned 独占管理。
+// 鉴权失败 + record/finish 错误行半异常双轨）。生产分区表 DDL 由版本迁移管理。
 
 import (
 	"context"
+	"slices"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
@@ -27,26 +27,43 @@ type ErrLogQuery = inputmodel.ErrLogQuery
 
 type ErrLogRepo struct{ client *ent.Client }
 
-// InsertBatch 批量插入错误明细（err_logs 瘦列：审计字段全量，无 token/价格列；
-// 计费路径字段 cost 等不落——0/NULL 语义由建表 DEFAULT 承载）。
+const errLogBatchRows = 3000 // 21 列（含自增 id）× 3000 < PG 的 65535 参数上限。
+
+// InsertBatch 普通批保持单语句；超大批同事务分段，避免失败重投时重复写入前段。
 func (r *ErrLogRepo) InsertBatch(ctx context.Context, logs []*domain.UsageLog) error {
 	if len(logs) == 0 {
 		return nil
 	}
+	if len(logs) <= errLogBatchRows {
+		return insertErrLogChunk(ctx, r.client.ErrLog, logs)
+	}
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // nolint:errcheck // Commit 成功后事务已关闭。
+	for chunk := range slices.Chunk(logs, errLogBatchRows) {
+		if err := insertErrLogChunk(ctx, tx.ErrLog, chunk); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func insertErrLogChunk(ctx context.Context, client *ent.ErrLogClient, logs []*domain.UsageLog) error {
 	builders := make([]*ent.ErrLogCreate, 0, len(logs))
 	for _, l := range logs {
-		builders = append(builders, buildErrLogCreate(r.client, l))
+		builders = append(builders, buildErrLogCreate(client, l))
 	}
-	_, err := r.client.ErrLog.CreateBulk(builders...).Save(ctx)
-	return err
+	return client.CreateBulk(builders...).Exec(ctx)
 }
 
 // buildErrLogCreate 构建单条 err_logs 插入构建器（域内 UsageLog 瞬态审计字段
 // 投影：request_id/归属四元组/model/format/status_code/error_type/error_message/
 // latency_ms/billing_tier/created_at——无 token/价格列）。归属 0 = NULL 落库
 // （SQL 不写该列）；ErrorMessage nil = NULL；BillingTier 空 = NULL。
-func buildErrLogCreate(client *ent.Client, l *domain.UsageLog) *ent.ErrLogCreate {
-	c := client.ErrLog.Create().
+func buildErrLogCreate(client *ent.ErrLogClient, l *domain.UsageLog) *ent.ErrLogCreate {
+	c := client.Create().
 		SetRequestID(l.RequestID).
 		SetModel(l.Model).
 		SetFormat(errlog.Format(l.Format)).
@@ -61,6 +78,13 @@ func buildErrLogCreate(client *ent.Client, l *domain.UsageLog) *ent.ErrLogCreate
 		SetNillableAttemptOrdinal(l.AttemptOrdinal).
 		SetLatencyMs(l.LatencyMS).
 		SetCreatedAt(l.CreatedAt)
+	if s := l.Stream; s != nil {
+		c.SetStreamSignals(int16(s.Signals & domain.StreamSignalsKnown)).
+			SetNillableStreamSourceTerminalSeen(s.SourceTerminal.Bool())
+		if s.BytesKnown {
+			c.SetStreamBusinessBytes(s.BusinessBytes)
+		}
+	}
 	// client_ip（S-E 2026-08-17）：非空才 Set（ent 只落被 Set 的列——拒绝行
 	// 恒带；空 = NULL 不写该列）。
 	if l.ClientIP != "" {
@@ -118,6 +142,9 @@ func (r *ErrLogRepo) QueryErrLogs(ctx context.Context, q ErrLogQuery) ([]*domain
 	if q.ErrorType != "" {
 		pred = pred.Where(errlog.ErrorTypeEQ(q.ErrorType))
 	}
+	if q.ExcludeAborts {
+		pred = pred.Where(errlog.ErrorTypeNEQ(string(domain.ErrAbort)))
+	}
 	if q.From != nil {
 		pred = pred.Where(errlog.CreatedAtGTE(*q.From))
 	}
@@ -142,6 +169,14 @@ func (r *ErrLogRepo) QueryErrLogs(ctx context.Context, q ErrLogQuery) ([]*domain
 			CommitState:  row.CommitState,
 			LatencyMS:    row.LatencyMs,
 			CreatedAt:    row.CreatedAt,
+		}
+		if row.StreamSignals != nil {
+			l.Stream = &domain.StreamObservation{
+				Signals:        domain.StreamSignals(*row.StreamSignals) & domain.StreamSignalsKnown,
+				BytesKnown:     row.StreamBusinessBytes != nil,
+				BusinessBytes:  logValueOrZero(row.StreamBusinessBytes),
+				SourceTerminal: domain.StreamTerminalFrom(row.StreamSourceTerminalSeen),
+			}
 		}
 		l.ClientIP = logValueOrZero(row.ClientIP)
 		l.GroupID = logValueOrZero(row.GroupID)

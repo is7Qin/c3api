@@ -22,6 +22,20 @@ function leafKeys(obj: Dict, onlyEmpty = false, prefix = '', out: string[] = [])
 
 // 代表性子集：这些 key 由运行时代码拼接 / 传入，抽取器不可见。
 const DYNAMIC_SENTINELS = [
+  'errorType.abort',
+  'logs.view.errors',
+  'logs.view.aborts',
+  'logs.view.all',
+  'logs.signals.request_canceled',
+  'logs.signals.request_deadline',
+  'logs.signals.downstream_io_error',
+  'logs.signals.write_budget_claimed',
+  'logs.signals.sdk_read_canceled',
+  'logs.signals.source_read_canceled',
+  'logs.signals.gateway_budget_expired',
+  'logs.signals.write_interrupted',
+  'logs.signals.read_canceled',
+  'logs.signals.time_budget_expired',
   'nav.overview',
   'nav.ops',
   'nav.riskControl',
@@ -54,6 +68,9 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.no_account_supplier_total',
   'ops.stats.no_account_busy_total',
   'ops.stats.no_account_mixed_total',
+  'ops.stats.ws_first_message_timeout_total',
+  'ops.stats.ws_first_message_context_done_total',
+  'ops.stats.ws_first_message_read_error_total',
   'supplierAdmin.act.confirmFailed',
   'status.failed',
   'dashboard.statusCards.failed',
@@ -213,6 +230,22 @@ describe('locales 资源完整性', () => {
       assert.ok(enKeys.has(k), `en 缺少动态 key: ${k}`)
       assert.ok(zhKeys.has(k), `zh 缺少动态 key: ${k}`)
     }
+  })
+
+  it('日志区分异常、中止和本页辅助；三处 ErrorCount 同口径包含中止', () => {
+    for (const [locale, count, pageFilter] of [
+      [zh, '非成功（含中止）', '本页：有交付标记的非成功记录'],
+      [en, 'Unsuccessful (including aborts)', 'This page: unsuccessful requests with delivery markers'],
+    ] as const) {
+      for (const scope of [locale, locale.user]) {
+        assert.equal(scope.stats.table.errors, count)
+        assert.equal(scope.logs.filter.streamBroken, pageFilter)
+        assert.equal(scope.logs.tab.errors, locale.logs.tab.errors)
+      }
+      assert.equal(locale.accounts.usageDetail.col.errors, count)
+    }
+    assert.equal(zh.logs.tab.errors, '异常明细')
+    assert.equal(zh.errorType.abort, '中止')
   })
 
   it('dashboard 三桶命名空间无已删 key 残留', () => {

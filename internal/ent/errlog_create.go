@@ -244,6 +244,48 @@ func (_c *ErrLogCreate) SetNillableCreatedAt(v *time.Time) *ErrLogCreate {
 	return _c
 }
 
+// SetStreamSignals sets the "stream_signals" field.
+func (_c *ErrLogCreate) SetStreamSignals(v int16) *ErrLogCreate {
+	_c.mutation.SetStreamSignals(v)
+	return _c
+}
+
+// SetNillableStreamSignals sets the "stream_signals" field if the given value is not nil.
+func (_c *ErrLogCreate) SetNillableStreamSignals(v *int16) *ErrLogCreate {
+	if v != nil {
+		_c.SetStreamSignals(*v)
+	}
+	return _c
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (_c *ErrLogCreate) SetStreamBusinessBytes(v int64) *ErrLogCreate {
+	_c.mutation.SetStreamBusinessBytes(v)
+	return _c
+}
+
+// SetNillableStreamBusinessBytes sets the "stream_business_bytes" field if the given value is not nil.
+func (_c *ErrLogCreate) SetNillableStreamBusinessBytes(v *int64) *ErrLogCreate {
+	if v != nil {
+		_c.SetStreamBusinessBytes(*v)
+	}
+	return _c
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (_c *ErrLogCreate) SetStreamSourceTerminalSeen(v bool) *ErrLogCreate {
+	_c.mutation.SetStreamSourceTerminalSeen(v)
+	return _c
+}
+
+// SetNillableStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field if the given value is not nil.
+func (_c *ErrLogCreate) SetNillableStreamSourceTerminalSeen(v *bool) *ErrLogCreate {
+	if v != nil {
+		_c.SetStreamSourceTerminalSeen(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *ErrLogCreate) SetID(v int64) *ErrLogCreate {
 	_c.mutation.SetID(v)
@@ -435,6 +477,18 @@ func (_c *ErrLogCreate) createSpec() (*ErrLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(errlog.FieldCreatedAt, field.TypeTime, value)
 		_node.CreatedAt = value
+	}
+	if value, ok := _c.mutation.StreamSignals(); ok {
+		_spec.SetField(errlog.FieldStreamSignals, field.TypeInt16, value)
+		_node.StreamSignals = &value
+	}
+	if value, ok := _c.mutation.StreamBusinessBytes(); ok {
+		_spec.SetField(errlog.FieldStreamBusinessBytes, field.TypeInt64, value)
+		_node.StreamBusinessBytes = &value
+	}
+	if value, ok := _c.mutation.StreamSourceTerminalSeen(); ok {
+		_spec.SetField(errlog.FieldStreamSourceTerminalSeen, field.TypeBool, value)
+		_node.StreamSourceTerminalSeen = &value
 	}
 	return _node, _spec
 }
@@ -797,6 +851,72 @@ func (u *ErrLogUpsert) SetCreatedAt(v time.Time) *ErrLogUpsert {
 // UpdateCreatedAt sets the "created_at" field to the value that was provided on create.
 func (u *ErrLogUpsert) UpdateCreatedAt() *ErrLogUpsert {
 	u.SetExcluded(errlog.FieldCreatedAt)
+	return u
+}
+
+// SetStreamSignals sets the "stream_signals" field.
+func (u *ErrLogUpsert) SetStreamSignals(v int16) *ErrLogUpsert {
+	u.Set(errlog.FieldStreamSignals, v)
+	return u
+}
+
+// UpdateStreamSignals sets the "stream_signals" field to the value that was provided on create.
+func (u *ErrLogUpsert) UpdateStreamSignals() *ErrLogUpsert {
+	u.SetExcluded(errlog.FieldStreamSignals)
+	return u
+}
+
+// AddStreamSignals adds v to the "stream_signals" field.
+func (u *ErrLogUpsert) AddStreamSignals(v int16) *ErrLogUpsert {
+	u.Add(errlog.FieldStreamSignals, v)
+	return u
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (u *ErrLogUpsert) ClearStreamSignals() *ErrLogUpsert {
+	u.SetNull(errlog.FieldStreamSignals)
+	return u
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (u *ErrLogUpsert) SetStreamBusinessBytes(v int64) *ErrLogUpsert {
+	u.Set(errlog.FieldStreamBusinessBytes, v)
+	return u
+}
+
+// UpdateStreamBusinessBytes sets the "stream_business_bytes" field to the value that was provided on create.
+func (u *ErrLogUpsert) UpdateStreamBusinessBytes() *ErrLogUpsert {
+	u.SetExcluded(errlog.FieldStreamBusinessBytes)
+	return u
+}
+
+// AddStreamBusinessBytes adds v to the "stream_business_bytes" field.
+func (u *ErrLogUpsert) AddStreamBusinessBytes(v int64) *ErrLogUpsert {
+	u.Add(errlog.FieldStreamBusinessBytes, v)
+	return u
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (u *ErrLogUpsert) ClearStreamBusinessBytes() *ErrLogUpsert {
+	u.SetNull(errlog.FieldStreamBusinessBytes)
+	return u
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsert) SetStreamSourceTerminalSeen(v bool) *ErrLogUpsert {
+	u.Set(errlog.FieldStreamSourceTerminalSeen, v)
+	return u
+}
+
+// UpdateStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field to the value that was provided on create.
+func (u *ErrLogUpsert) UpdateStreamSourceTerminalSeen() *ErrLogUpsert {
+	u.SetExcluded(errlog.FieldStreamSourceTerminalSeen)
+	return u
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsert) ClearStreamSourceTerminalSeen() *ErrLogUpsert {
+	u.SetNull(errlog.FieldStreamSourceTerminalSeen)
 	return u
 }
 
@@ -1209,6 +1329,83 @@ func (u *ErrLogUpsertOne) SetCreatedAt(v time.Time) *ErrLogUpsertOne {
 func (u *ErrLogUpsertOne) UpdateCreatedAt() *ErrLogUpsertOne {
 	return u.Update(func(s *ErrLogUpsert) {
 		s.UpdateCreatedAt()
+	})
+}
+
+// SetStreamSignals sets the "stream_signals" field.
+func (u *ErrLogUpsertOne) SetStreamSignals(v int16) *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamSignals(v)
+	})
+}
+
+// AddStreamSignals adds v to the "stream_signals" field.
+func (u *ErrLogUpsertOne) AddStreamSignals(v int16) *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.AddStreamSignals(v)
+	})
+}
+
+// UpdateStreamSignals sets the "stream_signals" field to the value that was provided on create.
+func (u *ErrLogUpsertOne) UpdateStreamSignals() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamSignals()
+	})
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (u *ErrLogUpsertOne) ClearStreamSignals() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamSignals()
+	})
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (u *ErrLogUpsertOne) SetStreamBusinessBytes(v int64) *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamBusinessBytes(v)
+	})
+}
+
+// AddStreamBusinessBytes adds v to the "stream_business_bytes" field.
+func (u *ErrLogUpsertOne) AddStreamBusinessBytes(v int64) *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.AddStreamBusinessBytes(v)
+	})
+}
+
+// UpdateStreamBusinessBytes sets the "stream_business_bytes" field to the value that was provided on create.
+func (u *ErrLogUpsertOne) UpdateStreamBusinessBytes() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamBusinessBytes()
+	})
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (u *ErrLogUpsertOne) ClearStreamBusinessBytes() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamBusinessBytes()
+	})
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsertOne) SetStreamSourceTerminalSeen(v bool) *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamSourceTerminalSeen(v)
+	})
+}
+
+// UpdateStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field to the value that was provided on create.
+func (u *ErrLogUpsertOne) UpdateStreamSourceTerminalSeen() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamSourceTerminalSeen()
+	})
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsertOne) ClearStreamSourceTerminalSeen() *ErrLogUpsertOne {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamSourceTerminalSeen()
 	})
 }
 
@@ -1787,6 +1984,83 @@ func (u *ErrLogUpsertBulk) SetCreatedAt(v time.Time) *ErrLogUpsertBulk {
 func (u *ErrLogUpsertBulk) UpdateCreatedAt() *ErrLogUpsertBulk {
 	return u.Update(func(s *ErrLogUpsert) {
 		s.UpdateCreatedAt()
+	})
+}
+
+// SetStreamSignals sets the "stream_signals" field.
+func (u *ErrLogUpsertBulk) SetStreamSignals(v int16) *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamSignals(v)
+	})
+}
+
+// AddStreamSignals adds v to the "stream_signals" field.
+func (u *ErrLogUpsertBulk) AddStreamSignals(v int16) *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.AddStreamSignals(v)
+	})
+}
+
+// UpdateStreamSignals sets the "stream_signals" field to the value that was provided on create.
+func (u *ErrLogUpsertBulk) UpdateStreamSignals() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamSignals()
+	})
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (u *ErrLogUpsertBulk) ClearStreamSignals() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamSignals()
+	})
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (u *ErrLogUpsertBulk) SetStreamBusinessBytes(v int64) *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamBusinessBytes(v)
+	})
+}
+
+// AddStreamBusinessBytes adds v to the "stream_business_bytes" field.
+func (u *ErrLogUpsertBulk) AddStreamBusinessBytes(v int64) *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.AddStreamBusinessBytes(v)
+	})
+}
+
+// UpdateStreamBusinessBytes sets the "stream_business_bytes" field to the value that was provided on create.
+func (u *ErrLogUpsertBulk) UpdateStreamBusinessBytes() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamBusinessBytes()
+	})
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (u *ErrLogUpsertBulk) ClearStreamBusinessBytes() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamBusinessBytes()
+	})
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsertBulk) SetStreamSourceTerminalSeen(v bool) *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.SetStreamSourceTerminalSeen(v)
+	})
+}
+
+// UpdateStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field to the value that was provided on create.
+func (u *ErrLogUpsertBulk) UpdateStreamSourceTerminalSeen() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.UpdateStreamSourceTerminalSeen()
+	})
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (u *ErrLogUpsertBulk) ClearStreamSourceTerminalSeen() *ErrLogUpsertBulk {
+	return u.Update(func(s *ErrLogUpsert) {
+		s.ClearStreamSourceTerminalSeen()
 	})
 }
 

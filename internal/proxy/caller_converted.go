@@ -97,6 +97,7 @@ type convertedStreamUsage struct {
 	cache                anthropicCacheState
 	tools                domain.ToolCallCounts
 	sealed               bool
+	sourceTerminal       domain.StreamTerminal // independent of usage sealing and mapper.Done()
 }
 
 func (u *convertedStreamUsage) observeMessages(name string, data []byte) {
@@ -218,6 +219,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		out := newClientStreamOutput(w, r, gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
 		write.out = out
 		var sampled convertedStreamUsage
+		switch target {
+		case domain.FormatAnthropic, domain.FormatOpenAIResponses, domain.FormatOpenAIChat:
+			sampled.sourceTerminal = domain.StreamTerminalUnseen
+		}
 		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
 		var gusage geminiUsageFields
 		// Responses 目标走 respStreamCounts（done 累加 / completed 取代，imgOn 门与原生车道同源）。
@@ -244,6 +249,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				if fromMessages {
 					// 映射与原帧采样共用一次事件名推断，不跨回调保留帧字节。
 					name := string(ev.EventName())
+					if name == "message_stop" && endsWithBlankLine(ev.Raw) {
+						sampled.sourceTerminal = domain.StreamTerminalSeen
+					}
 					seal := func() { sampled.sealMessages(mapper.StreamMapper) }
 					mapped, lastDrop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal, project))
 					sampled.observeMessages(name, ev.Data)
@@ -257,6 +265,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				var info responsesFrameInfo
 				if target == domain.FormatOpenAIResponses {
 					info = classifyResponsesFrame(ev)
+					if info.Terminal {
+						sampled.sourceTerminal = domain.StreamTerminalSeen
+					}
 				}
 				if ttft == nil && !info.Protocol {
 					ms := time.Since(start).Milliseconds()
@@ -278,6 +289,9 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						}
 					}
 				case domain.FormatOpenAIChat:
+					if isSourceSSEDone(ev) && endsWithBlankLine(ev.Raw) {
+						sampled.sourceTerminal = domain.StreamTerminalSeen
+					}
 					// chat 用量只在末帧（choices:[] + usage 对象）出现；中间帧的
 					// usage 键存在但值为 null —— chatStreamUsage 已内建存在判定。
 					if t, ok := chatStreamUsage(ev.Data); ok {
@@ -301,6 +315,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			},
 		})
 		err = result.Err
+		source := sampleStreamSource(result, sampled.sourceTerminal, nil)
 		upstream.close()
 		// 已见客户端终态（mapper 自产的 completed/failed）后上游尾块读错/多垃圾：
 		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
@@ -345,6 +360,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, usage, ttft)
 			if exit == streamExitUncommitted {
+				source.handoff(r.Context(), ctx, out)
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
@@ -353,8 +369,10 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
-			if exit != streamExitClientCancel && out.Committed() {
+			state := out.State()
+			framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
+			observation := source.freeze(r.Context(), ctx, state)
+			if exit != streamExitClientCancel && state.Delivery != sserelay.DeliveryNone {
 				publicErr := err
 				if client == domain.FormatOpenAIResponses && result.ReadErr != nil {
 					// A raw reader cannot certify a provider payload. Keep its
@@ -381,6 +399,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), client, logStatusForFailure(f), f.ET, u, start))
 			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
+			l.Stream = observation
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))

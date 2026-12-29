@@ -369,11 +369,11 @@ func TestBPSDeadlineReadReceipt(t *testing.T) {
 			if tc.veto {
 				require.EqualValues(t, 1, calls.Load())
 				require.Equal(t, 502, w.Code)
-				f.drain(t, 1, 0)
+				requireStreamObservation(t, f.drain(t, 1, 0), 0, 0, new(false))
 			} else {
 				require.EqualValues(t, 2, calls.Load())
 				require.Equal(t, 200, w.Code)
-				f.drain(t, 1, 200)
+				require.Nil(t, f.drain(t, 1, 200).Stream)
 			}
 			require.Equal(t, recoveryEvidence{veto: tc.veto}, first.handoff.stream.evidence)
 			observed, rows := flow.snapshot(), collectFlowRows(rec)

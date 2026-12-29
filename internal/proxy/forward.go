@@ -16,7 +16,6 @@ import (
 	"math"
 	"net/http"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -1131,30 +1130,14 @@ type usageTuple struct {
 	io int64 // image output tokens 分量
 }
 
-// recordStreamAbort 上游流中止记录（客户端断开/上游停滞统一入口）：先已收
-// 到的 usage 帧照常计费。u 为 Observer 已累积的用量元组（此前传
-// nil → tokens 全 0 → 中止路径消费不扣费；buildLog 填 l.Cost 由 finish 的
-// applyBilling 承担）。groupID 由各 caller 作用域传入（此前硬编码
-// 0 → 中止路径组倍率查找恒 miss → 组倍率 ≠10000 时计费与正常路径不一致）。
-// MappedModel = 当轮选中尝试的用量身份（非 Search 全走本入口）。
-//
-// commit 是本次尝试的交付事实（§5.2：计费资格由它决定，不再由 error_type
-// 决定）：写过业务帧的失败照常计费（sent_ambiguous），一帧未写出的失败不计费。
-func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, u usageTuple, ttft *int64, commit CommitState, err error) {
-	// 日志面脱敏（spec custom-request-patch §8「落库/打日志前」）：上游在流内错误
-	// 载荷（sserelay.PayloadError.Message）里回显的账号 key 不得进进程日志。
-	// 只在中止路径（罕见）且命中时改字段形态；其余保持 logx.Error(err) 原样。
-	warnErr := logx.Error(err)
-	if key := upstreamKeyOf(sel); key != "" && err != nil && strings.Contains(err.Error(), key) {
-		warnErr = logx.String("error", redactPatchKey(err.Error(), key))
-	}
-	p.log.Warn("upstream stream aborted", logx.String("request_id", reqID), warnErr)
+// recordStreamAbort 仅用于 Codex 原有的写失败中止出口。只记有界信号，
+// 不记录原始错误；直接取消仍由调用器单独观测、记账，不打此 WARN。
+func (p *Proxy) recordStreamAbort(ctx context.Context, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, u usageTuple, ttft *int64, commit CommitState, observation *domain.StreamObservation) {
+	p.log.Warn("stream interrupted", logx.String("request_id", reqID), logx.Any("signals", observation.Signals.Names()))
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, 200, domain.ErrAbort, u, start)), commit)
 	l.TTFTMS = ttft
-	// 中止行必须留因（§3.2）：abort 落可读结论，**不**落库内部文案（用户实证：
-	// 该列出现 `failed to get reader: failed to read frame header: EOF`）。原始
-	// error 仍在上一行的进程日志里（Warn，含完整错误链），不在用户可见字段。
-	l.ErrorMessage = userFacingFailureMessage(domain.ErrAbort, err)
+	l.Stream = observation
+	l.ErrorMessage = userFacingFailureMessage(domain.ErrAbort, nil)
 	p.finish(ctx, start, sel, l)
 }
 

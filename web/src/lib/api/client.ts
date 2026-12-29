@@ -73,7 +73,9 @@ export interface UsageLogParams {
 }
 export interface ErrLogParams extends UsageLogParams {
   status_code?: number
+  exclude_aborts?: boolean
 }
+export class AbortFilterUnavailable extends Error {}
 // 用户端无 user_id 过滤（服务端强制本人），也无 account_id（用户级契约不含该参数）
 export type MyUsageLogParams = Omit<UsageLogParams, 'user_id' | 'account_id'>
 export type MyErrLogParams = Omit<ErrLogParams, 'user_id' | 'account_id'>
@@ -290,7 +292,13 @@ export class ApiClient {
 
   // —— 日志 / 统计 ——
   getUsageLogs = (p: UsageLogParams) => this.request<components['schemas']['LogsResponse']>('/usage_logs', { params: toQuery(p) })
-  getErrLogs = (p: ErrLogParams) => this.request<components['schemas']['ErrLogsResponse']>('/err_logs', { params: toQuery(p) })
+  // 混部时每页都要确认；在交给游标缓存之前拒收，翻页和补链也不能绕过。
+  private async errLogPage<T extends components['schemas']['ErrLogsResponse'] | components['schemas']['UserErrLogsResponse']>(p: ErrLogParams) {
+    const page = await this.request<T>('/err_logs', { params: toQuery(p) })
+    if (p.exclude_aborts && page?.aborts_excluded !== true) throw new AbortFilterUnavailable()
+    return page
+  }
+  getErrLogs = (p: ErrLogParams) => this.errLogPage<components['schemas']['ErrLogsResponse']>(p)
   // —— 统计 v2（全部可选 `timezone`：浏览器 IANA 名——服务端按该时区聚合桶界；
   //     top 无时间分组、from/to 仍必填，不接受 window）——
   getStatsTrend(p: AbsoluteWindow & { granularity: 'hour' | 'day'; group_id?: number; model?: string; timezone?: string }): Promise<components['schemas']['StatTrendPoint'][]>
@@ -420,7 +428,7 @@ export class ApiClient {
   deleteUserKey = (id: number) => this.request<components['schemas']['DeletedResponse']>(`/keys/${id}`, { method: 'DELETE' })
   rotateUserKey = (id: number) => this.request<components['schemas']['Key']>(`/keys/${id}/rotate`, { method: 'POST' })
   getMyUsageLogs = (p: MyUsageLogParams) => this.request<components['schemas']['UserLogsResponse']>('/usage_logs', { params: toQuery(p) })
-  getMyErrLogs = (p: MyErrLogParams) => this.request<components['schemas']['UserErrLogsResponse']>('/err_logs', { params: toQuery(p) })
+  getMyErrLogs = (p: MyErrLogParams) => this.errLogPage<components['schemas']['UserErrLogsResponse']>(p)
   getMyStats(p: UserStatParams): Promise<components['schemas']['StatTrendPoint'][]>
   getMyStats(p: UserStatParams) {
     return this.request<components['schemas']['StatTrendPoint'][]>('/stats', { params: toQuery(p) })

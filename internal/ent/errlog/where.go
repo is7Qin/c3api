@@ -134,6 +134,21 @@ func CreatedAt(v time.Time) predicate.ErrLog {
 	return predicate.ErrLog(sql.FieldEQ(FieldCreatedAt, v))
 }
 
+// StreamSignals applies equality check predicate on the "stream_signals" field. It's identical to StreamSignalsEQ.
+func StreamSignals(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamSignals, v))
+}
+
+// StreamBusinessBytes applies equality check predicate on the "stream_business_bytes" field. It's identical to StreamBusinessBytesEQ.
+func StreamBusinessBytes(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamBusinessBytes, v))
+}
+
+// StreamSourceTerminalSeen applies equality check predicate on the "stream_source_terminal_seen" field. It's identical to StreamSourceTerminalSeenEQ.
+func StreamSourceTerminalSeen(v bool) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamSourceTerminalSeen, v))
+}
+
 // RequestIDEQ applies the EQ predicate on the "request_id" field.
 func RequestIDEQ(v string) predicate.ErrLog {
 	return predicate.ErrLog(sql.FieldEQ(FieldRequestID, v))
@@ -1067,6 +1082,126 @@ func CreatedAtLT(v time.Time) predicate.ErrLog {
 // CreatedAtLTE applies the LTE predicate on the "created_at" field.
 func CreatedAtLTE(v time.Time) predicate.ErrLog {
 	return predicate.ErrLog(sql.FieldLTE(FieldCreatedAt, v))
+}
+
+// StreamSignalsEQ applies the EQ predicate on the "stream_signals" field.
+func StreamSignalsEQ(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamSignals, v))
+}
+
+// StreamSignalsNEQ applies the NEQ predicate on the "stream_signals" field.
+func StreamSignalsNEQ(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNEQ(FieldStreamSignals, v))
+}
+
+// StreamSignalsIn applies the In predicate on the "stream_signals" field.
+func StreamSignalsIn(vs ...int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldIn(FieldStreamSignals, vs...))
+}
+
+// StreamSignalsNotIn applies the NotIn predicate on the "stream_signals" field.
+func StreamSignalsNotIn(vs ...int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNotIn(FieldStreamSignals, vs...))
+}
+
+// StreamSignalsGT applies the GT predicate on the "stream_signals" field.
+func StreamSignalsGT(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldGT(FieldStreamSignals, v))
+}
+
+// StreamSignalsGTE applies the GTE predicate on the "stream_signals" field.
+func StreamSignalsGTE(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldGTE(FieldStreamSignals, v))
+}
+
+// StreamSignalsLT applies the LT predicate on the "stream_signals" field.
+func StreamSignalsLT(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldLT(FieldStreamSignals, v))
+}
+
+// StreamSignalsLTE applies the LTE predicate on the "stream_signals" field.
+func StreamSignalsLTE(v int16) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldLTE(FieldStreamSignals, v))
+}
+
+// StreamSignalsIsNil applies the IsNil predicate on the "stream_signals" field.
+func StreamSignalsIsNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldIsNull(FieldStreamSignals))
+}
+
+// StreamSignalsNotNil applies the NotNil predicate on the "stream_signals" field.
+func StreamSignalsNotNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNotNull(FieldStreamSignals))
+}
+
+// StreamBusinessBytesEQ applies the EQ predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesEQ(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesNEQ applies the NEQ predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesNEQ(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNEQ(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesIn applies the In predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesIn(vs ...int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldIn(FieldStreamBusinessBytes, vs...))
+}
+
+// StreamBusinessBytesNotIn applies the NotIn predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesNotIn(vs ...int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNotIn(FieldStreamBusinessBytes, vs...))
+}
+
+// StreamBusinessBytesGT applies the GT predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesGT(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldGT(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesGTE applies the GTE predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesGTE(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldGTE(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesLT applies the LT predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesLT(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldLT(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesLTE applies the LTE predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesLTE(v int64) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldLTE(FieldStreamBusinessBytes, v))
+}
+
+// StreamBusinessBytesIsNil applies the IsNil predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesIsNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldIsNull(FieldStreamBusinessBytes))
+}
+
+// StreamBusinessBytesNotNil applies the NotNil predicate on the "stream_business_bytes" field.
+func StreamBusinessBytesNotNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNotNull(FieldStreamBusinessBytes))
+}
+
+// StreamSourceTerminalSeenEQ applies the EQ predicate on the "stream_source_terminal_seen" field.
+func StreamSourceTerminalSeenEQ(v bool) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldEQ(FieldStreamSourceTerminalSeen, v))
+}
+
+// StreamSourceTerminalSeenNEQ applies the NEQ predicate on the "stream_source_terminal_seen" field.
+func StreamSourceTerminalSeenNEQ(v bool) predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNEQ(FieldStreamSourceTerminalSeen, v))
+}
+
+// StreamSourceTerminalSeenIsNil applies the IsNil predicate on the "stream_source_terminal_seen" field.
+func StreamSourceTerminalSeenIsNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldIsNull(FieldStreamSourceTerminalSeen))
+}
+
+// StreamSourceTerminalSeenNotNil applies the NotNil predicate on the "stream_source_terminal_seen" field.
+func StreamSourceTerminalSeenNotNil() predicate.ErrLog {
+	return predicate.ErrLog(sql.FieldNotNull(FieldStreamSourceTerminalSeen))
 }
 
 // And groups predicates with the AND operator between them.

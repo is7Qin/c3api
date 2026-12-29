@@ -4,6 +4,10 @@
 
 import { useTranslation } from 'react-i18next'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { AbortFilterUnavailable, ApiError, type ErrLogParams } from '@/lib/api/client'
 import { toast } from '@/components/ui/toast'
 import { fmtHitRate, fmtTps } from '@/components/fmt'
 import { copyText } from '@/components/key-box'
@@ -19,20 +23,106 @@ type RequestFormat = components['schemas']['RequestFormat']
 // 下拉与徽章对 timeout 行失效（文案取自 locales 的 errorType.timeout）。
 export type ErrorTypeKey = ErrorType | 'timeout'
 
-// 单一值域：usage_logs 与 err_logs 共用（P0-A 之后 usage_logs 承载**所有可计费
-// 错误行**——成功 none + 任一可计费失败类别 5xx/network/timeout/429/4xx/abort…，
-// 不再是 none/abort 的子集，故不再有第二个收窄列表）。
-export const ERROR_TYPES: readonly ErrorTypeKey[] = ['none', '429', '4xx', '5xx', 'network', 'timeout', 'auth', 'no_account', 'abort', 'billing']
+const ERROR_TYPES: readonly ErrorTypeKey[] = ['none', '429', '4xx', '5xx', 'network', 'timeout', 'auth', 'no_account', 'abort', 'billing']
+const VIEW_TYPES = {
+  usage: ERROR_TYPES,
+  errors: ERROR_TYPES.filter(type => type !== 'none' && type !== 'abort'),
+  aborts: ['abort'],
+  all: ERROR_TYPES.filter(type => type !== 'none'),
+} satisfies Record<string, readonly ErrorTypeKey[]>
+
+export type LogView = {
+  kind: keyof typeof VIEW_TYPES
+  types: readonly ErrorTypeKey[]
+  params: Pick<ErrLogParams, 'exclude_aborts' | 'error_type'>
+}
+
+// 一次生成下拉值域和有效查询；usage 有自己的精筛，不能继承异常视图的条件。
+export function logView(kind: LogView['kind'] = 'errors', type?: string): LogView {
+  const types = VIEW_TYPES[kind]
+  const error_type = kind === 'aborts' ? 'abort' : types.find(v => v === type)
+  const params: LogView['params'] = {}
+  if (kind === 'errors') params.exclude_aborts = true
+  if (error_type) params.error_type = error_type
+  return { kind, types, params }
+}
+
+type ViewProps = { view: LogView; onChange: (view: LogView) => void }
+
+export function LogViews({ view, onChange }: ViewProps) {
+  const { t } = useTranslation()
+  if (view.kind === 'usage') return null
+  // 中止视图的固定类别不是主动选择的精筛，离开时解除。
+  const type = view.kind === 'aborts' ? undefined : view.params.error_type
+  return (
+    <div role="group" aria-label={t('logs.tab.errors')} className="flex flex-wrap gap-1.5">
+      {(['errors', 'aborts', 'all'] as const).map(kind => (
+        <Button key={kind} type="button" size="sm" variant={kind === view.kind ? 'default' : 'outline'}
+          aria-pressed={kind === view.kind} onClick={() => onChange(logView(kind, type))}>
+          {t(`logs.view.${kind}`)}
+        </Button>
+      ))}
+    </div>
+  )
+}
+
+export function LogTypeSelect({ view, onChange }: ViewProps) {
+  const { t } = useTranslation()
+  const all = '__all__'
+  const items = Object.fromEntries([[all, t('logs.filter.all')], ...view.types.map(type => [type, t(`errorType.${type}`)])])
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor="log-type">{t('logs.filter.errorType')}</Label>
+      <Select items={items} value={view.params.error_type ?? all} disabled={view.kind === 'aborts'}
+        onValueChange={v => onChange(logView(view.kind, v))}>
+        <SelectTrigger id="log-type" className="w-full"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value={all} label={items[all]}>{items[all]}</SelectItem>
+          {view.types.map(type => <SelectItem key={type} value={type} label={items[type]}>{items[type]}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
+
+// 只认窗口拒绝码；不能让未校验的 reason 进入翻译键。
+const WINDOW_REJECTIONS: readonly string[] = ['raw_horizon', 'cube_horizon', 'window_too_long', 'window_invalid', 'window_ambiguous']
+
+export function LogLoadError({ error, view, onChange }: ViewProps & { error: unknown }) {
+  const { t } = useTranslation()
+  const rejected = error instanceof ApiError && (error.status === 400 || error.status === 422)
+  if (rejected && error.reason && WINDOW_REJECTIONS.includes(error.reason)) {
+    const days = error.retentionDays
+    const horizon = error.reason === 'raw_horizon' || error.reason === 'cube_horizon'
+    return (
+      <p role="alert" className="text-sm text-destructive">
+        {t(`stats.window.reason.${error.reason}`)}
+        {horizon && typeof days === 'number' && Number.isSafeInteger(days) && days > 0 && ` (${t('orgUsage.daysOption', { days })})`}
+      </p>
+    )
+  }
+  // 旧节点也可能直接拒绝参数；仅凭状态码不据此断言版本。
+  const unavailable = error instanceof AbortFilterUnavailable
+  if (view.params.exclude_aborts && (unavailable || rejected)) {
+    return (
+      <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+        {t(unavailable ? 'logs.view.unsupported' : 'logs.view.rejected')}
+        <Button type="button" size="sm" variant="outline" onClick={() => onChange(logView('all'))}>
+          {t('logs.view.showAll')}
+        </Button>
+      </div>
+    )
+  }
+  return <p role="alert" className="text-sm text-destructive">{t('common.loadFailed', { message: (error as Error).message })}</p>
+}
 
 const ERROR_META: Record<ErrorTypeKey, string> = {
   none: 'bg-emerald-500/10 text-emerald-600 dark:bg-emerald-400/10 dark:text-emerald-400',
   '4xx': 'bg-yellow-500/10 text-yellow-600 dark:bg-yellow-400/10 dark:text-yellow-400',
   '5xx': 'bg-red-500/10 text-red-600 dark:bg-red-400/10 dark:text-red-400',
   network: 'bg-red-500/10 text-red-600 dark:bg-red-400/10 dark:text-red-400',
-  // timeout 与 network/abort 同属失败但语义不同（上游零产出 vs 传输断开 vs
-  // 客户端结束）——用琥珀色区分，便于 ops 一眼分辨「罚错人」的形态。
   timeout: 'bg-amber-500/10 text-amber-600 dark:bg-amber-400/10 dark:text-amber-400',
-  abort: 'bg-red-500/10 text-red-600 dark:bg-red-400/10 dark:text-red-400',
+  abort: 'border-border bg-muted text-foreground',
   '429': 'bg-orange-500/10 text-orange-600 dark:bg-orange-400/10 dark:text-orange-400',
   auth: 'bg-muted text-muted-foreground',
   no_account: 'bg-muted text-muted-foreground',
@@ -65,9 +155,7 @@ export function CommitStateBadge({ state }: { state?: string | null }) {
   return <Badge className={COMMIT_META[state] ?? 'bg-muted text-muted-foreground'}>{label}</Badge>
 }
 
-// 「流中断」判据（spec §5.2）：已交付的失败 = commit_state ∈ {sent_ambiguous,
-// response_started} ∧ error_type ≠ none。commit_state 为
-// null（未知）不算流中断。
+// 仅本页的辅助过滤：非成功且有业务交付标记，不据此推断中止或原因。
 export const STREAM_BROKEN_COMMIT_STATES: readonly string[] = ['sent_ambiguous', 'response_started']
 
 export const isStreamBroken = (l: { commit_state?: string | null; ErrorType?: ErrorType }): boolean =>
@@ -129,6 +217,45 @@ export function CopyLogValue({ value, className }: { value?: string | null; clas
       {value}
     </button>
   )
+}
+
+// 分面白名单：未知值既不回显也不参与拼接翻译键；个人面不解释管理端专属信号。
+const COMMON_SIGNALS = { request_canceled: true, request_deadline: true, downstream_io_error: true }
+const STREAM_SIGNALS = {
+  admin: {
+    ...COMMON_SIGNALS, write_budget_claimed: true, sdk_read_canceled: true,
+    source_read_canceled: true, gateway_budget_expired: true,
+  } satisfies Record<components['schemas']['ErrLogStream']['signals'][number], boolean>,
+  user: {
+    ...COMMON_SIGNALS, write_interrupted: true, read_canceled: true, time_budget_expired: true,
+  } satisfies Record<components['schemas']['UserErrLogStream']['signals'][number], boolean>,
+}
+
+type DetailProps =
+  | { audience: 'admin'; row: components['schemas']['ErrLog'] }
+  | { audience: 'user'; row: components['schemas']['UserErrLog'] }
+
+export function LogDetails({ audience, row }: DetailProps) {
+  const { t, i18n } = useTranslation()
+  const { stream } = row
+  const aborted = row.ErrorType === 'abort'
+  if (!aborted && !stream) return <CopyLogValue value={row.ErrorMessage} />
+
+  const signals = (Array.isArray(stream?.signals) ? stream.signals : [])
+    .filter(s => typeof s === 'string' && Object.hasOwn(STREAM_SIGNALS[audience], s))
+    .map(s => t(`logs.signals.${s}`)).join(' · ')
+  const message = aborted
+    ? signals || t('logs.stream.unconfirmed')
+    : [row.ErrorMessage, signals].filter(Boolean).join('\n')
+  const bytes = stream?.business_bytes
+  const terminal = stream?.source_terminal_seen
+  const written = typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0
+    ? t('logs.stream.written', { bytes: bytes.toLocaleString(i18n.language) })
+    : t('logs.stream.unmeasured')
+  const state = typeof terminal !== 'boolean' ? t('logs.stream.unknown') : terminal ? t('logs.stream.seen') : t('logs.stream.unseen')
+  // 可见文本、悬停、辅助名称和剪贴板共享同一串，不再从 ErrorMessage 单独取值。
+  const value = [message, `${written} · ${state}`].filter(Boolean).join('\n')
+  return <CopyLogValue value={value} className="w-[min(23rem,70vw)] whitespace-pre-line text-foreground tabular-nums [overflow-wrap:anywhere]" />
 }
 
 // REQUEST_ID_SHOWN_CHARS 请求 ID 的短展示长度（spec 2026-11-18 §4bis：日志页两个

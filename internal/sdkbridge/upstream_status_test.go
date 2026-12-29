@@ -5,6 +5,7 @@
 package sdkbridge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -284,6 +285,62 @@ func TestResponsesFallbackReadAuthority(t *testing.T) {
 		resp.StatusCode = http.StatusForbidden
 		run()
 		require.Same(t, b, got.Body)
+	}
+}
+
+func TestManagedWSReadCancellation(t *testing.T) {
+	for _, mode := range []string{"ws", "1009", "426", "http"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !isWebsocketUpgrade(r) {
+					_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					return
+				}
+				if mode == "426" {
+					w.WriteHeader(http.StatusUpgradeRequired)
+					return
+				}
+				c, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				if _, _, err = c.Read(r.Context()); err == nil && mode == "1009" {
+					_ = c.Close(websocket.StatusMessageTooBig, "")
+					return
+				}
+				_, _, _ = c.Read(r.Context()) // no frame before cancellation
+			}))
+			defer srv.Close()
+			a := transportTestCodex(t, srv.URL)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			tr := domain.CodexResponsesTransportWS
+			if mode == "http" {
+				tr = domain.CodexResponsesTransportHTTP
+			}
+			resp, err := a.StreamBodyPrepared(ctx, mustPrepare(t, a, transportTestCred()), a.DirectEgress(), []byte(`{"model":"gpt-5.6","input":[]}`), codexsdk.Identity{}, tr)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			ws := mode == "ws"
+			if ws {
+				cancel()
+				_, readErr := io.ReadAll(resp.Body)
+				require.ErrorIs(t, readErr, context.Canceled)
+				require.True(t, ManagedWSReadCancellation(resp.Body, readErr))
+			} else {
+				require.Equal(t, mode == "1009", ManagedWSBody(resp.Body))
+				data, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, "data: [DONE]\n\n", string(data))
+			}
+			wrapped := fmt.Errorf("read: %w", context.Canceled)
+			require.Equal(t, ws, ManagedWSReadCancellation(resp.Body, context.Canceled))
+			require.Equal(t, ws, ManagedWSReadCancellation(resp.Body, wrapped))
+			for _, other := range []error{nil, errors.New("context canceled"), context.DeadlineExceeded, fmt.Errorf("prior: %w", wrapped), errors.Join(context.Canceled, io.ErrClosedPipe)} {
+				require.False(t, ManagedWSReadCancellation(resp.Body, other))
+			}
+		})
 	}
 }
 

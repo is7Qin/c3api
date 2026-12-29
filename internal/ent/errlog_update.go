@@ -382,6 +382,80 @@ func (_u *ErrLogUpdate) SetNillableCreatedAt(v *time.Time) *ErrLogUpdate {
 	return _u
 }
 
+// SetStreamSignals sets the "stream_signals" field.
+func (_u *ErrLogUpdate) SetStreamSignals(v int16) *ErrLogUpdate {
+	_u.mutation.ResetStreamSignals()
+	_u.mutation.SetStreamSignals(v)
+	return _u
+}
+
+// SetNillableStreamSignals sets the "stream_signals" field if the given value is not nil.
+func (_u *ErrLogUpdate) SetNillableStreamSignals(v *int16) *ErrLogUpdate {
+	if v != nil {
+		_u.SetStreamSignals(*v)
+	}
+	return _u
+}
+
+// AddStreamSignals adds value to the "stream_signals" field.
+func (_u *ErrLogUpdate) AddStreamSignals(v int16) *ErrLogUpdate {
+	_u.mutation.AddStreamSignals(v)
+	return _u
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (_u *ErrLogUpdate) ClearStreamSignals() *ErrLogUpdate {
+	_u.mutation.ClearStreamSignals()
+	return _u
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (_u *ErrLogUpdate) SetStreamBusinessBytes(v int64) *ErrLogUpdate {
+	_u.mutation.ResetStreamBusinessBytes()
+	_u.mutation.SetStreamBusinessBytes(v)
+	return _u
+}
+
+// SetNillableStreamBusinessBytes sets the "stream_business_bytes" field if the given value is not nil.
+func (_u *ErrLogUpdate) SetNillableStreamBusinessBytes(v *int64) *ErrLogUpdate {
+	if v != nil {
+		_u.SetStreamBusinessBytes(*v)
+	}
+	return _u
+}
+
+// AddStreamBusinessBytes adds value to the "stream_business_bytes" field.
+func (_u *ErrLogUpdate) AddStreamBusinessBytes(v int64) *ErrLogUpdate {
+	_u.mutation.AddStreamBusinessBytes(v)
+	return _u
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (_u *ErrLogUpdate) ClearStreamBusinessBytes() *ErrLogUpdate {
+	_u.mutation.ClearStreamBusinessBytes()
+	return _u
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (_u *ErrLogUpdate) SetStreamSourceTerminalSeen(v bool) *ErrLogUpdate {
+	_u.mutation.SetStreamSourceTerminalSeen(v)
+	return _u
+}
+
+// SetNillableStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field if the given value is not nil.
+func (_u *ErrLogUpdate) SetNillableStreamSourceTerminalSeen(v *bool) *ErrLogUpdate {
+	if v != nil {
+		_u.SetStreamSourceTerminalSeen(*v)
+	}
+	return _u
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (_u *ErrLogUpdate) ClearStreamSourceTerminalSeen() *ErrLogUpdate {
+	_u.mutation.ClearStreamSourceTerminalSeen()
+	return _u
+}
+
 // Mutation returns the ErrLogMutation object of the builder.
 func (_u *ErrLogUpdate) Mutation() *ErrLogMutation {
 	return _u.mutation
@@ -540,6 +614,30 @@ func (_u *ErrLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(errlog.FieldCreatedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.StreamSignals(); ok {
+		_spec.SetField(errlog.FieldStreamSignals, field.TypeInt16, value)
+	}
+	if value, ok := _u.mutation.AddedStreamSignals(); ok {
+		_spec.AddField(errlog.FieldStreamSignals, field.TypeInt16, value)
+	}
+	if _u.mutation.StreamSignalsCleared() {
+		_spec.ClearField(errlog.FieldStreamSignals, field.TypeInt16)
+	}
+	if value, ok := _u.mutation.StreamBusinessBytes(); ok {
+		_spec.SetField(errlog.FieldStreamBusinessBytes, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedStreamBusinessBytes(); ok {
+		_spec.AddField(errlog.FieldStreamBusinessBytes, field.TypeInt64, value)
+	}
+	if _u.mutation.StreamBusinessBytesCleared() {
+		_spec.ClearField(errlog.FieldStreamBusinessBytes, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.StreamSourceTerminalSeen(); ok {
+		_spec.SetField(errlog.FieldStreamSourceTerminalSeen, field.TypeBool, value)
+	}
+	if _u.mutation.StreamSourceTerminalSeenCleared() {
+		_spec.ClearField(errlog.FieldStreamSourceTerminalSeen, field.TypeBool)
 	}
 	if _node, err = sqlgraph.UpdateNodes(ctx, _u.driver, _spec); err != nil {
 		if _, ok := err.(*sqlgraph.NotFoundError); ok {
@@ -915,6 +1013,80 @@ func (_u *ErrLogUpdateOne) SetNillableCreatedAt(v *time.Time) *ErrLogUpdateOne {
 	return _u
 }
 
+// SetStreamSignals sets the "stream_signals" field.
+func (_u *ErrLogUpdateOne) SetStreamSignals(v int16) *ErrLogUpdateOne {
+	_u.mutation.ResetStreamSignals()
+	_u.mutation.SetStreamSignals(v)
+	return _u
+}
+
+// SetNillableStreamSignals sets the "stream_signals" field if the given value is not nil.
+func (_u *ErrLogUpdateOne) SetNillableStreamSignals(v *int16) *ErrLogUpdateOne {
+	if v != nil {
+		_u.SetStreamSignals(*v)
+	}
+	return _u
+}
+
+// AddStreamSignals adds value to the "stream_signals" field.
+func (_u *ErrLogUpdateOne) AddStreamSignals(v int16) *ErrLogUpdateOne {
+	_u.mutation.AddStreamSignals(v)
+	return _u
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (_u *ErrLogUpdateOne) ClearStreamSignals() *ErrLogUpdateOne {
+	_u.mutation.ClearStreamSignals()
+	return _u
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (_u *ErrLogUpdateOne) SetStreamBusinessBytes(v int64) *ErrLogUpdateOne {
+	_u.mutation.ResetStreamBusinessBytes()
+	_u.mutation.SetStreamBusinessBytes(v)
+	return _u
+}
+
+// SetNillableStreamBusinessBytes sets the "stream_business_bytes" field if the given value is not nil.
+func (_u *ErrLogUpdateOne) SetNillableStreamBusinessBytes(v *int64) *ErrLogUpdateOne {
+	if v != nil {
+		_u.SetStreamBusinessBytes(*v)
+	}
+	return _u
+}
+
+// AddStreamBusinessBytes adds value to the "stream_business_bytes" field.
+func (_u *ErrLogUpdateOne) AddStreamBusinessBytes(v int64) *ErrLogUpdateOne {
+	_u.mutation.AddStreamBusinessBytes(v)
+	return _u
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (_u *ErrLogUpdateOne) ClearStreamBusinessBytes() *ErrLogUpdateOne {
+	_u.mutation.ClearStreamBusinessBytes()
+	return _u
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (_u *ErrLogUpdateOne) SetStreamSourceTerminalSeen(v bool) *ErrLogUpdateOne {
+	_u.mutation.SetStreamSourceTerminalSeen(v)
+	return _u
+}
+
+// SetNillableStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field if the given value is not nil.
+func (_u *ErrLogUpdateOne) SetNillableStreamSourceTerminalSeen(v *bool) *ErrLogUpdateOne {
+	if v != nil {
+		_u.SetStreamSourceTerminalSeen(*v)
+	}
+	return _u
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (_u *ErrLogUpdateOne) ClearStreamSourceTerminalSeen() *ErrLogUpdateOne {
+	_u.mutation.ClearStreamSourceTerminalSeen()
+	return _u
+}
+
 // Mutation returns the ErrLogMutation object of the builder.
 func (_u *ErrLogUpdateOne) Mutation() *ErrLogMutation {
 	return _u.mutation
@@ -1103,6 +1275,30 @@ func (_u *ErrLogUpdateOne) sqlSave(ctx context.Context) (_node *ErrLog, err erro
 	}
 	if value, ok := _u.mutation.CreatedAt(); ok {
 		_spec.SetField(errlog.FieldCreatedAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.StreamSignals(); ok {
+		_spec.SetField(errlog.FieldStreamSignals, field.TypeInt16, value)
+	}
+	if value, ok := _u.mutation.AddedStreamSignals(); ok {
+		_spec.AddField(errlog.FieldStreamSignals, field.TypeInt16, value)
+	}
+	if _u.mutation.StreamSignalsCleared() {
+		_spec.ClearField(errlog.FieldStreamSignals, field.TypeInt16)
+	}
+	if value, ok := _u.mutation.StreamBusinessBytes(); ok {
+		_spec.SetField(errlog.FieldStreamBusinessBytes, field.TypeInt64, value)
+	}
+	if value, ok := _u.mutation.AddedStreamBusinessBytes(); ok {
+		_spec.AddField(errlog.FieldStreamBusinessBytes, field.TypeInt64, value)
+	}
+	if _u.mutation.StreamBusinessBytesCleared() {
+		_spec.ClearField(errlog.FieldStreamBusinessBytes, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.StreamSourceTerminalSeen(); ok {
+		_spec.SetField(errlog.FieldStreamSourceTerminalSeen, field.TypeBool, value)
+	}
+	if _u.mutation.StreamSourceTerminalSeenCleared() {
+		_spec.ClearField(errlog.FieldStreamSourceTerminalSeen, field.TypeBool)
 	}
 	_node = &ErrLog{config: _u.config}
 	_spec.Assign = _node.assignValues

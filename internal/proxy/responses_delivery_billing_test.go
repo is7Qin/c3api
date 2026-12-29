@@ -150,10 +150,17 @@ func TestResponsesDeliveryBilling(t *testing.T) {
 						require.Len(t, used, 1)
 						l = used[0]
 						require.Equal(t, domain.ErrNone, l.ErrorType)
+						require.Nil(t, l.Stream)
 					} else {
 						require.Len(t, errs, 1)
 						l = errs[0]
 						require.Equal(t, domain.ErrAbort, l.ErrorType)
+						mask := domain.StreamSignals(4)
+						if c.name == "disconnect" {
+							mask = 1
+						}
+						early := c.name == "prefix_one" && (pre.name == "pair" || pre.name == "overflow")
+						requireStreamObservation(t, l, mask, max(0, len(c.want)-len(pre.wire)), new(!early && tc.first != tool))
 					}
 					requireCommitState(t, l, c.commit)
 					require.EqualValues(t, 1, l.KeyID)

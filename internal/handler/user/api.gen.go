@@ -197,6 +197,16 @@ const (
 	Months SubscriptionPlanPeriodKind = "months"
 )
 
+// Defines values for UserErrLogStreamSignals.
+const (
+	DownstreamIoError UserErrLogStreamSignals = "downstream_io_error"
+	ReadCanceled      UserErrLogStreamSignals = "read_canceled"
+	RequestCanceled   UserErrLogStreamSignals = "request_canceled"
+	RequestDeadline   UserErrLogStreamSignals = "request_deadline"
+	TimeBudgetExpired UserErrLogStreamSignals = "time_budget_expired"
+	WriteInterrupted  UserErrLogStreamSignals = "write_interrupted"
+)
+
 // Defines values for UserRole.
 const (
 	UserRolePlatformAdmin UserRole = "platform_admin"
@@ -1177,10 +1187,31 @@ type UserErrLog struct {
 
 	// CommitState 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判
 	CommitState *string `json:"commit_state"`
+
+	// Stream 本次流式失败的公开观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。
+	Stream *UserErrLogStream `json:"stream,omitempty"`
 }
+
+// UserErrLogStream 本次流式失败的公开观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。
+type UserErrLogStream struct {
+	// BusinessBytes 已写出业务字节（不含前导、心跳及补错），不保证收到；null = 未测量
+	BusinessBytes *int64 `json:"business_bytes"`
+
+	// Signals 按下列顺序返回；空数组表示没有已确认的已知信号。
+	Signals []UserErrLogStreamSignals `json:"signals"`
+
+	// SourceTerminalSeen 是否已见完整源终态标记，不表示成功或送达；null = 未知或不适用
+	SourceTerminalSeen *bool `json:"source_terminal_seen"`
+}
+
+// UserErrLogStreamSignals defines model for UserErrLogStream.Signals.
+type UserErrLogStreamSignals string
 
 // UserErrLogsResponse defines model for UserErrLogsResponse.
 type UserErrLogsResponse struct {
+	// AbortsExcluded 仅实际排除中止时返回 true
+	AbortsExcluded bool `json:"aborts_excluded,omitempty"`
+
 	// NextCursor 下一页游标（本页最后一条 id）；null = 无更多行
 	NextCursor *int64       `json:"next_cursor"`
 	Rows       []UserErrLog `json:"rows"`
@@ -1414,6 +1445,9 @@ type UserUsageLog struct {
 	PayerIsOrg *bool `json:"payer_is_org,omitempty"`
 }
 
+// ExcludeAborts defines model for ExcludeAborts.
+type ExcludeAborts = bool
+
 // StatsTimezone defines model for StatsTimezone.
 type StatsTimezone = string
 
@@ -1433,8 +1467,11 @@ type GetUserErrLogsParams struct {
 	Format     *RequestFormat `form:"format,omitempty" json:"format,omitempty"`
 	StatusCode *int           `form:"status_code,omitempty" json:"status_code,omitempty"`
 	ErrorType  *string        `form:"error_type,omitempty" json:"error_type,omitempty"`
-	From       time.Time      `form:"from" json:"from"`
-	To         time.Time      `form:"to" json:"to"`
+
+	// ExcludeAborts 排除中止后再分页。与 error_type=abort 同传 true 返回 400；缺省或 false 不排除。
+	ExcludeAborts *ExcludeAborts `form:"exclude_aborts,omitempty" json:"exclude_aborts,omitempty"`
+	From          time.Time      `form:"from" json:"from"`
+	To            time.Time      `form:"to" json:"to"`
 }
 
 // GetUserKeysParams defines parameters for GetUserKeys.
@@ -2309,6 +2346,14 @@ func (siw *ServerInterfaceWrapper) GetUserErrLogs(w http.ResponseWriter, r *http
 	err = runtime.BindQueryParameter("form", true, false, "error_type", r.URL.Query(), &params.ErrorType)
 	if err != nil {
 		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "error_type", Err: err})
+		return
+	}
+
+	// ------------- Optional query parameter "exclude_aborts" -------------
+
+	err = runtime.BindQueryParameter("form", true, false, "exclude_aborts", r.URL.Query(), &params.ExcludeAborts)
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "exclude_aborts", Err: err})
 		return
 	}
 

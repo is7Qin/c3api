@@ -32,7 +32,7 @@ const attemptLogMigrationVersion int64 = 3
 
 // attemptLogOrdinalAlter 0003 对 err_logs 的唯一改动（逐字：类型与可空性都算）。
 //
-// err_logs 的「当前形状」= 0001 + 这条 ALTER：`errLogColumnDefs` 是 0001 的
+// err_logs 的 0003 形状 = 0001 + 这条 ALTER：`errLogColumnDefs` 是 0001 的
 // 生成器输入，**不得**把它加进去（那会让已冻结的 0001 漂移、账本 checksum 对
 // 不上）。可空是语义的一部分：循环不可见的 err_logs 行（本地拒绝 / 已交付失败）
 // 没有序号，强制造值就是编数据——所以这里钉 NULL，不是 NOT NULL。
@@ -101,7 +101,7 @@ func TestAttemptLogMigrationMatchesRuntimeDDL(t *testing.T) {
 // TestAttemptLogMigrationAddsErrLogOrdinal 钉住 0003 对 err_logs 的唯一改动：
 // 逐字 ALTER 文本（列名 + smallint + NULL）。
 //
-// 「err_logs 的当前形状」是 0001 ∪ 0003 两处文本的并集，而不是某个 Go 常量——
+// 「err_logs 的当前形状」是 0001 ∪ 0003 ∪ 0026 的并集，而不是某个 Go 常量——
 // 常量若跟着加列，0001 的 checksum 就会漂移。列真的存在且可空由 PG 用例
 // （attemptlog_repo_pg_test）钉。
 func TestAttemptLogMigrationAddsErrLogOrdinal(t *testing.T) {

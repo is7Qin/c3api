@@ -484,8 +484,9 @@ type codexStreamSample struct {
 	seenData       bool // includes held and mapper-dropped data, even [DONE]
 	canOpen        bool // dispatch scope present and first non-comment event still pending
 	usageTaken     bool
-	terminal       codexStreamTerminal // source evidence, independent of mapper.Done
-	canConfirm     bool                // an earlier refusal disarms review, not delivery
+	terminal       codexStreamTerminal   // first nominated terminal, independent of mapper.Done
+	sourceTerminal domain.StreamTerminal // diagnostics also see frames intercepted before nomination
+	canConfirm     bool                  // an earlier refusal disarms review, not delivery
 	veto           bool
 }
 
@@ -736,7 +737,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, opts)
 	write.out = out
-	var sample codexStreamSample
+	sample := codexStreamSample{sourceTerminal: domain.StreamTerminalUnseen}
 	check := scheduler.QuotaCheckFor(sel)
 	sample.canConfirm = check != nil
 	sample.canOpen = delivery.scope != nil
@@ -751,8 +752,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		Output:   out,
 		Terminal: plan.finish,
 		ProcessFrame: func(ev sserelay.Event, state sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
-			pending := sample.canConfirm && !sample.terminal.seen
+			pending := sample.canConfirm && !sample.terminal.seen()
 			info, cancelled := classifyResponsesSource(ev, pending)
+			if info.Terminal {
+				sample.sourceTerminal = domain.StreamTerminalSeen
+			}
 			// The SSE name can independently declare cancellation, even on a delta.
 			if pending && (info.FailureEvent || cancelled || string(ev.Event) == "response.cancelled") {
 				sample.canConfirm = false
@@ -774,7 +778,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 					}
 				}
 				if q := sdkbridge.ResponsesStreamQuota(resp, ev.Data); q.QuotaReason != "" || q.Unsafe {
-					if sample.terminal.completed || direct && sample.terminal.seen || terminalDone != nil && terminalDone() {
+					if sample.terminal.completed() || direct && sample.terminal.seen() || terminalDone != nil && terminalDone() {
 						// A read error in this same batch skips the relay's final drain.
 						return nil, sserelay.Drop, out.DrainFlush()
 					}
@@ -843,7 +847,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 			action := sserelay.Write
 			if direct {
-				seen := sample.terminal.seen
+				seen := sample.terminal.seen()
 				action = sample.opening.action(ev, info, state, frame, drop, info.Terminal && !seen, seen)
 				if action == sserelay.Write {
 					return frame, action, nil // no prefix accounting on ordinary deltas
@@ -884,7 +888,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// immediate close: a masking ctx.Err cannot, and normalizeResponseRead
 		// skips write failures. The SDK can mark even a non-refusal close unsafe.
 		reviewSIWC = closeLog.immediate && closeLog.closed.code == 1011 && !closeLog.closed.content &&
-			sample.reviewable && !sample.terminal.seen && !read.recognized && read.advice.Forbidden &&
+			sample.reviewable && !sample.terminal.seen() && !read.recognized && read.advice.Forbidden &&
 			(read.state.Delivery != sserelay.DeliveryPrelude || sample.opening.stage == openingBound) &&
 			result.ReadErr != nil && sdkbridge.ManagedWSBody(resp.Body) &&
 			sdkbridge.ResponsesReadRejection(resp.Body, result.ReadErr) == (sdkbridge.QuotaRejection{}) &&
@@ -904,6 +908,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			out.Finish()
 		}
 	}
+	source := sampleStreamSource(result, sample.sourceTerminal, resp.Body)
 	upstream.close()
 	if read.fatal != nil {
 		p.codex.FatalPrepared(prep, read.fatal)
@@ -961,6 +966,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				exit = read.localExit()
 			}
 		}
+		// Freeze after the final ingress decision, before any synchronous
+		// diagnostics or response write can change the observed contexts.
+		observation := source.freeze(r.Context(), ctx, read.state)
 		closeLog.debug(p.log)
 		if quota == (sdkbridge.QuotaRejection{}) && readErr != nil {
 			p.riskHTTPError(ctx, sel.AccountID, reqModel, readErr, nil)
@@ -973,6 +981,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 					h.reviewDone = ctx.Done() // other routes seal and cancel before recording
 				}
 			}
+			owner := delivery.scope
+			if !direct { // conversions own their writer but still have a dispatch
+				owner = dispatchFromContext(ctx)
+			}
+			owner.carryStreamObservation(observation)
 			return read.returnFailure(ctx, delivery, route, usage, ttft, direct)
 		}
 		canWrite := exit == streamExitCommitted && !read.gatewayExpired && (!read.wsRefusal || ctx.Err() == nil)
@@ -993,6 +1006,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			emitCodexOutcome(ctx, p, sel, o, nil)
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, http.StatusOK, domain.ErrAbort, ut, start))
 			l.TTFTMS = ttft
+			l.Stream = observation
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
 		}
@@ -1003,12 +1017,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		f, health := read.localFailure(exit, err, upstreamKeyOf(sel))
 		if f.ET == domain.ErrAbort {
-			if writeFailed {
-				err = read.state.IOErr
-			} else if read.ingressDeadline {
-				err = context.DeadlineExceeded
-			}
-			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
+			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), observation)
 			return 0, nil, true, nil
 		}
 		if canWrite {
@@ -1049,6 +1058,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
 		l.TTFTMS = ttft
+		l.Stream = observation
 		l.ErrorMessage = f.message()
 		p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 		// Only this exchange can attest the bounded scalars. A plain HTTP
@@ -1070,7 +1080,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 	if check != nil {
 		delivered := read.through || !direct && read.state.Delivery == sserelay.DeliveryBusiness
-		check.Finish(ctx, sample.terminal.completed && sample.canConfirm && delivered && !read.state.WriteFailed)
+		check.Finish(ctx, sample.terminal.completed() && sample.canConfirm && delivered && !read.state.WriteFailed)
 	}
 	return http.StatusOK, nil, true, nil
 }
@@ -1148,14 +1158,27 @@ func (o *codexConvertedOutput) LogFormat() domain.RequestFormat {
 
 // Only the first complete source terminal decides completion. Later frames,
 // usage from an unterminated event and a mapper's synthetic EOF cannot revise it.
-type codexStreamTerminal struct{ seen, completed bool }
+type codexStreamTerminal uint8
+
+const (
+	codexTerminalUnseen codexStreamTerminal = iota
+	codexTerminalOther                      // failed or incomplete
+	codexTerminalCompleted
+)
+
+func (t codexStreamTerminal) seen() bool      { return t != codexTerminalUnseen }
+func (t codexStreamTerminal) completed() bool { return t == codexTerminalCompleted }
 
 func (t *codexStreamTerminal) observe(info responsesFrameInfo) bool {
-	if info.Terminal && !t.seen {
-		t.seen, t.completed = true, info.Completed
-		return t.completed
+	if !info.Terminal || t.seen() {
+		return false
 	}
-	return false
+	if info.Completed {
+		*t = codexTerminalCompleted
+	} else {
+		*t = codexTerminalOther
+	}
+	return info.Completed
 }
 
 // codexStreamPlan 描述 codex responses 流式下行：直连 verbatim 或经协议转换适配

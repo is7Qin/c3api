@@ -41,35 +41,42 @@ func newEmptyDB(t *testing.T) *sql.DB {
 }
 
 func TestOrderCheckoutExpiryMigrationPG(t *testing.T) {
+	require.Equal(t, int64(27), RequiredVersion)
 	ctx := t.Context()
 	db := newEmptyDB(t)
-	_, err := Up(ctx, db, UpOptions{Target: 25, AllowContract: true})
+	_, err := Up(ctx, db, UpOptions{Target: 26, AllowContract: true})
 	require.NoError(t, err)
+	require.False(t, relationColumnExists(t, db, "orders", "checkout_expires_at"))
+	old, err := Verify(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, ModeReadonly, Decide(old).Mode)
 	execScript(t, db, `INSERT INTO public.orders
 		(out_trade_no, user_id, provider, account_key, credit_milli, pay_minor, currency,
 		 rate_micro, pay_type, created_at, expires_at)
 		VALUES ('legacy', 1, 'epay_v2', 'old', 1000000000, 100, 'USD', 1000000, 'alipay',
 		        '2026-08-01 00:00:00+00', '2026-08-01 00:30:00+00')`)
 
-	up, err := Up(ctx, db, UpOptions{Target: 26})
+	up, err := Up(ctx, db, UpOptions{Target: 27})
 	require.NoError(t, err)
+	require.Equal(t, int64(26), up.From)
 	require.Len(t, up.Applied, 1)
 	require.Equal(t, PhaseExpand, up.Applied[0].Phase)
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
-	require.Equal(t, int64(26), verdict.DBHead)
+	require.Equal(t, ModeServe, Decide(verdict).Mode)
+	require.Equal(t, int64(27), verdict.DBHead)
 	require.Equal(t, int64(24), verdict.DBContract)
 	require.Equal(t, []int64{16, 25}, NeedsZeroInstances())
 	requireInt(t, db, `SELECT count(*) FROM information_schema.columns
 		WHERE table_schema='public' AND table_name='orders' AND column_name='checkout_expires_at'
 		AND data_type='timestamp with time zone' AND is_nullable='YES' AND column_default IS NULL`, 1, "收银台截止时间可空且无默认值")
-	const legacy = `SELECT count(*) FROM public.orders WHERE out_trade_no='legacy' AND trade_no IS NULL
+	const legacy = `SELECT count(*) FROM public.orders WHERE out_trade_no='legacy' AND provider='epay_v2' AND trade_no IS NULL
 		AND expires_at='2026-08-01 00:30:00+00'`
 	requireInt(t, db, legacy+` AND checkout_expires_at IS NULL`, 1, "历史订单不回填，不改原始寿命")
 
 	down, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
-	require.Equal(t, int64(25), down.Head)
+	require.Equal(t, int64(26), down.Head)
 	require.False(t, relationColumnExists(t, db, "orders", "checkout_expires_at"))
 	requireInt(t, db, legacy, 1, "回退不改变历史订单")
 }
@@ -262,17 +269,17 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
 	require.Equal(t, head, verdict.DBHead)
-	require.Equal(t, int64(24), verdict.DBContract, "0025、0026 是 expand，最高的 contract 仍是 0024")
+	require.Equal(t, int64(24), verdict.DBContract, "0025…0027 是 expand，最高的 contract 仍是 0024")
 	require.Equal(t, verdict.BinaryContract, verdict.DBContract)
 	require.Equal(t, head, verdict.BinaryHead, "二进制 head 从内嵌迁移集推导，不写死")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0026"，而不是从 Head() 推导。0025 需要停机，不能直接 adopt。
+// 锚：tag 写死成当前 head 的 "0027"，而不是从 Head() 推导。0025 需要停机，不能直接 adopt。
 //
-// 0003 … 0025 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；它们的
-// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0026。0016 是纯数据迁移（金额
+// 0003 … 0026 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；它们的
+// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0027。0016 是纯数据迁移（金额
 // 单位 ×10000），它的快照**与 0015 逐字节相同**——两个文件都必须在，缺一个说明快照
 // 生成没跑全；而「相同」本身就是「0016 没混进 ALTER」的判据。
 //
@@ -288,16 +295,16 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(26), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(27), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	want, err := Snapshot("0026")
+	want, err := Snapshot("0027")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0026 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0026 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0026 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0027 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0027 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0027 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -547,9 +554,9 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	// 0014 price_cache_ttl + 0015 usage_log_cache_ttl + 0016 money_unit_scale +
 	// 0017 org_policy + 0018 usage_log_payer + 0019 org_funds + 0020 org_invites +
 	// 0021 org_reports + 0022 wallet_active_grant_index + 0023 subscription_core +
-	// 0024 subscription_contract + 0025 account_egress + 0026 order_checkout_expiry；
-	// 写死是有意的——这条断言同时钉住「head 的迁移集就是这二十六条」。
-	require.Equal(t, versionRange(1, 26), appliedVersions(t, db))
+	// 0024 subscription_contract + 0025 account_egress + 0026 stream_observation + 0027 order_checkout_expiry；
+	// 写死是有意的——这条断言同时钉住 head 的完整迁移集。
+	require.Equal(t, versionRange(1, 27), appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -1020,9 +1027,9 @@ func TestAdoptRefusesZeroInstanceDataMigration(t *testing.T) {
 			require.NotContains(t, err.Error(), "old unit")
 		}
 	}
-	// 0026 可收养（TestAdoptedBaselineCannotBeRolledBack 跑通正向路径），0025 仍必须拒绝。
+	// 0027 可收养（TestAdoptedBaselineCannotBeRolledBack 跑通正向路径），0025 仍必须拒绝。
 	_, tag := lastAdoptable(t)
-	require.Equal(t, "0026", tag)
+	require.Equal(t, "0027", tag)
 
 	// 拒绝发生在写入之前：账本仍不存在（或为空），数据一个字节都没动。
 	_, err = db.ExecContext(ctx, `SELECT count(*) FROM public.`+catalog.ControlTable)
@@ -1184,7 +1191,7 @@ func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	_, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 
-	for _, want := range []int64{26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
+	for _, want := range []int64{27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1244,6 +1251,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, int64(24), status.Pending[21].Version)
 	require.Equal(t, int64(25), status.Pending[22].Version)
 	require.Equal(t, int64(26), status.Pending[23].Version)
+	require.Equal(t, int64(27), status.Pending[24].Version)
 
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,
@@ -1251,7 +1259,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0026）的正反面证据（S2a + 后续 expand + 本树**三条** contract）：
+// head（0027）的正反面证据（S2a + 后续 expand + 本树**三条** contract）：
 //
 //	正面（expand 段 0003..0010）：升到 Target=10 ⇒ I2（catalog ⊇ **0002** 快照）+
 //	      I3（0003..0010 相对 0002 只加不删）、0003 的 attempt_logs 父表与
@@ -1302,8 +1310,9 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	      就是收紧（既有表的 UNIQUE + 既有外键的动作改写）——判据换成
 //	      「新对象确实加了」+「旧外键定义那一行确实被替换」。
 //	正面（0025，expand）：账号出口尾项与 BPS 凭据代际，catalog 与 0025 快照逐字节相等。
-//	正面（0026，expand）：订单只新增收银台截止时间，catalog 与 0026 快照逐字节相等。
-//	反面：down 两步逐次回到 0025、0024；再回滚 0024 = 三条索引消失、外键动作回到
+//	正面（0026，expand）：err_logs 只增三列。
+//	正面（0027，expand）：订单只新增收银台截止时间，catalog 与 0027 快照逐字节相等。
+//	反面：down 三步逐次回到 0026、0025、0024；再回滚 0024 = 三条索引消失、外键动作回到
 //	      NO ACTION、catalog **逐字节**回到 **at0023**；再 down 一步回滚 0023 = 订阅四表与
 //	      orders 四列消失、catalog **逐字节**回到 **at0022**；再 down 一步回滚 0022 = temp_balances
 //	      部分索引消失、catalog **逐字节**回到 **at0021**；再 down 一步回滚 0021 = 组织**小时桶分区
@@ -1344,7 +1353,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
 // 迁移。这里只证明「后续这些 expand 迁移」是纯 expand。
 //
-// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26）：
+// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26 → 27）：
 // 0011/0013/0024 是 contract，默认 `UpOptions` 会整批拒绝
 // （`TestUpRefusesContractWithoutOptIn`）；而
 // atExpand10 是 0011 的 down 唯一可比的锚、atExpand12 是 0013 的 down 的锚、atHead13 是
@@ -1364,7 +1373,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(26), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(27), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	// —— expand 段（第一段）：只跑 0001..0010，把 0011（contract）留到下一段显式确认 ——
 	expandRes, err := Up(ctx, db, UpOptions{Target: 10})
@@ -2080,19 +2089,33 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Empty(t, catalog.ExpandOnly(atHead24, atHead25))
 	require.NotEmpty(t, catalog.Missing(atHead25, atHead24))
 
-	// —— 0026（expand）：只有一个可空列，不新增索引 ——
-	headRes, err := Up(ctx, db, UpOptions{})
+	// —— 0026（expand）：只增加 err_logs 三列 ——
+	res26, err := Up(ctx, db, UpOptions{Target: 26})
 	require.NoError(t, err)
-	require.Equal(t, head, headRes.To)
-	require.Len(t, headRes.Applied, 1)
-	require.Equal(t, head, headRes.Applied[0].Version)
+	require.Equal(t, int64(26), res26.To)
+	require.Len(t, res26.Applied, 1)
+	require.Equal(t, int64(26), res26.Applied[0].Version)
 	atHead26, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	wantHead26, err := Snapshot("0026")
 	require.NoError(t, err)
 	require.Equal(t, wantHead26.Static, atHead26.Static)
 	require.Empty(t, catalog.ExpandOnly(atHead25, atHead26))
-	require.Len(t, catalog.Missing(atHead26, atHead25), 1)
+	require.Len(t, catalog.Missing(atHead26, atHead25), 3)
+
+	// —— 0027（expand）：只增加 orders 的一个可空列，不新增索引 ——
+	headRes, err := Up(ctx, db, UpOptions{})
+	require.NoError(t, err)
+	require.Equal(t, head, headRes.To)
+	require.Len(t, headRes.Applied, 1)
+	require.Equal(t, head, headRes.Applied[0].Version)
+	atHead27, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	wantHead27, err := Snapshot("0027")
+	require.NoError(t, err)
+	require.Equal(t, wantHead27.Static, atHead27.Static)
+	require.Empty(t, catalog.ExpandOnly(atHead26, atHead27))
+	require.Len(t, catalog.Missing(atHead27, atHead26), 1)
 
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
@@ -2102,6 +2125,14 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	// （expand 迁移默认不抬水位），两者相等只是在某些版本上碰巧成立。
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
+
+	rolled27, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled27.Rolled, 1)
+	require.Equal(t, int64(27), rolled27.Rolled[0].Version)
+	after0027, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, atHead26.Static, after0027.Static, "0027 的 down 必须逐字节恢复 0026")
 
 	rolled26, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -2662,7 +2693,7 @@ func containsString(haystack []string, needle string) bool {
 // 构造方式：先升到 head，再逐步 down 到 0007，写入三条 0007 时代的规则（两条绑分组、一条全账号），
 // 然后 up 到 **0010**——回填只在**这一刻**有机会发生，所以这条用例钉的就是
 // 真实升级路径，而不是手工 UPDATE 出来的形状；最后一段再 up 到 head
-// （0011…0026 一次应用），
+// （0011…0027 一次应用），
 // 证明两条 contract 之后 group_id 列
 // **真的没了**（spec §8.3 第 10
 // 行：这条断言从「必须保留」翻转成「必须不存在」），且 0012 的种子回填把 0010 的阈值
@@ -2677,7 +2708,8 @@ func TestProbeObserverMigration(t *testing.T) {
 		version int64
 		why     string
 	}{
-		{26, "先回滚 0026（收银台截止时间）以离开 head"},
+		{27, "先回滚 0027（收银台截止时间）以离开 head"},
+		{26, "再回滚 0026（流式观测）"},
 		{25, "再回滚 0025（账号出口与 BPS 凭据代际）"},
 		{24, "再回滚 0024（契约步：orders 三条索引 + temp_balances 外键动作）"},
 		{23, "再回滚 0023（订阅四表 + orders 四列）"},

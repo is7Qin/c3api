@@ -75,7 +75,10 @@ column|err_logs|attnum=15|name=latency_ms|type=bigint|notnull=true|identity=|gen
 column|err_logs|attnum=16|name=billing_tier|type=character varying|notnull=false|identity=|generated=|collation=|default=
 column|err_logs|attnum=17|name=created_at|type=timestamp with time zone|notnull=true|identity=|generated=|collation=|default=
 column|err_logs|attnum=18|name=attempt_ordinal|type=smallint|notnull=false|identity=|generated=|collation=|default=
+column|err_logs|attnum=19|name=stream_signals|type=smallint|notnull=false|identity=|generated=|collation=|default=
 column|err_logs|attnum=1|name=id|type=bigint|notnull=true|identity=|generated=|collation=|default=nextval('err_logs_id_seq'::regclass)
+column|err_logs|attnum=20|name=stream_business_bytes|type=bigint|notnull=false|identity=|generated=|collation=|default=
+column|err_logs|attnum=21|name=stream_source_terminal_seen|type=boolean|notnull=false|identity=|generated=|collation=|default=
 column|err_logs|attnum=2|name=request_id|type=character varying|notnull=true|identity=|generated=|collation=|default=
 column|err_logs|attnum=3|name=client_ip|type=text|notnull=false|identity=|generated=|collation=|default=
 column|err_logs|attnum=4|name=group_id|type=bigint|notnull=false|identity=|generated=|collation=|default=
@@ -162,7 +165,6 @@ column|orders|attnum=22|name=kind|type=text|notnull=true|identity=|generated=|co
 column|orders|attnum=23|name=subscription_id|type=bigint|notnull=false|identity=|generated=|collation=|default=
 column|orders|attnum=24|name=cycle_index|type=integer|notnull=false|identity=|generated=|collation=|default=
 column|orders|attnum=25|name=segment|type=integer|notnull=false|identity=|generated=|collation=|default=
-column|orders|attnum=26|name=checkout_expires_at|type=timestamp with time zone|notnull=false|identity=|generated=|collation=|default=
 column|orders|attnum=2|name=out_trade_no|type=character varying|notnull=true|identity=|generated=|collation=|default=
 column|orders|attnum=3|name=user_id|type=bigint|notnull=true|identity=|generated=|collation=|default=
 column|orders|attnum=4|name=provider|type=character varying|notnull=true|identity=|generated=|collation=|default=
