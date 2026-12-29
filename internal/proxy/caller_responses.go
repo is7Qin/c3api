@@ -113,13 +113,18 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			counts                     respStreamCounts
 			opening                    responsesOpening
 			contEnqueued, terminalSeen bool
+			sourceTerminal             domain.StreamTerminal
 		}
+		sample.sourceTerminal = domain.StreamTerminalUnseen
 		sample.counts.imgOn = respImageDetectOn(sel)
 		mapper := newResponseModelSSEMapper(sel.ClientResponseModel(reqModel))
 		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			ProcessFrame: func(ev sserelay.Event, state sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
 				if pe := sserelay.AsPayloadError(ev); pe != nil {
+					if sample.sourceTerminal != domain.StreamTerminalSeen {
+						sample.sourceTerminal = domain.StreamTerminalUnknown // intercepted before classification
+					}
 					return nil, sserelay.Drop, &responseFrameFailure{pe, responsePayloadPublic(ev, pe, upstreamKeyOf(sel))}
 				}
 				frame, drop := ev.Raw, false
@@ -129,6 +134,9 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				// 帧分类唯一一次（spec §4.10）：计数/终态/usage 三消费者共享同一
 				// 事实，不再逐消费者各扫一遍 type 键。
 				info := classifyResponsesFrame(ev)
+				if info.Terminal {
+					sample.sourceTerminal = domain.StreamTerminalSeen
+				}
 				// 宿主工具/图片计数先于一切（行为与 usage 嗅探无关）。
 				sample.counts.onFrame(info.Kind, ev.Data)
 				// 统一写出前采样 seam：TTFT/usage/图像计数 + 续接入队同点。
@@ -185,16 +193,20 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			facts.status = upstreamStatusOf(facts.err)
 		}
 		closeLog := facts.normalizeResponseRead()
+		source := sampleStreamSource(result, sample.sourceTerminal, nil)
 		upstream.close()
 		route := facts.finishRead(ctx, r.Context())
 		err = facts.err
+		var observation *domain.StreamObservation
 		if err != nil {
+			observation = source.freeze(r.Context(), ctx, facts.state)
 			closeLog.debug(p.log)
 		}
 		ttft := sample.ttft
 		it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 		img, tools := sample.counts.imageCount(), sample.counts.toolCounts()
 		if route != routeLocal {
+			delivery.scope.carryStreamObservation(observation)
 			ret := facts.receipt(route)
 			ret.evidence.veto = bpsVeto || bpsWSRead && facts.gatewayExpired && !facts.recognized
 			delivery.handoff(ret, facts.recognized, wsPressure{}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
@@ -241,6 +253,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
 			l.TTFTMS = ttft
+			l.Stream = observation
 			l.ErrorMessage = f.message()
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。

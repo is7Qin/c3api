@@ -50,30 +50,35 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		var it, ot, cr, cc, cc1h int64
 		// 缓存写 TTL 跨帧状态（spec 2026-12-01-cache-ttl-billing R1.2）：明细只在
 		// message_start，delta 只有扁平 total → 帧内只合并，出口 finalize 一次。
-		var cache anthropicCacheState
-		// 宿主工具调用计数（spec 2026-11-29 R2.3）：三源按键 presence 覆盖——
-		// message_start 的 message.usage、message_delta 的顶层 usage。
-		var tools domain.ToolCallCounts
-		// TTFT 首帧语义：首个 SSE 事件（写出前 seam）记录毫秒，已提交流无帧则 nil
-		var ttft *int64
-		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+		var sample struct {
+			cache    anthropicCacheState
+			tools    domain.ToolCallCounts // 按键 presence 覆盖，非累加
+			ttft     *int64                // 首个 SSE 事件，写出前采样
+			terminal domain.StreamTerminal
+		}
+		sample.terminal = domain.StreamTerminalUnseen
+		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			// 流内错误载荷 = 本流失败（spec-inband-error-truth §3-3）。
 			FailOnErrorPayload: true,
 			Mapper:             newResponseModelSSEMapper(sel.ClientResponseModel(reqModel)),
 			OnEvent: func(ev sserelay.Event) {
-				if ttft == nil {
+				if sample.ttft == nil {
 					ms := time.Since(start).Milliseconds()
-					ttft = &ms
+					sample.ttft = &ms
 				}
 				// 缺 event 名按 data.type 推断；输出只取 message_delta。
 				switch string(ev.EventName()) {
+				case "message_stop":
+					if endsWithBlankLine(ev.Raw) {
+						sample.terminal = domain.StreamTerminalSeen
+					}
 				case "message_start":
 					// 单遍扫描：明细键（5m/1h）在此帧进入 cache 状态；it/cr 取单帧值。
 					if f, ok := scanAnthropicUsageFrame(ev.Data, true); ok {
 						it, cr = f.it, f.cr
-						f.mergeCacheState(&cache)
-						f.mergeToolUse(&tools) // message.usage.server_tool_use 两键 presence
+						f.mergeCacheState(&sample.cache)
+						f.mergeToolUse(&sample.tools) // message.usage.server_tool_use 两键 presence
 					}
 				case "message_delta":
 					// 先置 0：delta 帧缺 usage 时 ot 必须归零（不继承 start 值）。
@@ -83,15 +88,18 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					if f, ok := scanAnthropicUsageFrame(ev.Data, false); ok {
 						it, cr = f.completeInput(it, cr)
 						ot = f.ot
-						f.mergeCacheState(&cache)
-						f.mergeToolUse(&tools)
+						f.mergeCacheState(&sample.cache)
+						f.mergeToolUse(&sample.tools)
 					}
 				}
 			},
 		})
+		source := sampleStreamSource(result, sample.terminal, nil)
+		err = result.Err
 		resp.Body.Close()
 		// 车道出口唯一一次归一（R1.2/R1.8）：失败/中止与流式成功出口共用同一状态。
-		cc, cc1h = cache.finalize()
+		cc, cc1h = sample.cache.finalize()
+		tools, ttft := sample.tools, sample.ttft
 		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
 		base := mergeDispatchBase(ctx, anthropicBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, cc1h))
 		if err != nil {
@@ -99,6 +107,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}, ttft)
 			if exit == streamExitUncommitted {
+				source.handoff(r.Context(), ctx, out)
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
@@ -107,8 +116,10 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
-			if exit != streamExitClientCancel && out.Committed() {
+			state := out.State()
+			framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
+			observation := source.freeze(r.Context(), ctx, state)
+			if exit != streamExitClientCancel && state.Delivery != sserelay.DeliveryNone {
 				writeClientStreamError(out, domain.FormatAnthropic, err, false)
 			}
 			// 中止/失败都保留断前已收到的用量（防丢日志）。
@@ -133,6 +144,7 @@ func (c *anthropicCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatAnthropic, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: 0, tools: tools}, start))
 			l.TTFTMS = ttft
 			l.ErrorMessage = f.message()
+			l.Stream = observation
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0a/0c）。
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))

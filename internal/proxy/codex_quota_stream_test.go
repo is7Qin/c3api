@@ -149,16 +149,18 @@ func TestCodexQuotaStreamFirstTerminal(t *testing.T) {
 		completed          bool
 	}{
 		{"completed then incomplete", respTermDone, respTermIncomplete, true},
+		{"completed twice", respTermDone, respTermDone, true},
 		{"incomplete then completed", respTermIncomplete, respTermDone, false},
 		{"failed then completed", respTermFailed, respTermDone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var terminal codexStreamTerminal
-			for _, data := range []string{respTermCreated, respTermDelta, tc.first, tc.later} {
-				terminal.observe(classifyResponsesFrame(dataOnlyFrame([]byte(data))))
+			for i, data := range []string{respTermCreated, respTermDelta, tc.first, tc.later} {
+				confirm := terminal.observe(classifyResponsesFrame(dataOnlyFrame([]byte(data))))
+				require.Equal(t, i == 2 && tc.completed, confirm, "only the first terminal may trigger confirmation")
 			}
-			require.True(t, terminal.seen)
-			require.Equal(t, tc.completed, terminal.completed)
+			require.True(t, terminal.seen())
+			require.Equal(t, tc.completed, terminal.completed())
 		})
 	}
 	var terminal codexStreamTerminal
@@ -420,7 +422,11 @@ func TestCodexQuotaStream(t *testing.T) {
 			require.Equal(t, 429, w.Code)
 			require.Equal(t, message, gjson.GetBytes(w.Body.Bytes(), "error.message").Str)
 			require.Empty(t, w.Result().Header.Values("Retry-After"))
-			requireCommitState(t, f.drain(t, 1, 429), CommitUpstreamResponded)
+			row := f.drain(t, 1, 429)
+			requireCommitState(t, row, CommitUpstreamResponded)
+			// The original response.failed was classified before the quota refusal,
+			// even though no frame reached the client or a conversion mapper.
+			requireStreamObservation(t, row, 0, 0, new(true))
 			hr.requireQuota(t, 10, 7)
 		})
 		t.Run("stale/"+lane.path, func(t *testing.T) {
@@ -439,6 +445,7 @@ func TestCodexQuotaStream(t *testing.T) {
 			}
 			row := f.drain(t, 0, 200)
 			require.EqualValues(t, 20, row.OutputTokens)
+			require.Nil(t, row.Stream)
 		})
 	}
 

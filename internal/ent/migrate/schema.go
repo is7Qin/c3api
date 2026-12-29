@@ -153,6 +153,9 @@ var (
 		{Name: "latency_ms", Type: field.TypeInt64, Default: 0},
 		{Name: "billing_tier", Type: field.TypeString, Nullable: true},
 		{Name: "created_at", Type: field.TypeTime},
+		{Name: "stream_signals", Type: field.TypeInt16, Nullable: true},
+		{Name: "stream_business_bytes", Type: field.TypeInt64, Nullable: true},
+		{Name: "stream_source_terminal_seen", Type: field.TypeBool, Nullable: true},
 	}
 	// ErrLogsTable holds the schema information for the "err_logs" table.
 	ErrLogsTable = &schema.Table{

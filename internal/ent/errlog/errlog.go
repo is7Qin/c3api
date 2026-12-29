@@ -48,6 +48,12 @@ const (
 	FieldBillingTier = "billing_tier"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
+	// FieldStreamSignals holds the string denoting the stream_signals field in the database.
+	FieldStreamSignals = "stream_signals"
+	// FieldStreamBusinessBytes holds the string denoting the stream_business_bytes field in the database.
+	FieldStreamBusinessBytes = "stream_business_bytes"
+	// FieldStreamSourceTerminalSeen holds the string denoting the stream_source_terminal_seen field in the database.
+	FieldStreamSourceTerminalSeen = "stream_source_terminal_seen"
 	// Table holds the table name of the errlog in the database.
 	Table = "err_logs"
 )
@@ -72,6 +78,9 @@ var Columns = []string{
 	FieldLatencyMs,
 	FieldBillingTier,
 	FieldCreatedAt,
+	FieldStreamSignals,
+	FieldStreamBusinessBytes,
+	FieldStreamSourceTerminalSeen,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -216,4 +225,19 @@ func ByBillingTier(opts ...sql.OrderTermOption) OrderOption {
 // ByCreatedAt orders the results by the created_at field.
 func ByCreatedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCreatedAt, opts...).ToFunc()
+}
+
+// ByStreamSignals orders the results by the stream_signals field.
+func ByStreamSignals(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldStreamSignals, opts...).ToFunc()
+}
+
+// ByStreamBusinessBytes orders the results by the stream_business_bytes field.
+func ByStreamBusinessBytes(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldStreamBusinessBytes, opts...).ToFunc()
+}
+
+// ByStreamSourceTerminalSeen orders the results by the stream_source_terminal_seen field.
+func ByStreamSourceTerminalSeen(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldStreamSourceTerminalSeen, opts...).ToFunc()
 }

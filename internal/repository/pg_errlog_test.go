@@ -6,8 +6,7 @@ package repository_test
 
 // 错误明细落盘（err_logs 分表设计）真实 PG 测试：bootstrap 建表含
 // error_message 列；有值/空值（NULL）roundtrip（ErrLogRepo.InsertBatch +
-// QueryErrLogs 读回）；usage_logs 侧断言行**不含** error_message/status_code
-// 列（瘦身）。
+// QueryErrLogs 读回）；usage_logs 侧断言**不含**错误审计及流式观测列。
 //
 // 基座约定同 pg_partition_test.go：newPGRepos 每测试 DROP SCHEMA 重建 +
 // migrate（钩子跳过分区表）+ 分区 bootstrap（两表：usage_logs + err_logs）。
@@ -94,15 +93,14 @@ func TestErrLogMessageRoundtripPG(t *testing.T) {
 	require.Equal(t, truncated, rawVal)
 }
 
-// TestUsageLogSlimColumnsPG usage_logs 瘦身：新库建表**不含**
-// status_code/error_message 列；插入忽略瞬态字段（不报 42703——ent 构建器
-// 不再写该列），查询结果恒零值/nil。
+// TestUsageLogSlimColumnsPG 仅 err_logs 承载的字段：usage_logs 不建列，
+// 插入忽略瞬态值，查询结果恒零值/nil。
 func TestUsageLogSlimColumnsPG(t *testing.T) {
 	repos := newPGReposShared(t)
 	ctx := context.Background()
 	pool := pgSharedPool(t)
 
-	for _, col := range []string{"status_code", "error_message"} {
+	for _, col := range []string{"status_code", "error_message", "stream_signals", "stream_business_bytes", "stream_source_terminal_seen"} {
 		var n int
 		err := pool.QueryRow(ctx, `
 			SELECT COUNT(*) FROM information_schema.columns
@@ -116,6 +114,9 @@ func TestUsageLogSlimColumnsPG(t *testing.T) {
 	msg := "boom"
 	l.ErrorMessage = &msg
 	l.StatusCode = 502
+	l.Stream = &domain.StreamObservation{
+		Signals: domain.StreamDownstreamIOError, BytesKnown: true, BusinessBytes: 42, SourceTerminal: domain.StreamTerminalSeen,
+	}
 	require.NoError(t, repos.Usages.InsertBatch(ctx, []*domain.UsageLog{l}))
 
 	rows, err := repos.QueryUsages(ctx, repository.UsageQuery{Limit: 100})
@@ -123,5 +124,6 @@ func TestUsageLogSlimColumnsPG(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.Zero(t, rows[0].StatusCode, "usage_logs 查询无 status_code（恒 0）")
 	require.Nil(t, rows[0].ErrorMessage, "usage_logs 查询无 error_message（恒 nil）")
+	require.Nil(t, rows[0].Stream, "流式观测只允许从 err_logs 读回")
 	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "error_type 保留")
 }

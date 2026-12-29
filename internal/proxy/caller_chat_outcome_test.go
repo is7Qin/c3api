@@ -62,7 +62,7 @@ func TestAttemptTimingFormatOutcome(t *testing.T) {
 	p := &Proxy{cfg: Config{UsageCapture: true}, rec: usageRecorder(store)}
 	record := func(ttft *int64) {
 		o := chatOutcomeForSuccess(base, ttft, usageTuple{it: 1})
-		if err := p.reportChatOutcome(ctx, o, sel, "req-1", 10, sel.Model, start, streamFailure{}, o.Commit); err != nil {
+		if err := p.reportChatOutcome(ctx, o, sel, "req-1", 10, sel.Model, start, streamFailure{}, o.Commit, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

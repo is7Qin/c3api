@@ -15,6 +15,7 @@
 - 组帧 → `BeforeEvent` → 可选 `FailOnErrorPayload`（含 `OnLargeErrorPayload`）→ `ProcessFrame(Event, FrameState) ([]byte, FrameAction, error)` → `relay.emit`。未装 `ProcessFrame` 则仍走 `Mapper` → `OnEvent` → 普通写出；被 Mapper 丢弃也要采样原帧。`ProcessFrame` **取代**这两个回调，调用方负责映射、原帧采样和本帧动作；没有第二个暂存判据。所有切片只在本次回调内有效。
 - `BeforeEvent`、载荷检查或 `ProcessFrame` 报错立刻停止，不消费该帧的返回字节、不释放暂存、不调 `Terminal`。干净 EOF 仍派发末行或缺空行片段（`Residual=true`），不替调用方判断协议完整性。正常 EOF 的 `Terminal` 在最后一次 drain 之后、停 watcher 之前调用，协议转换仍可按需补尾。
 - `RelayResult.Err` 是主错。`ReadErr` 只认**实际消费**的直接非 EOF 读错，即使被取消或写错遮蔽。`Read(n>0, err)` 必须先处理数据；中途退出不能认领后缀错误。读前取消、本地行长/前导上限、写错和回调错误都不是读因。`RelayWithReadCause` 的第二值仍是旧的被遮蔽读路径投影（含本地保护），不能拿 `ReadErr` 替换。
+- `PayloadIntercepted` 只在 `FailOnErrorPayload` 实际截走当前帧时置位；reader、writer 或任一回调返回同型 `PayloadError` 都不算。
 
 ## 前导帧动作和上限
 
@@ -30,6 +31,7 @@
 
 - `Output` 是唯一写者。`Output.State()` 在 `StopTimer` 汇合心跳后一次读取 `DeliveryNone < DeliveryEnvelope < DeliveryPrelude < DeliveryBusiness` 和真实写错。可能隐式写头前先保护信封，正字节以底层 writer 实际接受为准，不是客户端确认。心跳、Commit、合成错误组不晋升前导或业务。只有明确不支持 flush 的兼容 writer 允许按完整接受降级，真实 `FlushError` 不得吞掉。
 - `writeBatch` 只持一次原写锁和连续写预算。前导切业务先排空 bufio、复核写权、合用一次 wire flush，不混写两个类别。`settleWireLocked` 按操作前缓冲 + 本次接受 − 操作后缓冲计算，含隐式 flush、部分写和失败路径。`DrainFlush`、心跳和 `WriteError` 都须先排已有类别。
+- `OutputState.BusinessBytes` 只在 `settleWireLocked` 累加当前 `DeliveryBusiness` 段的正差；即使已交付业务，后续心跳或错误组也不计。`DownstreamIOError` 只记实际写或刷失败；`WriteBudgetClaimed` 只记 `endWriteLocked` 未收回 stamp。两者可并存；合成超期仍置 `WriteFailed`、`IOErr`，不算真实写错。三项只供观察，不参与写权或交付裁决。
 - `WriteFrame` 的纯缓冲快路只适用于当前已是业务段、整帧放得下且累计仍低于阈值的续帧。只累加 bufio 接受量，不碰 wire 或交付状态；其余仍走同一换段、写保护和实际接受量结算。恰好填满缓冲不自动刷，恰好达到阈值则刷。
 - `sealLocked` 在禁写的同一锁内发布 managed stop，锁外 `joinWatcher`。同时可见的外部取消不能抢过已发布的 stop；已认领的超时、已经进入的 setter 必须等到结束。仅 `WriteError` 自身最后一次真实 flush 成功时，期间的单纯外部取消不改变其 nil 返回；写入中或排前一段时失权不得继续，真实写错、超时认领和 panic 不能当成功。错误通知不产生 `Through`。
 - 已成功 `WriteThrough` 后，空闲取消不能破坏 HTTP/1.1 最终 chunk；watcher 和下一次真实尾部写/刷竞争同一空闲令牌，正在阻塞的写仍须解阻。普通 relay 在收尾汇合 watcher；有 `WriteTimeout` 的 `Output` 从创建一直持有 watcher 到终写、`Finish` 或 `Release`，禁止另起 watcher 或按槽续期。归池前先汇合、读 `ReleaseAndReportDeadline` 返回的真实过期事实，归池后不再访问。

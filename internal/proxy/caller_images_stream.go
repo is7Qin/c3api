@@ -134,17 +134,22 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 		f := streamFailureOf(r.Context(), exit, genErr, upstreamKeyOf(sel))
 		// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 		// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
+		state := out.State()
+		framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
+		// genErr is an operation result, not a consumed Read. A completed image
+		// is not a terminal marker for the whole generation either.
+		observation := (streamSource{}).freeze(r.Context(), ctx, state)
 		switch exit {
 		case streamExitClientCancel:
 			// 客户端断开：已收集张数照常计费落账，不 MarkResult（不可转移）。
 			outcome := mergeDispatchBase(ctx, imagesStreamOutcome(reqID, sel, reqModel, opTag, timing, usageObs, ResultClientCancel, 0, CommitResponseStarted, true, true, false))
 			p.observeDispatchOutcome(ctx, outcome, nil)
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, logStatusForFailure(f), f.ET, u, start))
-			l.ErrorMessage = f.message()
+			l.ErrorMessage, l.Stream = f.message(), observation
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return 0, nil, true, nil
 		case streamExitUncommitted:
+			dispatchFromContext(ctx).carryStreamObservation(observation)
 			// 未提交失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 			// 注意用本函数的**预算 ctx**（不是 r.Context()）：哨兵挂在它上面。
@@ -153,7 +158,7 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 			// 分支，换不换由 typed retry matrix 裁决（零交付才允许）。
 			return streamUpstreamStatus(upstreamStatusOf(genErr)), upstreamBody(genErr), false, genErr
 		default: // 写失败 / 已提交
-			if out.Committed() {
+			if state.Delivery != sserelay.DeliveryNone {
 				writeClientStreamError(out, domain.FormatOpenAIImages, genErr, false)
 			}
 			code := statusOf(genErr)
@@ -167,7 +172,7 @@ func (p *Proxy) streamImageGeneration(ctx context.Context, w http.ResponseWriter
 			outcome := mergeDispatchBase(ctx, imagesStreamOutcome(reqID, sel, reqModel, opTag, timing, usageObs, ResultFailed, AttemptStatus(code), outCommit, code == 0, true, false))
 			p.observeDispatchOutcome(ctx, outcome, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, logStatusForFailure(f), f.ET, u, start))
-			l.ErrorMessage = f.message()
+			l.ErrorMessage, l.Stream = f.message(), observation
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0b/0c）。
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))

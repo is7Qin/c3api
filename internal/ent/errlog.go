@@ -50,8 +50,14 @@ type ErrLog struct {
 	// BillingTier holds the value of the "billing_tier" field.
 	BillingTier *string `json:"billing_tier,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
-	CreatedAt    time.Time `json:"created_at,omitempty"`
-	selectValues sql.SelectValues
+	CreatedAt time.Time `json:"created_at,omitempty"`
+	// StreamSignals holds the value of the "stream_signals" field.
+	StreamSignals *int16 `json:"stream_signals,omitempty"`
+	// StreamBusinessBytes holds the value of the "stream_business_bytes" field.
+	StreamBusinessBytes *int64 `json:"stream_business_bytes,omitempty"`
+	// StreamSourceTerminalSeen holds the value of the "stream_source_terminal_seen" field.
+	StreamSourceTerminalSeen *bool `json:"stream_source_terminal_seen,omitempty"`
+	selectValues             sql.SelectValues
 }
 
 // scanValues returns the types for scanning values from sql.Rows.
@@ -59,7 +65,9 @@ func (*ErrLog) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case errlog.FieldID, errlog.FieldAttemptOrdinal, errlog.FieldGroupID, errlog.FieldAccountID, errlog.FieldTemplateID, errlog.FieldUserID, errlog.FieldKeyID, errlog.FieldStatusCode, errlog.FieldLatencyMs:
+		case errlog.FieldStreamSourceTerminalSeen:
+			values[i] = new(sql.NullBool)
+		case errlog.FieldID, errlog.FieldAttemptOrdinal, errlog.FieldGroupID, errlog.FieldAccountID, errlog.FieldTemplateID, errlog.FieldUserID, errlog.FieldKeyID, errlog.FieldStatusCode, errlog.FieldLatencyMs, errlog.FieldStreamSignals, errlog.FieldStreamBusinessBytes:
 			values[i] = new(sql.NullInt64)
 		case errlog.FieldRequestID, errlog.FieldClientIP, errlog.FieldModel, errlog.FieldFormat, errlog.FieldErrorType, errlog.FieldCommitState, errlog.FieldErrorMessage, errlog.FieldBillingTier:
 			values[i] = new(sql.NullString)
@@ -198,6 +206,27 @@ func (_m *ErrLog) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.CreatedAt = value.Time
 			}
+		case errlog.FieldStreamSignals:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field stream_signals", values[i])
+			} else if value.Valid {
+				_m.StreamSignals = new(int16)
+				*_m.StreamSignals = int16(value.Int64)
+			}
+		case errlog.FieldStreamBusinessBytes:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field stream_business_bytes", values[i])
+			} else if value.Valid {
+				_m.StreamBusinessBytes = new(int64)
+				*_m.StreamBusinessBytes = value.Int64
+			}
+		case errlog.FieldStreamSourceTerminalSeen:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field stream_source_terminal_seen", values[i])
+			} else if value.Valid {
+				_m.StreamSourceTerminalSeen = new(bool)
+				*_m.StreamSourceTerminalSeen = value.Bool
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -304,6 +333,21 @@ func (_m *ErrLog) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("created_at=")
 	builder.WriteString(_m.CreatedAt.Format(time.ANSIC))
+	builder.WriteString(", ")
+	if v := _m.StreamSignals; v != nil {
+		builder.WriteString("stream_signals=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.StreamBusinessBytes; v != nil {
+		builder.WriteString("stream_business_bytes=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
+	builder.WriteString(", ")
+	if v := _m.StreamSourceTerminalSeen; v != nil {
+		builder.WriteString("stream_source_terminal_seen=")
+		builder.WriteString(fmt.Sprintf("%v", *v))
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

@@ -65,6 +65,7 @@ func TestAdmissionStats(t *testing.T) {
 		"admission_wait_duration_ms_total": 9, "affinity_wait_hit_total": 10, "affinity_spill_total": 11,
 		"no_account_empty_total": 0, "no_account_stale_total": 0, "no_account_health_total": 0,
 		"no_account_supplier_total": 0, "no_account_busy_total": 0, "no_account_mixed_total": 0,
+		"ws_first_message_timeout_total": 0, "ws_first_message_context_done_total": 0, "ws_first_message_read_error_total": 0,
 	}, read(s))
 	ticket.Close()
 	after := read(s)

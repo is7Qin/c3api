@@ -20,7 +20,7 @@ export function useCursorLogs<T>(
   // 参数变化触发重置：deps（filters/limit/tab 派生值）序列化做键，内容不变不重置。
   const key = JSON.stringify(deps)
   const [page, setPage] = useState(1)
-  const [isLoading, setIsLoading] = useState(true)
+  const [settledKey, setSettledKey] = useState<string | null>(null)
   const [isFetching, setIsFetching] = useState(false)
   const [isError, setIsError] = useState(false)
   const [error, setError] = useState<unknown>(null)
@@ -31,7 +31,7 @@ export function useCursorLogs<T>(
   const genRef = useRef(0)
   // fetchPage 由调用方注入（hook 不感知 API 层）；ref 兜底让重置 effect 恒取最新闭包。
   const fetchPageRef = useRef(fetchPage)
-  fetchPageRef.current = fetchPage
+  useEffect(() => { fetchPageRef.current = fetchPage }, [fetchPage])
   // isFetching 的再入锁：按钮禁用与状态更新间可能同 tick 连点，锁兜底防并发请求。
   const fetchingRef = useRef(false)
 
@@ -42,7 +42,7 @@ export function useCursorLogs<T>(
     chainRef.current = [null]
     pagesRef.current = new Map()
     setPage(1)
-    setIsLoading(true)
+    setSettledKey(null)
     setIsFetching(false)
     setIsError(false)
     setError(null)
@@ -51,11 +51,11 @@ export function useCursorLogs<T>(
         if (genRef.current !== gen) return
         pagesRef.current.set(1, res.rows)
         chainRef.current.push(res.next_cursor)
-        setIsLoading(false)
+        setSettledKey(key)
       })
       .catch(e => {
         if (genRef.current !== gen) return
-        setIsLoading(false)
+        setSettledKey(key)
         setIsError(true)
         setError(e)
       })
@@ -150,17 +150,17 @@ export function useCursorLogs<T>(
     })()
   }
 
+  // 键切换首帧即隐藏旧链；不能等重置 effect 才清掉旧页、旧错误与页码。
+  const ready = settledKey === key
   return {
-    page,
-    rows: pagesRef.current.get(page) ?? [],
-    // 已加载最远页（= 已访问页数）；chain.length - 1 = 去掉首页游标占位。
-    loadedPages: chainRef.current.length - 1,
-    // 当前页 next_cursor 非 null = 还有下一页（chain[page] = 第 page+1 页游标）。
-    hasNext: chainRef.current[page] != null,
-    isLoading,
-    isFetching,
-    isError,
-    error,
+    page: ready ? page : 1,
+    rows: ready ? pagesRef.current.get(page) ?? [] : [],
+    loadedPages: ready ? chainRef.current.length - 1 : 0,
+    hasNext: ready && chainRef.current[page] != null,
+    isLoading: !ready,
+    isFetching: ready && isFetching,
+    isError: ready && isError,
+    error: ready ? error : null,
     goNext,
     goPrev,
     goLatest,

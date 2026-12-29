@@ -46,10 +46,10 @@ var wsDialTimeout = 15 * time.Second
 // 首帧（response.create = 请求帧）才做模型改写
 // （ModelMapping 语义，与 setModel 同构）——也是 图像剥离的帧级预处理点。
 
+var errWSFirstMessageTimeout = errors.New("websocket first message timeout")
+
 const (
-	// responsesWSFirstFrameTimeout 升级后首个请求帧（response.create）等待上限：
-	// 客户端连接后不发帧即断/挂死 → 记 abort 收尾。选号在前帧读之后，挂死
-	// 不占账号并发槽。真实客户端（codex）连接即发帧。可配置化留待模板 ext。
+	// 升级后等到首条完整数据消息的上限；此时尚未选号，不占账号槽。
 	responsesWSFirstFrameTimeout = 60 * time.Second
 	// responsesWSHeartbeatInterval 网关作为 WS 客户端向上游的心跳间隔（长连接
 	// 保活 + 上游失联探测；服务端侧客户端 ping 由库自动回 pong，无编排）。
@@ -108,7 +108,7 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	// 内核断言连接失效 → client-loop Read 报错 → 既有 abort 分类链。
 	// relay 状态机保持纯字节搬运+分类，不做任何存活推断。
 	// hijacked 连接不受 http.Server Shutdown/Close 管——登记进注册表，
-	// 停机时 CloseNow 确定性收尾（会话走正常 classify→finish→Record 落账）。
+	// 停机时 CloseNow 确定性收尾，已派发的会话仍按原有轮次结算。
 	p.registerWS(client)
 	defer p.unregisterWS(client)
 	// 兜底关闭：正常路径已显式 Close（关闭握手）；CloseNow 免握手等待
@@ -116,18 +116,16 @@ func (p *Proxy) HandleResponsesWS(w http.ResponseWriter, r *http.Request) {
 	defer rm.closeWS(client)
 	client.SetReadLimit(responsesWSClientReadLimit(p.cfg.MaxBodySize))
 
-	// 首个请求帧：升级后客户端发 response.create（模型/输入都在这帧）。
-	// 读帧超时防挂死；超时/断开 → 记 499 abort（无上游接触、无账号槽占用）。
-	firstCtx, firstCancel := context.WithTimeout(ctx, responsesWSFirstFrameTimeout)
+	// 未读到完整首条消息只计连接，不造请求行。只在读错时采样，主动取消会覆盖 nil cause。
+	firstCtx, firstCancel := context.WithTimeoutCause(ctx, responsesWSFirstFrameTimeout, errWSFirstMessageTimeout)
 	firstTyp, first, err := client.Read(firstCtx)
-	firstCancel()
 	if err != nil {
-		// 交付事实：首帧都没收到 ⇒ 一帧未写。历史行为把这条 abort 行计入放行侧
-		// （§5.2「沿用今天 abort 对同状态的口径」）——保持 sent_ambiguous，不改变
-		// 既有分表成员资格（tokens 恒 0 ⇒ cost 0，不动钱）。
-		p.record(ctx, reqID, groupID, 0, "", "", domain.FormatOpenAIResponsesWS, statusClientClosedRequest, domain.ErrAbort, CommitSentAmbiguous, 0, usageTuple{}, start)
+		cause := context.Cause(firstCtx)
+		firstCancel()
+		p.admission.noteWSFirstMessageFailure(cause)
 		return
 	}
+	firstCancel()
 	// 首帧必须是合法 JSON：扫描器（scanRequestFields）与 gjson 都以 json.Valid
 	// 为前置假设，畸形帧在这里直接拒（同 HTTP 入口语义：400 无记录），否则
 	// 「结构非法」会退化成「model 提取为空 → 路由 fail-closed」，错误面更模糊。

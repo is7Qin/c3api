@@ -205,6 +205,18 @@ test('三源标签按 source 区分（attempt/err/usage 各自文案）', () => 
   }
 })
 
+test('请求链中止只显示原分类，不把旧文案放入正文或 title，不补流式诊断', () => {
+  const html = render(chainData({ hops: [
+    hop({ source: 'err', error_type: 'abort', error_message: 'RAW_SECRET', status_code: 200 }),
+    hop({ source: 'usage', error_type: 'abort', error_message: 'RAW_SECRET', status_code: 499 }),
+    hop({ error_type: 'network', error_message: 'Original message' }),
+  ] }))
+  assert.equal(countText(html, t('errorType.abort')), 2)
+  assert.equal(html.includes('RAW_SECRET'), false)
+  assert.equal(html.includes(t('logs.stream.unknown')), false)
+  assert.ok(html.includes('title="Original message"'))
+})
+
 test('request_id 单元格截断到约 12 字符 + title 全文', () => {
   const id = 'abcdefghijklmnopqrstuvwxyz'
   const html = renderToStaticMarkup(createElement(RequestIdCell, { id, onOpen: () => {} }))
@@ -292,9 +304,11 @@ for (const page of ['logs.tsx', 'user/logs.tsx']) {
       const end = source.indexOf('</TableRow>', start)
       assert.ok(start >= 0 && end > start, `未找到 ${rowType} 行`)
       const row = source.slice(start, end)
+      // 异常列不能再复制原始 ErrorMessage；LogDetails 统一生成可见及可复制的安全文本。
+      assert.equal(row.includes('<LogDetails '), rowType === 'ErrLog')
       return [...row.matchAll(/<CopyLogValue\b[^>]*\bvalue=\{l\.(\w+)\}/g)].map(m => m[1]).sort()
     }
     assert.deepEqual(fields('UsageLog'), ['ClientIP'])
-    assert.deepEqual(fields('ErrLog'), ['ClientIP', 'ErrorMessage'])
+    assert.deepEqual(fields('ErrLog'), ['ClientIP'])
   })
 }

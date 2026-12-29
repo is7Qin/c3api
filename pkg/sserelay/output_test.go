@@ -133,7 +133,10 @@ func TestOutputSegmentedAcceptance(t *testing.T) {
 				require.False(t, flushed)
 				require.True(t, out.Committed())
 				require.Equal(t, tc.delivery == DeliveryBusiness, out.BusinessFrameSent())
-				require.Equal(t, OutputState{Delivery: tc.delivery, WriteFailed: true, SelfCanceled: true, IOErr: tc.wantErr}, out.State())
+				require.Equal(t, OutputState{
+					Delivery: tc.delivery, WriteFailed: true, SelfCanceled: true, IOErr: tc.wantErr,
+					DownstreamIOError: true, BusinessBytes: int64(max(0, tc.cut-size)),
+				}, out.State())
 				require.NoError(t, out.WriteError([]byte("late")))
 				require.Equal(t, wire[:tc.cut], w.String())
 			})
@@ -388,6 +391,7 @@ func TestOutputThroughReceipt(t *testing.T) {
 			require.Equal(t, tc.wantErr == nil, flushed)
 			require.Equal(t, tc.want, w.String())
 			require.True(t, out.BusinessFrameSent())
+			require.Equal(t, tc.wantErr != nil, out.State().DownstreamIOError)
 			require.NoError(t, out.DrainFlush())
 			require.Equal(t, tc.flushes, w.Flushes())
 			ok, err := out.WriteFrame([]byte("tail"))
@@ -1423,6 +1427,8 @@ func TestOutputWriteBudget(t *testing.T) {
 				require.ErrorIs(t, ctx.Err(), context.Canceled)
 				require.True(t, o.WriteFailed())
 				require.Equal(t, op != "cancel", o.SelfCanceled())
+				require.Equal(t, op != "cancel", o.State().WriteBudgetClaimed)
+				require.Equal(t, w.block == "write", o.State().DownstreamIOError)
 				require.Equal(t, op == "auto" || op == "drain" || op == "slow_then_flush" || op == "after_relay", o.BusinessFrameSent())
 				ok, _ := o.WriteFrame([]byte("late"))
 				require.False(t, ok)

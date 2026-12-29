@@ -176,7 +176,7 @@ function HopRow({ hop }: { hop: AttemptChainHop }) {
         <span className="text-muted-foreground tabular-nums">{t('logs.chain.latency')} {fmtDuration(hop.latency_ms ?? 0)}</span>
         <span className="ml-auto text-muted-foreground">{formatDateTime(hop.created_at)}</span>
       </div>
-      {hop.error_message && (
+      {hop.error_type !== 'abort' && hop.error_message && (
         <p className="mt-1 truncate text-muted-foreground" title={hop.error_message}>{hop.error_message}</p>
       )}
     </div>

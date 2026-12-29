@@ -238,6 +238,11 @@ func TestGeminiArrayCloseFailure(t *testing.T) {
 				require.Equal(t, logTracks{usage: 1, errs: 1, abort: 1}, inbandTracks(rows))
 				row := failureRow(t, rows)
 				requireCommitState(t, row, CommitSentAmbiguous)
+				var terminal *bool
+				if lane != "native" {
+					terminal = new(true)
+				}
+				requireStreamObservation(t, row, 4, w.Body.Len(), terminal)
 				require.EqualValues(t, total, row.TotalTokens)
 				require.NotNil(t, row.TTFTMS)
 				require.Zero(t, p.observationRejected.Load())

@@ -85,7 +85,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 		var gusage geminiUsageFields
 		// TTFT（首 token 毫秒）：首个 SSE 帧到达时间，写出前 seam 记录。
 		var ttft *int64
-		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			// 流内错误载荷 = 本流失败（与其余车道同一判据：gemini 错误信封是
 			// `{"error":{…}}`，命中即停流，不当作普通帧转发）。
@@ -111,6 +111,8 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 				gusage.merge(geminiUsage(ev.Data))
 			},
 		})
+		source := sampleStreamSource(result, domain.StreamTerminalUnknown, nil)
+		err = result.Err
 		resp.Body.Close()
 		if err == nil {
 			// 干净 EOF：数组模式的 `]` 与首 `[`、帧间 `,` 同层，是**帧外框**而不是
@@ -130,6 +132,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			// 写客户端协议的 error 帧。**不新造退出判定**，与 chat 原生车道同源。
 			exit := classifyStreamExit(ctx, out, err, usage, ttft)
 			if exit == streamExitUncommitted {
+				source.handoff(r.Context(), ctx, out)
 				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
@@ -138,8 +141,10 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写错误帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
-			if exit != streamExitClientCancel && out.Committed() {
+			state := out.State()
+			framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
+			observation := source.freeze(r.Context(), ctx, state)
+			if exit != streamExitClientCancel && state.Delivery != sserelay.DeliveryNone {
 				// gemini 客户端的错误帧**必须**经 gw 编码（数组模式还要闭合 `]`）：
 				// 唯一写出点是 geminiWriteStreamError，不是 writeClientStreamError。
 				geminiWriteStreamError(out, &gw, streamErrMessage(err), geminiErrorStatus(f))
@@ -147,12 +152,12 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 			// 中止/失败都保留已采集的 usage/TTFT（成功请求丢日志防线）。
 			outcome := chatOutcomeForAbort(base, framesSent, u, ttft, exit == streamExitClientCancel)
 			p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, f,
-				commitStateFor(framesSent, writeFailed, clientEnded(exit, f)))
+				commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), observation)
 			return f.handled(err)
 		}
 		// 流式成功：TTFT + 已聚合 usage 经 typed outcome 统一记录（恰一次）。
 		outcome := chatOutcomeForSuccess(base, ttft, u)
-		p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
+		p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit, nil)
 		return 200, nil, true, nil
 	}
 
@@ -177,7 +182,7 @@ func (c *geminiNativeCaller) Call(ctx context.Context, w http.ResponseWriter, r 
 	u := usageTuple{it: it, ot: ot, cr: cr, cc: 0, cc1h: 0, calls: 0, tools: domain.ToolCallCounts{}}
 	base := mergeDispatchBase(ctx, geminiNativeBaseOutcome(groupID, sel, reqID, reqModel, start))
 	outcome := chatOutcomeForSuccess(base, nil, u)
-	p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit)
+	p.reportGeminiOutcome(ctx, outcome, sel, reqID, groupID, reqModel, start, streamFailure{}, outcome.Commit, nil)
 	return 200, nil, true, nil
 }
 
@@ -220,10 +225,10 @@ func geminiNativeBaseOutcome(groupID int64, sel *api.Selection, reqID, reqModel 
 //
 // 用量维度：gemini 上游没有缓存写（cc/cc1h）与宿主工具（calls/tools）信号 ⇒
 // 共用体写显式零值；`total_tokens` 仍由 `buildLog` 单一计算点合成。
-func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) {
+func (p *Proxy) reportGeminiOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState, observation *domain.StreamObservation) {
 	// 观测面不是请求成败的责任人（与 chat 同口径）：非法 outcome 不落行、
 	// 不释放租约以外的控制流变化——lease 由 failover 循环的 leaseGuard 收口。
-	_ = p.reportFormatOutcome(ctx, domain.FormatGemini, outcome, sel, reqID, groupID, reqModel, start, f, commit)
+	_ = p.reportFormatOutcome(ctx, domain.FormatGemini, outcome, sel, reqID, groupID, reqModel, start, f, commit, observation)
 }
 
 // --- S2：`:countTokens`（spec gemini-native-passthrough §5.3）---

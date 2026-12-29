@@ -1554,12 +1554,14 @@ func TestWSPressureWriteDeadlineOrder(t *testing.T) {
 				require.Len(t, es, 1)
 				if first == "write" {
 					require.Equal(t, 10*time.Second, at.Sub(start))
+					requireStreamObservation(t, es[0], 8|4, 0, new(true))
 					require.Equal(t, domain.ErrAbort, es[0].ErrorType)
 					require.Equal(t, 200, es[0].StatusCode)
 					requireCommitState(t, es[0], CommitNotSent)
 					require.Zero(t, f.sched.RuleEventsSubmitted())
 				} else {
 					require.Equal(t, 3*time.Second, at.Sub(start))
+					requireStreamObservation(t, es[0], 64|4, 0, new(true))
 					require.Equal(t, domain.ErrTimeout, es[0].ErrorType)
 					require.Zero(t, es[0].StatusCode)
 					requireCommitState(t, es[0], CommitUpstreamResponded)
@@ -1620,10 +1622,12 @@ func TestWSPressureWriteDeadlineTail(t *testing.T) {
 				require.Len(t, us, 1)
 				require.Equal(t, es[0].RequestID, us[0].RequestID)
 				if mode == "stream_error" {
+					requireStreamObservation(t, es[0], 0, w.Body.Len(), new(false))
 					start = start.Add(2 * time.Second) // pressure won before the error write
 					require.Equal(t, domain.ErrNetwork, es[0].ErrorType)
 					require.Zero(t, us[0].TotalTokens)
 				} else {
+					requireStreamObservation(t, es[0], 8|4, w.Body.Len(), new(true))
 					require.Equal(t, domain.ErrAbort, es[0].ErrorType)
 					require.EqualValues(t, 11, us[0].TotalTokens)
 				}
@@ -2790,7 +2794,7 @@ func TestWSPressureWriteDeadlineSink(t *testing.T) {
 				watchdog := time.AfterFunc(12*time.Second, func() { client.Close() })
 				defer watchdog.Stop()
 				before := time.Now()
-				f.writeFailoverExhausted(ctx, w, st.format, "write", 10, start, "gpt-4o", &api.Selection{AccountID: 1}, 1, last, cause, nil, nil, st, &httpSink{}, time.Time{}, reviewDeadline)
+				f.writeFailoverExhausted(ctx, w, st.format, "write", 10, start, "gpt-4o", &api.Selection{AccountID: 1}, 1, nil, last, cause, nil, nil, st, &httpSink{}, time.Time{}, reviewDeadline)
 				switch mode {
 				case "canceled", "expired":
 					require.Zero(t, time.Since(before))

@@ -2681,6 +2681,7 @@ paths:
         - { name: format, in: query, schema: { $ref: '#/components/schemas/RequestFormat', description: 按请求格式过滤 } }
         - { name: status_code, in: query, schema: { type: integer } }
         - { name: error_type, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/ExcludeAborts'
         - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
@@ -3800,6 +3801,7 @@ paths:
         - { name: format, in: query, schema: { $ref: '#/components/schemas/RequestFormat', description: 按请求格式过滤 } }
         - { name: status_code, in: query, schema: { type: integer } }
         - { name: error_type, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/ExcludeAborts'
         - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
       responses:
@@ -5313,6 +5315,11 @@ components:
       required: false
       description: "绝对窗口上界（不含，RFC3339）。与 from 同生共死：只给一端 → 400 `reason=window_ambiguous`；from 不早于 to → 400 `reason=window_invalid`"
       schema: { type: string, format: date-time }
+    ExcludeAborts:
+      name: exclude_aborts
+      in: query
+      description: 排除中止后再分页。与 error_type=abort 同传 true 返回 400；缺省或 false 不排除。
+      schema: { type: boolean, default: false }
     StatsWindow:
       name: window
       in: query
@@ -7626,6 +7633,34 @@ components:
           type: array
           items: { $ref: '#/components/schemas/UserUsageLog' }
         next_cursor: { type: integer, format: int64, nullable: true, description: 下一页游标（本页最后一条 id）；null = 无更多行 }
+    ErrLogStream:
+      type: object
+      description: 本跳流式失败判定时的观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。
+      required: [signals, business_bytes, source_terminal_seen]
+      properties:
+        signals:
+          type: array
+          uniqueItems: true
+          description: 按下列顺序返回；空数组表示没有已确认的已知信号。
+          items:
+            type: string
+            enum: [request_canceled, request_deadline, downstream_io_error, write_budget_claimed, sdk_read_canceled, source_read_canceled, gateway_budget_expired]
+        business_bytes: { type: integer, format: int64, minimum: 0, nullable: true, description: 已写出业务字节（不含前导、心跳及补错），不保证收到；null = 未测量 }
+        source_terminal_seen: { type: boolean, nullable: true, description: 是否已见完整源终态标记，不表示成功或送达；null = 未知或不适用 }
+    UserErrLogStream:
+      type: object
+      description: 本次流式失败的公开观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。
+      required: [signals, business_bytes, source_terminal_seen]
+      properties:
+        signals:
+          type: array
+          uniqueItems: true
+          description: 按下列顺序返回；空数组表示没有已确认的已知信号。
+          items:
+            type: string
+            enum: [request_canceled, request_deadline, downstream_io_error, write_interrupted, read_canceled, time_budget_expired]
+        business_bytes: { type: integer, format: int64, minimum: 0, nullable: true, description: 已写出业务字节（不含前导、心跳及补错），不保证收到；null = 未测量 }
+        source_terminal_seen: { type: boolean, nullable: true, description: 是否已见完整源终态标记，不表示成功或送达；null = 未知或不适用 }
     ErrLog:
       type: object
       description: 错误明细审计（err_logs 瘦表：拒绝 + 异常双轨；无 token/价格列）
@@ -7646,6 +7681,7 @@ components:
         StatusCode: { type: integer, description: 错误状态码（完整错误面；0 = 连接级） }
         ErrorType: { $ref: '#/components/schemas/ErrorType' }
         commit_state: { type: string, nullable: true, description: "下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判" }
+        stream: { $ref: '#/components/schemas/ErrLogStream' }
         ErrorMessage: { type: string, nullable: true, description: "管理员诊断（可含上游拒绝详情或出口摘要，写入时脱敏并截断至 500 字符），不是客户端响应；null = 无错误文本" }
         LatencyMS: { type: integer, format: int64 }
         BillingTier: { type: string, nullable: true, description: 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径 }
@@ -7665,6 +7701,7 @@ components:
         StatusCode: { type: integer, description: 错误状态码（完整错误面；0 = 连接级） }
         ErrorType: { $ref: '#/components/schemas/ErrorType' }
         commit_state: { type: string, nullable: true, description: "下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判" }
+        stream: { $ref: '#/components/schemas/UserErrLogStream' }
         ErrorMessage: { type: string, nullable: true, description: "个人可见的错误信息。上游失败按读取时的规则显示公开文案或安全默认值，不回显历史诊断，也不还原当时透传的拒绝原文；本地准入说明保留。null = 无错误文本" }
         LatencyMS: { type: integer, format: int64 }
         BillingTier: { type: string, nullable: true, description: 计费档位（service_tier 归一化：priority/flex/fast/ultrafast/auto）；null = 未计费路径 }
@@ -7676,6 +7713,7 @@ components:
         rows:
           type: array
           items: { $ref: '#/components/schemas/ErrLog' }
+        aborts_excluded: { type: boolean, x-go-type-skip-optional-pointer: true, description: 仅实际排除中止时返回 true }
         next_cursor: { type: integer, format: int64, nullable: true, description: 下一页游标（本页最后一条 id）；null = 无更多行 }
     UserErrLogsResponse:
       type: object
@@ -7684,6 +7722,7 @@ components:
         rows:
           type: array
           items: { $ref: '#/components/schemas/UserErrLog' }
+        aborts_excluded: { type: boolean, x-go-type-skip-optional-pointer: true, description: 仅实际排除中止时返回 true }
         next_cursor: { type: integer, format: int64, nullable: true, description: 下一页游标（本页最后一条 id）；null = 无更多行 }
     StatTrendPoint:
       type: object
@@ -8268,7 +8307,10 @@ components:
         #   dispatch-observer（派发观测面内部不变量）: rejected int64（观测面拒收
         #     的终态 attempt 累计；正常 0，非零 = 有 attempt 从 quality/flow 记账中
         #     丢弃，需查 Warn 日志）
-        #   admission（本实例首次派发前的并发等待与选号拒绝；只读观测，无独立 worker，均为 int64）:
+        #   admission（首次派发前的准入观测；无独立 worker，均为 int64，_total 为本实例自启动累计）:
+        #     WS 升级后未收到完整首条消息的连接，首读报错时只计一项，不计为请求：
+        #     ws_first_message_timeout_total（首读期限已到）, ws_first_message_context_done_total（父上下文结束）,
+        #     ws_first_message_read_error_total（其他读错，含关闭、读限拒绝）。
         #     admission_waiting（当前等待数）, admission_wait_bytes（当前保留输入缓冲字节数）,
         #     user_wait_total / key_wait_total / account_wait_total（各资源实际等待次数）,
         #     admission_wait_admitted_total（等待后获准的阶段数，读体前与派发前分计）,
