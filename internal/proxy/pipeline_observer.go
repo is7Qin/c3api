@@ -41,7 +41,7 @@ type dispatchHandoff struct {
 	pressure           wsPressure
 	heartbeatCommitted bool
 	writeExpired       bool
-	restoredFatal      bool // statusless, direct WS rejection recovered from this read
+	wsRejected         bool // direct rejection consumed from this dispatch's WS body
 	reviewSIWC         bool // intent only; the dispatch owner still holds the selection
 }
 

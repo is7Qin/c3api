@@ -266,8 +266,22 @@ func (s wsPressure) carry(ctx context.Context, committed bool) {
 		return
 	}
 	if h := ensureDispatchHandoff(ctx); h != nil {
-		h.pressure, h.heartbeatCommitted = s, committed
+		if s.reason != "" {
+			h.pressure = s
+		}
+		h.heartbeatCommitted = h.heartbeatCommitted || committed
 	}
+}
+
+// Only hand back a verified rejection, never a deadline observed afterwards.
+func codexHandoffError(ctx context.Context, err error, wsRejected bool) error {
+	if !wsRejected {
+		return markGatewayBudget(ctx, err)
+	}
+	if h := ensureDispatchHandoff(ctx); h != nil {
+		h.wsRejected = true
+	}
+	return err
 }
 
 // Only append to the private diagnostic after rule classification.
@@ -595,7 +609,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if plan.holdPrelude {
 		holdPrelude = func(sserelay.Event) bool { return !sample.sawContent && !sample.terminal.seen }
 	}
-	relayErr, maskedRead := sserelay.RelayWithReadCause(ctx, w, resp.Body, sserelay.Config{
+	relay := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 		Output:      out,
 		Terminal:    plan.finish,
 		HoldPrelude: holdPrelude,
@@ -706,47 +720,72 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if terminalDone != nil {
 		clientTerminalSeen = terminalDone()
 	}
-	// A late cancellation during Body.Close or accounting must not truncate
-	// net/http's final chunk. A converted array on a trailing read error
-	// still needs its guarded closing bracket below; clean EOF ran finish.
-	arrayTail := relayErr != nil && plan.gw != nil && plan.gw.array
-	if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && relayErr == nil) {
+	// Freeze the consumed read before Close or an account callback can change
+	// the budget. The relay's exit still determines the host replay veto.
+	err = relay.Err
+	var advice sdkbridge.RetryAdvice
+	var quota sdkbridge.QuotaRejection
+	var fatal error
+	var wsRejected bool
+	if err != nil {
+		advice = codexReadAdvice(ctx, resp.Body, err)
+		switch {
+		case sample.quota != nil:
+			quota = *sample.quota
+		case sdkbridge.IsWSReadRejection(resp.Body, relay.ReadErr):
+			quota = sdkbridge.ResponsesReadRejection(resp.Body, relay.ReadErr)
+			if sdkbridge.IsFatal(relay.ReadErr) {
+				fatal = relay.ReadErr
+			}
+			status := statusOf(relay.ReadErr)
+			// Unsafe alone is a disclosure veto, not a refusal.
+			wsRejected = fatal != nil || quota.QuotaReason != "" || status >= 400 && status < 600
+			if wsRejected && err == context.DeadlineExceeded && !out.WriteFailed() && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
+				err = relay.ReadErr
+				if status == http.StatusTooManyRequests && fatal == nil && quota == (sdkbridge.QuotaRejection{}) {
+					advice.NotBefore = sdkbridge.ResponsesReadAdvice(resp.Body, err, true).NotBefore
+				}
+			}
+		case relay.ReadErr != nil && !out.SelfCanceled():
+			// Keep the ordinary HTTP and lazy POST projections on the main
+			// error. Neither a hidden read nor a writer can attest to a WS event.
+			quota = sdkbridge.ResponsesReadRejection(resp.Body, err)
+			if sdkbridge.IsFatal(err) && !sdkbridge.ManagedWSBody(resp.Body) {
+				fatal = err
+			}
+		}
+	}
+	ttft := sample.ttft
+	ut := usageTuple{it: sample.it, ot: sample.ot, cr: sample.cr, cc: sample.cc, calls: counts.imageCount(), tools: counts.toolCounts()}
+	classify := func() streamExitKind {
+		return classifyStreamExit(ctx, out, err, wsUsageFromTuple(ut), ttft)
+	}
+	preDelivery := func() bool {
+		return plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
+			quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0
+	}
+	// A verified refusal can yield an unused wire or a heartbeat-only wire.
+	// Decide once after the heartbeat joins, before Close or account reporting
+	// can expire that wire. This ends our writes, not the request's retry checks.
+	var exit streamExitKind
+	early := wsRejected && !clientTerminalSeen && (!out.Committed() || preDelivery())
+	arrayTail := err != nil && plan.gw != nil && plan.gw.array
+	if early {
+		exit = classify()
+		if exit == streamExitUncommitted || exit == streamExitCommitted {
+			out.Finish()
+		}
+	} else if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && err == nil) {
+		// A converted array on a trailing read error still needs its guarded
+		// closing bracket below; clean EOF ran finish.
 		out.Finish()
 	}
 	closed = true // Close itself must not be retried on panic.
 	_ = resp.Body.Close()
-	// A consumed WS rejection survives a concurrent gateway deadline. Keep the
-	// relay result for replay advice: recovering the event must not grant a retry.
-	err = relayErr
-	rejectedAtBudget := relayErr == context.DeadlineExceeded && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) &&
-		sdkbridge.IsWSReadRejection(resp.Body, maskedRead) && !out.WriteFailed()
-	if rejectedAtBudget {
-		err = maskedRead
-	}
-	// A failed heartbeat wins the wire. Only a rejection already consumed
-	// on this managed WS read can additionally affect the account.
-	verdict := err
-	writerWon := err != nil && (out.SelfCanceled() || maskedRead != nil && out.WriteFailed())
-	if writerWon {
-		verdict = nil // the writer's error is not a read verdict
-		if sdkbridge.IsWSReadRejection(resp.Body, maskedRead) {
-			verdict = maskedRead
-			_ = p.canceledCodexCall(ctx, sel, groupID, sdkbridge.ResponsesReadRejection(resp.Body, verdict))
-		}
-	}
-	// 流内账号级终止的失效上报（spec upstream-error-attribution §2 A1）：SDK 的
-	// WS→SSE 适配层在读期把 error 帧翻成 `*AccountDisabledError` /
-	// `*AuthPermanentlyRevokedError`（如无 status 的
-	// `subscription_sharing_user_not_eligible`、带 `status:403` 的同码），这些
-	// 错误只经 Body 读出，**不**经过 `StreamBodyPrepared` 的 translateError，SDK
-	// 的 Auth 回调也不覆盖 `sseView` 读路径 ⇒ 判决会静默丢失（生产实证：
-	// SetAccountFailed 恒 0、账号被反复选中）。在终态/客户端取消改写 err **之前**
-	// 用原始 relay 错误上报一次；CAS 双源去重由 sdkbridge 保证，与
-	// StreamBody 返回路径的 translateError 不双报。prep 是本次请求的 Prepared
-	// 句柄（空句柄/未装配时 FatalPrepared 自带 no-op 防御，故这里不再另判 nil）。
-	fatal := verdict != nil && sdkbridge.IsFatal(verdict)
-	if fatal {
-		p.codex.FatalPrepared(prep, verdict)
+	// Read-time account errors bypass StreamBodyPrepared's translation. Use
+	// the frozen Prepared generation even when cancellation wins the wire.
+	if fatal != nil {
+		p.codex.FatalPrepared(prep, fatal)
 	}
 	// 终态之后尾块读错/多垃圾：客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态，
 	// 按成功收口（写失败是客户端侧事实，仍走失败出口）。
@@ -756,19 +795,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			out.Finish()
 		}
 	}
-	// 截断归一会替换 SDK 原因，须先冻结本跳建议。成功路径不查询。
-	var advice sdkbridge.RetryAdvice
-	var quota sdkbridge.QuotaRejection
 	var pressure wsPressure
 	var bodyPressured bool
 	if err != nil {
-		advice = codexReadAdvice(ctx, resp.Body, relayErr)
-		if sample.quota != nil {
-			quota = *sample.quota
-		} else if !writerWon {
-			// Freeze the original managed-read verdict before any WS event projection.
-			quota = sdkbridge.ResponsesReadRejection(resp.Body, err)
-		}
 		// The pump can fail on the tail of an accepted event or rendering
 		// error. Only transport failure or a later relay stop can use its cause.
 		s := sdkbridge.ResponsesWSBodyBackpressure(resp.Body)
@@ -796,9 +825,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if err == nil && sample.usageTaken {
 		sel.HandleOrDetached().StepIdentity()
 	}
-	ttft := sample.ttft
-	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
-	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
 		readErr := err
 		var source responseErrorSource
@@ -829,34 +855,51 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && backend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
 			advice.Forbidden = true
 		}
-		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
-		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-		// Only a direct, pre-terminal read can set truncated. A 1011 is a
-		// trigger for independent review, never a refusal or replay license.
+		if !early {
+			exit = classify()
+		}
+		// A derived timeout can mask a later disconnect during Close or either
+		// account callback. Recheck the transport, not the frozen write decision;
+		// a real failed write keeps its own cancellation/timeout precedence.
+		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
+		checkIngress := func() {
+			if !wsRejected || writeFailed {
+				return
+			}
+			switch r.Context().Err() {
+			case context.Canceled:
+				exit = streamExitClientCancel
+			case context.DeadlineExceeded:
+				if exit == streamExitCommitted {
+					exit = streamExitWriteFailed
+				}
+			}
+		}
+		checkIngress()
+		// The 1011 must be both a consumed read and the unmasked exit, not
+		// a writer error or a hidden read. It never authorizes replay.
 		if truncated != nil && truncated.code == 1011 && truncated.immediateClose && !truncated.content &&
 			plan.holdPrelude && !terminalSeen && face == credential.FaceSIWCPlatform &&
-			p.siwcEligibility != nil && advice.Forbidden && !writerWon && maskedRead == nil && !bodyPressured &&
-			!fatal && !sample.verifiedReject && quota == (sdkbridge.QuotaRejection{}) && check == nil &&
-			(exit == streamExitUncommitted || exit == streamExitCommitted) && !out.BusinessFrameSent() &&
+			p.siwcEligibility != nil && advice.Forbidden && relay.ReadErr != nil && !bodyPressured &&
+			!wsRejected && !sample.verifiedReject && quota == (sdkbridge.QuotaRejection{}) && check == nil &&
+			(exit == streamExitUncommitted || exit == streamExitCommitted) && !framesSent && !writeFailed &&
 			sdkbridge.ManagedWSBody(resp.Body) && ctx.Err() == nil {
 			if h := ensureDispatchHandoff(ctx); h != nil {
 				h.reviewSIWC = true
 			}
 		}
-		// Only uncommitted failures are reported by the pipeline. A deadline or
-		// cancel during Body.Close can prevent a write, not revoke a read refusal.
+		// Only uncommitted failures still going to the pipeline are reported there.
 		confirmed := quota.QuotaReason != ""
 		if confirmed && exit != streamExitUncommitted {
 			q := &quotaRefusal{reason: quota.QuotaReason, notBefore: quota.RetryNotBefore}
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, q)
 			err, readErr = q, nil
+			checkIngress()
 		}
 		switch exit {
 		case streamExitClientCancel:
 			// 0a 客户端断开：上游已消费请求（成功），仍须记录用量（成功请求丢日志
 			// 防线）；按 abort 收尾不 MarkResult、不投递健康事件。
-			// 交付事实快照：本分支不补写 error 帧，仍按统一时点先取事实。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 			o.Result = ResultClientCancel
 			o.HTTPStatus = 0
@@ -888,18 +931,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 			// Only this relay event or an SDK-managed read can establish quota.
 			code := upstreamStatusOf(err)
-			if !rejectedAtBudget {
-				pressure.carry(ctx, false)
-				err = markGatewayBudget(ctx, err)
-			} else if code == 0 && fatal {
-				// A shared dispatch deadline must not relabel this rejection either.
-				if h := ensureDispatchHandoff(ctx); h != nil {
-					h.restoredFatal = true
-				}
-			} else if code == http.StatusTooManyRequests && quota == (sdkbridge.QuotaRejection{}) {
-				// Restore only the ordinary 429 hint, never the permission to retry.
-				advice.NotBefore = sdkbridge.ResponsesReadAdvice(resp.Body, maskedRead, true).NotBefore
-			}
+			pressure.carry(ctx, false)
+			err = codexHandoffError(ctx, err, wsRejected)
 			rb, err := codexAttemptFailure(err, advice, quota)
 			return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 		}
@@ -909,18 +942,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 已交付形态不在此列——它们维持既有终态（分支 2/4）。
 		// 与 streamExitUncommitted 同款 carry/mark，但**不合并**两条：那条的
 		// body 契约（上游原文）与「未提交」语义都不同。
-		if plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
-			exit == streamExitCommitted && quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0 {
-			carryPreDelivery(ctx, out.Committed(), pressure, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
-			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(markGatewayBudget(ctx, err), advice)}
+		if exit == streamExitCommitted && (early || !wsRejected && preDelivery()) {
+			carryPreDelivery(ctx, out.Committed(), pressure, wsUsageFromTuple(ut), ttft)
+			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(codexHandoffError(ctx, err, wsRejected), advice)}
 		}
-		if rejectedAtBudget {
-			// Only the deadline (not a write failure) made classifyStreamExit
-			// forbid more output. Keep the rejection; WriteError still checks ctx.
-			exit = streamExitCommitted
-		}
-		// Freeze real delivery before any error write, which may itself fail.
-		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 		var f streamFailure
 		var health *AttemptHealthEvent
 		redact := quota.RedactBody(err)
@@ -929,26 +954,46 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			err, readErr = sdkbridge.NewEnvelopeError(upstreamStatusOf(err), "", errUnsafeResponsesFailure), nil
 		}
 		if !confirmed || exit == streamExitWriteFailed {
-			// Keep real client aborts, but a late gateway timeout cannot replace quota.
-			f = streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
+			// A gateway deadline alone can revoke write access, not change an
+			// accepted rejection. A real write failure still follows 0b/0c.
+			attribution := exit
+			if wsRejected && !writeFailed && exit == streamExitWriteFailed && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
+				attribution = streamExitCommitted
+			}
+			f = streamFailureOf(ctx, attribution, err, upstreamKeyOf(sel))
 			if f.ET == domain.ErrAbort {
+				// The account action is not the abort cause, including in the warning.
+				if wsRejected {
+					err = ctx.Err()
+					if writeFailed {
+						err = out.IOErr()
+					}
+				}
 				p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
 				return 0, nil, true, nil
 			}
 		}
-		if confirmed {
+		// Only a direct WS read can lose attribution to an independent stalled
+		// write. An accepted HTTP/SSE refusal retains its existing 429 policy.
+		if confirmed && (!wsRejected || !writeFailed) {
 			f = failureFromStatus(http.StatusTooManyRequests)
 			f.Message = err.Error()
-		} else {
+		} else if !wsRejected || fatal == nil || writeFailed {
+			// Do not send the same credential verdict to ordinary rules, which
+			// would target the current account even when K/E fences rejected it.
 			health = timeoutHealth(f, framesSent)
 		}
-		if exit == streamExitCommitted {
+		// Quota reporting can consume the remaining budget. Do not even start
+		// protocol finalization then; WriteError checks again under the lock.
+		if exit == streamExitCommitted && (!wsRejected || ctx.Err() == nil) {
 			if redact {
 				plan.writeRejection(out, clientStreamError{message: err.Error(), rateLimit: confirmed}, geminiErrorStatus(f), clientTerminalSeen)
 			} else if plan.logFormat == domain.FormatOpenAIResponses {
 				writeResponsesStreamError(out, err, f.Status, clientTerminalSeen)
 			} else if rejection, ok := err.(*codexInputRejection); ok && plan.logFormat == domain.FormatAnthropic {
 				plan.writeRejection(out, rejection.clientStreamError, f.Status, clientTerminalSeen)
+			} else if wsRejected && plan.logFormat == domain.FormatAnthropic {
+				plan.writeRejection(out, clientStreamError{message: streamErrMessage(err)}, f.Status, clientTerminalSeen)
 			} else {
 				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
 			}

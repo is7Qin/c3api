@@ -74,10 +74,9 @@ type OutputOptions struct {
 // 的写出/批量 flush、静默保活、提交态与终态错误帧。读缓冲留在 relay（组帧仍
 // 走自有读缓冲的行扫描）。所有帧级操作持 mu。
 //
-// 生命周期：NewOutput（可复用池取）→ WriteFrame/Heartbeat/Commit/WriteError/
-// DrainFlush → StopTimer（汇合在途心跳）→ 读取提交态 → Finish（禁写）。调用方
-// 持有 Output 时须在读取状态后调用 Release 归还池（Relay 内部自建的 Output 由
-// Relay 自行 Release）。
+// StopTimer 只汇合心跳，随后仍可补写。Finish 或实际成功的 WriteError 封口后，
+// owner 只能读取交付状态，最后调用一次 Release 或 ReleaseAndReportDeadline 归池。
+// 未正常封口时 Release 兜底；Relay 内部自建的 Output 由 Relay 自行 Release。
 type Output struct {
 	w  http.ResponseWriter
 	bw *bufio.Writer
@@ -158,7 +157,7 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 }
 
 // The ordinary relay owns this watcher until its terminal drain. With a write
-// budget Output owns it until Finish or Release, including writes after StopTimer.
+// budget Output owns it until sealed or released, including writes after StopTimer.
 func (o *Output) startDeadlineWatcher(ctx context.Context) {
 	o.stopWatch = make(chan struct{})
 	o.watchWG.Add(1)
@@ -167,6 +166,11 @@ func (o *Output) startDeadlineWatcher(ctx context.Context) {
 
 func (o *Output) stopWatcher() {
 	close(o.stopWatch)
+	o.joinWatcher()
+}
+
+// Only the owner joins, outside mu. Keep the stop signal until the watcher exits.
+func (o *Output) joinWatcher() {
 	o.watchWG.Wait()
 	o.stopWatch = nil
 }
@@ -200,6 +204,15 @@ func (o *Output) watchDeadline(ctx context.Context) {
 		case <-o.stopWatch:
 			return
 		case <-done:
+			// Both signals may be ready. After this check, sealing must
+			// wait for the setter. A claimed tick already owns that right.
+			if o.writeTimeout > 0 {
+				select {
+				case <-o.stopWatch:
+					return
+				default:
+				}
+			}
 		case <-tick:
 			if !o.claimExpired(o.inFlight.Load()) {
 				timer.Reset(time.Second)
@@ -414,7 +427,19 @@ func (o *Output) Commit() (err error) {
 // （ctx 已取消/超时）时禁补写。
 func (o *Output) WriteError(frame []byte) (err error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
+	flushed := false
+	defer func() {
+		// endWriteLocked runs first: even a successful Flush can lose
+		// to a claimed timeout. Neither a no-op nor a panic sealed the wire.
+		seal := flushed && err == nil
+		if seal {
+			o.sealLocked()
+		}
+		o.mu.Unlock()
+		if seal && o.writeTimeout > 0 {
+			o.joinWatcher()
+		}
+	}()
 	if o.finished || o.writeFailed || !o.committed {
 		return nil
 	}
@@ -453,7 +478,7 @@ func (o *Output) WriteError(frame []byte) (err error) {
 		return err
 	}
 	o.pending = 0
-	o.finished = true // 终态：关闭写生命周期
+	flushed = true
 	return nil
 }
 
@@ -494,16 +519,23 @@ func (o *Output) StopTimer() {
 	o.timerWG.Wait()
 }
 
-// Finish ends all writes and joins the budget watcher. The owner may still
-// inspect delivery state until Release, but cancellation can no longer expire
-// the wire while the caller cleans up the upstream stream.
+// Publish the stop with the write barrier. Relay owns the unbudgeted watcher.
+func (o *Output) sealLocked() {
+	o.finished = true
+	if o.writeTimeout > 0 && o.stopWatch != nil {
+		close(o.stopWatch)
+	}
+}
+
+// Finish ends all writes without flushing. The owner may still inspect delivery
+// state until Release, but cancellation can no longer expire the wire.
 func (o *Output) Finish() {
 	o.StopTimer()
 	o.mu.Lock()
-	o.finished = true
+	o.sealLocked()
 	o.mu.Unlock()
 	if o.writeTimeout > 0 && o.stopWatch != nil {
-		o.stopWatcher()
+		o.joinWatcher()
 	}
 }
 

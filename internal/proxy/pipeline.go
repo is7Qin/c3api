@@ -367,6 +367,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	// opening and first round separately so the relay can outlive the check.
 	dispatchCtx := ctx
 	var reviewDeadline time.Time
+	var wsRejected bool // last real dispatch, through the successor's deadline check
 	review := scheduler.QuotaCheckFor(sel)
 	if review != nil && st.client == nil {
 		bounded, cancel := context.WithDeadlineCause(ctx, review.Deadline(), errGatewayUpstreamTimeout)
@@ -402,7 +403,17 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// (handled=false classification). openDispatch tracks the unfinished one
 		// for the deferred owner cleanup.
 		if dispatched > 1 {
-			if ok, local := p.retryReady(ctx, st.retryDeadline); !ok {
+			ok, local := p.retryReady(ctx, st.retryDeadline)
+			// An idle review watcher may expire an unused wire. Only a real
+			// successor can reclaim it; pressure stops and failed writes cannot.
+			if ok && st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
+				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
+					reviewDeadline, st.writeExpired = time.Time{}, false
+				} else if wsRejected {
+					ok = false // settle the rejection, not the unused reservation
+				}
+			}
+			if !ok {
 				sel.HandleOrDetached().Release()
 				sel = nil
 				if local != nil {
@@ -411,13 +422,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 				}
 				break
 			}
-			// An idle review watcher may expire an unused wire. Only a real
-			// successor can reclaim it; pressure stops and failed writes cannot.
-			if st.writeExpired && !reviewDeadline.IsZero() && !st.deliveredCommitted() {
-				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) == nil {
-					reviewDeadline, st.writeExpired = time.Time{}, false
-				}
-			}
+			wsRejected = false
 		}
 		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
@@ -459,15 +464,20 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			latency = time.Since(callStart)
 			// Capture authorization only from the direct handoff, before any unwrap.
 			correction = currentCorrection(callErr)
-			var committed, restoredFatal bool
+			var committed bool
 			if dispatch != nil && dispatch.handoff != nil {
 				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
-				restoredFatal = dispatch.handoff.restoredFatal
+				wsRejected = dispatch.handoff.wsRejected
 				reviewSIWC = dispatch.handoff.reviewSIWC && !dispatch.handoff.writeExpired
 				st.writeExpired = st.writeExpired || dispatch.handoff.writeExpired
 			}
 			callErr = unwrapPreDelivery(callErr, st, committed)
 			callErr, advice = unwrapRecoveryEvidence(callErr)
+			// A verified WS refusal can hand off an expired wire only for
+			// an armed, still idle review. Late budget expiry alone is not proof.
+			if wsRejected && st.writeExpired && (reviewDeadline.IsZero() || st.deliveredCommitted()) {
+				advice.veto = true
+			}
 			last403, _ = callErr.(*codex403Failure)
 			if last403 != nil {
 				callErr = last403.err
@@ -481,7 +491,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 			// The loop owns the shared HTTP budget across providers, including
 			// preparation and stream opens that return only the transport error.
-			if cancelRetry != nil && code == 0 && !restoredFatal && !errors.Is(callErr, errGatewayUpstreamTimeout) {
+			if cancelRetry != nil && code == 0 && !wsRejected && !errors.Is(callErr, errGatewayUpstreamTimeout) {
 				callErr = markGatewayBudget(dispatchCtx, callErr)
 			}
 		}

@@ -167,8 +167,9 @@ type relay struct {
 	frame      *bytes.Buffer // 当前帧原始字节（池化复用；归属 relayBufio）
 	cfg        Config
 	hold       *hold // 前导帧暂存（归属 relayBufio；on=false 时热路径只多一次判定）
-	maskedRead error // source read displaced by context or a failed heartbeat
-	directRead bool  // run returned the unmodified source error, not a callback error
+	readErr    error // consumed non-EOF error from src.Read
+	maskedRead error // legacy projection, including displaced local read guards
+	directRead bool  // a heartbeat can still mask this error in the legacy projection
 }
 
 // holdMaxFrames / holdMaxBytes 前导帧暂存的硬上限（spec sse-predelivery-failover
@@ -304,7 +305,8 @@ func (b *readBuf) next() ([]byte, bool) {
 }
 
 // fill 把残留字节搬到区首，再从 src 读一次（可能阻塞等上游）。
-func (b *readBuf) fill() {
+// 仅当这次 src.Read 自己返回错误时返回 true，区别于本地保护。
+func (b *readBuf) fill(ctx context.Context) bool {
 	if len(b.buf) == 0 { // 池内被丢弃过超大缓冲
 		b.buf = make([]byte, min(readBufInit, b.max))
 	}
@@ -324,7 +326,7 @@ func (b *readBuf) fill() {
 			// 带上生效上界：运维看到这条日志就知道是「上游发了不换行的长行」，
 			// 以及当前边界是多少，不必回头读代码。
 			b.err = fmt.Errorf("%w (%d bytes)", ErrLineTooLong, b.max)
-			return
+			return false
 		}
 		next := len(b.buf) * 2
 		if next > b.max {
@@ -333,6 +335,12 @@ func (b *readBuf) fill() {
 		nb := make([]byte, next)
 		copy(nb, b.buf[:b.w])
 		b.buf = nb
+	}
+	select {
+	case <-ctx.Done():
+		b.err = ctx.Err()
+		return false
+	default:
 	}
 	n, err := b.src.Read(b.buf[b.w:])
 	b.w += n
@@ -345,6 +353,7 @@ func (b *readBuf) fill() {
 	} else {
 		b.empty = 0
 	}
+	return err != nil
 }
 
 // rest 返回流结束时无换行结尾的残留字节（末行），并清空读区。
@@ -387,20 +396,38 @@ var relayBufioPool = sync.Pool{
 // 读错误 / ctx 取消。cfg.Output 非 nil 时使用调用方构造的 Output（不 Release）；
 // nil 时自建一个（用 cfg.Interval/Cancel）并在结束时 Release。
 func Relay(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) error {
-	err, _ := RelayWithReadCause(ctx, dst, src, cfg)
-	return err
+	res, _ := relayWithResult(ctx, dst, src, cfg)
+	return res.Err
 }
 
-// RelayWithReadCause also returns the source error if ctx.Err() or a failed
-// heartbeat displaced it. A stop before Read, a callback, or a write failure
-// alone never supplies a read cause.
+// RelayWithReadCause preserves the legacy second return: a read-path error
+// displaced by ctx.Err() or a failed heartbeat, not a direct read error.
+// Use RelayWithResult to distinguish source errors from local read guards.
 func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) (error, error) {
+	res, masked := relayWithResult(ctx, dst, src, cfg)
+	return res.Err, masked
+}
+
+// RelayResult separates Relay's exit error from the original non-EOF error
+// consumed from src.Read, even if cancellation or a heartbeat masked it.
+// ReadErr is nil if processing stopped before reaching the error after data.
+type RelayResult struct {
+	Err, ReadErr error
+}
+
+// RelayWithResult runs Relay and reports the consumed source error separately.
+func RelayWithResult(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) RelayResult {
+	res, _ := relayWithResult(ctx, dst, src, cfg)
+	return res
+}
+
+func relayWithResult(ctx context.Context, dst http.ResponseWriter, src io.Reader, cfg Config) (RelayResult, error) {
 	out := cfg.Output
 	if out != nil && out.writeTimeout > 0 {
 		// Output owns the only watcher. A different cancellation signal
 		// could leave a blocked write waiting for the entire write budget.
 		if out.ctx == nil || ctx == nil || ctx.Done() == nil || ctx.Done() != out.ctx.Done() {
-			return errors.New("sserelay: WriteTimeout requires the same non-nil Done channel for Output and Relay"), nil
+			return RelayResult{Err: errors.New("sserelay: WriteTimeout requires the same non-nil Done channel for Output and Relay")}, nil
 		}
 	}
 	if cfg.FlushBytes <= 0 {
@@ -412,7 +439,7 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 	rb := relayBufioPool.Get().(*relayBufio)
 	rb.rb.prepare(cfg.MaxLineBytes)
 	rb.rb.reset()
-	rb.rb.src = &ctxReader{ctx: ctx, r: src}
+	rb.rb.src = src
 	rb.frame.Reset()
 	rb.hold.on = cfg.HoldPrelude != nil
 
@@ -482,22 +509,7 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 		rb.frame = bytes.Buffer{}
 	}
 	relayBufioPool.Put(rb)
-	return err, r.maskedRead
-}
-
-// ctxReader 在每次 Read 前检查 ctx 是否已取消，避免已取消的 ctx 下阻塞在 src 上。
-type ctxReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *ctxReader) Read(p []byte) (int, error) {
-	select {
-	case <-c.ctx.Done():
-		return 0, c.ctx.Err()
-	default:
-	}
-	return c.r.Read(p)
+	return RelayResult{Err: err, ReadErr: r.readErr}, r.maskedRead
 }
 
 func (r *relay) run() error {
@@ -555,6 +567,7 @@ func (r *relay) run() error {
 		event = event[:0]
 		return nil
 	}
+	var sourceErr bool
 	for {
 		// 切一行（不碰 socket）。切不出来 ⟹ 缓冲内已无完整行，而下一句就是从
 		// 上游读——「即将阻塞等上游」在这里是事实而非预测，所以无条件先把已
@@ -568,6 +581,10 @@ func (r *relay) run() error {
 				if rb.err != io.EOF {
 					// 读错误/取消：不 flush 残帧（与原语义一致——错误路径残余字节
 					// 直接丢弃，不把半帧当完整帧下发）。
+					// (n > 0, err) 先消费完整行；若处理提前退出，不能认领后缀错。
+					if sourceErr {
+						r.readErr = rb.err
+					}
 					return r.normalize(rb.err)
 				}
 				// 正常 EOF。中途截断（末行无 \n 结尾）按 WHATWG 视同空行派发
@@ -597,7 +614,7 @@ func (r *relay) run() error {
 			if err := r.out.DrainFlush(); err != nil {
 				return err
 			}
-			rb.fill()
+			sourceErr = rb.fill(r.ctx)
 			continue
 		}
 		frame.Write(line)
@@ -699,7 +716,8 @@ func (r *relay) normalize(err error) error {
 		return context.Canceled
 	}
 	if cause := r.ctx.Err(); cause != nil {
-		if err != cause { // ctxReader can stop before calling src.Read.
+		// Canceled 已在上面返回；同为 DeadlineExceeded 时旧接口也不算遮盖。
+		if err != context.DeadlineExceeded || cause != context.DeadlineExceeded {
 			r.maskedRead = err
 		}
 		return cause
