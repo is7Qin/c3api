@@ -69,11 +69,8 @@ func releaseStreamOutput(ctx context.Context, out *sserelay.Output) {
 	if !out.ReleaseAndReportDeadline() {
 		return
 	}
-	if d := dispatchFromContext(ctx); d != nil {
-		if d.handoff == nil {
-			d.handoff = &dispatchHandoff{}
-		}
-		d.handoff.writeExpired = true
+	if h := ensureDispatchHandoff(ctx); h != nil {
+		h.writeExpired = true
 	}
 }
 

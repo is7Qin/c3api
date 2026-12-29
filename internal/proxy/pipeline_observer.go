@@ -42,6 +42,19 @@ type dispatchHandoff struct {
 	heartbeatCommitted bool
 	writeExpired       bool
 	restoredFatal      bool // statusless, direct WS rejection recovered from this read
+	reviewSIWC         bool // intent only; the dispatch owner still holds the selection
+}
+
+// The stream exit, heartbeat and deferred write watcher share one cold handoff.
+func ensureDispatchHandoff(ctx context.Context) *dispatchHandoff {
+	d := dispatchFromContext(ctx)
+	if d == nil {
+		return nil
+	}
+	if d.handoff == nil {
+		d.handoff = &dispatchHandoff{}
+	}
+	return d.handoff
 }
 
 func (d *dispatchObservation) abandon() {

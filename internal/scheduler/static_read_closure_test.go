@@ -107,6 +107,7 @@ var staticReaderFuncs = map[string]string{
 	"planKeyOf":                  "决策输入投影",
 	"reloadLocked":               "全量重载：K 变化检测",
 	"reserveOnView":              "预留谓词与 Selection 装配",
+	"siwcReviewClient":           "资格复核：对照原派发的单项出口或已编译成员",
 	"staticKeyOf":                "叶子复用判据",
 }
 
@@ -368,6 +369,7 @@ var proxyMaterialPathFuncs = map[string]map[string]string{
 		"newSnapshotStatic": "构造期：原始 ID 是出口摘要的组成部分",
 		"staticKeyOf":       "判据期：只在普通直连路径检查原规格",
 		"reserveOnView":     "消费期：单项 ID 与 client 同源；多项只取已编译成员",
+		"siwcReviewClient":  "消费期：复核同源单项 ID 与 client 的规格，多项必须精确命中已编译成员",
 	},
 	"$S.acc.AdditionalProxyIDs": {}, // 原始尾项仅由解析器读取，不得在静态叶重新解析。
 	"$S.acc.AdditionalProxies":  {},

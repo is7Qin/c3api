@@ -97,6 +97,13 @@ const DYNAMIC_SENTINELS = [
   'ops.stats.ws_fallback_peer_1009',
   'ops.stats.ws_fallback_upgrade_426',
   'ops.stats.ws_fallback_cooldown_bypass',
+  'ops.workers.siwc-eligibility',
+  'ops.stats.eligibility_admitted',
+  'ops.stats.eligibility_suppressed',
+  'ops.stats.eligibility_inflight',
+  'ops.stats.eligibility_stale',
+  'ops.stats.eligibility_confirmed',
+  'ops.stats.eligibility_unconfirmed',
   // 切片 C（spec temp-grant-reclaim）的孤儿授信回收 worker：worker 显示名按
   // `ops.workers.<name>` 动态查表（web/src/pages/ops.tsx），新计数字段 `ops.stats.<键>`
   // 同理——漏登记时页面显示原始蛇形名（`temp-reclaim` / `last_reclaimed`），

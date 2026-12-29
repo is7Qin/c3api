@@ -267,6 +267,12 @@
   不把诊断当拒绝体。REST 的真实 HTTP 拒绝与 `ConvertedWSFrame` 识别的事件仍按各自协议处理；
   账号级终止走失效链，不向网关合成的错误通知提供原文或输入码。
 
+## SIWC 独立资格复核
+
+- `SIWCEligibilityWorker`（`siwc-eligibility`）只接收冻结票据，不接收客户请求或身份。每实例最多 4 个在途、滚动一分钟最多 64 次、每账号一分钟一次且在途不重入，不排队。服务取消或 Close 后拒收，Close 在调用方期限内等在途退出。`eligibility_admitted` / `eligibility_suppressed` / `eligibility_inflight` / `eligibility_stale` / `eligibility_confirmed` / `eligibility_unconfirmed` 是本 worker 的独立数值键，不计入会话簿。
+- 两次核对共用 8s：`MatchesAccount` 验库中账号与出口，单行读取静态 AT + K/E，再由调度器复核当前视图；只走原出口 `NoCompression().Transport`。一次性 `SIWCToken` + 新身份发固定 HTTP POST，不复用或刷新生产 Auth，不装首帧守卫；200 直接关体。WS 1011 本身不是判死证据。
+- 只有实际 403、完整且无歧义的 ≤64 KiB 拒绝体、SDK **直接**返回且原体相同的 `AccountTerminalIneligible`，复查 AT 未变且任务仍有效，才用原 K/E 和去掉 Raw/Detail 的错误交 `HandleFailure`（独立 5s，复核副本的组发布另限 1s）。确认不表示已落库；WARN 只记固定结果、账号、状态与异常标志，不输出 panic 值、凭据、正文或原始错误。回归：`go test -race -count=1 -run '^TestSIWCReview' ./internal/sdkbridge`。
+
 ## Codex Responses 403 诊断
 
 - 进程 WARN `codex responses 403 evidence`：用网关生成的 `request_id` 关联原错误行；

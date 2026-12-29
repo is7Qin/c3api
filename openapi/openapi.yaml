@@ -8128,6 +8128,10 @@ components:
         #     超时 ⇒ 不写）, stale int64（代际不符/账号不可解析 ⇒ 丢弃）,
         #     unsupported int64（凭据类型未注册 resolver ⇒ 跳过）, queued int
         #     （当前队列积压）
+        #   siwc-eligibility (int64): eligibility_admitted, eligibility_suppressed,
+        #     eligibility_inflight (current), eligibility_stale, eligibility_confirmed
+        #     (confirmed ineligibility, not necessarily persisted), eligibility_unconfirmed.
+        #     All except inflight are cumulative per instance. Reviews are not charged to gateway users.
         #   risk (cumulative int64 counters): risk_queue_dropped, risk_capacity_dropped,
         #     risk_stale_dropped, risk_write_lost, risk_sync_errors, risk_policy_errors
         #   pricing-sync: running bool, last_sync_unix_ms int64（最近 fetch 尝试时刻）

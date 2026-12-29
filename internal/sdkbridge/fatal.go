@@ -70,14 +70,19 @@ func IsWSIdleTimeout(err error) bool { return errors.Is(err, codexsdk.ErrWSIdleT
 // **不** Unwrap 到 io.EOF，所以判「干净结束但没到终态」只能靠它，不能再
 // `errors.Is(err, io.EOF)`。
 func WSCloseBeforeTerminal(err error) (code int, reason string, ok bool) {
-	if err == nil {
-		return 0, "", false
+	code, reason, ok, _ = WSCloseBeforeTerminalSource(err)
+	return
+}
+
+// WSCloseBeforeTerminalSource preserves attribution through arbitrary wrappers.
+// Only an immediate cause can be the SDK replay veto's own close; the caller
+// must also verify that veto and the actual managed body after reading.
+func WSCloseBeforeTerminalSource(err error) (code int, reason string, ok, immediate bool) {
+	closed, _ := errors.AsType[*codexsdk.WSClosedBeforeTerminal](err)
+	if closed == nil {
+		return 0, "", false, false
 	}
-	var closed *codexsdk.WSClosedBeforeTerminal
-	if !errors.As(err, &closed) || closed == nil {
-		return 0, "", false
-	}
-	return closed.Code, closed.Reason, true
+	return closed.Code, closed.Reason, true, errors.Unwrap(err) == closed
 }
 
 // IsWSMessageTooLarge 判定错误是否为 SDK 的"请求帧超过上游宣告上限"

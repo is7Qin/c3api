@@ -27,16 +27,25 @@ func (p *selection) quotaKey() HealthKey {
 	return HealthKey{p.AccountID, "*", p.CandidateFingerprint, p.identityRevision()}
 }
 
-// Only reject against today's view. Never borrow K/E from it for a report.
 func (s *Scheduler) quotaCandidate(k HealthKey, failureEpoch, templateID int64) (credential.Type, *snapshotStatic) {
+	typ, current, _ := s.currentCandidate(k, failureEpoch, templateID)
+	return typ, current
+}
+
+// Only reject against today's view. Never borrow K/E from it for a report.
+// The egress runtime must come from the same publication as the static leaf.
+func (s *Scheduler) currentCandidate(k HealthKey, failureEpoch, templateID int64) (credential.Type, *snapshotStatic, *sharedRuntime) {
 	v := s.view.Load()
+	if v == nil || v.static == nil {
+		return "", nil, nil
+	}
 	f, ok := v.static.facts[k.AccountID]
 	if !ok || f.fingerprint != k.Identity || f.revision != k.IdentityRevision || f.planKey.failureEpoch != failureEpoch ||
 		f.templateID != templateID || !f.planKey.flags.has(planKeyRoutable) || f.account.statePtr().status == domain.StatusDisabled ||
 		s.latch.IsLatched(k.AccountID, k.Identity, k.IdentityRevision) {
-		return "", nil
+		return "", nil, nil
 	}
-	return f.planKey.credentialType, f.static
+	return f.planKey.credentialType, f.static, f.account.runtime
 }
 
 // QuotaCheck is a single-use receipt. Only the winning selection carries it;
