@@ -259,9 +259,11 @@ func (h *API) completeErr(w http.ResponseWriter, ctx context.Context, ev domain.
 		writeText(w, http.StatusServiceUnavailable, notifyFail)
 		return
 	case errors.Is(err, service.ErrOrderClosed):
-		// 已关单却收到成功通知：资损信号，ERROR 日志 + fail_reason=closed（P10/B11）。
-		h.log.Error("payment: paid notify for closed order (manual follow-up required)",
-			logx.String("out_trade_no", ev.OutTradeNo), logx.String("trade_no", ev.TradeNo))
+		// 关单通知均留审计，只有确认收款才触发人工处置告警。
+		if ev.Status == domain.NotifyStatusPaid {
+			h.log.Error("payment: paid notify for closed order (manual follow-up required)",
+				logx.String("out_trade_no", ev.OutTradeNo), logx.String("trade_no", ev.TradeNo))
+		}
 		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonClosed, http.StatusOK)
 		return
 	case errors.Is(err, domain.ErrUserUnavailable):
@@ -303,7 +305,7 @@ func postVerifyReason(err error) string {
 func (h *API) rejectNotify(w http.ResponseWriter, ctx context.Context, ev domain.NotifyEvent, reason string, status int) {
 	h.svc.RecordNotifyFailure(ctx, ev.OutTradeNo, reason)
 	if reason != domain.OrderFailReasonClosed {
-		// closed 已在调用点打过 ERROR；其余在这里留一条 Warn 便于串联审计。
+		// closed 的告警由调用点按支付状态决定；其余在这里留一条 Warn 便于串联审计。
 		h.log.Warn("payment: notify failed",
 			logx.String("out_trade_no", ev.OutTradeNo),
 			logx.String("reason", reason),

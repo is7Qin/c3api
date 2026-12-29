@@ -16,7 +16,7 @@
 // 值安静回落到模式默认**且不修改 URL**。`?order=<order_no>`（网关 return 的目标）优先级
 // 最高：等待卡渲染在 Tabs 之上并轮询（3 s，最多 2 分钟，paid/closed 即停），不会被
 // `?tab=redeem` 遮住。
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { CircleCheck, CreditCard, ExternalLink, RefreshCw, Ticket, Timer, Wallet, X, Zap } from 'lucide-react'
@@ -45,12 +45,15 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toast'
-import { fmtUSD, formatDateTime, formatRemaining } from '@/components/fmt'
+import { fmtUSD, formatDateTime } from '@/components/fmt'
 import { cn } from '@/lib/utils'
 import {
   activeTabs,
   isMainTab,
   isRecordTab,
+  nextPaymentDeadline,
+  orderRefreshKeys,
+  paymentLink,
   showRedeemShortcut,
   visibleTabs,
   walletMode,
@@ -62,6 +65,7 @@ import type { components } from '@/lib/api/schema'
 
 type PaymentMethod = components['schemas']['PaymentMethod']
 type OrderStatus = components['schemas']['OrderStatus']
+type UserOrder = components['schemas']['UserOrder']
 type CreateOrderResponse = components['schemas']['CreateOrderResponse']
 type RedemptionType = components['schemas']['RedemptionType']
 type Applied = components['schemas']['RedeemResponse']['applied']
@@ -134,6 +138,7 @@ export default function UserWallet() {
   const focusOrderNo = searchParams.get('order') ?? ''
   const rawTab = searchParams.get('tab')
   const { payment } = useFeatures()
+  const [paymentNow, setPaymentNow] = useState(Date.now)
 
   // —— 运行时开关：跨标签页切回来时重新取一次 feature 状态 ——
   // 全局 refetchOnWindowFocus=false、useFeatures 的 staleTime 无限，所以这里显式定向失效
@@ -142,6 +147,7 @@ export default function UserWallet() {
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState === 'hidden') return
+      setPaymentNow(Date.now())
       void qc.invalidateQueries({ queryKey: FEATURES_QUERY_KEY })
     }
     window.addEventListener('focus', refresh)
@@ -324,12 +330,53 @@ export default function UserWallet() {
     },
   })
   const focus = focusQ.data
-  // 到账即刷新订单列表与余额（overview 与侧边栏共用 ['user','me'] 缓存）
+  const refreshOrders = useCallback((status: OrderStatus) => {
+    for (const queryKey of orderRefreshKeys(status)) void qc.invalidateQueries({ queryKey })
+  }, [qc])
   useEffect(() => {
-    if (focus?.status !== 'paid') return
-    qc.invalidateQueries({ queryKey: ['user', 'orders'] })
-    qc.invalidateQueries({ queryKey: ['user', 'me'] })
-  }, [focus?.status, qc])
+    if (focus?.status === 'paid' || focus?.status === 'closed') refreshOrders(focus.status)
+  }, [focus?.id, focus?.status, refreshOrders])
+
+  // 全页只为最近一个付款截止设定时器；失去付款入口不影响上面的确认轮询。
+  const deadline = nextPaymentDeadline([created, focus, ...orderRows], paymentNow)
+  useEffect(() => {
+    if (!payment || deadline == null) return
+    const timer = setTimeout(() => setPaymentNow(Date.now()), Math.max(0, deadline - Date.now()))
+    return () => clearTimeout(timer)
+  }, [payment, deadline, paymentNow])
+
+  const resume = useMutation({ mutationFn: (id: number) => userApi.getMyOrder(id) })
+  const unavailable = () => {
+    setPaymentNow(Date.now())
+    toast.add({ title: t('user.wallet.paymentUnavailable'), type: 'error' })
+  }
+  const pay = (order: UserOrder | CreateOrderResponse) => {
+    const link = paymentLink(order, Date.now())
+    if (!link) return unavailable()
+    // 新单确认框没有 id；继续支付则只用本次详情请求返回的链接，不能回落到缓存。
+    if (!('id' in order)) return window.location.assign(link.url)
+    resume.mutate(order.id, {
+      onSuccess: fresh => {
+        if (fresh.id !== order.id || fresh.order_no !== order.order_no) return unavailable()
+        const current = paymentLink(fresh, Date.now())
+        if (current) return window.location.assign(current.url)
+        qc.setQueryData(['user', 'order', fresh.id], fresh)
+        // 焦点单的终态由上面的 effect 统一刷新。
+        if (fresh.id !== focusId || fresh.status === 'pending') refreshOrders(fresh.status)
+        unavailable()
+      },
+      onError: unavailable,
+    })
+  }
+  const continuePayment = (order: UserOrder, size: 'default' | 'sm' = 'default') =>
+    paymentLink(order, paymentNow) ? (
+      <Button type="button" variant="outline" size={size} disabled={resume.isPending} onClick={() => pay(order)}>
+        <ExternalLink /> {t('user.wallet.continuePay')}
+      </Button>
+    ) : (
+      <span className="text-xs text-muted-foreground">{t('user.wallet.paymentUnavailable')}</span>
+    )
+  const createdPayable = created && paymentLink(created, paymentNow)
 
   const clearFocus = () => {
     const next = new URLSearchParams(searchParams)
@@ -465,7 +512,7 @@ export default function UserWallet() {
                     <OrderStatusBadge status={focus.status} />
                   </span>
                   <span className="text-muted-foreground">
-                    {t('user.wallet.amountLabel')} <span className="font-medium text-foreground">{focus.amount_usd} USD</span>
+                    {t('user.wallet.table.amount')} <span className="font-medium text-foreground">{focus.amount_usd} USD</span>
                   </span>
                   <span className="text-muted-foreground">
                     {t('user.wallet.payAmountLabel')}{' '}
@@ -491,7 +538,7 @@ export default function UserWallet() {
                 <Alert>
                   <CircleCheck className="size-4 text-emerald-700 dark:text-emerald-400" />
                   <AlertTitle>{t('user.wallet.paidTitle')}</AlertTitle>
-                  <AlertDescription>{t('user.wallet.paidDesc', { amount: focus.amount_usd })}</AlertDescription>
+                  <AlertDescription>{t('user.wallet.paidDesc', { amount: money(focus.pay_amount, focus.currency) })}</AlertDescription>
                 </Alert>
               )}
               {focus?.status === 'closed' && (
@@ -499,11 +546,7 @@ export default function UserWallet() {
                   <AlertDescription>{t('user.wallet.closedDesc')}</AlertDescription>
                 </Alert>
               )}
-              {focus?.status === 'pending' && focus.pay_url && (
-                <Button type="button" variant="outline" onClick={() => window.location.assign(focus.pay_url as string)}>
-                  <ExternalLink /> {t('user.wallet.continuePay')}
-                </Button>
-              )}
+              {focus?.status === 'pending' && continuePayment(focus)}
             </CardContent>
           </Card>
         </motion.div>
@@ -756,14 +799,7 @@ export default function UserWallet() {
                               <TableCell>{formatDateTime(r.created_at)}</TableCell>
                               <TableCell>{r.paid_at ? formatDateTime(r.paid_at) : '—'}</TableCell>
                               <TableCell className="text-right">
-                                {r.status === 'pending' && r.pay_url ? (
-                                  <Button type="button" variant="outline" size="sm" onClick={() => window.location.assign(r.pay_url as string)}>
-                                    <ExternalLink /> {t('user.wallet.continuePay')}
-                                  </Button>
-                                ) : r.status === 'pending' ? (
-                                  // 过期/签名不可用时 pay_url=null：只能重新下单，不给死按钮
-                                  <span className="text-xs text-muted-foreground">{formatRemaining(r.expires_at) ?? t('user.wallet.expired')}</span>
-                                ) : (
+                                {r.status === 'pending' ? continuePayment(r, 'sm') : (
                                   <span className="text-xs text-muted-foreground">—</span>
                                 )}
                               </TableCell>
@@ -874,15 +910,19 @@ export default function UserWallet() {
                   <p className="text-xs">{formatDateTime(created.expires_at)}</p>
                 </div>
               </div>
-              <p className="text-xs text-muted-foreground">{t('user.wallet.confirmKeepHint')}</p>
+              <p className="text-xs text-muted-foreground" role="status">
+                {createdPayable ? t('user.wallet.confirmKeepHint') : t('user.wallet.paymentUnavailable')}
+              </p>
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setCreated(null)}>
                 {t('user.wallet.confirmCancel')}
               </Button>
-              <Button type="button" onClick={() => window.location.assign(created.pay_url)}>
-                <ExternalLink /> {t('user.wallet.confirmGo')}
-              </Button>
+              {createdPayable && (
+                <Button type="button" onClick={() => pay(created)}>
+                  <ExternalLink /> {t('user.wallet.confirmGo')}
+                </Button>
+              )}
             </DialogFooter>
           </DialogContent>
         </Dialog>

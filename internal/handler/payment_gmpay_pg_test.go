@@ -13,6 +13,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -32,6 +34,7 @@ import (
 	"github.com/is7qin/c3api/internal/server"
 	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/internal/settingssnap"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 const (
@@ -242,7 +245,9 @@ func (g *gmPaymentPG) checkout(t *testing.T) (*domain.Order, int64) {
 	require.Nil(t, o.TradeNo)
 	require.Nil(t, o.CheckoutExpiresAt)
 	g.wallet(t, o.ID, o.ExpiresAt, "")
-	g.notify(t, gmProof(t, gmKey, no, nil), 503, "fail")
+	for _, status := range []int{2, 5, 6} {
+		g.notify(t, gmProof(t, gmKey, no, map[string]any{"status": status}), 503, "fail")
+	}
 	pending := g.order(t)
 	require.Equal(t, domain.OrderStatusPending, pending.Status)
 	require.Nil(t, pending.LastNotifyAt)
@@ -334,6 +339,8 @@ func TestGMPayCheckoutPG(t *testing.T) {
 			require.Nil(t, before.LastNotifyAt)
 			require.Nil(t, before.FailReason)
 			require.Zero(t, before.FailCount)
+			// Wrong binding takes precedence over a signed non-paid status.
+			g.notify(t, gmProof(t, gmKey, no, map[string]any{"trade_id": "other", "status": 6}), 200, "fail")
 			mismatches := []map[string]any{{"trade_id": "other"}, {"amount": 37}, {"currency": "USD"}}
 			for _, bad := range mismatches {
 				g.notify(t, gmProof(t, gmKey, no, bad), 200, "fail")
@@ -342,7 +349,8 @@ func TestGMPayCheckoutPG(t *testing.T) {
 			failed := g.order(t)
 			require.Equal(t, domain.OrderStatusPending, failed.Status)
 			require.Equal(t, o.TradeNo, failed.TradeNo)
-			require.Equal(t, 4, failed.FailCount)
+			require.Nil(t, failed.RedemptionCodeID)
+			require.Equal(t, 5, failed.FailCount)
 			require.NotNil(t, failed.FailReason)
 			require.Equal(t, "trade_no", *failed.FailReason) // first failure sticks
 
@@ -380,6 +388,12 @@ func TestGMPayCheckoutPG(t *testing.T) {
 				g.notify(t, gmProof(t, gmNext, no, bad), 200, "fail")
 			}
 			require.Equal(t, 200, update(3, g.origin, "1000", "***", "").Code)
+			var cleared []paymentadminapi.PaymentAccount
+			decodeInto(t, g.do("GET", "/api/admin/payment/accounts", ""), &cleared)
+			require.Len(t, cleared, 1)
+			require.True(t, cleared[0].Config["secret_key"] == "***")
+			previous, present := cleared[0].Config["previous_secret_key"]
+			require.True(t, !present || previous == "", "a cleared key must not appear configured")
 			g.notify(t, proof, 200, "fail")
 			g.notify(t, gmProof(t, gmNext, no, nil), 200, "success")
 			require.Equal(t, failed.FailCount, g.order(t).FailCount, "paid replays must not change the audit")
@@ -393,11 +407,27 @@ func TestGMPayCheckoutPG(t *testing.T) {
 		require.Equal(t, 409, g.do("POST", path+"/sync", "").Code)
 		require.Equal(t, 409, g.do("POST", path+"/close", "").Code)
 		require.Equal(t, 200, g.do("POST", path+"/close", `{"force":true}`).Code)
-		g.notify(t, gmProof(t, gmKey, o.OutTradeNo, nil), 200, "fail")
+		logPath := filepath.Join(t.TempDir(), "closed.log")
+		log, err := logx.New("error", logPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, log.Close()) })
+		callbacks := paymentapi.Router(g.svc, log)
+		for _, status := range []int{5, 6, 2} {
+			proof := gmProof(t, gmKey, o.OutTradeNo, map[string]any{"status": status})
+			rec := (&paymentHarness{}).do(callbacks, "POST", gmNotify, proof, "")
+			require.Equal(t, 200, rec.Code)
+			require.Equal(t, "fail", rec.Body.String())
+			require.NoError(t, log.Sync())
+			raw, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			require.Equal(t, status == 2, strings.Contains(string(raw), "paid notify for closed order"), "status %d", status)
+		}
 		closed := g.order(t)
 		require.Equal(t, domain.OrderStatusClosed, closed.Status)
 		require.Nil(t, closed.RedemptionCodeID)
-		require.Equal(t, 1, closed.FailCount)
+		require.Equal(t, 3, closed.FailCount)
+		require.NotNil(t, closed.FailReason)
+		require.Equal(t, "forced", *closed.FailReason) // callbacks preserve the first cause
 		require.Equal(t, int32(1), g.creates.Load())
 	})
 }
@@ -431,9 +461,11 @@ func TestGMPayConfirmationWindowPG(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, sweep.Failures)
 			require.Equal(t, int64(1), sweep.Abandoned)
+			g.notify(t, gmProof(t, gmKey, o.OutTradeNo, map[string]any{"status": 5}), 200, "fail")
 			g.notify(t, proof, 200, "fail")
 			closed := g.order(t)
 			require.Equal(t, domain.OrderStatusClosed, closed.Status)
+			require.Equal(t, 2, closed.FailCount)
 			require.NotNil(t, closed.FailReason)
 			require.Equal(t, "closed", *closed.FailReason)
 			sub, err := g.repos.GetSubscription(ctx, subID)

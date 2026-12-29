@@ -95,10 +95,9 @@ var (
 	ErrTradeNoMismatch = errors.New("payment: trade number mismatch")
 	// ErrAmountMismatch 金额或币种不等值 → fail + amount。
 	ErrAmountMismatch = errors.New("payment: amount mismatch")
-	// ErrOrderClosed 已关单收到成功通知 → fail + closed + ERROR 日志（必须人工介入）。
+	// ErrOrderClosed 已关单收到通知 → fail + closed；已付款时额外告警（须人工介入）。
 	ErrOrderClosed = errors.New("payment: order closed")
-	// ErrStatusNotPaid 非成功状态进入完成流程（纵深防御：handler 已按 trade_status
-	// 分流，走到这里说明调用面写错了，必须 fail-closed 不入账）→ fail + status。
+	// ErrStatusNotPaid 已验签但未付款的通知 → fail + status，不入账。
 	ErrStatusNotPaid = errors.New("payment: notify status is not paid")
 	// ErrPaymentProviderMissing 账户声明的协议没有注册（spec §4：管理面红标 +
 	// ERROR + 指标，选路跳过，回调 503 让网关重试）。**不是** ErrConflict：管理面
@@ -717,8 +716,10 @@ func (s *Service) CreateOrder(ctx context.Context, userID int64, in CreateOrderI
 // 账户、协议和托管收银台的流水/金额/币种都在 paid 幂等分支之前核对，
 // 不能让不匹配的重复通知拿到 success。付款截止不等于关单，pending 仍可收款。
 func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyPaid bool, err error) {
-	// 纵深防御：非成功状态绝不入账（handler 已按 trade_status 分流，M4 的第二道锁）。
-	if in.Status != domain.NotifyStatusPaid {
+	// 本地签名协议仍在事务前拒绝未付款通知；托管协议先在行锁内核对绑定。
+	p, _ := s.paymentRegistry.Get(in.Provider)
+	_, hosted := p.(domain.CheckoutCreator)
+	if !hosted && in.Status != domain.NotifyStatusPaid {
 		return false, fmt.Errorf("%w: %q", ErrStatusNotPaid, in.Status)
 	}
 	for attempt := 0; attempt < completeOrderAttempts; attempt++ {
@@ -758,14 +759,15 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 				return fmt.Errorf("%w: unknown status %q", domain.ErrInternal, o.Status)
 			}
 			// ⑩ 托管协议必须匹配建单时绑定的流水；绑定前收到通知请网关重试。
-			p, _ := s.paymentRegistry.Get(in.Provider)
-			_, hosted := p.(domain.CheckoutCreator)
 			if hosted {
 				if o.TradeNo == nil || *o.TradeNo == "" {
 					return ErrCheckoutUnbound
 				}
 				if *o.TradeNo != in.TradeNo {
 					return ErrTradeNoMismatch
+				}
+				if in.Status != domain.NotifyStatusPaid {
+					return ErrStatusNotPaid
 				}
 			}
 			// 未提供币种时沿用订单快照。本地签名协议保留原有的 paid 幂等语义。
@@ -1620,7 +1622,8 @@ func maskSecretFields(secretFields []string, raw json.RawMessage) map[string]any
 		return map[string]any{}
 	}
 	for _, name := range secretFields {
-		if _, ok := fields[name]; ok {
+		// 空串表示已清除的可选密钥；不能让表单把它显示成仍有值。
+		if v, ok := fields[name]; ok && v != "" {
 			fields[name] = secretPlaceholder
 		}
 	}

@@ -16,12 +16,40 @@ import {
   isMainTab,
   isRecordTab,
   isWalletTab,
+  nextPaymentDeadline,
+  orderRefreshKeys,
+  paymentLink,
   showRedeemShortcut,
   visibleTabs,
   walletMode,
   type ChannelsState,
   type WalletMode,
 } from './wallet-mode.ts'
+
+it('payment refreshes both kinds of credit; closing only refreshes orders', () => {
+  assert.deepEqual(orderRefreshKeys('paid'), [['user', 'orders'], ['user', 'me'], ['user', 'temp-balances']])
+  assert.deepEqual(orderRefreshKeys('closed'), [['user', 'orders']])
+})
+
+it('wallet keeps links only before the payment cutoff and schedules the nearest live deadline', () => {
+  const cutoff = Date.parse('2026-08-01T00:10:00Z')
+  const created = { order_no: 'P8', expires_at: '2026-08-01T00:10:00Z', pay_url: 'https://pay.example.com/start' }
+  const pending = { ...created, id: 8, status: 'pending', pay_url: 'https://pay.example.com/resume' }
+  for (const order of [created, pending]) {
+    assert.equal(paymentLink(order, cutoff - 1)?.url, order.pay_url)
+    assert.equal(paymentLink(order, cutoff), null)
+    assert.equal(paymentLink(order, cutoff + 1), null)
+    assert.equal(paymentLink({ ...order, expires_at: 'invalid' }, cutoff - 1), null)
+  }
+  const closed = { ...pending, status: 'closed' }
+  for (const order of [closed, { ...pending, status: 'paid' }, { ...pending, pay_url: null }, { ...created, pay_url: '' }]) {
+    assert.equal(paymentLink(order, cutoff - 1), null)
+  }
+  const later = { ...pending, expires_at: '2026-08-01T00:11:00Z' }
+  assert.equal(nextPaymentDeadline([later, created, pending], cutoff - 1), cutoff)
+  assert.equal(nextPaymentDeadline([later, created, pending], cutoff), cutoff + 60_000)
+  assert.equal(nextPaymentDeadline([null, undefined, closed, later], cutoff + 60_000), null)
+})
 
 const ALL_CHANNELS: ChannelsState[] = ['loading', 'ready', 'empty']
 

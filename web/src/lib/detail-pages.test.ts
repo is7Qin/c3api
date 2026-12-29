@@ -167,8 +167,8 @@ test('profile last page and wallet show the full precise credit; only wallet use
   const { default: Profile } = await vite.ssrLoadModule('/src/pages/user/profile.tsx')
   const client = new QueryClient()
   client.setQueryData(['user', 'me'], { ID: 7 })
-  const render = (page: typeof Wallet) => renderToStaticMarkup(createElement(QueryClientProvider, { client },
-    createElement(MemoryRouter, null, createElement(page))))
+  const render = (page: typeof Wallet, path = '/') => renderToStaticMarkup(createElement(QueryClientProvider, { client },
+    createElement(MemoryRouter, { initialEntries: [path] }, createElement(page))))
   const first = ['user', 'temp-balances', 7, { page: 1, page_size: 1 }]
   const expires = '2026-08-01T00:00:00Z'
   const row = { id: 1, amount_usd: 1, expires_at: expires, note: null }
@@ -189,6 +189,33 @@ test('profile last page and wallet show the full precise credit; only wallet use
   assert.ok(render(Wallet).includes(i18n.t('user.profile.tempPermanent')))
   client.setQueryData(first, { total: 0, total_usd: 0, rows: [] })
   assert.ok(!render(Wallet).includes(i18n.t('user.profile.tempPermanent')))
+
+  await t.test('wallet shows the payment without assuming a top-up and hides expired links in both views', t => {
+    t.mock.method(Date, 'now', () => Date.parse('2026-08-01T00:01:00Z'))
+    client.setQueryData(['user', 'features'], { payment: true })
+    client.setQueryData(['user', 'payment-methods'], [{ pay_type: 'test', currency: 'CNY' }])
+    const renderOrder = (status: string, expires_at: string) => {
+      const order = {
+        id: 8, order_no: 'P8', status, expires_at, created_at: '2026-08-01T00:00:00Z',
+        pay_url: 'https://pay.example.com/old', amount_usd: '5.00', pay_amount: '36.00', currency: 'CNY',
+      }
+      const page = { total: 1, rows: [order] }
+      client.setQueryData(['user', 'orders', 'locate', 'P8'], page)
+      client.setQueryData(['user', 'orders', { page: 1, page_size: 20, status: 'all' }], page)
+      client.setQueryData(['user', 'order', 8], order)
+      return render(Wallet, '/user/wallet?order=P8')
+    }
+    const future = '2026-08-01T00:02:00Z'
+    const paid = renderOrder('paid', future)
+    assert.ok(paid.includes(i18n.t('user.wallet.paidDesc', { amount: '36.00 CNY' })))
+    assert.doesNotMatch(paid, /余额已更新|balance is updated|credited/i)
+    const label = i18n.t('user.wallet.continuePay')
+    assert.equal(renderOrder('pending', future).split(label).length - 1, 2)
+    const expired = renderOrder('pending', '2026-08-01T00:01:00Z')
+    assert.ok(!expired.includes(label))
+    assert.ok(expired.includes(i18n.t('user.wallet.paymentUnavailable')))
+    assert.ok(expired.includes(i18n.t('user.wallet.polling')))
+  })
 })
 
 test('owner invites wait for identity on first failure but remain available on a failed refresh', async t => {
