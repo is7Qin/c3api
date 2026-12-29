@@ -254,6 +254,7 @@ var allowRules = []allowRule{
 	// 控制器层：除了直接摸执行面（proxy）之外基本允许。
 	{from: "internal/service", all: true, deny: []string{"internal/proxy"}},
 	{from: "internal/service/epay", to: []string{"internal/domain"}},
+	{from: "internal/service/gmpay", to: []string{"internal/domain"}},
 	{from: "internal/service/errors", to: []string{"internal/domain"}},
 
 	// 纯类型层：只依赖凭据模型。
@@ -844,7 +845,8 @@ const (
 	// 加 internal/admission（账号容量信号与首次预留票据），不改 all/deny 或债务账本。
 	// risk：新增独立会话计费策略 worker 的窄白名单，未改其它包、all/deny 或账本。
 	// inflight：在途观测只依赖领域值、worker 和日志；本机计数与实例发现由组合根注入。
-	allowMatrixFingerprint = "8f80e932c40a8dc9dc235875fd9206dc7dfb8fcb9eda7709455ff78bb92c7e02"
+	// gmpay：与 epay 一样，协议实现只依赖 domain 的支付契约，不继承 service 的宽规则。
+	allowMatrixFingerprint = "0c2830b3a8498df723af6ec1491ba0d1a153c584d6fc9f65e1cda684b273f339"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy
