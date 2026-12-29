@@ -115,13 +115,14 @@ func TestTruncationDoesNotSwallowRequestLevelTooLarge(t *testing.T) {
 	tooLarge := fmt.Errorf("ws send: %w", codexsdk.ErrWSMessageTooLarge)
 	require.True(t, sdkbridge.IsWSMessageTooLarge(tooLarge))
 
-	p := &Proxy{}
-	require.Nil(t, p.truncationOf(tooLarge, true),
-		"1009 不得被收成截断：请求级事实必须原样上抛给 pipeline")
-	require.Nil(t, p.truncationOf(tooLarge, false))
+	for _, content := range []bool{true, false} {
+		closed, diag := truncationCause(tooLarge, content)
+		require.Nil(t, closed, "1009 不得被收成截断：请求级事实必须原样上抛给 pipeline")
+		require.Zero(t, diag)
+	}
 
 	// 对照：真正的「终态前关闭」事实才收成截断（关闭码原样进文案）。
-	closed := p.truncationOf(&codexsdk.WSClosedBeforeTerminal{Code: 1009}, true)
+	closed, _ := truncationCause(&codexsdk.WSClosedBeforeTerminal{Code: 1009}, true)
 	require.NotNil(t, closed)
 	require.Contains(t, closed.Error(), "ws close 1009")
 }
@@ -136,13 +137,16 @@ func TestTruncationReasonOnlyInProcessLog(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = logger.Close() })
 
-	p := &Proxy{log: logger}
-	wrapped := p.truncationOf(&codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: truncationReason}, false)
+	wrapped, diag := truncationCause(&codexsdk.WSClosedBeforeTerminal{Code: 1011, Reason: truncationReason}, false)
 	require.NotNil(t, wrapped)
 	require.NotContains(t, wrapped.Error(), "overloaded", "截断文案只含码词，不含 reason")
-
-	require.NoError(t, logger.Sync())
 	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	require.Empty(t, raw, "提取关闭码不得提前触发诊断")
+
+	diag.debug(logger)
+	require.NoError(t, logger.Sync())
+	raw, err = os.ReadFile(logPath)
 	require.NoError(t, err)
 	text := string(raw)
 	require.Contains(t, text, "upstream ws closed before terminal", "关闭事实必须有进程日志痕迹")

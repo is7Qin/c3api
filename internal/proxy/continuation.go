@@ -139,7 +139,7 @@ func dispatchBinding(ctx context.Context, protocolTag, respID string, groupID in
 	if respID == "" || d == nil || rm == nil || rm.meta.UserID <= 0 {
 		return continuation.BindRequest{}, false
 	}
-	fpBytes, err := hex.DecodeString(string(d.base.Fingerprint))
+	fpBytes, err := hex.DecodeString(d.attempt.CandidateFingerprint)
 	if err != nil || len(fpBytes) != len(domain.CandidateFingerprintVal{}) {
 		return continuation.BindRequest{}, false
 	}
@@ -148,12 +148,12 @@ func dispatchBinding(ctx context.Context, protocolTag, respID string, groupID in
 	return continuation.BindRequest{
 		UserID:           rm.meta.UserID,
 		GroupID:          groupID,
-		RouteClassID:     domain.RouteClassIDVal(pipelineID(string(d.base.RouteClassID))),
+		RouteClassID:     domain.RouteClassIDVal(pipelineID(d.attempt.RouteClassID)),
 		ProtocolTag:      protocolTag,
 		ContinuationID:   respID,
-		AccountID:        d.base.AccountID,
+		AccountID:        d.attempt.AccountID,
 		Fingerprint:      fp,
-		IdentityRevision: int64(d.base.IdentityRevision),
+		IdentityRevision: d.attempt.IdentityRevision,
 		Egress:           d.pin,
 	}, true
 }
@@ -195,9 +195,9 @@ func (p *Proxy) contResolveClass(ctx context.Context, userID, groupID int64, pro
 	return b, nil
 }
 
-func (d *dispatchObservation) matchesBinding(b continuation.Binding) bool {
-	return d.base.AccountID == b.AccountID && int64(d.base.IdentityRevision) == b.IdentityRevision &&
-		d.pin == b.Egress && pipelineID(string(d.base.Fingerprint)) == b.Fingerprint
+func (d *dispatchScope) matchesBinding(b continuation.Binding) bool {
+	return d.attempt.AccountID == b.AccountID && d.attempt.IdentityRevision == b.IdentityRevision &&
+		d.pin == b.Egress && pipelineID(d.attempt.CandidateFingerprint) == b.Fingerprint
 }
 
 // An established socket cannot repin. Files already check their own binding
@@ -223,7 +223,7 @@ func (p *Proxy) checkWSPrevious(ctx context.Context, frame []byte) *formatError 
 	if d == nil || rm == nil {
 		return errContUnavailable
 	}
-	b, e := p.contResolveClass(ctx, rm.meta.UserID, rm.meta.GroupID, contProtocolWS, previous, string(d.base.RouteClassID))
+	b, e := p.contResolveClass(ctx, rm.meta.UserID, rm.meta.GroupID, contProtocolWS, previous, d.attempt.RouteClassID)
 	if e != nil {
 		return e
 	}

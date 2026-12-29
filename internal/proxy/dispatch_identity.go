@@ -16,18 +16,25 @@ func pipelineID(raw string) [32]byte {
 	return id
 }
 
-// pipelineBase projects the plan-canonical attempt identity onto an outcome
-// skeleton (no terminal facts — the completer overlays those).
+// Only the caller can specialize category and operation. All other identity
+// fields, including the immutable predecessor owned by this attempt, come from the plan.
+func projectDispatchIdentity(dst *AttemptOutcome, src api.Attempt) {
+	dst.ID = AttemptID(src.AttemptID)
+	dst.RouteClassID = RouteClassID(src.RouteClassID)
+	dst.QualityClassID = QualityClassID(src.QualityClassID)
+	dst.Fingerprint = CandidateFingerprint(src.CandidateFingerprint)
+	dst.TemplateID, dst.AccountID = src.TemplateID, src.AccountID
+	dst.RequestedModel, dst.MappedModel = src.RequestedModel, src.MappedModel
+	dst.Ordinal, dst.Lane = src.Ordinal, LaneID(src.Lane)
+	dst.IdentityRevision = IdentityRevision(src.IdentityRevision)
+	dst.Generation = Generation(src.RoutingGeneration)
+	dst.PreviousAttemptID = (*AttemptID)(src.PreviousAttemptID)
+}
+
 func pipelineBase(attempt api.Attempt) AttemptOutcome {
-	return AttemptOutcome{
-		ID: AttemptID(attempt.AttemptID), RouteClassID: RouteClassID(attempt.RouteClassID),
-		QualityClassID: QualityClassID(attempt.QualityClassID), Fingerprint: CandidateFingerprint(attempt.CandidateFingerprint),
-		TemplateID: attempt.TemplateID, AccountID: attempt.AccountID, RequestedModel: attempt.RequestedModel,
-		MappedModel: attempt.MappedModel, CallerCategory: CallerCategory(attempt.CallerCategory),
-		OperationTag: OperationTag(attempt.OperationTag), Ordinal: attempt.Ordinal,
-		IdentityRevision: IdentityRevision(attempt.IdentityRevision), Lane: LaneID(attempt.Lane),
-		Generation: Generation(attempt.RoutingGeneration), PreviousAttemptID: attemptPreviousID(attempt.PreviousAttemptID),
-	}
+	base := AttemptOutcome{CallerCategory: CallerCategory(attempt.CallerCategory), OperationTag: OperationTag(attempt.OperationTag)}
+	projectDispatchIdentity(&base, attempt)
+	return base
 }
 
 // dispatchFailureOutcome overlays a handled=false classification onto the
@@ -47,14 +54,6 @@ func dispatchFailureOutcome(base AttemptOutcome, code int, clientCancel, termina
 		outcome.Commit = CommitNotSent
 	}
 	return outcome
-}
-
-func attemptPreviousID(raw *string) *AttemptID {
-	if raw == nil {
-		return nil
-	}
-	id := AttemptID(*raw)
-	return &id
 }
 
 // flowOutcomeToken classifies a completed dispatch into the canonical flow

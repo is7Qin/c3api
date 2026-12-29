@@ -209,6 +209,12 @@ func fakeResponsesCaptured(t *testing.T) (*httptest.Server, func() string) {
 		mu.Lock()
 		body = string(b)
 		mu.Unlock()
+		var req struct{ Stream bool }
+		if json.Unmarshal(b, &req) == nil && req.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, sseData("response.completed", responsesWSCompletedFrame))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": "rsp_1", "object": "response", "status": "completed", "model": "m",

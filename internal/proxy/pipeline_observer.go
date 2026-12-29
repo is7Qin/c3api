@@ -12,59 +12,59 @@ import (
 	"github.com/is7qin/c3api/pkg/logx"
 )
 
-// ctxKeyDispatch carries the single owner-created dispatch observation from
-// the failover loop (the dispatch owner) to the caller executing the upstream
-// call. Callers complete it on handled=true terminals; the loop completes it
-// on handled=false classifications; anything left open is abandoned by the
-// loop's deferred owner cleanup (local reject / panic — not an attempt).
 type ctxKeyDispatch struct{}
 
-// dispatchObservation is exactly one AttemptContext + one observer created by
-// the dispatch owner before the upstream call, plus the plan-canonical base
-// identity the caller overlays terminal facts onto. It exists only for
-// plan-backed dispatches with a valid api.Attempt — identity is the
-// compiled attempt's own (canonical IDs / ordinal / lane / generation /
-// lifecycle revision / previous linkage), never a placeholder.
-type dispatchObservation struct {
-	observer *AttemptObserver
-	// Identity stays immutable. Only the uncommitted exit stages Usage and
-	// Timing.TTFTMS here for the loop. The SDK callback and caller run on
-	// this same dispatch goroutine, including lazy fallback during Body.Read.
-	base       AttemptOutcome
-	pin        domain.EgressPin // frozen for sync, queued, and every WS round
+// The loop owns one scope per validated attempt, even without a recorder.
+// Identity and pin never change. The caller and synchronous SDK callbacks
+// stage samples here; observation completion does not end the write session.
+type dispatchScope struct {
+	attempt    api.Attempt
+	pin        domain.EgressPin
+	observer   *AttemptObserver
+	usage      AttemptUsage
+	ttft       *int64
+	write      dispatchWrite
 	wsFallback sdkbridge.WSFallbackEvent
-	handoff    *dispatchHandoff // cold: keep the common owner in the 352-byte size class
+	handoff    *dispatchHandoff
 }
 
 // One writer and one loop on this dispatch, independent of the quality recorder.
 type dispatchHandoff struct {
-	pressure           wsPressure
-	heartbeatCommitted bool
-	writeExpired       bool
-	wsRejected         bool // direct rejection consumed from this dispatch's WS body
-	reviewSIWC         bool // intent only; the dispatch owner still holds the selection
+	stream       streamReturn
+	pressure     wsPressure
+	writeExpired bool
+	recognized   bool            // confirmed before a later gateway deadline
+	reviewSIWC   bool            // independent eligibility check; never authorizes replay
+	reviewDone   <-chan struct{} // only the still-active bound writer's budget
 }
 
-// The stream exit, heartbeat and deferred write watcher share one cold handoff.
-func ensureDispatchHandoff(ctx context.Context) *dispatchHandoff {
-	d := dispatchFromContext(ctx)
-	if d == nil {
-		return nil
+func (d *dispatchScope) wantsSIWCReview() bool {
+	if d == nil || d.handoff == nil || !d.handoff.reviewSIWC {
+		return false
 	}
+	select {
+	case <-d.handoff.reviewDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (d *dispatchScope) ensureHandoff() *dispatchHandoff {
 	if d.handoff == nil {
 		d.handoff = &dispatchHandoff{}
 	}
 	return d.handoff
 }
 
-func (d *dispatchObservation) abandon() {
+func (d *dispatchScope) abandon() {
 	if d != nil {
 		d.observer.Abandon()
 	}
 }
 
-func dispatchFromContext(ctx context.Context) *dispatchObservation {
-	d, _ := ctx.Value(ctxKeyDispatch{}).(*dispatchObservation)
+func dispatchFromContext(ctx context.Context) *dispatchScope {
+	d, _ := ctx.Value(ctxKeyDispatch{}).(*dispatchScope)
 	return d
 }
 
@@ -74,25 +74,10 @@ func dispatchFromContext(ctx context.Context) *dispatchObservation {
 // images_codex / codex_http / codex_ws — and images generations-vs-edits that
 // the loop cannot see) and over all terminal facts.
 func mergeDispatchBase(ctx context.Context, own AttemptOutcome) AttemptOutcome {
-	d := dispatchFromContext(ctx)
-	if d == nil {
-		return own
+	if d := dispatchFromContext(ctx); d != nil {
+		projectDispatchIdentity(&own, d.attempt)
 	}
-	merged := own
-	merged.ID = d.base.ID
-	merged.RouteClassID = d.base.RouteClassID
-	merged.QualityClassID = d.base.QualityClassID
-	merged.Fingerprint = d.base.Fingerprint
-	merged.TemplateID = d.base.TemplateID
-	merged.AccountID = d.base.AccountID
-	merged.RequestedModel = d.base.RequestedModel
-	merged.MappedModel = d.base.MappedModel
-	merged.Ordinal = d.base.Ordinal
-	merged.IdentityRevision = d.base.IdentityRevision
-	merged.Lane = d.base.Lane
-	merged.Generation = d.base.Generation
-	merged.PreviousAttemptID = d.base.PreviousAttemptID
-	return merged
+	return own
 }
 
 // observeDispatchOutcome is the single caller-side completion seam for
@@ -198,20 +183,20 @@ func (p *Proxy) pipelineObserver(sel *api.Selection, attempt api.Attempt, append
 	if sel == nil || attempt.Validate() != nil {
 		return nil, false
 	}
-	return p.observerFor(pipelineBase(attempt), appendFlow), true
+	return p.observerFor(&attempt, appendFlow), true
 }
 
 // observerFor begins the quality AttemptContext at dispatch time and wires the
 // flow append seam. markHealth stays nil: failover classification owns it.
 // release is unwired today (observerFor passes nil); when wired, lease
 // release stays the loop's/caller's single owner.
-func (p *Proxy) observerFor(base AttemptOutcome, appendFlow AttemptFlowAppend) *AttemptObserver {
+func (p *Proxy) observerFor(attempt *api.Attempt, appendFlow AttemptFlowAppend) *AttemptObserver {
 	var qualityContext *quality.AttemptContext
 	if p.qualityRecorder != nil {
 		qualityContext = p.qualityRecorder.Begin(quality.CanonicalKey(
-			pipelineID(string(base.RouteClassID)),
-			pipelineID(string(base.QualityClassID)),
-			pipelineID(string(base.Fingerprint)),
+			pipelineID(attempt.RouteClassID),
+			pipelineID(attempt.QualityClassID),
+			pipelineID(attempt.CandidateFingerprint),
 		))
 	}
 	return NewAttemptObserver(qualityContext, nil, appendFlow, nil)
@@ -490,12 +475,9 @@ func foldRecorderOwner(recorder *quality.Recorder) *quality.FlowOwner {
 // scatter at expansion).
 func clockMinute() int64 { return time.Now().UTC().Truncate(time.Minute).Unix() }
 
-// beginDispatch creates the one owner observation for one real upstream
-// dispatch, before attempt.call. The observation exists only on the plan's
-// canonical attempt identity (threaded settle value —): a dispatch
-// without a valid recorded attempt gets no observation and no flow binding —
-// nothing is ever recorded under a fabricated identity.
-func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt api.Attempt, flow *foldOwner, pin domain.EgressPin) (context.Context, *dispatchObservation) {
+// beginDispatch validates the plan's identity before arming the caller,
+// observer and flow. A plan-less call has no scope and uses lexical cleanup.
+func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt api.Attempt, flow *foldOwner, pin domain.EgressPin) (context.Context, *dispatchScope) {
 	if sel == nil {
 		return ctx, nil
 	}
@@ -510,7 +492,7 @@ func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt a
 	if flow != nil {
 		flow.arm(attempt)
 	}
-	d := &dispatchObservation{observer: observer, base: pipelineBase(attempt), pin: pin}
+	d := &dispatchScope{observer: observer, attempt: attempt, pin: pin}
 	return context.WithValue(ctx, ctxKeyDispatch{}, d), d
 }
 
@@ -526,7 +508,7 @@ func (p *Proxy) beginDispatch(ctx context.Context, sel *api.Selection, attempt a
 // 上游状态码原样进来——streamUpstreamStatus 只把 2xx-非-200 归一 502，其余
 // （含 1xx/3xx）原样透传，非流式 images 站点连归一都不做——而
 // AttemptOutcome.Validate 拒收 1xx/3xx/>599。
-func (p *Proxy) observeDispatchFailure(d *dispatchObservation, outcome AttemptOutcome, hard bool) {
+func (p *Proxy) observeDispatchFailure(d *dispatchScope, outcome AttemptOutcome, hard bool) {
 	if d == nil || d.observer == nil {
 		return
 	}
@@ -548,14 +530,13 @@ func (p *Proxy) observeDispatchFailure(d *dispatchObservation, outcome AttemptOu
 	}
 }
 
-// withCarriedUsage overlays caller-collected usage/TTFT (written by the
-// uncommitted exit helper) onto a handled=false failure outcome; nil observation
-// or unwritten fields leave the outcome unchanged (zero-value overlay).
-func withCarriedUsage(o AttemptOutcome, d *dispatchObservation) AttemptOutcome {
+// Failure observations take only this dispatch's samples, including nil TTFT
+// for an unmeasured stream (distinct from a measured zero milliseconds).
+func withCarriedUsage(o AttemptOutcome, d *dispatchScope) AttemptOutcome {
 	if d == nil {
 		return o
 	}
-	o.Usage = d.base.Usage
-	o.Timing.TTFTMS = d.base.Timing.TTFTMS
+	o.Usage = d.usage
+	o.Timing.TTFTMS = d.ttft
 	return o
 }

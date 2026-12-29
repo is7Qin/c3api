@@ -17,6 +17,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
+	"github.com/openai/openai-go/responses"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
@@ -1065,6 +1066,173 @@ func TestQuotaCancelledOnClose(t *testing.T) {
 				require.EqualValues(t, 2, stage)
 				require.Zero(t, until)
 				require.Equal(t, now.Add(5*time.Hour).UnixMilli(), next)
+			}
+		})
+	}
+}
+
+// Inspect the real quota record both before the attempt is released and
+// after the downstream has either accepted or failed the last write.
+func testProgressReview(t *testing.T) {
+	prefix := progressWire(t6RespCreated, progressFrame)
+	for _, tc := range []struct {
+		name, last string
+		stage      int64
+	}{
+		{"quota", codexWSQuotaNoStatusFrame, 2},
+		{"unsafe", progressUnsafe, 1},
+		{"ordinary", wsRoundLimit, 1},
+		{"completed", t6RespDone, 0},
+		{"terminal_flush_failed", t6RespDone, 1},
+		{"opening_write_failed", t6RespDone, 1},
+		{"quota_group_failed", codexWSQuotaNoStatusFrame, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, ws := newCodexWSScriptUpstream(t, t6RespCreated, progressFrame, tc.last)
+			mr := miniredis.RunT(t)
+			f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), newFirstFrameGuardTransport(t, up.URL), "ws", siwcGuardExt(10, "fixture-at", "fixture-rt"), nil)
+			now := suspendForReview(t, mr, f)
+			var atAttempt int64
+			f.SetAttemptLogs(retryInterrupt{&f.attempts, func() { atAttempt, _, _ = reviewRecord(t, hr) }})
+			w := &deliveryCutWriter{frameFailWriter: frameFailWriter{header: http.Header{}}, cut: -1}
+			switch tc.name {
+			case "opening_write_failed":
+				w.cut = 1
+			case "terminal_flush_failed":
+				w.flushAt = len(prefix) + 1
+			case "quota_group_failed":
+				w.cut = len(prefix) + 2
+			}
+			AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+			require.Len(t, ws.framesSnapshot(), 1)
+			stage, until, next := reviewRecord(t, hr)
+			require.Equal(t, tc.stage, stage)
+			require.Zero(t, until)
+			if stage == 1 {
+				require.Equal(t, now.Add(10*time.Minute).UnixMilli(), next)
+			}
+			if stage == 2 {
+				require.EqualValues(t, 2, atAttempt, "quota CAS must precede release and Finish(false)")
+				require.Equal(t, now.Add(5*time.Hour).UnixMilli(), next)
+				require.Zero(t, f.sched.RuleEventsSubmitted())
+			}
+			wire := w.body.String()
+			switch tc.name {
+			case "completed":
+				require.Equal(t, prefix+progressWire(t6RespDone)+"data: [DONE]\n\n", wire)
+				f.drain(t, 0, 200)
+			case "opening_write_failed", "terminal_flush_failed":
+				us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				f.requireReleased(t)
+				require.Len(t, es, 1)
+				require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+				if tc.name == "opening_write_failed" {
+					require.Equal(t, prefix[:1], wire)
+					require.Empty(t, us)
+					require.Zero(t, es[0].TotalTokens)
+				} else {
+					require.Equal(t, prefix+progressWire(t6RespDone), wire)
+					require.Len(t, us, 1)
+					requireCommitState(t, es[0], CommitSentAmbiguous)
+				}
+			case "quota_group_failed":
+				require.Equal(t, prefix+"ev", wire)
+				f.drain(t, 1, 429)
+			default:
+				message, code := "rate limited", 429
+				if tc.name == "unsafe" {
+					message, code = "Upstream request failed", 0
+				}
+				if tc.name == "quota" {
+					message = domain.ResponsesQuotaMessage
+				}
+				requireProgressError(t, wire, prefix, message)
+				requireCommitState(t, f.drain(t, 1, code), CommitUpstreamResponded)
+			}
+		})
+	}
+}
+
+// A PE in the same Read used to skip the pending completed but pass review.
+// The quota record and the bytes accepted by the downstream must agree.
+func TestResponsesTerminalThrough(t *testing.T) {
+	delta, done := sseData("", t6RespDelta), sseData("", t6RespDone)
+	tail := sseData("", `{"type":"response.metadata","error":{"type":"server_error","message":"probe-tail"}}`)
+	failed := sseData("", strings.ReplaceAll(t6RespDone, "completed", "failed"))
+	partial := sseData("", strings.ReplaceAll(t6RespDone, "completed", "incomplete"))
+	for _, tc := range []struct {
+		name, script, want string
+		cut, flushAt       int
+		stage              int64
+	}{
+		{"same_read", delta + done + tail, delta + done, -1, 0, 0},
+		{"read_error", delta + done, delta + done, -1, 0, 0},
+		{"read_error_done", done + "data: [DONE]\n\n", done + "data: [DONE]\n\n", -1, 0, 0},
+		{"same_read_done", done + "data: [DONE]\n\n" + tail, done + "data: [DONE]\n\n", -1, 0, 0},
+		{"same_read_done_write", done + "data: [DONE]\n\n" + tail, done, len(done), 0, 1},
+		{"before_terminal", delta + done, delta, -1, 0, 1},
+		{"before_flush", delta + done, delta + done, -1, 0, 1},
+		// Success, but the scheduler still requires a live budget to clear a review.
+		{"after_flush", delta + done, delta + done, -1, 0, 1},
+		{"first", done + tail, done, -1, 0, 0},
+		{"later_done", partial + done, partial + done, -1, 0, 1},
+		{"failed", failed, failed, -1, 0, 1},
+		{"conflict", sseData("response.incomplete", t6RespDone), sseData("response.incomplete", t6RespDone), -1, 0, 1},
+		{"trailing_done", delta + done + sseData("", "[DONE]"), delta + done + sseData("", "[DONE]"), -1, 0, 0},
+		{"no_terminal", delta + tail, delta, -1, 0, 1},
+		{"terminal_zero", delta + done + tail, delta, len(delta), 0, 1},
+		{"terminal_one", delta + done + tail, delta + done[:1], len(delta) + 1, 0, 1},
+		{"second_delta_boundary", delta + delta + done + tail, delta + delta, 2 * len(delta), 0, 1},
+		{"terminal_flush", delta + done + tail, delta + done, -1, len(delta + done), 1},
+		{"tail_write", done + sseData("", "[DONE]"), done, len(done), 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &deliveryCutWriter{frameFailWriter: frameFailWriter{header: http.Header{}}, cut: tc.cut, flushAt: tc.flushAt}
+			rt, budget := terminalStream(t, tc.name, tc.script, w)
+			mr := miniredis.RunT(t)
+			f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "http", codexPATExt(10, "fixture"), nil)
+			f.streamBudget = budget
+			suspendForReview(t, mr, f)
+			AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest))
+			f.requireReleased(t)
+			stage, _, _ := reviewRecord(t, hr)
+			wire := w.body.String()
+			events, err := decodeOpenAIEvents[responses.ResponseStreamEventUnion](wire)
+			completed := false
+			for _, ev := range events {
+				completed = completed || ev.Type == "response.completed"
+			}
+			if tc.stage == 0 || tc.name == "after_flush" {
+				require.NoError(t, err)
+				require.True(t, completed, "review stage=%d wire=%q", stage, wire)
+			}
+			require.Equal(t, tc.stage, stage)
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Len(t, us, 1)
+			if tc.name == "no_terminal" {
+				require.ErrorContains(t, err, "probe-tail")
+				require.True(t, strings.HasPrefix(wire, delta+"event: error\n"))
+				require.Len(t, es, 1)
+				return
+			}
+			require.Equal(t, tc.want, wire)
+			timeout := tc.name == "before_terminal" || tc.name == "before_flush"
+			if tc.cut >= 0 || tc.flushAt > 0 || timeout {
+				require.Len(t, es, 1)
+				if timeout {
+					require.Equal(t, domain.ErrTimeout, es[0].ErrorType)
+				} else {
+					require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+				}
+				requireCommitState(t, es[0], CommitSentAmbiguous)
+			} else {
+				require.Empty(t, es)
+				require.Equal(t, domain.ErrNone, us[0].ErrorType)
+			}
+			if tc.name == "failed" || tc.name == "before_terminal" {
+				require.Zero(t, us[0].TotalTokens)
+			} else {
+				require.EqualValues(t, 20, us[0].OutputTokens)
 			}
 		})
 	}

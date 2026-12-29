@@ -125,7 +125,7 @@ func TestObservationOutletGateRejectsBypass(t *testing.T) {
 		"	}",
 		"}",
 		"",
-		"func (p *Proxy) observeDispatchFailure(ctx context.Context, d *dispatchObservation) {",
+		"func (p *Proxy) observeDispatchFailure(ctx context.Context, d *dispatchScope) {",
 		"	p.noteObservationRejected(o, err)",
 		"	p.noteObservationRejected(o, err)",
 		"}",

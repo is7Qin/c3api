@@ -589,7 +589,7 @@ func TestCodexQuotaBeforeCommit(t *testing.T) {
 			w := httptest.NewRecorder()
 			st := attemptState{format: format, routeFormat: format, caller: f.callers[format], stream: true, hardContinuation: tc.name == "hard continuation"}
 			if tc.name == "previous heartbeat" {
-				st.delivery = &streamDelivery{committed: true}
+				st.wireCommitted = true
 				_, _ = w.WriteString(": keepalive\n\n")
 			}
 			r := contResponsesReq(retryRequest)

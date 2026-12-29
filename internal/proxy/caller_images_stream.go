@@ -303,7 +303,12 @@ func buildErrorFrame(format domain.RequestFormat, e clientStreamError, appendTer
 
 // streamErrMessage 提取错误帧的 message 文案：
 func streamErrMessage(err error) string {
-	if sdkbridge.IsFatal(err) {
+	return streamErrorText(err, "", "")
+}
+
+func streamErrorText(err error, format domain.RequestFormat, key string) string {
+	responses := format == domain.FormatOpenAIResponses
+	if sdkbridge.IsFatal(err) || responses && (sdkbridge.IsBPSAccountFatal(err) || errors.Is(err, errUnsafeResponsesFailure)) {
 		return "upstream rejected request"
 	}
 	// 截断（终态前结束）没有上游信封，必须取它自己的文案——否则会退化成通用
@@ -315,6 +320,9 @@ func streamErrMessage(err error) string {
 	type rawJSONer interface{ RawJSON() string }
 	if rj, ok := err.(rawJSONer); ok {
 		if raw := rj.RawJSON(); raw != "" {
+			if responses {
+				return emOr(responsePublicText([]byte(raw), key), "upstream connection error")
+			}
 			if s := upstreamErrMsg([]byte(raw)); s != "" {
 				return domain.TruncateErrMsg(s)
 			}

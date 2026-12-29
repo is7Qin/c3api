@@ -84,8 +84,8 @@ const (
 	// 句柄调用 51 → 54。形参位点不变（attempt 本来就是唯一读点）⇒ 契约位点仍 99；
 	// 无新文件 ⇒ 扫描文件数仍 61。
 	// sse-predelivery-failover（切片 2）：新增非测试源 stream_delivery.go（已提交
-	// wire 的交付事实 streamDelivery + 零业务帧交接包装 preDeliveryFailure + 已提交
-	// 错误面写出助手）。它只碰 attemptState/ResponseWriter，**不碰 api.Selection /
+	// wire 的交付视图 responseDelivery + 本跳写会话 dispatchWrite + 已提交
+	// 错误面写出助手）。它**不碰 api.Selection /
 	// 句柄** ⇒ 契约/Release/句柄位点不变；仅扫描文件数 61 → 62。
 	// sse-predelivery-failover P6 修复轮（B1）：交付事实经窄可选接口传入 Responses
 	// 车道——新增 `deliveryAwareCaller.CallWithDelivery`（接口方法）、dispatch 助手
@@ -118,10 +118,13 @@ const (
 	// 删去 panic 再释上跳与不可能执行的零次循环兜底（Release / 句柄各 -2）。
 	// 更正输入：attemptState.acceptsInputCorrection 只读本跳 *api.Selection（106 → 107）。
 	// codex_quota.go：reportQuota 与 canceledCodexCall 只借用来源租约，不改句柄或释放点。
-	datapathScanFiles     = 76
+	// responses_exit.go: shared direct stream exit and dispatch receipt.
+	// responses_prelude.go: frame-local disclosure and opening checks, no lease.
+	datapathScanFiles     = 78
 	datapathContractSites = 109
-	datapathReleaseSites  = 34
-	datapathHandleCalls   = 46
+	// Release and abandon the successor if an idle review wire cannot be reclaimed.
+	datapathReleaseSites  = 35
+	datapathHandleCalls   = 47
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

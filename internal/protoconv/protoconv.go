@@ -469,6 +469,12 @@ type StreamMapper struct {
 // 空帧（无字节可透传）→ 丢弃。chat 的 [DONE] 等终止帧由映射器自行产出，
 // 透传仅兜底非规范上游。
 func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
+	return m.MapWithResponseErrorText(name, data, nil)
+}
+
+// MapWithResponseErrorText 仅在合成 response.failed 时借用 project 处理上游
+// 字符串，不保留回调，也不改动输出项、ID、用量或其它协议的错误。
+func (m *StreamMapper) MapWithResponseErrorText(name string, data []byte, project func(string) string) ([]byte, bool) {
 	// resp / mess 客户端 + gemini 上游（T3-1 / T3-2）：gemini 帧是「每帧一个完整
 	// GenerateContentResponse」、无 `event:`、无顶层 `type`、无 `[DONE]`，落到下面的
 	// 缺名推断必然失败并**整帧透传** ⇒ 必须在这里前置具名分派。**两 case 必须插在
@@ -477,7 +483,7 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// case 永不可达）。
 	switch m.dir {
 	case domain.ProtocolConvertRespToGemini:
-		return m.mapGeminiSourceFrameResp(data)
+		return m.mapGeminiSourceFrameResp(data, project)
 	case domain.ProtocolConvertMessToGemini:
 		return m.mapGeminiSourceFrameMess(data)
 	}
@@ -496,7 +502,7 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	// chat 上游的帧既没有 event: 行也没有顶层 type，靠下面的推断必然失败并原样
 	// 透传（客户端会收到一堆非本协议的字节）。故 chat 源两方向直接自解析。
 	if m.dir == domain.ProtocolConvertMessToChat || m.dir == domain.ProtocolConvertRespToChat {
-		return m.mapChatChunk(data)
+		return m.mapChatChunk(data, project)
 	}
 	// gemini 客户端目标（上游同样是 chat）**单独**分派：gemini 的帧契约
 	// （每帧完整 GenerateContentResponse、无 event: 行、无 [DONE]）与 mess/resp
@@ -514,7 +520,7 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 		name = string(sserelay.InferEventName(data))
 	}
 	if target == domain.FormatAnthropic {
-		return m.MapMessages(name, data, nil)
+		return m.MapMessages(name, data, nil, project)
 	}
 	if name == "" {
 		if len(data) == 0 {
@@ -531,9 +537,29 @@ func (m *StreamMapper) Map(name string, data []byte) ([]byte, bool) {
 	return nil, true
 }
 
+func responseFailureCode(code string, project func(string) string) string {
+	if code == "" {
+		return "upstream_error"
+	}
+	if project != nil {
+		return project(code)
+	}
+	return code
+}
+
+func responseFailureFields(e map[string]any, codeKey string, project func(string) string) map[string]any {
+	code, _ := str(e, codeKey)
+	msg, _ := str(e, "message")
+	if project != nil {
+		msg = project(msg)
+	}
+	return map[string]any{"code": responseFailureCode(code, project), "message": msg}
+}
+
 // MapMessages 接收已归一事件名。仅对可识别的源终态，在构造回执前同步调用 seal；
-// 不保留回调或帧。独立使用 Map 时 seal 为 nil，沿用逐帧累积的用量。
-func (m *StreamMapper) MapMessages(name string, data []byte, seal func()) ([]byte, bool) {
+// project 与 MapWithResponseErrorText 同义。不保留回调或帧。独立使用 Map 时
+// seal 为 nil，沿用逐帧累积的用量。
+func (m *StreamMapper) MapMessages(name string, data []byte, seal func(), project func(string) string) ([]byte, bool) {
 	if m.done || m.messStopped {
 		if m.dir == domain.ProtocolConvertGeminiToMess {
 			noteRespDrop(m.dir, "frame_after_terminal")
@@ -569,7 +595,7 @@ func (m *StreamMapper) MapMessages(name string, data []byte, seal func()) ([]byt
 		m.done = true
 		switch m.dir {
 		case domain.ProtocolConvertRespToMess:
-			return m.messRespError(e), false
+			return m.messRespError(e, project), false
 		case domain.ProtocolConvertChatToMess:
 			msg, _ := str(e, "message")
 			return EncodeFrame("", map[string]any{"error": map[string]any{"message": msg}}), false

@@ -332,7 +332,7 @@ func (p *Proxy) finish(ctx context.Context, start time.Time, sel *api.Selection,
 // 故障转移循环在重试前统一释放（finish 会在这里就 Release，导致循环的
 // "release exactly once before retry" 变成双释放）。
 func (p *Proxy) recordAttemptLog(ctx context.Context, start time.Time, sel *api.Selection, l *domain.UsageLog) {
-	if l != nil {
+	if l != nil && logBillable(l) {
 		p.applyBilling(ctx, l, start.UnixNano(), nil)
 		if p.cfg.BillingCapture {
 			delta := p.auth.DeductQuota(l.KeyID, l.Cost)
@@ -1346,7 +1346,18 @@ func (p *Proxy) rawJSON(ctx context.Context, sel *api.Selection, path, authHeade
 	}
 }
 
-// readUpstreamBody 读取并关闭非 200 响应的 body（4xx/5xx 透传用）。
+// The caller closes the upstream before settlement. A deferred fallback covers
+// setup/read/write panics, without retrying Close itself or clearing SDK evidence.
+type streamBodyOwner struct{ body io.ReadCloser }
+
+func (s *streamBodyOwner) close() {
+	if body := s.body; body != nil {
+		s.body = nil
+		_ = body.Close()
+	}
+}
+
+// readUpstreamBody 只读取非 200 响应的 body；关闭仍归调用方。
 func readUpstreamBody(resp *http.Response) []byte {
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -1574,8 +1585,8 @@ func scanTopLevelFields(body []byte, keys []string, values [][]byte, fields *ing
 // escapes, so noncanonical models and standalone calls still read the wire.
 func directRequestModel(ctx context.Context, body []byte) (model string, validated bool) {
 	if rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta); rm != nil && rm.plainModel {
-		if d := dispatchFromContext(ctx); d != nil && d.base.RequestedModel != "" {
-			return d.base.RequestedModel, true
+		if d := dispatchFromContext(ctx); d != nil && d.attempt.RequestedModel != "" {
+			return d.attempt.RequestedModel, true
 		}
 	}
 	return gjson.GetBytes(body, "model").String(), false

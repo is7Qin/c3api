@@ -115,7 +115,7 @@ func emitCodexOutcome(ctx context.Context, p *Proxy, sel *api.Selection, o Attem
 //     FailAccount 快照摘除——failover 不重试同账号）；code 0 → 连接级
 //     MarkResult(RuleKindOf(0)) + 转移其它账号（与 images 路径同语义）
 //   - RefreshError/网络 → code 0 → failover 可重试
-func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
+func (p *Proxy) callCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, body []byte, stream bool, delivery responseDelivery) (int, []byte, bool, error) {
 	// 生效传输头（spec §6）：每个响应都带"网关选了什么腿"。写在这里是**唯一**
 	// 写点——它同时覆盖下面两条早退（p.codex == nil 的 501、sel.Ext == nil 的
 	// errCodexExtMissing）与流式/非流式两个入口；每次 attempt 重设，WriteHeader
@@ -200,7 +200,7 @@ func (p *Proxy) bookRequest(ctx context.Context, sel *api.Selection, prep sdkbri
 }
 
 // codex403Failure 只从 SDK 调用失败出口把本跳证据交给循环，和读流后的
-// preDeliveryFailure 互斥。循环采完耗时即去掉这一层，分类和解包只看 err；
+// 流式回执互斥。循环采完耗时即去掉这一层，分类和解包只看 err；
 // 需要脱敏时仅在收尾后的受限诊断中使用 original。
 type codex403Failure struct {
 	err       error
@@ -261,27 +261,12 @@ type wsPressure struct {
 	wait   time.Duration
 }
 
-func (s wsPressure) carry(ctx context.Context, committed bool) {
-	if s.reason == "" && !committed {
-		return
-	}
-	if h := ensureDispatchHandoff(ctx); h != nil {
-		if s.reason != "" {
-			h.pressure = s
+func (s wsPressure) carry(ctx context.Context) {
+	if s.reason != "" {
+		if d := dispatchFromContext(ctx); d != nil {
+			d.ensureHandoff().pressure = s
 		}
-		h.heartbeatCommitted = h.heartbeatCommitted || committed
 	}
-}
-
-// Only hand back a verified rejection, never a deadline observed afterwards.
-func codexHandoffError(ctx context.Context, err error, wsRejected bool) error {
-	if !wsRejected {
-		return markGatewayBudget(ctx, err)
-	}
-	if h := ensureDispatchHandoff(ctx); h != nil {
-		h.wsRejected = true
-	}
-	return err
 }
 
 // Only append to the private diagnostic after rule classification.
@@ -293,7 +278,7 @@ func (s wsPressure) diagnostic(msg string) string {
 // narrowing an event to its selected diagnostic or exposing an HTTP body.
 func codexCallFailure(ctx context.Context, err error) (error, sdkbridge.RetryAdvice, sdkbridge.InputCorrection, sdkbridge.QuotaRejection) {
 	if s := sdkbridge.ResponsesWSBackpressure(err); s.Reason != "" {
-		wsPressure{s.Reason, s.Wait}.carry(ctx, false)
+		wsPressure{s.Reason, s.Wait}.carry(ctx)
 	}
 	advice := sdkbridge.ResponsesRetryAdvice(err)
 	if r := sdkbridge.ResponsesCallRejection(nil, err); r.Status != 0 {
@@ -430,7 +415,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		rb, err := codexAttemptFailure(err, advice, quota)
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
-		return code, rb, false, withCodexCorrection(ctx, nil, err, advice, correction)
+		return code, rb, false, withCodexCorrection(ctx, responseDelivery{}, err, advice, correction)
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
@@ -472,7 +457,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 
 // streamCodexResponses 直连 codex resp 流式（薄封装 core：注入直连 plan——上游
 // 原始 SSE 字节 verbatim 透传；日志口径 openai-responses）。
-func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, delivery *streamDelivery) (int, []byte, bool, error) {
+func (p *Proxy) streamCodexResponses(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, delivery responseDelivery) (int, []byte, bool, error) {
 	return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, cred, body, codexDirectStreamPlan(), delivery)
 }
 
@@ -484,7 +469,189 @@ func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbrid
 	return sdkbridge.ResponsesReadAdvice(body, err, hostReadFailure)
 }
 
+// Retain only SDK facts on failure, never the relay's pooled event bytes.
+type codexStreamSample struct {
+	it, ot, cr, cc int64
+	ttft           *int64
+	counts         respStreamCounts
+	opening        responsesOpening
+	reviewable     bool // only while the whole pre-business prefix fits the original hold
+	reviewFrames   uint8
+	reviewBytes    uint32
+	correction     *sdkbridge.InputCorrection
+	quota          *sdkbridge.QuotaRejection
+	verifiedReject bool // this relay event or managed read, even without a correction
+	seenData       bool // includes held and mapper-dropped data, even [DONE]
+	canOpen        bool // dispatch scope present and first non-comment event still pending
+	usageTaken     bool
+	terminal       codexStreamTerminal // source evidence, independent of mapper.Done
+	canConfirm     bool                // an earlier refusal disarms review, not delivery
+	veto           bool
+}
+
+// Count the mapped prefix, not the current queue. Publication never resets
+// it, and an early [DONE] consumed a slot even though it is now suppressed.
+func (s *codexStreamSample) reviewPrelude(info responsesFrameInfo, state sserelay.FrameState, n int, dropped bool) {
+	if !s.reviewable || state.Phase == sserelay.Streaming {
+		return
+	}
+	if info.Content || info.Terminal {
+		s.reviewable = false // even a mapper omission cannot erase source evidence
+	} else if !state.Comment && !dropped {
+		s.reviewable = sserelay.FitsPrelude(int(s.reviewFrames), int(s.reviewBytes), n)
+		if s.reviewable {
+			s.reviewFrames++
+			s.reviewBytes += uint32(n)
+		}
+	}
+}
+
+func (s *codexStreamSample) observeError(ctx context.Context, p *Proxy, accountID int64, model string, backend bool, data []byte) {
+	if backend {
+		s.veto = s.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
+	}
+	if p.risk.CanObserve() {
+		p.riskHTTPCode(ctx, accountID, model, riskDeclaration(data, riskErrorFrame))
+	}
+}
+
+// A failed read's transport and callback proofs expire at Close. Keep only
+// the selected cause, diagnostics, and the original provider restrictions.
+type codexReadEvidence struct {
+	responseExitFacts
+	readErr, fatal error
+	source         responseErrorSource
+	advice         sdkbridge.RetryAdvice
+	correction     sdkbridge.InputCorrection
+	refusal        sdkbridge.QuotaRejection
+	pressure       wsPressure
+}
+
+func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response, result sserelay.RelayResult, out *sserelay.Output, delivery responseDelivery, backend, clientTerminal bool) codexReadEvidence {
+	e := codexReadEvidence{responseExitFacts: directResponseExit(out, result, delivery.scope)}
+	if e.err == nil || e.capacity {
+		return e // a local pending queue stop is never an SDK pressure or read event
+	}
+	body := resp.Body
+	e.advice = codexReadAdvice(ctx, body, e.err)
+	// A heartbeat can mask an already consumed rejection. A writer, an
+	// unconsumed suffix or a foreign HTTP reader cannot establish one.
+	if sdkbridge.IsWSReadRejection(body, result.ReadErr) {
+		e.err = result.ReadErr
+		if sdkbridge.IsFatal(result.ReadErr) {
+			e.fatal = result.ReadErr
+		}
+		e.refusal = sdkbridge.ResponsesReadRejection(body, result.ReadErr)
+		// Unsafe alone vetoes disclosure. A lazy POST may establish a
+		// rejection too, but only an actual WS refusal owns the read budget.
+		status := statusOf(result.ReadErr)
+		e.recognized = e.fatal != nil || e.refusal.QuotaReason != "" || status >= 400 && status < 600
+		e.wsRefusal = e.recognized && sdkbridge.ManagedWSBody(body)
+		if e.wsRefusal {
+			e.gatewayExpired = ctx.Err() != nil && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
+		}
+		if r := sdkbridge.ResponsesCallRejection(resp, result.ReadErr); r.Status != 0 {
+			s.verifiedReject, e.recognized = true, true
+			e.err, e.correction = newCodexInputRejection(r), r.Correction
+		} else if e.refusal == (sdkbridge.QuotaRejection{}) {
+			e.err = sdkbridge.MarkWSReadError(body, e.err)
+			e.source = codexReadSource(e.err)
+			e.readErr = e.err
+			e.err = codexResponsesError(ctx, e.err, e.source)
+			if _, projected := e.err.(*responsesEventFailure); projected {
+				e.readErr = e.err
+			}
+		}
+		if result.Err == context.DeadlineExceeded && status == http.StatusTooManyRequests && e.refusal == (sdkbridge.QuotaRejection{}) {
+			// Restore the hint, never a grant to replay the masked failure.
+			e.advice.NotBefore = sdkbridge.ResponsesReadAdvice(body, result.ReadErr, true).NotBefore
+		}
+	} else if s.quota != nil {
+		e.refusal = *s.quota
+		e.recognized = e.refusal.QuotaReason != ""
+	} else if s.verifiedReject {
+		e.recognized = true
+		if s.correction != nil {
+			e.correction = *s.correction
+		}
+	} else if result.ReadErr != nil && !e.state.WriteFailed {
+		e.err = delivery.externalReadCause(e.responseExitFacts)
+	}
+	if e.readErr == nil && e.recognized {
+		e.readErr = e.err
+	}
+	e.quota = e.refusal.QuotaReason != ""
+	if e.correction.Available() && s.seenData && !sdkbridge.ManagedWSBody(body) {
+		e.correction = sdkbridge.InputCorrection{}
+	}
+	if pe, ok := e.err.(*sserelay.PayloadError); s.veto || ok && backend && e.recognized && sdkbridge.ResponsesPayloadVeto(pe.Code, pe.Type) {
+		e.advice.Forbidden = true
+	}
+	if !e.recognized && !clientTerminal && (sdkbridge.IsWSBackpressure(e.err) || errors.Is(e.err, context.DeadlineExceeded) || e.state.WriteFailed) {
+		pressure := sdkbridge.ResponsesWSBodyBackpressure(body)
+		e.pressure = wsPressure{pressure.Reason, pressure.Wait}
+	}
+	e.status = upstreamStatusOf(e.err)
+	return e
+}
+
+func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery responseDelivery, route responseRoute, usage AttemptUsage, ttft *int64, direct bool) (int, []byte, bool, error) {
+	if env, ok := e.err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
+		if raw, fallback := sdkbridge.ResponsesReadPayload(e.readErr); raw != nil && !fallback {
+			if env.Status != http.StatusBadRequest {
+				e.source = selectResponseError(raw, "", true)
+			}
+			e.err = e.source.withDiagnostics(e.err)
+		}
+	}
+	if !direct {
+		// Conversions own their existing mapper/terminal and outer proof.
+		e.pressure.carry(ctx)
+		if !e.recognized {
+			e.err = markGatewayBudget(ctx, e.err)
+		} else if d := dispatchFromContext(ctx); d != nil && e.status == 0 {
+			d.ensureHandoff().recognized = true
+		}
+		rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
+		return e.status, rb, false, withCodexCorrection(ctx, delivery, err, e.advice, e.correction)
+	}
+	ret := e.receipt(route)
+	ret.writeBlocked = ret.activeWrite() && (e.gatewayExpired || ctx.Err() != nil)
+	ret.evidence = retryEvidence(e.advice)
+	if route == routeUncommitted && !delivery.isCommitted() && !e.gatewayExpired && e.advice == (sdkbridge.RetryAdvice{}) {
+		ret.correction = e.correction
+	}
+	delivery.handoff(ret, e.recognized, e.pressure, usage, ttft)
+	if route == routeHeartbeat {
+		return 0, nil, false, e.err
+	}
+	rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
+	return e.status, rb, false, err
+}
+
+// A complete HTTP quota event remains a 429 even if the budget unblocked
+// a heartbeat. A WS refusal reports quota independently of that real write
+// timeout. Neither overrides a client abort.
+func (e *codexReadEvidence) localFailure(exit streamExitKind, err error, key string) (streamFailure, *AttemptHealthEvent) {
+	if e.quota && (exit == streamExitCommitted || !e.wsRefusal && e.gatewayExpired) {
+		f := failureFromStatus(http.StatusTooManyRequests)
+		f.Message = err.Error()
+		return f, nil
+	}
+	f := streamFailureAt(exit, e.gatewayExpired && !e.ingressDeadline, err, key)
+	if e.fatal != nil && !e.state.WriteFailed {
+		return f, nil
+	}
+	return f, timeoutHealth(f, e.state.Delivery == sserelay.DeliveryBusiness)
+}
+
 const managedWSWriteTimeout = 10 * time.Second
+
+// The first read can still replace a managed WS body with an HTTP fallback.
+// Only a direct dispatch can retain the writer after publishing its opening.
+func eligibleResponsesOpening(direct bool, face credential.Face, canOpen bool, body io.ReadCloser) bool {
+	return direct && canOpen && face == credential.FaceSIWCPlatform && sdkbridge.ManagedWSBody(body)
+}
 
 // streamCodexResponsesCore 流式 codex resp core（渲染经注入 plan——core 体内无
 // 转换分支）：setModel 改写 → 适配层 StreamBody 取上游 raw body → 复用 native
@@ -503,9 +670,13 @@ const managedWSWriteTimeout = 10 * time.Second
 // 断开/超时/已提交错误收尾走统一出口判定 classifyStreamExit（§3.7）：客户端取消
 // → 不 MarkResult（200 ErrAbort——上游已消费请求，token 取断前已收 usage）；
 // 未提交读取失败 → pipeline；已提交 → 客户端协议 SSE error + recordStreamAbort。
-func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery *streamDelivery) (int, []byte, bool, error) {
+func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery responseDelivery) (int, []byte, bool, error) {
 	ctx, cancel := p.streamBudgetCtx(ctx)
-	defer cancel()
+	var local dispatchWrite
+	write := delivery.beginWrite(&local, cancel)
+	if delivery.scope == nil {
+		defer local.releaseLocal(ctx)
+	}
 	streamBody, err := setCodexModel(ctx, body, reqModel, sel.Model)
 	if err != nil {
 		return 0, nil, false, err
@@ -552,13 +723,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
 		return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 	}
-	// A panic during setup or relay still leaves us owning the SDK's borrowed frame.
-	closed := false
-	defer func() {
-		if !closed {
-			_ = resp.Body.Close()
-		}
-	}()
+	upstream := streamBodyOwner{resp.Body}
+	defer upstream.close()
 	// SDK StreamBody 仅 200 放行；防御性再校验（上游 2xx-非-200 归一 502）。
 	if resp.StatusCode != http.StatusOK {
 		return streamUpstreamStatus(resp.StatusCode), readUpstreamBody(resp), false, nil
@@ -569,51 +735,22 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		opts.WriteTimeout = managedWSWriteTimeout
 	}
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, opts)
-	defer releaseStreamOutput(ctx, out)
-	// Retain only SDK facts on failure, never the relay's pooled event bytes.
-	var sample struct {
-		it, ot, cr, cc int64
-		ttft           *int64
-		counts         respStreamCounts
-		correction     *sdkbridge.InputCorrection
-		quota          *sdkbridge.QuotaRejection
-		verifiedReject bool // this relay event or managed read, even without a correction
-		seenData       bool // includes held and mapper-dropped data, even [DONE]
-		usageTaken     bool
-		terminal       codexStreamTerminal // source evidence, independent of mapper.Done
-		canConfirm     bool                // an earlier refusal disarms review, not delivery
-		sawContent     bool
-		veto           bool
-	}
+	write.out = out
+	var sample codexStreamSample
 	check := scheduler.QuotaCheckFor(sel)
 	sample.canConfirm = check != nil
+	sample.canOpen = delivery.scope != nil
 	// Capture the two callback pointers, not the entire stream plan.
 	mapper, terminalDone := plan.mapper, plan.terminalDone
-	direct := mapper == nil
+	direct := plan.holdPrelude
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
 	face := sel.CredentialType.UpstreamFace()
-	backend := face == credential.FaceCodexBackend
-	observeError := func(data []byte) {
-		if backend {
-			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
-		}
-		if p.risk.CanObserve() {
-			p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(data, riskErrorFrame))
-		}
-	}
-	// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：只有直连 plan 开启，
-	// 判据直接读 ProcessFrame 已维护的两个事实（不二次解析帧）——首个语义内容/终态帧
-	// 之前到达的非语义帧（created/in_progress/metadata/注释）不写客户端。
-	var holdPrelude func(sserelay.Event) bool
-	if plan.holdPrelude {
-		holdPrelude = func(sserelay.Event) bool { return !sample.sawContent && !sample.terminal.seen }
-	}
-	relay := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
-		Output:      out,
-		Terminal:    plan.finish,
-		HoldPrelude: holdPrelude,
-		ProcessFrame: func(ev sserelay.Event) ([]byte, bool, error) {
+	sample.reviewable = p.siwcEligibility != nil && check == nil && delivery.scope != nil && face == credential.FaceSIWCPlatform
+	result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
+		Output:   out,
+		Terminal: plan.finish,
+		ProcessFrame: func(ev sserelay.Event, state sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
 			pending := sample.canConfirm && !sample.terminal.seen
 			info, cancelled := classifyResponsesSource(ev, pending)
 			// The SSE name can independently declare cancellation, even on a delta.
@@ -623,48 +760,57 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			if info.FailureEvent {
 				// Only a complete event may authorize an input correction. A valid
 				// failure JSON at EOF still establishes quota without the blank line.
-				if endsWithBlankLine(ev.Raw) {
+				if !state.Residual {
 					if r := sdkbridge.ResponsesStreamRejection(resp, ev.Event, ev.Data); r.Status != 0 {
 						// Drain accepted frames, not the relay's still-held prelude.
 						if err := out.DrainFlush(); err != nil {
-							return nil, false, err
+							return nil, sserelay.Drop, err
 						}
 						sample.verifiedReject = true
 						if r.Correction.Available() {
 							sample.correction = new(r.Correction)
 						}
-						return nil, false, newCodexInputRejection(r)
+						return nil, sserelay.Drop, newCodexInputRejection(r)
 					}
 				}
 				if q := sdkbridge.ResponsesStreamQuota(resp, ev.Data); q.QuotaReason != "" || q.Unsafe {
 					if sample.terminal.completed || direct && sample.terminal.seen || terminalDone != nil && terminalDone() {
 						// A read error in this same batch skips the relay's final drain.
-						return nil, true, out.DrainFlush()
+						return nil, sserelay.Drop, out.DrainFlush()
 					}
-					if backend && info.ErrorEvent {
+					if face == credential.FaceCodexBackend && info.ErrorEvent {
 						sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(ev.Data))
 					}
 					// WriteError drains prior content after delivery has been frozen.
 					sample.quota = &q
-					return nil, false, errUnsafeResponsesFailure
+					return nil, sserelay.Drop, errUnsafeResponsesFailure
 				}
 			}
 			frame, drop := ev.Raw, false
 			if direct {
 				if pe := sserelay.AsPayloadError(ev); pe != nil {
 					if len(ev.Data) > 4<<10 { // relay omits selectors on large named errors
-						observeError(ev.Data)
+						sample.observeError(ctx, p, sel.AccountID, reqModel, face == credential.FaceCodexBackend, ev.Data)
 					}
-					return nil, false, pe
+					return nil, sserelay.Drop, &responseFrameFailure{pe, responsePayloadPublic(ev, pe, upstreamKeyOf(sel))}
 				}
-			} else {
+			}
+			if mapper != nil {
 				frame, drop = mapper(ev)
 			}
-			sample.seenData = sample.seenData || len(ev.Data) != 0
+			if !sample.seenData && !state.Comment {
+				// An event-only or dropped frame consumes the opening opportunity,
+				// even when it supplies no data for the input-correction veto.
+				if (info.Protocol || info.prelude == preludeCreated) && eligibleResponsesOpening(direct, face, sample.canOpen, resp.Body) {
+					sample.opening.stage = openingCreated
+				}
+				sample.canOpen = false
+				sample.seenData = len(ev.Data) != 0
+			}
 			// Observe the original source after mapping, even for dropped frames.
 			if info.ErrorEvent {
 				if !direct {
-					observeError(ev.Data)
+					sample.observeError(ctx, p, sel.AccountID, reqModel, face == credential.FaceCodexBackend, ev.Data)
 				} else if p.risk.CanObserve() {
 					p.riskHTTPCode(ctx, sel.AccountID, reqModel, riskDeclaration(ev.Data, riskErrorFrame))
 				}
@@ -674,25 +820,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			}
 			// 宿主工具/图片计数（与 usage 嗅探解耦：每帧都过，计数入口只吃分类）。
 			sample.counts.onFrame(info.Kind, ev.Data)
-			if sample.terminal.observe(info) && sample.canConfirm {
-				// The fast classifier accepts a type prefix and merges event and
-				// data.type for billing. Only validate the winning source terminal.
-				data := jsontext.Value(ev.Data)
-				name := string(ev.Event)
-				sample.canConfirm = !info.Incomplete && (name == "" || name == "message" || name == "response.completed") &&
-					(info.Kind == respFrameCompleted || info.Kind == respFrameUnparsed) && data.Kind() == '{' && data.IsValid() &&
-					sdkbridge.ResponsesStreamCompletion(resp, data)
-			}
-			// 交付事实（§3 D1）：车道只累积事实，不解释 kind 语义。
-			if info.Content {
-				sample.sawContent = true
-			}
 			// 唯一写出前采样 seam（含 drop 帧）：TTFT 仅对**真实 payload** 计时
 			// （纯注释、[DONE] 和协议帧不计，response.created 等仍计）。
-			claim := bytes.TrimSpace(ev.Data)
-			if sample.ttft == nil && !info.Protocol && len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
-				ms := time.Since(start).Milliseconds()
-				sample.ttft = &ms
+			if sample.ttft == nil && !info.Protocol {
+				if claim := bytes.TrimSpace(ev.Data); len(claim) != 0 && !bytes.Equal(claim, []byte("[DONE]")) {
+					ms := time.Since(start).Milliseconds()
+					sample.ttft = &ms
+				}
 			}
 			// usage 只在终态帧上取：completed 与 **incomplete** 都算终态——
 			// 流式截断（response.incomplete）带的 usage 是这一轮唯一的用量，漏掉
@@ -707,199 +841,149 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 					sample.usageTaken = true
 				}
 			}
-			// Codex 不写续接绑定（直连与转换车道一致）：会话连续性由 SDK
-			// 会话簿承担，previous_response_id 也不再解析钉选（见
-			// resolveFormatContinuation）。
-			return frame, drop, nil
+			action := sserelay.Write
+			if direct {
+				seen := sample.terminal.seen
+				action = sample.opening.action(ev, info, state, frame, drop, info.Terminal && !seen, seen)
+				if action == sserelay.Write {
+					return frame, action, nil // no prefix accounting on ordinary deltas
+				}
+				if action != sserelay.WriteThrough {
+					sample.reviewPrelude(info, state, len(frame), drop || frame == nil)
+					return frame, action, nil
+				}
+			} else if drop {
+				action = sserelay.Drop
+			}
+			// Conversions observe source terminals even when the mapper drops
+			// them. Direct streams only nominate a terminal with actual output.
+			if sample.terminal.observe(info) && sample.canConfirm {
+				// The fast classifier accepts a type prefix and merges event and
+				// data.type for billing. Only validate the winning source terminal.
+				data := jsontext.Value(ev.Data)
+				name := string(ev.Event)
+				sample.canConfirm = !info.Incomplete && (name == "" || name == "message" || name == "response.completed") &&
+					(info.Kind == respFrameCompleted || info.Kind == respFrameUnparsed) && data.Kind() == '{' && data.IsValid() &&
+					sdkbridge.ResponsesStreamCompletion(resp, data)
+			}
+			return frame, action, nil
 		},
 	})
-	// 客户端终态（§3.3）：直连车道累积 info.Terminal；转换车道用
-	// plan.terminalDone（mapper.Done——客户端终态由 mapper 自产）。
-	sawContent, terminalSeen := sample.sawContent, direct && sample.terminal.seen
-	clientTerminalSeen := terminalSeen
-	if terminalDone != nil {
+	// Conversions retain the mapper's terminal contract, including a closing
+	// array bracket on trailing read errors. They never use a heartbeat route.
+	clientTerminalSeen := result.Through
+	if !direct && terminalDone != nil {
 		clientTerminalSeen = terminalDone()
 	}
-	// Freeze the consumed read before Close or an account callback can change
-	// the budget. The relay's exit still determines the host replay veto.
-	err = relay.Err
-	var advice sdkbridge.RetryAdvice
-	var quota sdkbridge.QuotaRejection
-	var fatal error
-	var wsRejected bool
-	if err != nil {
-		advice = codexReadAdvice(ctx, resp.Body, err)
-		switch {
-		case sample.quota != nil:
-			quota = *sample.quota
-		case sdkbridge.IsWSReadRejection(resp.Body, relay.ReadErr):
-			quota = sdkbridge.ResponsesReadRejection(resp.Body, relay.ReadErr)
-			if sdkbridge.IsFatal(relay.ReadErr) {
-				fatal = relay.ReadErr
-			}
-			status := statusOf(relay.ReadErr)
-			// Unsafe alone is a disclosure veto, not a refusal.
-			wsRejected = fatal != nil || quota.QuotaReason != "" || status >= 400 && status < 600
-			if wsRejected && err == context.DeadlineExceeded && !out.WriteFailed() && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
-				err = relay.ReadErr
-				if status == http.StatusTooManyRequests && fatal == nil && quota == (sdkbridge.QuotaRejection{}) {
-					advice.NotBefore = sdkbridge.ResponsesReadAdvice(resp.Body, err, true).NotBefore
-				}
-			}
-		case relay.ReadErr != nil && !out.SelfCanceled():
-			// Keep the ordinary HTTP and lazy POST projections on the main
-			// error. Neither a hidden read nor a writer can attest to a WS event.
-			quota = sdkbridge.ResponsesReadRejection(resp.Body, err)
-			if sdkbridge.IsFatal(err) && !sdkbridge.ManagedWSBody(resp.Body) {
-				fatal = err
-			}
+	read := sample.freezeRead(ctx, resp, result, out, delivery, face == credential.FaceCodexBackend, clientTerminalSeen)
+	var closeLog truncationDiagnostic
+	var reviewSIWC bool
+	if direct {
+		closeLog = read.normalizeResponseRead()
+		// ReadErr proves consumption. The primary error must still reveal an
+		// immediate close: a masking ctx.Err cannot, and normalizeResponseRead
+		// skips write failures. The SDK can mark even a non-refusal close unsafe.
+		reviewSIWC = closeLog.immediate && closeLog.closed.code == 1011 && !closeLog.closed.content &&
+			sample.reviewable && !sample.terminal.seen && !read.recognized && read.advice.Forbidden &&
+			(read.state.Delivery != sserelay.DeliveryPrelude || sample.opening.stage == openingBound) &&
+			result.ReadErr != nil && sdkbridge.ManagedWSBody(resp.Body) &&
+			sdkbridge.ResponsesReadRejection(resp.Body, result.ReadErr) == (sdkbridge.QuotaRejection{}) &&
+			sdkbridge.ResponsesWSBodyBackpressure(resp.Body).Reason == ""
+	}
+	arrayTail := result.Err != nil && plan.gw != nil && plan.gw.array
+	if opts.WriteTimeout > 0 && !arrayTail {
+		// No pending write: stop the watcher before Close, a credential callback
+		// or diagnostics can exhaust an otherwise reusable HTTP wire.
+		seal := clientTerminalSeen || !direct && (result.Err == nil || read.state.Delivery == sserelay.DeliveryNone)
+		if direct && !seal {
+			read.sampleEnd(ctx, r.Context())
+			early := routeResponsesExit(read.responseExitFacts)
+			seal = read.state.WriteFailed || read.clientEnded || read.gatewayExpired || early == routeUncommitted || early == routeHeartbeat && !read.capacity
 		}
-	}
-	ttft := sample.ttft
-	ut := usageTuple{it: sample.it, ot: sample.ot, cr: sample.cr, cc: sample.cc, calls: counts.imageCount(), tools: counts.toolCounts()}
-	classify := func() streamExitKind {
-		return classifyStreamExit(ctx, out, err, wsUsageFromTuple(ut), ttft)
-	}
-	preDelivery := func() bool {
-		return plan.holdPrelude && !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
-			quota == (sdkbridge.QuotaRejection{}) && upstreamStatusOf(err) == 0
-	}
-	// A verified refusal can yield an unused wire or a heartbeat-only wire.
-	// Decide once after the heartbeat joins, before Close or account reporting
-	// can expire that wire. This ends our writes, not the request's retry checks.
-	var exit streamExitKind
-	early := wsRejected && !clientTerminalSeen && (!out.Committed() || preDelivery())
-	arrayTail := err != nil && plan.gw != nil && plan.gw.array
-	if early {
-		exit = classify()
-		if exit == streamExitUncommitted || exit == streamExitCommitted {
-			out.Finish()
-		}
-	} else if opts.WriteTimeout > 0 && !arrayTail && (clientTerminalSeen || !direct && err == nil) {
-		// A converted array on a trailing read error still needs its guarded
-		// closing bracket below; clean EOF ran finish.
-		out.Finish()
-	}
-	closed = true // Close itself must not be retried on panic.
-	_ = resp.Body.Close()
-	// Read-time account errors bypass StreamBodyPrepared's translation. Use
-	// the frozen Prepared generation even when cancellation wins the wire.
-	if fatal != nil {
-		p.codex.FatalPrepared(prep, fatal)
-	}
-	// 终态之后尾块读错/多垃圾：客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态，
-	// 按成功收口（写失败是客户端侧事实，仍走失败出口）。
-	if terminalCloseOut(ctx, err, clientTerminalSeen, out.WriteFailed()) {
-		err = plan.gw.closeArrayIfNeeded(out)
-		if arrayTail && opts.WriteTimeout > 0 {
+		if seal {
 			out.Finish()
 		}
 	}
-	var pressure wsPressure
-	var bodyPressured bool
-	if err != nil {
-		// The pump can fail on the tail of an accepted event or rendering
-		// error. Only transport failure or a later relay stop can use its cause.
-		s := sdkbridge.ResponsesWSBodyBackpressure(resp.Body)
-		bodyPressured = s.Reason != ""
-		if bodyPressured && !clientTerminalSeen &&
-			(sdkbridge.IsWSBackpressure(err) || errors.Is(err, context.DeadlineExceeded) || out.WriteFailed()) {
-			pressure = wsPressure{s.Reason, s.Wait}
+	upstream.close()
+	if read.fatal != nil {
+		p.codex.FatalPrepared(prep, read.fatal)
+	}
+	if !direct && terminalCloseOut(ctx, read.err, clientTerminalSeen, read.state.WriteFailed) {
+		read.err = plan.gw.closeArrayIfNeeded(out)
+		if arrayTail {
+			read.state = out.State()
+			if opts.WriteTimeout > 0 {
+				out.Finish()
+			}
 		}
 	}
-	// 干净 EOF 但直连流整条没有终态事件（F1）⇒ 截断按失败收口；上游把这次
-	// 「过载/断流」表达成 WS 关闭（transport=ws）时同样收成截断（关闭码只进文案，
-	// spec ws-close-truth §3 D2/D3）。**必须早于 StepIdentity**：否则截断仍推进
-	// 身份/退休。转换子车道由 plan.finish 自己保证终态（Finish 对不支持的方向返回
-	// nil，无终态即该方向既有语义）。
-	var truncated *streamTruncated
-	if !clientTerminalSeen && direct {
-		truncated = p.truncationOf(err, sawContent)
-		if truncated != nil {
-			err = truncated
-		}
+	var route responseRoute
+	if direct || read.wsRefusal && read.err != nil {
+		// A converted refusal has no dispatch writer: it can only be a
+		// local mapper failure or an uncommitted return, never a heartbeat.
+		route = read.finishRead(ctx, r.Context())
 	}
+	err = read.err
 	// 推进/退休（§3.3 顺序契约）：relay 读到终态 → Close（连接同步归还进 idle 表）
 	// → Step（退休此刻才看得见那条连接）→ finish。提前 Close / 取消 / 读取失败
 	// **不推进不退休**；failover 重试因此不可能"先推进再失败"。
-	if err == nil && sample.usageTaken {
+	if err == nil && sample.usageTaken && (!direct || read.through) {
 		sel.HandleOrDetached().StepIdentity()
 	}
+	ttft := sample.ttft
+	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
+	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
-		readErr := err
-		var source responseErrorSource
-		var correction sdkbridge.InputCorrection
-		if sample.verifiedReject {
-			if sample.correction != nil {
-				correction = *sample.correction
-			}
-		} else if r := sdkbridge.ResponsesCallRejection(resp, err); r.Status != 0 {
-			// A managed read may have consumed the event or a lazy fallback POST.
-			// Neither the diagnostic observer nor the health path may see its raw error.
-			sample.verifiedReject = true
-			err, correction = newCodexInputRejection(r), r.Correction
-			readErr = err
-		} else if transport == domain.CodexResponsesTransportWS && quota == (sdkbridge.QuotaRejection{}) {
-			readErr = sdkbridge.MarkWSReadError(resp.Body, err)
-			source = codexReadSource(readErr)
-			err = codexResponsesError(ctx, readErr, source)
-			if _, ok := err.(*responsesEventFailure); ok {
-				readErr = err // 投影已保留所选的原始字段，无需观测时重扫。
-			}
-		}
-		// A projected 400 must not turn an unsafe or quota refusal into a billing marker.
-		if quota == (sdkbridge.QuotaRejection{}) {
-			p.riskHTTPError(ctx, sel.AccountID, reqModel, readErr, nil)
-		}
-		// 成功打开响应体之后只能否决重放。外部 SSE 解析器提供的字段也只交 SDK 判定。
-		if payload, ok := errors.AsType[*sserelay.PayloadError](err); sample.veto || ok && backend && sdkbridge.ResponsesPayloadVeto(payload.Code, payload.Type) {
-			advice.Forbidden = true
-		}
-		if !early {
-			exit = classify()
-		}
-		// A derived timeout can mask a later disconnect during Close or either
-		// account callback. Recheck the transport, not the frozen write decision;
-		// a real failed write keeps its own cancellation/timeout precedence.
-		framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
-		checkIngress := func() {
-			if !wsRejected || writeFailed {
-				return
-			}
-			switch r.Context().Err() {
-			case context.Canceled:
-				exit = streamExitClientCancel
-			case context.DeadlineExceeded:
-				if exit == streamExitCommitted {
-					exit = streamExitWriteFailed
+		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}
+		exit := read.localExit()
+		if !direct && !read.wsRefusal {
+			exit = classifyStreamExit(ctx, out, err, usage, ttft)
+			if exit == streamExitUncommitted {
+				route = routeUncommitted
+			} else if exit == streamExitWriteFailed {
+				read.gatewayExpired = errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
+				if !read.state.WriteFailed && read.recognized && read.gatewayExpired {
+					exit = streamExitCommitted
 				}
 			}
+		} else if !direct && route == routeUncommitted {
+			carryStreamUsage(ctx, usage, ttft)
 		}
-		checkIngress()
-		// The 1011 must be both a consumed read and the unmasked exit, not
-		// a writer error or a hidden read. It never authorizes replay.
-		if truncated != nil && truncated.code == 1011 && truncated.immediateClose && !truncated.content &&
-			plan.holdPrelude && !terminalSeen && face == credential.FaceSIWCPlatform &&
-			p.siwcEligibility != nil && advice.Forbidden && relay.ReadErr != nil && !bodyPressured &&
-			!wsRejected && !sample.verifiedReject && quota == (sdkbridge.QuotaRejection{}) && check == nil &&
-			(exit == streamExitUncommitted || exit == streamExitCommitted) && !framesSent && !writeFailed &&
-			sdkbridge.ManagedWSBody(resp.Body) && ctx.Err() == nil {
-			if h := ensureDispatchHandoff(ctx); h != nil {
-				h.reviewSIWC = true
-			}
-		}
-		// Only uncommitted failures still going to the pipeline are reported there.
-		confirmed := quota.QuotaReason != ""
-		if confirmed && exit != streamExitUncommitted {
+		confirmed, quota, pressure, readErr := read.quota, read.refusal, read.pressure, read.readErr
+		if route == routeLocal && confirmed {
 			q := &quotaRefusal{reason: quota.QuotaReason, notBefore: quota.RetryNotBefore}
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, q)
 			err, readErr = q, nil
-			checkIngress()
+			// A local account action still precedes final ingress attribution.
+			// A bound quota report belongs to the loop, after this point.
+			if read.wsRefusal {
+				read.sampleEnd(ctx, r.Context())
+				exit = read.localExit()
+			}
 		}
-		switch exit {
-		case streamExitClientCancel:
+		closeLog.debug(p.log)
+		if quota == (sdkbridge.QuotaRejection{}) && readErr != nil {
+			p.riskHTTPError(ctx, sel.AccountID, reqModel, readErr, nil)
+		}
+		if route != routeLocal {
+			if reviewSIWC && ctx.Err() == nil {
+				h := delivery.scope.ensureHandoff()
+				h.reviewSIWC = true
+				if route == routeBound {
+					h.reviewDone = ctx.Done() // other routes seal and cancel before recording
+				}
+			}
+			return read.returnFailure(ctx, delivery, route, usage, ttft, direct)
+		}
+		canWrite := exit == streamExitCommitted && !read.gatewayExpired && (!read.wsRefusal || ctx.Err() == nil)
+		if !canWrite {
+			out.Finish()
+		}
+		framesSent, writeFailed := read.state.Delivery == sserelay.DeliveryBusiness, read.state.WriteFailed
+		if exit == streamExitClientCancel {
 			// 0a 客户端断开：上游已消费请求（成功），仍须记录用量（成功请求丢日志
 			// 防线）；按 abort 收尾不 MarkResult、不投递健康事件。
+			// 交付事实快照：本分支不补写 error 帧，仍按统一时点先取事实。
 			o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 			o.Result = ResultClientCancel
 			o.HTTPStatus = 0
@@ -911,92 +995,41 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			l.TTFTMS = ttft
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, true)))
 			return 0, nil, true, nil
-		case streamExitUncommitted:
-			// 转换信封不含原始诊断；只从本次读标记取回，400 已为输入投影选过对象。
-			if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status >= 400 && env.Status < 500 {
-				if raw, fallback := sdkbridge.ResponsesReadPayload(readErr); raw != nil && !fallback {
-					if env.Status != http.StatusBadRequest {
-						source = selectResponseError(raw, "", true)
-					}
-					err = source.withDiagnostics(err)
-				}
-			}
-			// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
-			// body 保留上游拒绝内容；空体时 pipeline 从 cause 取私有诊断，不作为公开文案。
-			// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-			// Only a managed WS correction already accounts for prior messages.
-			// Check after reading: a 1009 can switch this same body to HTTP.
-			if sample.seenData && correction.Available() && !sdkbridge.ManagedWSBody(resp.Body) {
-				correction = sdkbridge.InputCorrection{}
-			}
-			// Only this relay event or an SDK-managed read can establish quota.
-			code := upstreamStatusOf(err)
-			pressure.carry(ctx, false)
-			err = codexHandoffError(ctx, err, wsRejected)
-			rb, err := codexAttemptFailure(err, advice, quota)
-			return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
 		}
-		// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
-		// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
-		// 骨架换号，车道**不写任何客户端字节**。已知码（upstreamStatusOf != 0）与
-		// 已交付形态不在此列——它们维持既有终态（分支 2/4）。
-		// 与 streamExitUncommitted 同款 carry/mark，但**不合并**两条：那条的
-		// body 契约（上游原文）与「未提交」语义都不同。
-		if exit == streamExitCommitted && (early || !wsRejected && preDelivery()) {
-			carryPreDelivery(ctx, out.Committed(), pressure, wsUsageFromTuple(ut), ttft)
-			return 0, nil, false, preDeliveryFailure{err: withRetryAdvice(codexHandoffError(ctx, err, wsRejected), advice)}
-		}
-		var f streamFailure
-		var health *AttemptHealthEvent
 		redact := quota.RedactBody(err)
 		if redact && !confirmed {
 			// Keep the transport status, not a borrowed body, hint or cause.
 			err, readErr = sdkbridge.NewEnvelopeError(upstreamStatusOf(err), "", errUnsafeResponsesFailure), nil
 		}
-		if !confirmed || exit == streamExitWriteFailed {
-			// A gateway deadline alone can revoke write access, not change an
-			// accepted rejection. A real write failure still follows 0b/0c.
-			attribution := exit
-			if wsRejected && !writeFailed && exit == streamExitWriteFailed && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
-				attribution = streamExitCommitted
+		f, health := read.localFailure(exit, err, upstreamKeyOf(sel))
+		if f.ET == domain.ErrAbort {
+			if writeFailed {
+				err = read.state.IOErr
+			} else if read.ingressDeadline {
+				err = context.DeadlineExceeded
 			}
-			f = streamFailureOf(ctx, attribution, err, upstreamKeyOf(sel))
-			if f.ET == domain.ErrAbort {
-				// The account action is not the abort cause, including in the warning.
-				if wsRejected {
-					err = ctx.Err()
-					if writeFailed {
-						err = out.IOErr()
-					}
-				}
-				p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
-				return 0, nil, true, nil
-			}
+			p.recordStreamAbort(ctx, reqID, groupID, start, sel, reqModel, plan.logFormat, ut, ttft, commitStateFor(framesSent, writeFailed, clientEnded(exit, f)), err)
+			return 0, nil, true, nil
 		}
-		// Only a direct WS read can lose attribution to an independent stalled
-		// write. An accepted HTTP/SSE refusal retains its existing 429 policy.
-		if confirmed && (!wsRejected || !writeFailed) {
-			f = failureFromStatus(http.StatusTooManyRequests)
-			f.Message = err.Error()
-		} else if !wsRejected || fatal == nil || writeFailed {
-			// Do not send the same credential verdict to ordinary rules, which
-			// would target the current account even when K/E fences rejected it.
-			health = timeoutHealth(f, framesSent)
-		}
-		// Quota reporting can consume the remaining budget. Do not even start
-		// protocol finalization then; WriteError checks again under the lock.
-		if exit == streamExitCommitted && (!wsRejected || ctx.Err() == nil) {
+		if canWrite {
 			if redact {
-				plan.writeRejection(out, clientStreamError{message: err.Error(), rateLimit: confirmed}, geminiErrorStatus(f), clientTerminalSeen)
+				e := clientStreamError{message: err.Error(), rateLimit: confirmed}
+				if direct {
+					read.writeLocalResponsesFrame(out, e, clientTerminalSeen)
+				} else {
+					plan.writeRejection(out, e, geminiErrorStatus(f), clientTerminalSeen)
+				}
 			} else if plan.logFormat == domain.FormatOpenAIResponses {
-				writeResponsesStreamError(out, err, f.Status, clientTerminalSeen)
+				read.writeResponsesStreamError(out, f.Status, upstreamKeyOf(sel), clientTerminalSeen)
 			} else if rejection, ok := err.(*codexInputRejection); ok && plan.logFormat == domain.FormatAnthropic {
 				plan.writeRejection(out, rejection.clientStreamError, f.Status, clientTerminalSeen)
-			} else if wsRejected && plan.logFormat == domain.FormatAnthropic {
-				plan.writeRejection(out, clientStreamError{message: streamErrMessage(err)}, f.Status, clientTerminalSeen)
+			} else if read.wsRefusal && plan.logFormat == domain.FormatAnthropic {
+				e := clientStreamError{message: streamErrorText(err, plan.logFormat, upstreamKeyOf(sel))}
+				plan.writeRejection(out, e, f.Status, clientTerminalSeen)
 			} else {
-				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen)
+				writeConvertedStreamError(out, plan.gw, plan.logFormat, err, f, clientTerminalSeen, upstreamKeyOf(sel))
 			}
+			out.Finish()
 		}
 		o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, ttft))
 		o.Result = ResultFailed
@@ -1008,9 +1041,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 互相喂值（见 helper 注释）。
 		o.Commit, o.BusinessFrameSent = typeLayerTerminalFailure()
 		o.Terminal = true
-		o.localPressure = pressure.reason != "" && f.Status == 0
+		hasWSPressure := pressure.reason != "" && f.Status == 0
+		o.localPressure = read.capacity || hasWSPressure
 		emitCodexOutcome(ctx, p, sel, o, health)
-		if o.localPressure {
+		if hasWSPressure {
 			f.Message = pressure.diagnostic(f.Message)
 		}
 		l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), plan.logFormat, f.Status, f.ET, ut, start))
@@ -1035,7 +1069,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	l.TTFTMS = ttft
 	p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 	if check != nil {
-		check.Finish(ctx, sample.terminal.completed && sample.canConfirm && out.BusinessFrameSent() && !out.WriteFailed())
+		delivered := read.through || !direct && read.state.Delivery == sserelay.DeliveryBusiness
+		check.Finish(ctx, sample.terminal.completed && sample.canConfirm && delivered && !read.state.WriteFailed)
 	}
 	return http.StatusOK, nil, true, nil
 }
@@ -1135,7 +1170,7 @@ type codexStreamPlan struct {
 	finish func() []byte
 	// terminalDone 客户端终态是否已产出（converted 专用 = mapper.Done；direct =
 	// nil）。用于（a）错误出口判断「客户端已见终态，不再追加第二条」，（b）尾随
-	// 读错时不把已完成的流翻成失败。direct 车道没有 mapper，直接观察帧分类的 info.Terminal。
+	// 读错时不把已完成的流翻成失败。direct 车道只认首终态的 RelayResult.Through。
 	terminalDone func() bool
 	// holdPrelude 开启 sserelay 的前导帧暂存（spec sse-predelivery-failover §4）：
 	// **只有直连 plan**（原样透传 Responses 字节、客户端协议 == 上游协议）置 true；
@@ -1151,8 +1186,7 @@ type codexStreamPlan struct {
 
 // codexDirectStreamPlan 直连 verbatim plan：无 mapper/finish（上游原始字节含
 // event:/[DONE]），日志口径 openai-responses。Codex 不写续接绑定。
-// holdPrelude=true：直连帧就是客户端 wire，首个语义帧之前的前导帧可以整段丢弃
-// 换号（spec sse-predelivery-failover §5.2）。
+// holdPrelude=true：直连前导只在未公开时可整段丢弃后重选。已公开不能重选，也不算业务。
 func codexDirectStreamPlan() codexStreamPlan {
 	return codexStreamPlan{logFormat: domain.FormatOpenAIResponses, holdPrelude: true}
 }

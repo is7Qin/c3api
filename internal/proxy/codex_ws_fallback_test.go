@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/sdkbridge"
@@ -313,9 +314,9 @@ func TestCodexWSFallbackGate(t *testing.T) {
 		const format, cred = domain.FormatOpenAIChat, credential.TypeCodexPAT
 		event := sdkbridge.WSFallbackEvent{Reason: sdkbridge.WSFallbackPeer1009, Phase: sdkbridge.WSFallbackBusiness, FrameBytes: 99}
 		CaptureCodexWSFallback(t.Context(), event) // no dispatch owner
-		var missing *dispatchObservation
+		var missing *dispatchScope
 		require.Nil(t, missing.sampleWSFallback(nil, format, cred))
-		d := &dispatchObservation{base: AttemptOutcome{TemplateID: 31, AccountID: 41, Ordinal: 2}}
+		d := &dispatchScope{attempt: api.Attempt{TemplateID: 31, AccountID: 41, Ordinal: 2}}
 		require.Nil(t, d.sampleWSFallback(nil, format, cred))
 		ctx := context.WithValue(t.Context(), ctxKeyDispatch{}, d)
 		CaptureCodexWSFallback(ctx, event)
@@ -343,7 +344,7 @@ func TestCodexWSFallbackGate(t *testing.T) {
 		wave()
 		<-time.After(time.Minute - time.Nanosecond)
 		other := *d
-		other.base.AccountID = 42
+		other.attempt.AccountID = 42
 		other.wsFallback.Phase, other.wsFallback.FrameBytes = sdkbridge.WSFallbackPrewarm, 999
 		require.Nil(t, other.sampleWSFallback(nil, format, cred), "account, phase and size must not split a window")
 		<-time.After(time.Nanosecond)
@@ -355,7 +356,7 @@ func TestCodexWSFallbackGate(t *testing.T) {
 		} {
 			defer wsFallbackGate.Delete(k)
 			x := *d
-			x.base.TemplateID, x.wsFallback.Reason = k.templateID, k.reason
+			x.attempt.TemplateID, x.wsFallback.Reason = k.templateID, k.reason
 			require.Len(t, x.sampleWSFallback(nil, k.format, cred), 1)
 		}
 	})
@@ -364,7 +365,7 @@ func TestCodexWSFallbackGate(t *testing.T) {
 func suppressedFallback(tb testing.TB) func() {
 	tb.Helper()
 	const format, cred = domain.FormatOpenAIResponses, credential.TypeSIWC
-	d := &dispatchObservation{base: AttemptOutcome{TemplateID: 88, AccountID: 10, Ordinal: 1}}
+	d := &dispatchScope{attempt: api.Attempt{TemplateID: 88, AccountID: 10, Ordinal: 1}}
 	ctx := context.WithValue(tb.Context(), ctxKeyDispatch{}, d)
 	event := sdkbridge.WSFallbackEvent{Reason: sdkbridge.WSFallbackPeer1009, Phase: sdkbridge.WSFallbackBusiness, FrameBytes: 4000}
 	tb.Cleanup(func() { wsFallbackGate.Delete(wsFallbackKey{88, format, event.Reason}) })
@@ -379,7 +380,7 @@ func suppressedFallback(tb testing.TB) func() {
 }
 
 func TestCodexWSFallbackSuppressedAllocs(t *testing.T) {
-	require.LessOrEqual(t, reflect.TypeFor[dispatchObservation]().Size(), uintptr(352))
+	require.LessOrEqual(t, reflect.TypeFor[dispatchScope]().Size(), uintptr(352))
 	require.Zero(t, testing.AllocsPerRun(1000, suppressedFallback(t)))
 }
 
@@ -390,11 +391,11 @@ func BenchmarkCodexWSFallbackSuppressed(b *testing.B) {
 	}
 }
 
-var escapedFallbackOwner *dispatchObservation
+var escapedFallbackOwner *dispatchScope
 
 func BenchmarkCodexWSFallbackOwner(b *testing.B) {
 	for b.Loop() {
-		escapedFallbackOwner = &dispatchObservation{}
+		escapedFallbackOwner = &dispatchScope{}
 	}
 }
 

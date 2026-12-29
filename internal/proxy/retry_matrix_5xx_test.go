@@ -195,7 +195,7 @@ func TestRetryOutcomeForAttemptRetryable5xx(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			o := retryOutcomeForAttempt(attemptOpt(), c.code, c.callErr, context.Background())
+			o := retryOutcomeForAttempt(attemptOpt(), c.code, c.callErr, false)
 			require.Equal(t, c.terminal, o.Terminal, "terminal 计算")
 			require.Equal(t, c.valid, o.Validate() == nil, "terminal 形状合法性")
 			require.Equal(t, c.retry, CanRetry(CallerChat, o), "矩阵判定")
@@ -208,10 +208,10 @@ func TestRetryOutcomeForAttemptRetryable5xx(t *testing.T) {
 func TestShouldRetryWithPlanRetryable5xx(t *testing.T) {
 	p := &Proxy{}
 	ctx := context.Background()
-	o := retryOutcomeForAttempt(attemptOpt(), 502, nil, ctx)
+	o := retryOutcomeForAttempt(attemptOpt(), 502, nil, false)
 	require.True(t, p.shouldRetryWithPlan(ctx, o, false), "零字节 502 可换号")
 	require.False(t, p.shouldRetryWithPlan(ctx, o, true), "hard 502 不得换号")
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attemptOpt(), 501, nil, ctx), false), "501 不得换号")
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attemptOpt(), 501, nil, false), false), "501 不得换号")
 }
 
 // --- 账号级终止（凭据作废 / 账号停用）换号 ---

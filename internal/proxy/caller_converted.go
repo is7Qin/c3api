@@ -82,12 +82,12 @@ func (m *convertedStreamMapper) encode(frame []byte, terminal bool) []byte {
 	return gw.frame(frame)
 }
 
-func writeConvertedStreamError(out *sserelay.Output, gw *geminiFrameWriter, client domain.RequestFormat, err error, f streamFailure, terminalSeen bool) {
+func writeConvertedStreamError(out *sserelay.Output, gw *geminiFrameWriter, client domain.RequestFormat, err error, f streamFailure, terminalSeen bool, key string) {
 	if gw != nil {
 		geminiWriteStreamError(out, gw, streamErrMessage(err), geminiErrorStatus(f))
 		return
 	}
-	writeClientStreamError(out, client, err, terminalSeen)
+	clientStreamError{message: streamErrorText(err, client, key)}.writeFrame(out, client, terminalSeen)
 }
 
 // convertedStreamUsage 把 relay 采样的分量留在同一处，避免闭包逐项捕获计数。
@@ -174,7 +174,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		reqModel := gjson.GetBytes(body, "model").String()
 		ctx, cancel := p.streamBudgetCtx(ctx)
-		defer cancel()
+		write := dispatchWrite{cancel: cancel}
+		defer write.releaseLocal(ctx)
 		// gemini 的 stream 在 URL 而不在 body ⇒ 必须把 `"stream":true` 显式写进
 		// 上游体；对既有两方向字节等价（`setStreamAndModel` 在"已是 true 且 model
 		// 相同"时短路返回原切片，A13 用字节对比钉住）。
@@ -206,16 +207,16 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		if err != nil {
 			return statusOf(err), upstreamBody(err), false, err
 		}
+		upstream := streamBodyOwner{resp.Body}
+		defer upstream.close()
 		if resp.StatusCode != http.StatusOK {
-			rb := readUpstreamBody(resp)
-			resp.Body.Close()
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
-			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
+			return streamUpstreamStatus(resp.StatusCode), readUpstreamBody(resp), false, nil
 		}
 		mapper := convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(c.dir), client: client, clientModel: sel.ClientResponseModel(reqModel)}
 		gw := mapper.geminiWriter()
 		out := newClientStreamOutput(w, r, gw, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
-		defer releaseStreamOutput(ctx, out)
+		write.out = out
 		var sampled convertedStreamUsage
 		// gemini 上游的累计用量状态（逐字段覆盖；其它目标不用它）。
 		var gusage geminiUsageFields
@@ -227,24 +228,27 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
 		var contEnqueued bool
 		var lastDrop bool
-		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+		fromMessages := target == domain.FormatAnthropic
+		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			Terminal: func() []byte {
-				if target == domain.FormatAnthropic {
+				if fromMessages {
 					sampled.sealMessages(mapper.StreamMapper)
 				}
 				return mapper.finish()
 			},
 			Mapper: func(ev sserelay.Event) ([]byte, bool) {
+				// 映射器自产的 response.failed 是正常返回的帧，不经过 relay 错误出口。
+				project := func(text string) string { return responsePublicField(text, upstreamKeyOf(sel)) }
 				var mapped []byte
-				if target == domain.FormatAnthropic {
+				if fromMessages {
 					// 映射与原帧采样共用一次事件名推断，不跨回调保留帧字节。
 					name := string(ev.EventName())
 					seal := func() { sampled.sealMessages(mapper.StreamMapper) }
-					mapped, lastDrop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal))
+					mapped, lastDrop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal, project))
 					sampled.observeMessages(name, ev.Data)
 				} else {
-					mapped, lastDrop = mapper.mapEvent(ev)
+					mapped, lastDrop = mapper.encodeMapped(mapper.MapWithResponseErrorText(string(ev.Event), ev.Data, project))
 				}
 				return mapped, lastDrop
 			},
@@ -296,7 +300,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 			},
 		})
-		resp.Body.Close()
+		err = result.Err
+		upstream.close()
 		// 已见客户端终态（mapper 自产的 completed/failed）后上游尾块读错/多垃圾：
 		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
 		// 事实，仍走失败出口）。
@@ -314,7 +319,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		}
 		if target == domain.FormatGemini {
 			sampled.it, sampled.ot, sampled.cr = gusage.tuple()
-		} else if target == domain.FormatAnthropic {
+		} else if fromMessages {
 			sampled.sealMessages(mapper.StreamMapper) // 失败/中止可能未经过终态或 EOF。
 		}
 		it, ot, cr, cc, cc1h := sampled.it, sampled.ot, sampled.cr, sampled.cc, sampled.cc1h
@@ -328,7 +333,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// target 显式写 cc1h: 0，Anthropic target 写 finalize 后的变量——两分支各自
 		// 构造，不用一个共享字面量 `cc1h: cc1h`（否则未来重构失去「显式 0」保护）。
 		var u usageTuple
-		if target == domain.FormatAnthropic {
+		if fromMessages {
 			tools = sampled.tools
 			u = usageTuple{it: it, ot: ot, cr: cr, cc: cc, cc1h: cc1h, calls: img, tools: tools}
 		} else {
@@ -350,7 +355,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
 			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
 			if exit != streamExitClientCancel && out.Committed() {
-				writeConvertedStreamError(out, gw, client, err, f, mapper.Done())
+				publicErr := err
+				if client == domain.FormatOpenAIResponses && result.ReadErr != nil {
+					// A raw reader cannot certify a provider payload. Keep its
+					// status and diagnostics, not a potentially borrowed RawJSON.
+					publicErr = nil
+				}
+				writeConvertedStreamError(out, gw, client, publicErr, f, mapper.Done(), upstreamKeyOf(sel))
 			}
 			// 客户端取消与上游中断区分：取消不计健康惩罚，两者都仍需计费落账。
 			var outcome AttemptOutcome
@@ -550,10 +561,10 @@ func (p *Proxy) callConvertedCodexResponses(ctx context.Context, w http.Response
 	cm := sel.ClientResponseModel(reqModel)
 	// 与直连共用本跳出站传输，但绕过 callCodexResponses，不写原生传输头。
 	if stream {
-		// 转换车道不参与前置交接（hold 关闭、没有 preDeliveryFailure）⇒ delivery=nil。
+		// 转换车道不参与前置交接，使用本地写会话。
 		plan := codexConvertedStreamPlan(dir, cm)
 		ctx = plan.ws.Bind(ctx, sel.CodexResponsesTransport)
-		return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body, plan, nil)
+		return p.streamCodexResponsesCore(ctx, w, r, reqID, groupID, start, sel, reqModel, &cred, body, plan, responseDelivery{})
 	}
 	out := newCodexConvertedOutput(w, dir, cm)
 	ctx = out.ws.Bind(ctx, sel.CodexResponsesTransport)

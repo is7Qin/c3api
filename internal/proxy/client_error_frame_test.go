@@ -89,6 +89,26 @@ func TestResponsesErrorFrameConsumedByOpenAISDK(t *testing.T) {
 	}
 }
 
+// A syntactically broken event also fails Stream.Err. Require the SDK to
+// identify the actual error object, then independently consume the terminal.
+func requireResponsesFailure(t *testing.T, wire, message string) {
+	t.Helper()
+	require.Equal(t, 1, strings.Count(wire, "event: error\n"))
+	require.Equal(t, 1, strings.Count(wire, "event: response.failed\n"))
+	_, err := decodeOpenAIEvents[responses.ResponseStreamEventUnion](wire)
+	require.ErrorContains(t, err, `"message"`)
+	frames := sseFrames(t, wire)
+	require.GreaterOrEqual(t, len(frames), 2)
+	require.Equal(t, message, frames[len(frames)-2].Get("error.message").Str)
+	_, suffix, ok := strings.Cut(wire, "event: response.failed\n")
+	require.True(t, ok)
+	events, err := decodeOpenAIEvents[responses.ResponseStreamEventUnion]("event: response.failed\n" + suffix)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	require.Equal(t, "response.failed", events[0].Type)
+	require.Equal(t, message, frames[len(frames)-1].Get("response.error.message").Str)
+}
+
 // TestResponsesFailedFrameDecodedByOpenAISDK spec-responses-terminal-truth §4-14：
 // D2 追加的第二帧必须能被 openai-go 的**严格**解码器解出——字段缺失/类型不符会
 // 让客户端在「流失败」之上再炸一次解码错误，用户看到的就不是真原因了。

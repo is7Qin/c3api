@@ -19,11 +19,13 @@ import (
 	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/latch"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/sdkbridge"
+	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
 // The business connection and the independent probe use distinct loopback
@@ -159,6 +161,34 @@ func TestSIWCReviewHandoff(t *testing.T) {
 		require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
 		requireNoReview(t, worker)
 	})
+
+	for _, phase := range []string{"cancel", "budget"} {
+		t.Run("bound_"+phase+"_during_recording", func(t *testing.T) {
+			up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, t6RespCreated, progressFrame)
+			rt, post := reviewLoopback(t, up.URL, 200)
+			post.release()
+			f := newReplayFixture(t, rt)
+			f.useSIWC(t)
+			worker := attachReview(t, f)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			interrupt := cancel
+			if phase == "budget" {
+				var budget atomic.Pointer[h7BudgetCtx]
+				f.streamBudget = replayBudget(&budget)
+				interrupt = func() { budget.Load().trigger() }
+			}
+			f.SetAttemptLogs(retryInterrupt{&f.attempts, interrupt})
+			out := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+			require.Equal(t, phase == "cancel", ctx.Err() == context.Canceled)
+			require.Equal(t, 200, out.Code)
+			require.Equal(t, progressWire(t6RespCreated, progressFrame), out.Body.String())
+			require.Equal(t, domain.Err5xx, f.replayFailure(t, ws, 0, CommitUpstreamResponded).ErrorType)
+			require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			requireNoReview(t, worker)
+			require.Zero(t, post.calls.Load())
+		})
+	}
 
 	t.Run("no_punishment_or_recorders", func(t *testing.T) {
 		up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, protocolMetadataFrame)
@@ -322,7 +352,9 @@ func TestSIWCReviewExcluded(t *testing.T) {
 	first.useSIWC(t)
 	_, prior := first.streamFailure(t, domain.CodexResponsesTransportWS)
 	require.True(t, sdkbridge.ResponsesRetryAdvice(prior).Forbidden)
-	require.Contains(t, first.truncationOf(prior, false).Error(), "ws close 1011")
+	truncated, _ := truncationCause(prior, false)
+	require.NotNil(t, truncated)
+	require.Contains(t, truncated.Error(), "ws close 1011")
 	for _, tc := range []struct {
 		name                     string
 		upgrades, creates, posts int
@@ -373,6 +405,147 @@ func TestSIWCReviewExcluded(t *testing.T) {
 	}
 }
 
+// Exercise the direct mapper seam without bypassing the loop, lease or worker.
+type reviewMappedCaller struct {
+	UpstreamCaller
+	p    *Proxy
+	plan codexStreamPlan
+}
+
+func (c *reviewMappedCaller) CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, group int64, start time.Time, sel *api.Selection, _ string, body []byte, _ bool, delivery responseDelivery) (int, []byte, bool, error) {
+	cred := sel.Handle.Credential()
+	return c.p.streamCodexResponsesCore(ctx, w, r, id, group, start, sel, "gpt-4o", &cred, body, c.plan, delivery)
+}
+
+func TestSIWCReviewMappedPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name, dropped string
+		fourth        []byte
+		eligible      bool
+	}{
+		{"metadata", protocolMetadataFrame, nil, true},
+		{"empty", protocolMetadataFrame, []byte{}, false},
+		{"content", retryDelta, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Only 64 frames are visible. Unlike nil, an empty mapped frame
+			// brings the count to 65. Dropped source content vetoes review regardless.
+			frames := []string{t6RespCreated, progressFrame, tc.dropped, protocolMetadataFrame}
+			for range 62 {
+				frames = append(frames, protocolMetadataFrame)
+			}
+			up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, frames...)
+			rt, post := reviewLoopback(t, up.URL, 200)
+			f := newReplayFixture(t, rt)
+			f.useSIWC(t)
+			worker := attachReview(t, f)
+			plan := codexDirectStreamPlan()
+			mapped := 0
+			plan.mapper = func(ev sserelay.Event) ([]byte, bool) {
+				mapped++
+				if mapped == 4 {
+					return tc.fourth, false
+				}
+				return ev.Raw, mapped == 3
+			}
+			const format = domain.FormatOpenAIResponses
+			f.callers[format] = &reviewMappedCaller{f.callers[format], f.Proxy, plan}
+			out := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 66, mapped)
+			require.Equal(t, 200, out.Code)
+			requireProgressError(t, out.Body.String(), progressWire(t6RespCreated, progressFrame)+strings.Repeat(progressWire(protocolMetadataFrame), 62), "Upstream request failed")
+			require.Equal(t, domain.Err5xx, f.replayFailure(t, ws, 0, CommitUpstreamResponded).ErrorType)
+			if tc.eligible {
+				post.wait(t, worker)
+				post.release()
+			} else {
+				requireNoReview(t, worker)
+				require.Zero(t, post.calls.Load())
+			}
+		})
+	}
+}
+
+// Publication does not reset the old whole-prefix budget for an independent
+// review. A hidden control or pending frame still consumed a slot in that hold.
+func TestSIWCReviewPrefix(t *testing.T) {
+	const pending = `{"type":"response.metadata","response_id":"other"}`
+	for _, tc := range []struct {
+		name          string
+		frames, bytes int
+		hidden        string
+		eligible      bool
+	}{
+		{"frames_64", 64, 0, "", true}, {"frames_65", 65, 0, "", false},
+		{"done_64", 64, 0, "[DONE]", true}, {"done_65", 65, 0, "[DONE]", false},
+		{"pending_64", 64, 0, pending, true}, {"pending_65", 65, 0, pending, false},
+		{"bytes_exact", 3, 256 << 10, "", true}, {"bytes_over", 3, (256 << 10) + 1, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := []string{t6RespCreated, progressFrame}
+			if tc.hidden != "" {
+				frames = append(frames, tc.hidden)
+			}
+			metadata := protocolMetadataFrame
+			if tc.bytes != 0 {
+				padding := tc.bytes - len(progressWire(t6RespCreated, progressFrame, metadata))
+				metadata = paddedProgress(metadata, len(metadata)+padding)
+			}
+			visible := progressWire(t6RespCreated, progressFrame)
+			if tc.hidden != pending {
+				visible += strings.Repeat(progressWire(metadata), tc.frames-len(frames))
+			}
+			for len(frames) < tc.frames {
+				frames = append(frames, metadata)
+			}
+			if tc.bytes != 0 {
+				require.Len(t, visible, tc.bytes)
+			}
+			up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, frames...)
+			rt, post := reviewLoopback(t, up.URL, 200)
+			f := newReplayFixture(t, rt)
+			f.useSIWC(t)
+			worker := attachReview(t, f)
+			checkReviewOrder(t, f.Proxy, &f.attempts)
+			out := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 200, out.Code)
+			requireProgressError(t, out.Body.String(), visible, "Upstream request failed")
+			row := f.replayFailure(t, ws, 0, CommitUpstreamResponded)
+			require.Equal(t, domain.Err5xx, row.ErrorType)
+			require.Contains(t, *row.ErrorMessage, "ws close 1011")
+			require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			if tc.eligible {
+				post.wait(t, worker)
+				post.release()
+			} else {
+				requireNoReview(t, worker)
+				require.Zero(t, post.calls.Load())
+			}
+		})
+	}
+}
+
+// Independent requests may span different seconds. Check each generated time
+// against its own request, then compare every other byte on the wire.
+func normalizeReviewFailureTime(t *testing.T, body string, before, after int64) string {
+	t.Helper()
+	const event = "event: response.failed\n"
+	prefix, failed, ok := strings.Cut(body, event)
+	require.True(t, ok)
+	frames := sseFrames(t, failed)
+	require.Len(t, frames, 1)
+	require.Equal(t, "response.failed", frames[0].Get("type").Str)
+	raw := frames[0].Get("response.created_at").Raw
+	var created int64
+	require.NoError(t, json.Unmarshal([]byte(raw), &created))
+	require.GreaterOrEqual(t, created, before)
+	require.LessOrEqual(t, created, after)
+	const key = `"created_at":`
+	require.Equal(t, 1, strings.Count(failed, `"created_at"`))
+	require.Contains(t, failed, key+raw)
+	return prefix + event + strings.Replace(failed, key+raw, key+"0", 1)
+}
+
 func TestSIWCReviewStream(t *testing.T) {
 	const prompt = `{"model":"gpt-4o","input":"client-private-marker","tools":[{"type":"function","name":"private_tool"}],"stream":true}`
 	for _, tc := range []struct {
@@ -382,6 +555,7 @@ func TestSIWCReviewStream(t *testing.T) {
 		{"immediate", []string{}},
 		{"metadata", []string{protocolMetadataFrame}},
 		{"held", []string{protocolMetadataFrame, t6RespCreated, `{"type":"response.in_progress","response":{"id":"resp_t6"}}`}},
+		{"nonmatch", []string{protocolMetadataFrame, t6RespCreated, `{"type":"response.in_progress","response":{"id":"other"}}`}},
 		{"heartbeat", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -412,18 +586,31 @@ func TestSIWCReviewStream(t *testing.T) {
 				}
 				req := contResponsesReq(prompt)
 				req.Header.Set("Session-Id", "client-private-session")
-				AIRouter(f.Proxy).ServeHTTP(out, req)
+				router := AIRouter(f.Proxy)
+				before := time.Now().Unix()
+				router.ServeHTTP(out, req)
+				after := time.Now().Unix()
 				commit := CommitNotSent
 				body := out.body.String()
-				if tc.name == "heartbeat" {
+				switch tc.name {
+				case "held": // The previously held pair is now public, but still eligible.
+					commit = CommitUpstreamResponded
+					require.Equal(t, 200, out.status)
+					requireProgressError(t, body, progressWire(tc.frames...), "Upstream request failed")
+				case "heartbeat":
 					commit = CommitUpstreamResponded
 					require.Equal(t, 200, out.status)
 					require.Contains(t, body, ": keepalive")
 					require.Equal(t, 1, strings.Count(body, "event: error"))
 					require.Equal(t, 1, strings.Count(body, "event: response.failed"))
 					body = body[strings.Index(body, "event: error"):]
-				} else {
+				default:
 					require.Equal(t, 502, out.status)
+					require.NotContains(t, body, "response.created")
+					require.NotContains(t, body, "response.in_progress")
+				}
+				if commit == CommitUpstreamResponded {
+					body = normalizeReviewFailureTime(t, body, before, after)
 				}
 				row := f.replayFailure(t, ws, 0, commit)
 				require.Equal(t, domain.Err5xx, row.ErrorType)

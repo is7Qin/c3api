@@ -55,11 +55,16 @@ type handoffWire struct {
 	setterDone      chan struct{}
 	setters         []string
 	reservedAtClear bool
+	expired         atomic.Bool
+	afterExpiry     int
 	writes          strings.Builder
 }
 
 func (w *handoffWire) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *handoffWire) Write(p []byte) (int, error) {
+	if w.expired.Load() {
+		w.afterExpiry++
+	}
 	w.writes.Write(p)
 	return w.ResponseWriter.Write(p)
 }
@@ -84,6 +89,8 @@ func (w *handoffWire) SetWriteDeadline(at time.Time) error {
 	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(at)
 	if err != nil {
 		op += " failed"
+	} else {
+		w.expired.Store(op == "expire")
 	}
 	w.setters = append(w.setters, op)
 	return err
@@ -119,23 +126,21 @@ func (w *handoffWire) post(t *testing.T, heartbeat chan struct{}) (*http.Respons
 	return resp, string(data), readErr
 }
 
-// Keep the actual selected preDeliveryFailure, including its owner and advice.
-// Supply just the joined setter result at that boundary, not a race between
-// the caller's exit decision and publication of the watcher's stop signal.
+// Keep the real dispatch receipt. For a selected heartbeat only, supply the
+// setter result here rather than racing watcher shutdown. Uncommitted returns
+// are joined by the loop, so inspect the setter and next reservation there.
 type handoffAttempt struct {
 	upstreamAttempt
 	firstID         int64
 	expireHeartbeat bool
-	selected        bool
 	handoff         dispatchHandoff
 }
 
 func (a *handoffAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, group int64, start time.Time, sel *api.Selection, model string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
 	code, resp, hdr, handled, err := a.upstreamAttempt.call(ctx, w, r, id, group, start, sel, model, body, st)
 	if sel.AccountID == a.firstID && !handled {
-		_, a.selected = err.(preDeliveryFailure)
 		if d := dispatchFromContext(ctx); d != nil && d.handoff != nil {
-			if a.selected && a.expireHeartbeat {
+			if d.handoff.stream.route == routeHeartbeat && a.expireHeartbeat {
 				d.handoff.writeExpired = http.NewResponseController(w).SetWriteDeadline(time.Now()) == nil
 			}
 			a.handoff = *d.handoff
@@ -177,7 +182,7 @@ func TestWSFinalReviewReclaim(t *testing.T) {
 		setters    []string
 	}{
 		{"live", 1, []string{"arm", "clear"}},
-		{"live_decline_clear", 1, []string{"arm", "clear!"}},
+		{"live_decline_clear", 0, []string{"arm", "clear!"}},
 		{"applied", 1, []string{"arm", "expire", "clear"}},
 		{"decline_clear", 0, []string{"arm", "expire", "clear!"}},
 		{"decline_arm", 0, []string{"arm!", "expire"}},
@@ -272,7 +277,7 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	} else if expire {
 		f.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
 			b := newH7BudgetCtx(parent)
-			if dispatchFromContext(parent).base.AccountID == probe.firstID {
+			if dispatchFromContext(parent).attempt.AccountID == probe.firstID {
 				budget.h7BudgetCtx = b
 				return budget, b.trigger
 			}
@@ -291,10 +296,15 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	require.Len(t, first.framesSnapshot(), 1)
 	require.Equal(t, !heartbeat, budget.retired.Load())
 	require.Equal(t, !heartbeat && expire, budget.fired.Load())
-	require.True(t, probe.handoff.wsRejected)
-	require.Equal(t, heartbeat, probe.selected)
-	require.Equal(t, heartbeat, probe.handoff.heartbeatCommitted)
-	require.Equal(t, expire && mode != "decline_expire", probe.handoff.writeExpired)
+	require.True(t, probe.handoff.recognized)
+	if heartbeat {
+		require.Equal(t, routeHeartbeat, probe.handoff.stream.route)
+		require.Equal(t, expire && mode != "decline_expire", probe.handoff.writeExpired)
+	} else {
+		require.Equal(t, routeUncommitted, probe.handoff.stream.route)
+	}
+	require.Zero(t, probe.handoff.stream.correction)
+	require.Zero(t, probe.handoff.pressure)
 	attempts, obs := f.attempts.snapshot(), flow.snapshot()
 	fatal := frame == codexWSIneligibleFrame
 	status, et, audit, commit := 429, domain.Err429, 0, CommitUpstreamResponded
@@ -330,10 +340,14 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	t.Logf("setters=%v heldAtClear=%t reserved=%t creates=1+%d first=%s usage=%d errors=%d flow=%d readErr=%v", w.setters, w.reservedAtClear, ri.LastUsedAt != nil, nextCreates, et, len(us), len(es), len(obs), readErr)
 	require.Equal(t, wantSecond, nextCreates)
 	require.Equal(t, setters, w.setters)
-	require.Equal(t, review && (mode == "applied" || mode == "decline_clear"), w.reservedAtClear)
+	// Even a live guard can only be cleared for an eligible reservation.
+	// A failed clear abandons that reservation without starting an attempt.
+	reserved := wantSecond == 1 || mode == "decline_clear" || mode == "live_decline_clear"
+	require.Equal(t, review && reserved, w.reservedAtClear)
 	require.Equal(t, wantSecond, second.upgradesN())
 	require.Len(t, second.prewarmsSnapshot(), wantSecond)
-	require.Equal(t, wantSecond == 1 || mode == "decline_clear", ri.LastUsedAt != nil)
+	require.Equal(t, reserved, ri.LastUsedAt != nil)
+	require.Equal(t, expire && mode != "decline_expire" && wantSecond == 0, w.expired.Load())
 	require.Len(t, obs, 1+wantSecond)
 	edges := collectFlowRows(q)
 	require.Len(t, edges, 1+wantSecond)
@@ -372,9 +386,17 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	}
 	requireCommitState(t, es[audit], commit)
 	if heartbeat {
-		require.Equal(t, 1, strings.Count(w.writes.String(), "event: error\n"))
-		require.Equal(t, 1, strings.Count(w.writes.String(), "event: response.failed\n"))
+		require.Error(t, readErr)
+		require.Zero(t, w.afterExpiry, "no bare sink after expiry of a committed wire")
+		require.NotContains(t, w.writes.String(), "event: error\n")
+		require.NotContains(t, w.writes.String(), "event: response.failed\n")
+		require.Equal(t, body, w.writes.String())
 	} else {
 		require.True(t, json.Valid([]byte(w.writes.String())), "one final response attempted")
+		if mode == "live_decline_clear" {
+			require.NoError(t, readErr)
+			require.Equal(t, 429, resp.StatusCode)
+			require.Equal(t, body, w.writes.String())
+		}
 	}
 }

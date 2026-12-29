@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
@@ -962,7 +963,7 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	code, respBody, handled, err := p.streamCodexResponsesCore(req.Context(), w, req, "req-1", 10, time.Now(), sel, "gpt-4o", &cred,
-		[]byte(`{"model":"gpt-4o","stream":true}`), plan, nil)
+		[]byte(`{"model":"gpt-4o","stream":true}`), plan, responseDelivery{})
 	require.True(t, handled)
 	require.Equal(t, http.StatusOK, code, "成功收口（不是失败折返 0）")
 	require.Nil(t, respBody)
@@ -975,6 +976,51 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 		3*time.Second, 10*time.Millisecond, "行必须落袋")
 	rows := uniqRows(logRows(store))
 	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "plan 自报终态 ⇒ 成功（不得按截断记失败）")
+}
+
+// Observe the real lease advance, not just the caller's usage or terminal flags.
+type terminalStepHandle struct {
+	api.SelectionHandle
+	steps int
+}
+
+func (h *terminalStepHandle) StepIdentity() {
+	h.steps++
+	h.SelectionHandle.StepIdentity()
+}
+
+func TestResponsesTerminalStepIdentity(t *testing.T) {
+	delta, done := sseData("", retryDelta), sseData("", respTermDone)
+	for _, tc := range []struct {
+		name, input, want string
+		cut, flush, steps int
+	}{
+		{"tail_rejection", delta + done + preDeliveryOverloadFrame, delta + done, -1, 0, 1},
+		{"read_error", delta + done, delta + done, -1, 0, 1},
+		{"before_terminal", delta + done, delta, -1, 0, 0},
+		{"before_flush", delta + done, delta + done, -1, 0, 0},
+		{"after_flush", delta + done, delta + done, -1, 0, 1},
+		{"zero", delta + done + preDeliveryOverloadFrame, delta, len(delta), 0, 0},
+		{"partial", delta + done + preDeliveryOverloadFrame, delta + done[:1], len(delta) + 1, 0, 0},
+		{"flush", delta + done + preDeliveryOverloadFrame, delta + done, -1, len(delta + done), 0},
+		{"first_without_usage", sseData("", respTermIncomplete), sseData("", respTermIncomplete), -1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &deliveryCutWriter{frameFailWriter: frameFailWriter{header: http.Header{}}, cut: tc.cut, flushAt: tc.flush}
+			rt, budget := terminalStream(t, tc.name, tc.input, w)
+			f := newRetryFixture(t, rt, "http", 1, true)
+			f.streamBudget = budget
+			sel, _ := f.hold(t, domain.FormatOpenAIResponses)
+			h := &terminalStepHandle{SelectionHandle: sel.Handle}
+			sel.Handle = h
+			r := contResponsesReq(retryRequest)
+			_, _, handled, _ := (&responsesCaller{f.Proxy}).Call(r.Context(), w, r, "step", 10, time.Now(), sel, "", []byte(retryRequest), true)
+			require.True(t, handled)
+			require.Equal(t, tc.steps, h.steps)
+			require.Equal(t, tc.want, w.body.String())
+			f.requireReleased(t)
+		})
+	}
 }
 
 // TestCodexResponsesTruncationDoesNotAdvanceIdentity R2 评审 must-fix：截断

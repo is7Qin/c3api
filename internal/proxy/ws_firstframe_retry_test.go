@@ -2,7 +2,6 @@
 package proxy
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -34,14 +33,14 @@ func TestWSFirstFramePreWriteEligibility(t *testing.T) {
 	a := wsRetryAttempt()
 	require.NoError(t, a.Validate())
 
-	o := retryOutcomeForAttempt(a, 0, errors.New("dial failed"), context.Background())
+	o := retryOutcomeForAttempt(a, 0, errors.New("dial failed"), false)
 	require.Equal(t, CommitNotSent, o.Commit)
 	require.False(t, o.Terminal)
 	require.True(t, CanRetry(CallerResponsesWS, o))
 	require.Equal(t, AttemptID(a.AttemptID), o.ID, "the retry decision consumes the canonical attempt identity")
 
 	// Terminal case must not be retryable
-	o2 := retryOutcomeForAttempt(a, 0, nil, context.Background())
+	o2 := retryOutcomeForAttempt(a, 0, nil, false)
 	require.True(t, o2.Terminal)
 	require.False(t, CanRetry(CallerResponsesWS, o2))
 }
@@ -61,7 +60,7 @@ func TestWSFirstFramePreWriteFailureRetriesSecondCandidateBarrier(t *testing.T) 
 	sel1, a1, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), sel1.AccountID)
-	require.True(t, CanRetry(CallerCategory(a1.CallerCategory), retryOutcomeForAttempt(a1, 0, errors.New("dial failed"), context.Background())))
+	require.True(t, CanRetry(CallerCategory(a1.CallerCategory), retryOutcomeForAttempt(a1, 0, errors.New("dial failed"), false)))
 	sel1.Handle.Release()
 	sel2, _, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err, "second candidate must be available after first not-sent failure")

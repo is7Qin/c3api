@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,96 @@ import (
 	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/pkg/logx"
 )
+
+func TestDispatchScopeOwnership(t *testing.T) {
+	p := &Proxy{}
+	var outcomes []AttemptOutcome
+	p.pipelineFlowAppend = func(o AttemptOutcome) { outcomes = append(outcomes, o) }
+	first, second := foldCompletionAttempt(1, nil), foldCompletionAttempt(2, new(int64(7)))
+	first.AttemptID, first.AccountID = "req-x:1", 7
+	ctx, d := p.beginDispatch(t.Context(), &api.Selection{}, first, nil, domain.EgressPin{ProxyID: 8})
+	require.NotNil(t, d, "quality disabled still owns a dispatch")
+	defer d.abandon()
+	owner := reflect.TypeOf(d).Elem()
+	field, ok := owner.FieldByName("attempt")
+	require.True(t, ok, "identity must be the canonical attempt, not a mutable result")
+	require.Equal(t, reflect.TypeFor[api.Attempt](), field.Type)
+	for i := range owner.NumField() {
+		require.NotEqual(t, reflect.TypeFor[AttemptOutcome](), owner.Field(i).Type)
+	}
+	require.Same(t, d, dispatchFromContext(ctx))
+	require.Equal(t, domain.EgressPin{ProxyID: 8}, d.pin)
+	require.Nil(t, d.handoff)
+	carryStreamUsage(ctx, AttemptUsage{InputTokens: 6}, new(int64(0)))
+	p.observeDispatchFailure(d, dispatchFailureOutcome(pipelineBase(first), 502, false, false), false)
+	_, next := p.beginDispatch(t.Context(), &api.Selection{}, second, nil, domain.EgressPin{})
+	require.NotNil(t, next)
+	defer next.abandon()
+	require.NotSame(t, d, next)
+	require.Nil(t, next.handoff)
+	p.observeDispatchFailure(next, dispatchFailureOutcome(pipelineBase(second), 503, false, false), false)
+	require.Len(t, outcomes, 2)
+	require.Equal(t, AttemptUsage{InputTokens: 6}, outcomes[0].Usage)
+	require.Equal(t, new(int64(0)), outcomes[0].Timing.TTFTMS)
+	require.Zero(t, outcomes[1].Usage)
+	require.Nil(t, outcomes[1].Timing.TTFTMS)
+}
+
+func TestDispatchScopeHandoffMergesEvidence(t *testing.T) {
+	ctx, d := (&Proxy{}).beginDispatch(t.Context(), &api.Selection{}, foldCompletionAttempt(1, nil), nil, domain.EgressPin{})
+	require.NotNil(t, d)
+	defer d.abandon()
+	require.Nil(t, d.handoff)
+	wsPressure{}.carry(ctx)
+	require.Nil(t, d.handoff)
+	pressure := wsPressure{reason: "read", wait: time.Second}
+	pressure.carry(ctx)
+	d.handoff.recognized = true
+	responseDelivery{scope: d}.handoff(streamReturn{route: routeHeartbeat}, false, wsPressure{}, AttemptUsage{}, nil)
+	require.True(t, d.handoff.recognized)
+	require.Equal(t, routeHeartbeat, d.handoff.stream.route)
+	require.Equal(t, pressure, d.handoff.pressure)
+}
+
+func TestDispatchIdentityProjection(t *testing.T) {
+	p := &Proxy{}
+	a := foldCompletionAttempt(2, new(int64(7)))
+	a.MappedModel = "mapped"
+	ctx, d := p.beginDispatch(t.Context(), &api.Selection{}, a, nil, domain.EgressPin{})
+	require.NotNil(t, d)
+	defer d.abandon()
+	want := AttemptOutcome{
+		ID: "req-x:2", RouteClassID: RouteClassID(strings.Repeat("a", 64)), QualityClassID: QualityClassID(strings.Repeat("b", 64)),
+		Fingerprint: CandidateFingerprint(strings.Repeat("c", 64)), TemplateID: 3, AccountID: 9,
+		RequestedModel: "gpt-4o", MappedModel: "mapped", CallerCategory: CallerChat, OperationTag: "chat_completions",
+		Ordinal: 2, Lane: LanePrimary, Generation: 5, IdentityRevision: 4, PreviousAttemptID: new(AttemptID("req-x:1")),
+	}
+	require.Equal(t, want, pipelineBase(a))
+	own := AttemptOutcome{CallerCategory: CallerCodexHTTP, OperationTag: "responses", Result: ResultFailed, Usage: AttemptUsage{InputTokens: 3}}
+	want.CallerCategory, want.OperationTag, want.Result, want.Usage = CallerCodexHTTP, "responses", ResultFailed, AttemptUsage{InputTokens: 3}
+	require.Equal(t, own, mergeDispatchBase(t.Context(), own))
+	require.Equal(t, want, mergeDispatchBase(ctx, own))
+	// The observer only needs keys. A second hop must not materialize its predecessor on entry.
+	allocs := func(a api.Attempt) float64 {
+		return testing.AllocsPerRun(100, func() {
+			_, d := p.beginDispatch(t.Context(), &api.Selection{}, a, nil, domain.EgressPin{})
+			d.abandon()
+		})
+	}
+	require.Equal(t, allocs(foldCompletionAttempt(1, nil)), allocs(a))
+}
+
+func TestDispatchScopeSize(t *testing.T) {
+	_, d := (&Proxy{}).beginDispatch(t.Context(), &api.Selection{}, foldCompletionAttempt(1, nil), nil, domain.EgressPin{})
+	require.NotNil(t, d)
+	defer d.abandon()
+	ownerBytes := reflect.TypeOf(d).Elem().Size()
+	stateBytes, metaBytes := reflect.TypeFor[attemptState]().Size(), reflect.TypeFor[reqMeta]().Size()
+	t.Logf("owner=%d, attemptState=%d, reqMeta=%d", ownerBytes, stateBytes, metaBytes)
+	require.LessOrEqual(t, ownerBytes, uintptr(352))
+	require.LessOrEqual(t, stateBytes, uintptr(136))
+	require.LessOrEqual(t, metaBytes, uintptr(320))
+}
 
 type handledPipelineAttempt struct{}
 
@@ -162,7 +253,7 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 
 	var flow []AttemptOutcome
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { flow = append(flow, o) }, nil)
-	ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchObservation{observer: obs, base: base})
+	ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchScope{observer: obs})
 
 	p.observeDispatchOutcome(ctx, illegal, nil) // 不 panic、不阻断
 	require.Empty(t, flow, "非法 outcome 仍被丢弃（控制流不变：不向上传播、不落 flow）")
@@ -193,7 +284,7 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	// 在读响应头循环里直接丢弃（只剩 101 是终态，协议升级不在这条路上）⇒ Validate 的
 	// 1xx 半边是防御腿。（非流式 chat/responses 不走这条腿：rawJSON 把「非 200 且 <400」
 	// 归一 502。）
-	p.observeDispatchFailure(&dispatchObservation{observer: obs, base: base},
+	p.observeDispatchFailure(&dispatchScope{observer: obs},
 		dispatchFailureOutcome(base, http.StatusNotModified, false, true), false)
 	require.Equal(t, int64(4), rejectedOf(stats),
 		"分类缝的 Complete 拒收也必须计数（上游 3xx 会走到这里）")
@@ -220,7 +311,7 @@ func TestPipelineObserverIllegalOutcomeIsLoggedNotDropped(t *testing.T) {
 	// 拒收不毒化观测面本身：**新的** dispatch 照旧完整记录（「恰好一次」按 dispatch
 	// 计价，不是按 observer 实例计价）。
 	fresh := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { flow = append(flow, o) }, nil)
-	freshCtx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchObservation{observer: fresh, base: base})
+	freshCtx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchScope{observer: fresh})
 	p.observeDispatchOutcome(freshCtx, wsOutcomeForSuccess(base, nil, usageTuple{}), nil)
 	require.Len(t, flow, 1, "新的 dispatch 照旧完整记录（拒收只收尾自己那一次）")
 	require.Equal(t, int64(5), rejectedOf(stats), "合法 outcome 不得增加被拒计数")
@@ -264,7 +355,7 @@ func TestPipelineObserverRejectedCountsWithoutLogger(t *testing.T) {
 
 	reject := func() {
 		obs := NewAttemptObserver(nil, nil, nil, nil)
-		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchObservation{observer: obs, base: base})
+		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchScope{observer: obs})
 		p.observeDispatchOutcome(ctx, illegal, nil)
 	}
 	reject()

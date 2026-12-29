@@ -35,17 +35,17 @@ type wsFallbackSample struct {
 	ordinal               uint8
 }
 
-func (d *dispatchObservation) sampleWSFallback(dst []wsFallbackSample, format domain.RequestFormat, cred credential.Type) []wsFallbackSample {
+func (d *dispatchScope) sampleWSFallback(dst []wsFallbackSample, format domain.RequestFormat, cred credential.Type) []wsFallbackSample {
 	if d == nil || d.wsFallback.Reason == 0 || d.wsFallback.Phase == 0 {
 		return dst
 	}
-	key := wsFallbackKey{d.base.TemplateID, format, d.wsFallback.Reason}
+	key := wsFallbackKey{d.attempt.TemplateID, format, d.wsFallback.Reason}
 	if !claimWarn(&wsFallbackGate, key, time.Now().UnixNano(), int64(time.Minute)) {
 		return dst
 	}
 	return append(dst, wsFallbackSample{
-		event: d.wsFallback, accountID: d.base.AccountID, templateID: d.base.TemplateID,
-		ordinal: d.base.Ordinal, cred: cred,
+		event: d.wsFallback, accountID: d.attempt.AccountID, templateID: d.attempt.TemplateID,
+		ordinal: d.attempt.Ordinal, cred: cred,
 	})
 }
 

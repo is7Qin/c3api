@@ -17,14 +17,15 @@ import (
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
 
-// planBase 取一个合法的 plan-canonical base（供 dispatchFailureOutcome/观测器
+// planAttempt 取一个合法的 plan-canonical attempt（供 dispatchFailureOutcome/观测器
 // 校验通过）。
-func planBase(t *testing.T, p *Proxy) AttemptOutcome {
+func planAttempt(t *testing.T, p *Proxy) scheduler.Attempt {
 	t.Helper()
-	_, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
+	sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 		scheduler.AttemptPlanIdentity{RequestID: "req-carry", UserID: 1}, scheduler.Execution{})
 	require.NoError(t, err)
-	return pipelineBase(attempt)
+	sel.HandleOrDetached().Release()
+	return attempt
 }
 
 // TestObserveDispatchFailureCarriesCallerUsage 未提交交 pipeline 时携带已采
@@ -34,17 +35,17 @@ func TestObserveDispatchFailureCarriesCallerUsage(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()
 	p := newTestProxy(t, up.URL, 1)
-	base := planBase(t, p)
+	attempt := planAttempt(t, p)
 
 	var got AttemptOutcome
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { got = o }, nil)
-	d := &dispatchObservation{observer: obs, base: base}
+	d := &dispatchScope{observer: obs, attempt: attempt}
 	ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 
 	carryStreamUsage(ctx,
 		AttemptUsage{InputTokens: 5, OutputTokens: 7, CacheReadTokens: 3, CacheCreationTokens: 4, CallCount: 2},
 		new(int64(321)))
-	p.observeDispatchFailure(d, dispatchFailureOutcome(base, 502, false, false), false)
+	p.observeDispatchFailure(d, dispatchFailureOutcome(pipelineBase(attempt), 502, false, false), false)
 
 	require.Equal(t, ResultFailed, got.Result)
 	require.Equal(t, int64(5), got.Usage.InputTokens)
@@ -62,13 +63,13 @@ func TestObserveDispatchFailureNoCarryStaysEmpty(t *testing.T) {
 	up := fakeOpenAI(t, "")
 	defer up.Close()
 	p := newTestProxy(t, up.URL, 1)
-	base := planBase(t, p)
+	attempt := planAttempt(t, p)
 
 	var got AttemptOutcome
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { got = o }, nil)
-	d := &dispatchObservation{observer: obs, base: base}
+	d := &dispatchScope{observer: obs, attempt: attempt}
 
-	p.observeDispatchFailure(d, dispatchFailureOutcome(base, 502, false, false), false)
+	p.observeDispatchFailure(d, dispatchFailureOutcome(pipelineBase(attempt), 502, false, false), false)
 
 	require.Zero(t, got.Usage.InputTokens)
 	require.Zero(t, got.Usage.OutputTokens)
@@ -84,12 +85,12 @@ func TestClassifyStreamExitCarriesOnlyWhenUncommitted(t *testing.T) {
 	t.Run("uncommitted carries", func(t *testing.T) {
 		o := sserelay.NewOutput(httptest.NewRecorder(), 0, sserelay.OutputOptions{})
 		defer o.Release()
-		d := &dispatchObservation{}
+		d := &dispatchScope{}
 		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 		kind := classifyStreamExit(ctx, o, errors.New("read boom"), u, &ttft)
 		require.Equal(t, streamExitUncommitted, kind)
-		require.Equal(t, u, d.base.Usage)
-		require.Same(t, &ttft, d.base.Timing.TTFTMS)
+		require.Equal(t, u, d.usage)
+		require.Same(t, &ttft, d.ttft)
 		// Pending failure data must never override terminal facts from the caller.
 		own := AttemptOutcome{Usage: AttemptUsage{InputTokens: 5}, Timing: AttemptTiming{TTFTMS: new(int64(20))}}
 		require.Equal(t, own, mergeDispatchBase(ctx, own))
@@ -99,12 +100,12 @@ func TestClassifyStreamExitCarriesOnlyWhenUncommitted(t *testing.T) {
 		o := sserelay.NewOutput(httptest.NewRecorder(), 0, sserelay.OutputOptions{})
 		defer o.Release()
 		require.NoError(t, o.Commit())
-		d := &dispatchObservation{}
+		d := &dispatchScope{}
 		ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 		kind := classifyStreamExit(ctx, o, errors.New("read boom"), u, &ttft)
 		require.Equal(t, streamExitCommitted, kind)
-		require.Zero(t, d.base.Usage)
-		require.Nil(t, d.base.Timing.TTFTMS)
+		require.Zero(t, d.usage)
+		require.Nil(t, d.ttft)
 	})
 
 	t.Run("self-cancel write failure maps to writeFailed", func(t *testing.T) {

@@ -149,6 +149,54 @@ func TestConvertedCleanEOFNoTerminalDirectionAppendsNothing(t *testing.T) {
 	require.NotContains(t, out, "[DONE]", "没有 message_delta 不补终态：%q", out)
 }
 
+// A 200 stream can fail inside the mapper without ever returning a relay error.
+func TestConvertedResponsesFailureFields(t *testing.T) {
+	const chat = `{"id":"resp_fixture","choices":[{"index":0,"delta":{"content":"hello"}}]}`
+	const messages = `{"type":"message_start","message":{"id":"resp_fixture","usage":{"input_tokens":7}}}`
+	const gemini = `{"responseId":"fixture","candidates":[{"content":{"parts":[{"text":"hello"}]}}]}`
+	const rejected = "upstream rejected request"
+	prefix := strings.Repeat("界", domain.ErrMsgMaxLen-5)
+	crossing := prefix + `sk-\u0075pstream extra` // synthetic account key spans the cutoff
+	for _, tc := range []struct {
+		name                          string
+		dir                           domain.ProtocolConvert
+		start, failure, code, message string
+	}{
+		{"chat", domain.ProtocolConvertRespToChat, chat, `{"error":{"code":"bad_request","message":"` + crossing + `"}}`, "bad_request", prefix + "[reda"},
+		{"chat_code", domain.ProtocolConvertRespToChat, chat, `{"error":{"code":"sk-upstream","message":["private"]}}`, "[redacted]", ""},
+		{"messages", domain.ProtocolConvertRespToMess, messages, `{"type":"error","error":{"type":"sk-upstream","message":"` + crossing + `"}}`, "[redacted]", prefix + "[reda"},
+		{"messages_object", domain.ProtocolConvertRespToMess, messages, `{"type":"error","error":{"type":"api_error","message":{"note":"private"}}}`, "api_error", ""},
+		{"gemini", domain.ProtocolConvertRespToGemini, gemini, `{"error":{"status":"INVALID_ARGUMENT","message":"private"}}`, "INVALID_ARGUMENT", rejected},
+		{"gemini_code", domain.ProtocolConvertRespToGemini, gemini, `{"error":{"status":"` + crossing + `"}}`, prefix + "[reda", rejected},
+		{"gemini_object", domain.ProtocolConvertRespToGemini, gemini, `{"error":{"status":{"note":"private"}}}`, "upstream_error", rejected},
+		{"gemini_number", domain.ProtocolConvertRespToGemini, gemini, `{"error":{"status":403}}`, "upstream_error", rejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := rawSSEUpstream(t, sseData("", tc.start), sseData("", tc.failure))
+			p := newConvertedTestProxy(t, up.URL, []domain.RequestFormat{tc.dir.Target()}, []domain.ProtocolConvert{tc.dir})
+			w := httptest.NewRecorder()
+			p.HandleResponses(w, respGeminiPost(`{"model":"gpt-4o","input":"hi","max_output_tokens":100,"stream":true}`))
+			require.Equal(t, 200, w.Code)
+			wire := w.Body.String()
+			require.Equal(t, 1, strings.Count(wire, "event: response.failed\n"))
+			require.NotContains(t, wire, "response.completed")
+			require.NotContains(t, wire, "[DONE]")
+			response := frameOfType(t, sseFrames(t, wire), "response.failed").Get("response")
+			require.Equal(t, "resp_fixture", response.Get("id").Str)
+			require.Equal(t, "failed", response.Get("status").Str)
+			switch tc.dir {
+			case domain.ProtocolConvertRespToChat:
+				require.Equal(t, "hello", response.Get("output.0.content.0.text").Str)
+			case domain.ProtocolConvertRespToMess:
+				require.EqualValues(t, 7, response.Get("usage.input_tokens").Int())
+			}
+			require.Equal(t, tc.code, response.Get("error.code").Str)
+			require.Equal(t, gjson.String, response.Get("error.message").Type)
+			require.Equal(t, tc.message, response.Get("error.message").Str)
+		})
+	}
+}
+
 // 真实的 unexpected EOF：只有 message_stop 已交付后才可忽略读错。
 func TestConvertedMessReceiptReadError(t *testing.T) {
 	const start = `{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10,"cache_creation":{"ephemeral_1h_input_tokens":300}}}}` + "\n\ndata: " +

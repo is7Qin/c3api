@@ -31,6 +31,7 @@ type recoveryInput struct {
 	restrictedUsed            bool
 	canRevise, correctionUsed bool
 	canceled, committed       bool
+	bound                     bool // response bytes disclosed; distinct from an HTTP heartbeat
 }
 
 type recoveryDecision struct {
@@ -40,7 +41,7 @@ type recoveryDecision struct {
 }
 
 func decideRecovery(in recoveryInput) recoveryDecision {
-	if in.remaining <= 0 || in.canceled || in.evidence.veto {
+	if in.bound || in.evidence.veto || in.remaining <= 0 || in.canceled {
 		return recoveryDecision{}
 	}
 	if in.canRevise {

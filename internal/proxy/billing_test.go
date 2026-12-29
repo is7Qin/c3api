@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -475,35 +476,99 @@ func TestProxyFinishQuotaWritesBackWithoutUsageCapture(t *testing.T) {
 	require.Equal(t, map[int64]int64{1: 260}, q.total, "quota 按最终 Cost 独立回写（130+130=260，无双计费）")
 }
 
+func TestHTTPBillableEffects(t *testing.T) {
+	bal := billing.NewBalances(fakeBalanceLoader{gm: map[int64]int{10: 20000}}, nil)
+	require.NoError(t, bal.Reload(t.Context()))
+	sel := &api.Selection{AccountID: 1, UpstreamKey: "fixture-key",
+		SupplierFinance: domain.SupplierFinance{Ready: true, UID: 100, Bp: 5000, Rev: 1}}
+	for _, tc := range []struct {
+		name         string
+		et           domain.ErrorType
+		commit       *string
+		free         bool
+		raw, cost    int64
+		usageN, errN int
+	}{
+		{"not_sent", domain.ErrAbort, new("not_sent"), false, 0, 0, 0, 1},
+		{"upstream_responded", domain.ErrTimeout, new("upstream_responded"), false, 0, 0, 0, 1},
+		{"unknown", domain.Err4xx, nil, false, 0, 0, 0, 1},
+		{"sent_ambiguous", domain.ErrNetwork, new("sent_ambiguous"), false, 130, 260, 1, 1},
+		{"response_started", domain.ErrAbort, new("response_started"), false, 130, 260, 1, 1},
+		{"success", domain.ErrNone, nil, false, 130, 260, 1, 0},
+		{"free_only", domain.ErrNone, nil, true, 130, 0, 1, 0},
+	} {
+		for _, capture := range []struct{ usage, billing bool }{{true, true}, {true, false}, {false, true}, {false, false}} {
+			t.Run(fmt.Sprintf("%s/usage=%t/billing=%t", tc.name, capture.usage, capture.billing), func(t *testing.T) {
+				p, us, es, q, key := roundBillingProxy(t, "")
+				p.cfg.UsageCapture, p.cfg.BillingCapture = capture.usage, capture.billing
+				p.bill.Balances = bal
+				l := &domain.UsageLog{
+					RequestID: "delivery", GroupID: key.GroupID, UserID: key.UserID, KeyID: key.KeyID, AccountID: sel.AccountID,
+					Format: domain.FormatOpenAIChat, Model: "gpt-4o", InputTokens: 3, OutputTokens: 5, TotalTokens: 8,
+					ErrorType: tc.et, CommitState: tc.commit, FreeOnly: tc.free,
+				}
+				if tc.et != domain.ErrNone {
+					l.ErrorMessage = new("failed: fixture-key")
+				}
+				p.recordAttemptLog(t.Context(), time.Time{}, sel, l)
+				used, errs := drainSurface(t, p, us, es)
+				wantDelta := int64(0)
+				if capture.billing {
+					wantDelta = tc.cost
+				}
+				require.Equal(t, wantDelta, (&proxyQuotaProbe{p}).consumed())
+				require.Equal(t, wantDelta, roundQuotaSum(q))
+				require.Equal(t, tc.cost, l.Cost)
+				require.Equal(t, tc.raw, l.RawCost)
+				require.EqualValues(t, 8, l.TotalTokens)
+				if tc.raw == 0 {
+					require.Nil(t, l.PriceInputMillis)
+					require.Nil(t, l.PriceOutputMillis)
+				}
+				if !capture.usage {
+					require.Empty(t, used)
+					require.Empty(t, errs)
+					require.Zero(t, l.SupplierUserID)
+					require.Zero(t, l.SupplierEarnMillis)
+					return
+				}
+				require.Len(t, used, tc.usageN)
+				require.Len(t, errs, tc.errN)
+				require.EqualValues(t, 100, l.SupplierUserID)
+				require.Equal(t, tc.cost/2, l.SupplierEarnMillis)
+				require.Equal(t, tc.cost == 0, l.SupplierCredited)
+				if len(used) != 0 {
+					require.Equal(t, !capture.billing, used[0].Billed)
+				}
+				if len(errs) != 0 {
+					require.Equal(t, new("failed: [redacted]"), errs[0].ErrorMessage)
+				}
+			})
+		}
+	}
+}
+
 func TestProxyFinishBillingDisabledSkipsQuotaDeduction(t *testing.T) {
-	// Given
-	up := fakeOpenAI(t, "")
-	defer up.Close()
-	bal := billing.NewBalances(fakeBalanceLoader{m: map[int64]int64{1: 50000}}, nil)
-	require.NoError(t, bal.Reload(context.Background()))
-	p := newTestProxyBillingKeys(t, map[string]domain.KeyMeta{
-		"ck-1": func() domain.KeyMeta {
-			meta := activeKey(1, 1, 10)
-			meta.HasQuota = true
-			meta.Quota = 500
-			return meta
-		}(),
-	}, map[int64][]*domain.Account{10: {{
-		ID: 1, TemplateID: 1, Template: &domain.Template{
-			ID: 1, Name: "t", BaseURL: up.URL,
-			CredentialType:   credential.TypeAPIKey,
-			SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIChat}, Models: []string{"gpt-4o"},
-		}, UpstreamKey: "sk-upstream", Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 4,
-	}}}, bal, &captureLogStore{})
-	q := p.auth.gate.store.Load().quotas[1]
-	p.cfg.BillingCapture = false
-	before := q.consumed.Load()
-
-	// When
-	p.finish(t.Context(), time.Time{}, nil, &domain.UsageLog{KeyID: 1, Cost: 130})
-
-	// Then
-	require.Equal(t, before, q.consumed.Load())
+	for _, tc := range []struct {
+		capture bool
+		delta   int64
+	}{{false, 0}, {true, 130}} {
+		t.Run(fmt.Sprintf("billing=%t", tc.capture), func(t *testing.T) {
+			p, us, es, q, key := roundBillingProxy(t, "")
+			p.cfg.BillingCapture = tc.capture
+			p.finish(t.Context(), time.Time{}, nil, &domain.UsageLog{
+				KeyID: key.KeyID, UserID: key.UserID, GroupID: key.GroupID, ErrorType: domain.ErrNone,
+				Format: domain.FormatOpenAIChat, Model: "gpt-4o", InputTokens: 3, OutputTokens: 5, TotalTokens: 8,
+			})
+			used, errs := drainSurface(t, p, us, es)
+			require.Empty(t, errs)
+			require.Len(t, used, 1)
+			require.EqualValues(t, 130, used[0].RawCost)
+			require.EqualValues(t, 130, used[0].Cost)
+			require.Equal(t, tc.delta, (&proxyQuotaProbe{p}).consumed())
+			require.Equal(t, tc.delta, roundQuotaSum(q))
+		})
+	}
 }
 
 // quotaKeyWith 构造带额度 KeyMeta（跨路径 quota 回归统一基座：quota 足够大，

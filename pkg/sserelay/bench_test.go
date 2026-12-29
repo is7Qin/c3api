@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // 100 个 chunk 的典型高频流（对应压测 fakeupstream 100 × 20ms 的流形态）
@@ -55,6 +57,96 @@ func (w *benchFlusher) Header() http.Header         { return w.hdr }
 func (w *benchFlusher) Write(p []byte) (int, error) { return w.buf.Write(p) }
 func (w *benchFlusher) WriteHeader(int)             {}
 func (w *benchFlusher) Flush()                      {}
+
+func TestOutputBatchAllocs(t *testing.T) {
+	w := &benchFlusher{}
+	out := NewOutput(w, 0, OutputOptions{Ctx: t.Context()})
+	defer out.Release()
+	staged := [][]byte{[]byte("first"), []byte("second")}
+	current := []byte("third")
+	runWarmBatch := func() {
+		w.buf.Reset()
+		if flushed, err := out.writeBatch(staged, current, Publish); err != nil || !flushed {
+			t.Fatalf("publish: flushed=%t err=%v", flushed, err)
+		}
+	}
+	require.Zero(t, testing.AllocsPerRun(1000, runWarmBatch))
+	require.Equal(t, "firstsecondthird", w.buf.String())
+	require.Equal(t, DeliveryPrelude, out.State().Delivery)
+}
+
+// Compare 500 post-first deltas that fit the buffer with 500 that cross it.
+// Warm the writer and sink before measuring; both cases must keep every byte.
+func BenchmarkOutputBusiness(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{{"buffered", 7}, {"mixed", 232}} {
+		b.Run(tc.name, func(b *testing.B) {
+			frame := bytes.Repeat([]byte{'a'}, tc.size)
+			want := bytes.Repeat(frame, 500)
+			w := &benchFlusher{hdr: http.Header{}}
+			w.buf.Grow(len(want))
+			out := NewOutput(w, 0, OutputOptions{Ctx: context.Background()})
+			defer out.Release()
+			ok, err := out.WriteFrame(frame)
+			require.NoError(b, err)
+			require.True(b, ok)
+			require.NoError(b, out.DrainFlush())
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				w.buf.Reset()
+				for range 500 {
+					if ok, err := out.WriteFrame(frame); err != nil || !ok {
+						b.Fatal(ok, err)
+					}
+				}
+				if err := out.DrainFlush(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			require.Equal(b, want, w.buf.Bytes())
+			require.True(b, out.BusinessFrameSent())
+		})
+	}
+}
+
+// Keep the whole stream in one read to isolate the cost of a terminal receipt
+// when a normal tail would otherwise be batched with it.
+func BenchmarkRelayThrough(b *testing.B) {
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name, tail string
+		action     FrameAction
+	}{
+		{"batched", "", Write}, {"through", "", WriteThrough},
+		{"batched_tail", done, Write}, {"through_tail", done, WriteThrough},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			src := strings.Repeat("data: x\n\n", 64) + "data: end\n\n" + tc.tail
+			w := &safeWriter{}
+			cfg := Config{ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				if string(e.Data) == "end" {
+					return e.Raw, tc.action, nil
+				}
+				return e.Raw, Write, nil
+			}}
+			b.ReportAllocs()
+			for b.Loop() {
+				w.buf.Reset()
+				r := RelayWithResult(context.Background(), w, strings.NewReader(src), cfg)
+				if r.Err != nil || r.Through != (tc.action == WriteThrough) {
+					b.Fatalf("relay: %+v", r)
+				}
+			}
+			require.Equal(b, src, w.String())
+			b.ReportMetric(float64(w.Flushes())/float64(b.N), "flushes/op")
+			b.ReportMetric(float64(w.WriteCalls())/float64(b.N), "writes/op")
+		})
+	}
+}
 
 // sseFrames 拼 n 个约 size 字节的 data 帧 + [DONE] 终止帧。
 func sseFrames(n, size int) []byte {

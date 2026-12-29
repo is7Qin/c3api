@@ -26,19 +26,17 @@ type responsesCaller struct{ p *Proxy }
 // responsesCaller 负责 Responses 原始字节转发、response.completed 用量提取和图像调用计数。
 
 // Call 实现 UpstreamCaller（共享单例、无 per-request 状态）：委托内部实现，
-// 交付事实为 nil（直调面不具备前置交接事实）。
+// 独立调用不借用派发资源，交付视图为零值。
 func (c *responsesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool) (int, []byte, bool, error) {
-	return c.callWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, nil)
+	return c.callWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, responseDelivery{})
 }
 
-// CallWithDelivery 实现窄可选接口 deliveryAwareCaller（spec §13 B1）：只由
-// chatAttempt.call 在 st.delivery != nil 时调用；delivery 经参数流入（共享
-// 单例上不存字段）。
-func (c *responsesCaller) CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
+// CallWithDelivery 只借用本跳视图，共享单例上不存请求状态。
+func (c *responsesCaller) CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery responseDelivery) (int, []byte, bool, error) {
 	return c.callWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, delivery)
 }
 
-func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
+func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery responseDelivery) (int, []byte, bool, error) {
 	p := c.p
 	// 按凭证类型分流：codex 凭证走适配层；BPS 也必须有独立适配层，
 	// 绝不能落入下方的静态 key 原始透传路径。
@@ -74,7 +72,11 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 	reqModel, validated := directRequestModel(ctx, body)
 	if stream {
 		ctx, cancel := p.streamBudgetCtx(ctx)
-		defer cancel()
+		var local dispatchWrite
+		write := delivery.beginWrite(&local, cancel)
+		if delivery.scope == nil {
+			defer local.releaseLocal(ctx)
+		}
 		// 模型映射：等价 SDK 路径对 params.Model 的覆盖，客户端已带 stream:true 无需注入，命中则零分配复用原切片
 		streamBody, err := setKnownModel(body, reqModel, sel.Model)
 		if err != nil {
@@ -94,63 +96,45 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				return statusOf(err), upstreamBody(err), false, err
 			}
 		}
+		upstream := streamBodyOwner{resp.Body}
+		defer upstream.close()
 		if resp.StatusCode != http.StatusOK {
-			rb := readUpstreamBody(resp)
-			resp.Body.Close()
 			// 2xx-非-200 归一 502 再交 pipeline（attempt_outcome 拒绝 ResultFailed+2xx）。
-			return streamUpstreamStatus(resp.StatusCode), rb, false, nil
+			return streamUpstreamStatus(resp.StatusCode), readUpstreamBody(resp), false, nil
 		}
 		writeSSEHeaders(w)
 		out := sserelay.NewOutput(w, p.cfg.StreamKeepaliveInterval, sserelay.OutputOptions{Ctx: ctx, Cancel: cancel})
-		defer releaseStreamOutput(ctx, out)
-		var it, ot, cr, cc int64
-		// 宿主工具/图片计数（spec 2026-11-29 §4.3）：帧入口 counts.onFrame 只用
-		// **已分类**的帧种类（classifyResponsesFrame 一帧一次解析），BPS 与 rawJSON
-		// 共用同一闭包；HTTP 车道**不重置**——done 累加、completed 定位成功才整体
-		// 取代（R2.2/R5.2）。
-		counts := respStreamCounts{imgOn: respImageDetectOn(sel)}
-		// TTFT 取协议元数据、计时报告以外的首个 SSE 事件（包括 response.created）。
-		var ttft *int64
-		// 异步续接（§3.1：统一写出前 seam）：首个有效响应 id 帧在写出前快照入队
-		// 一次。未装配（store/worker nil）不加逻辑，保持零行为变化。
-		var contEnqueued bool
-		// 终态观察（F1）：本车道是**透传**，终态帧由上游产生、网关只观察不伪造。
-		// 客户端判据只认 completed/failed/incomplete 三事件；分类器同时确认帧已
-		// 完整收齐（ev.Raw 帧尾空行）——EOF 残帧即便 type 已完整也不算终态
-		// （见 classifyResponsesFrame 的空行门）。
-		var terminalSeen bool
-		// sawContent 本流是否向客户端交付过**真实内容**（spec ws-close-truth §3 D1）：
-		// 门前由源 kind 派生的独立事实；截断归因只读它（已交付 ⇒ 连接级不罚账号，
-		// 零内容 ⇒ 上游责任 5xx）。车道不解释 kind 语义。
-		var sawContent bool
+		write.out = out
+		// The callback escapes as a unit. Keep its mutable sample together,
+		// including the first terminal nomination (not a delivery receipt).
+		var sample struct {
+			it, ot, cr, cc             int64
+			ttft                       *int64
+			counts                     respStreamCounts
+			opening                    responsesOpening
+			contEnqueued, terminalSeen bool
+		}
+		sample.counts.imgOn = respImageDetectOn(sel)
 		mapper := newResponseModelSSEMapper(sel.ClientResponseModel(reqModel))
-		// 前置帧暂存（spec sse-predelivery-failover §4/§5.1）：判据直接读 OnEvent
-		// 已维护的两个事实（不二次解析帧）——首个语义内容/终态帧之前的非语义帧
-		// （created/in_progress/metadata/注释）不写客户端，失败时整段丢弃。
-		holdPrelude := func(sserelay.Event) bool { return !sawContent && !terminalSeen }
-		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
-			// 流内错误载荷 = 本流失败（spec-inband-error-truth §3-3）。
-			FailOnErrorPayload: true,
-			Mapper:             mapper,
-			HoldPrelude:        holdPrelude,
-			OnEvent: func(ev sserelay.Event) {
+			ProcessFrame: func(ev sserelay.Event, state sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
+				if pe := sserelay.AsPayloadError(ev); pe != nil {
+					return nil, sserelay.Drop, &responseFrameFailure{pe, responsePayloadPublic(ev, pe, upstreamKeyOf(sel))}
+				}
+				frame, drop := ev.Raw, false
+				if mapper != nil {
+					frame, drop = mapper(ev)
+				}
 				// 帧分类唯一一次（spec §4.10）：计数/终态/usage 三消费者共享同一
 				// 事实，不再逐消费者各扫一遍 type 键。
 				info := classifyResponsesFrame(ev)
 				// 宿主工具/图片计数先于一切（行为与 usage 嗅探无关）。
-				counts.onFrame(info.Kind, ev.Data)
-				if !terminalSeen && info.Terminal {
-					terminalSeen = true
-				}
-				// 交付事实（§3 D1）：只累积事实，不解释 kind 语义。
-				if info.Content {
-					sawContent = true
-				}
+				sample.counts.onFrame(info.Kind, ev.Data)
 				// 统一写出前采样 seam：TTFT/usage/图像计数 + 续接入队同点。
-				if ttft == nil && !info.Protocol {
+				if sample.ttft == nil && !info.Protocol {
 					ms := time.Since(start).Milliseconds()
-					ttft = &ms
+					sample.ttft = &ms
 				}
 				// 协议用量：**终态**帧携带 usage（`completed` 或 `incomplete`——
 				// info.usageTerminal()，spec backlog-behavior-fixes S2）。
@@ -159,89 +143,91 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				// 之前计算）。复用 info 的判定 ⇒ 不再重新分类一次裸字节。
 				if info.usageTerminal() {
 					if t, ok := responsesCompletedUsage(ev.Data); ok {
-						it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
+						sample.it, sample.ot, sample.cr, sample.cc = t.it, t.ot, t.cr, t.cc
 					}
 				}
 				// 续接入队（W1）：Codex 凭据在函数入口已分流，此处只有 API key
 				// 账号；Codex 不绑定续接。
-				if prepared == nil && !contEnqueued && p.contBindWired() {
+				if prepared == nil && !sample.contEnqueued && p.contBindWired() {
 					if id := contFrameID(ev.Data); id != "" {
 						p.contEnqueue(ctx, contProtocolREST, id, groupID)
-						contEnqueued = true
+						sample.contEnqueued = true
 					}
 				}
+				action := sample.opening.action(ev, info, state, frame, drop, info.Terminal && !sample.terminalSeen, sample.terminalSeen)
+				if action == sserelay.WriteThrough {
+					sample.terminalSeen = true
+				}
+				return frame, action, nil
 			},
 		})
-		resp.Body.Close()
-		// 计数快照（单帧累计已完成）：img = 图片张数（AttemptUsage 口径不变，
-		// R6.2），tools = 宿主工具拆分（只进 UsageLog，不进 AttemptUsage）。
-		img := counts.imageCount()
-		tools := counts.toolCounts()
-		// 上游在终态之后尾块读错/多垃圾（§3.3）：客户端已经拿到终态 ⇒ 不翻失败、
-		// 不追加第二条终态，按成功收口（err 清空走下方成功出口；写失败是客户端侧
-		// 事实，仍走失败出口）。
-		if terminalCloseOut(ctx, err, terminalSeen, out.WriteFailed()) {
-			err = nil
-		}
-		// 干净 EOF 但整条流没有终态事件（F1）：客户端判据会把半截流当成「流提前
-		// 结束」，真原因（429/500/读错）也随之丢失 ⇒ 本流按失败收口，出口补一条
-		// response.failed 终态（D2）。SDK 的「终态前关闭」事实同样收成这一条类型化
-		// 截断（关闭码只进文案；reason 只落进程日志，spec ws-close-truth §3 D2/D3）。
-		if !terminalSeen {
-			if t := p.truncationOf(err, sawContent); t != nil {
-				err = t
+		facts := directResponseExit(out, result, delivery.scope)
+		framesSent := facts.state.Delivery == sserelay.DeliveryBusiness
+		var bpsVeto, bpsWSRead bool
+		if facts.err != nil && !facts.state.WriteFailed && !facts.capacity {
+			var failure *bpsAttemptError
+			if prepared != nil && !framesSent {
+				// A real read deadline still vetoes WS replay when the same
+				// chain contains an obsolete handoff that must be discarded.
+				bpsWSRead = prepared.Transport() == sdkbridge.BPSTransportWS
+				_, failure = bpsErrorResponse(facts.err)
+				deadline, _ := bpsReadDeadlineAdvice(facts.err, bpsWSRead)
+				bpsVeto = failure.noRetry || deadline.Forbidden
 			}
+			if result.ReadErr != nil {
+				facts.err = delivery.externalReadCause(facts)
+			}
+			facts.err = redactStreamPayload(facts.err, upstreamKeyOf(sel))
+			if failure != nil && failure.noRetry {
+				failure.cause = facts.err
+				facts.err = failure
+			}
+			facts.status = upstreamStatusOf(facts.err)
 		}
-		// 观测器恰好一次归属：后续分支仅走 Cancel / 失败 / 成功之一
+		closeLog := facts.normalizeResponseRead()
+		upstream.close()
+		route := facts.finishRead(ctx, r.Context())
+		err = facts.err
+		if err != nil {
+			closeLog.debug(p.log)
+		}
+		ttft := sample.ttft
+		it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
+		img, tools := sample.counts.imageCount(), sample.counts.toolCounts()
+		if route != routeLocal {
+			ret := facts.receipt(route)
+			ret.evidence.veto = bpsVeto || bpsWSRead && facts.gatewayExpired && !facts.recognized
+			delivery.handoff(ret, facts.recognized, wsPressure{}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
+			if route == routeHeartbeat {
+				return 0, nil, false, err
+			}
+			// Preserve the original type for classification. Only the HTTP
+			// body copy substitutes a reflected key in the payload type.
+			bodyErr := err
+			if pe, ok := err.(*sserelay.PayloadError); ok {
+				if typ := redactPatchKey(pe.Type, upstreamKeyOf(sel)); typ != pe.Type {
+					safe := *pe
+					safe.Type = typ
+					bodyErr = &safe
+				}
+			}
+			return facts.status, upstreamBody(bodyErr), false, err
+		}
 		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
 		if err != nil {
-			err = redactStreamPayload(err, upstreamKeyOf(sel))
-			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
-			exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
-			// BPS HTTP→WS 也会在读体期才报告禁止重放。保留这条事实给两个交接出口，
-			// 不把 relay 的普通载荷/截断错误改写为 SDK 拒绝。
-			var bpsWSRead bool
-			if prepared != nil && !out.BusinessFrameSent() {
-				bpsWSRead = prepared.Transport() == sdkbridge.BPSTransportWS
-				if _, failure := bpsErrorResponse(err); failure.noRetry {
-					err = failure
-				}
-			}
-			if exit == streamExitUncommitted {
-				// PayloadError.RawJSON 是网关重建的拒绝体。Message 已脱敏；Type 只在
-				// 写出副本中替换，归因和冷却仍读原 Type、Code。空体诊断由 pipeline 取 cause。
-				bodyErr := err
-				if pe, ok := err.(*sserelay.PayloadError); ok {
-					if typ := redactPatchKey(pe.Type, upstreamKeyOf(sel)); typ != pe.Type {
-						safe := *pe
-						safe.Type = typ
-						bodyErr = &safe
-					}
-				}
-				return upstreamStatusOf(err), upstreamBody(bodyErr), false, withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)
-			}
-			// 零业务帧交接（spec sse-predelivery-failover §5.2 分支 3）：hold 已把
-			// 前导帧全部丢弃、客户端零语义交付（可能只有网关心跳）⇒ 交回 failover
-			// 骨架换号，车道**不写任何客户端字节**。已知码（upstreamStatusOf != 0）
-			// 与已交付形态维持既有终态。
-			if !sawContent && !terminalSeen && !out.BusinessFrameSent() &&
-				exit == streamExitCommitted && upstreamStatusOf(err) == 0 {
-				carryPreDelivery(ctx, out.Committed(), wsPressure{}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
-				return 0, nil, false, preDeliveryFailure{err: withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)}
-			}
-			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5），出口只提供事实。
+			exit := facts.localExit()
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
-			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
-			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
-			if exit != streamExitClientCancel && out.Committed() {
-				writeResponsesStreamError(out, err, f.Status, terminalSeen)
+			writeFailed := facts.state.WriteFailed
+			if exit == streamExitCommitted && !facts.gatewayExpired {
+				facts.writeResponsesStreamError(out, f.Status, upstreamKeyOf(sel), facts.through)
 			}
+			out.Finish()
 			// 中止/失败都保留已收集用量（成功请求丢日志防线）。
 			oc := base
 			oc.HTTPStatus = 0
 			oc.Terminal = true
 			oc.BusinessFrameSent = true
+			oc.localPressure = facts.capacity
 			oc.Commit = CommitSentAmbiguous
 			if exit == streamExitClientCancel {
 				oc.Result = ResultClientCancel

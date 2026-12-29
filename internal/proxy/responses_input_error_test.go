@@ -184,10 +184,12 @@ func TestReasoningRejectionHandoff(t *testing.T) {
 			if tc.name == "cancel" {
 				r = r.WithContext(ctx)
 			}
+			var owner dispatchScope
+			defer owner.write.release()
 			if tc.name == "converted" || strings.HasPrefix(tc.name, "dropped") {
 				code, rb, handled, err = f.callConvertedCodexResponses(ctx, w, r, "handoff", 10, time.Now(), sel, body, stream, domain.ProtocolConvertChatToResp)
 			} else {
-				delivery := &streamDelivery{committed: strings.HasPrefix(tc.name, "prior-commit")}
+				delivery := responseDelivery{scope: &owner, committed: strings.HasPrefix(tc.name, "prior-commit")}
 				code, rb, handled, err = f.callCodexResponses(ctx, w, r, "handoff", 10, time.Now(), sel, body, stream, delivery)
 			}
 			if tc.name == "cancel" {
@@ -203,13 +205,18 @@ func TestReasoningRejectionHandoff(t *testing.T) {
 			}
 			require.False(t, handled)
 			require.Equal(t, 400, code)
-			outer, handed := err.(*attemptRetryFailure)
-			require.Equal(t, tc.want, handed && outer.correction.Available())
+			correction := currentCorrection(err)
+			cause, facts := unwrapRecoveryEvidence(err)
+			if owner.handoff != nil {
+				require.Equal(t, routeUncommitted, owner.handoff.stream.route)
+				require.False(t, correction.Available(), "no correction from a read error chain")
+				correction, facts = owner.handoff.stream.correction, owner.handoff.stream.evidence
+			}
+			require.Equal(t, tc.want, correction.Available())
 			if tc.want {
-				revised, changed := outer.correction.Apply(body)
+				revised, changed := correction.Apply(body)
 				require.True(t, changed && !gjson.GetBytes(revised, "input.0.encrypted_content").Exists())
 			}
-			cause, facts := unwrapRecoveryEvidence(err)
 			require.False(t, facts.unsent)
 			require.Equal(t, tc.name == "post-hint", !facts.notBefore.IsZero())
 			require.Equal(t, tc.name == "dropped-veto", facts.veto)
@@ -239,7 +246,7 @@ func TestReasoningRejectionBorrowedHandoff(t *testing.T) {
 		}), domain.CodexResponsesTransportHTTP, 1, true)
 		f.cfg.FailoverAttempts = 1
 		sel, _ := f.hold(t, domain.FormatOpenAIResponses)
-		code, _, handled, err := f.callCodexResponses(t.Context(), httptest.NewRecorder(), contResponsesReq(retryRequest), "read", 10, time.Now(), sel, []byte(retryRequest), true, nil)
+		code, _, handled, err := f.callCodexResponses(t.Context(), httptest.NewRecorder(), contResponsesReq(retryRequest), "read", 10, time.Now(), sel, []byte(retryRequest), true, responseDelivery{})
 		require.True(t, !handled && code == 400)
 		outer, ok := err.(*attemptRetryFailure)
 		require.Equal(t, prior == nil, ok && outer.correction.Available())
@@ -319,16 +326,19 @@ func TestCodexResponsesRejectionDelivery(t *testing.T) {
 		calls       int64
 	}{
 		{"heartbeat", created + ": ping\n\n", 0, 0},
-		{"held exhausted", strings.Repeat(created, 65), 1, 0},
+		{"held exhausted", strings.Repeat(created, 65), 0, 0},
 		{"delta", created + sseData("", respTermDelta), 1, 0},
 		{"tool", sseData("", tool), 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, sends := rejectionSSE(t, tc.prior+reject+reject+sseData("", respTermDone))
+			var flow *flowCapture
+			if tc.name == "held exhausted" {
+				_, flow = wireObserverHarness(t, f.Proxy)
+			}
 			w := f.serve(contResponsesReq(retryRequest))
 			u, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
 			require.Equal(t, 1, *sends)
-			require.Empty(t, f.attempts.snapshot())
 			require.Equal(t, 200, w.Code)
 			require.False(t, strings.Contains(w.Body.String(), "private-marker"))
 			requireInputErrorFrames(t, w.Body.String(), rejectionCode, "upstream rejected request")
@@ -338,6 +348,12 @@ func TestCodexResponsesRejectionDelivery(t *testing.T) {
 			require.Equal(t, domain.Err4xx, es[0].ErrorType)
 			require.Zero(t, es[0].TotalTokens)
 			require.Equal(t, tc.calls, es[0].CallCount)
+			if tc.name == "held exhausted" {
+				require.True(t, strings.HasPrefix(w.Body.String(), tc.prior+"event: error\n"))
+				requireBoundInputFailure(t, f, flow, w.Body.String(), es[0])
+				return
+			}
+			require.Empty(t, f.attempts.snapshot())
 			if tc.usage == 0 {
 				requireCommitState(t, es[0], CommitUpstreamResponded)
 				require.NotContains(t, w.Body.String(), "response.created")
@@ -498,7 +514,7 @@ func TestCodexRejectionAfterOutput(t *testing.T) {
 	}
 }
 
-func (f *retryFixture) useSIWC(t *testing.T) {
+func (f *retryFixture) useSIWC(t testing.TB) {
 	t.Helper()
 	for _, a := range f.accounts {
 		a.Template.CredentialType = credential.TypeSIWC
@@ -920,7 +936,7 @@ func TestResponsesInputErrorOrigin(t *testing.T) {
 		st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
 		w := httptest.NewRecorder()
 		code, body, handled, err := (&Proxy{}).bpsHTTPError(t.Context(), w, "req", 1, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC),
-			&api.Selection{AccountID: 1}, "gpt-4o", bpsTestRawError{body: raw}, nil)
+			&api.Selection{AccountID: 1}, "gpt-4o", bpsTestRawError{body: raw}, responseDelivery{})
 		require.False(t, handled)
 		require.Equal(t, http.StatusBadRequest, code)
 		(&httpSink{}).writeUpstreamRejection(w, st, 400, body, code, err, "")
@@ -961,13 +977,17 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 			raw := payload.RawJSON()
 			require.False(t, gjson.Get(raw, "error.code").Exists())
 			cause := fmt.Errorf("relay: %w", payload)
-			got := responsesInputError(cause, []byte(raw), 400, false, "")
+			require.Empty(t, responsesInputError(cause, []byte(raw), 400, false, ""), "a wrapped payload has lost its original layer")
+			event := sserelay.Event{Data: []byte(fmt.Sprintf(`{"type":"error","code":%q,"message":%q}`, payload.Code, payload.Message))}
+			got := responsePayloadPublic(event, sserelay.AsPayloadError(event), "")
+			clear(event.Data)
 			want := prefix + strings.Repeat("界", 500-len(prefix))
 			require.Equal(t, clientStreamError{code: code, message: want}, got)
 			requireInputErrorFrames(t, string(buildErrorFrame(domain.FormatOpenAIResponses, got, true)), code, want)
 
 			w := httptest.NewRecorder()
 			st := attemptState{format: domain.FormatOpenAIResponses, routeFormat: domain.FormatOpenAIResponses, stream: true}
+			st.end = &responseEnd{public: got, selected: true}
 			status := upstreamStatusOf(cause)
 			(&httpSink{}).writeUpstreamRejection(w, st, status, []byte(raw), status, cause, "")
 			require.Equal(t, http.StatusBadRequest, w.Code)
@@ -1026,7 +1046,7 @@ func TestResponsesInputErrorProjection(t *testing.T) {
 		defer out.Release()
 		require.NoError(t, out.Commit())
 		pe := &sserelay.PayloadError{Code: "invalid_prompt", Message: "bad"}
-		writeConvertedStreamError(out, nil, domain.FormatOpenAIResponses, pe, streamFailure{Status: 400}, false)
+		writeConvertedStreamError(out, nil, domain.FormatOpenAIResponses, pe, streamFailure{Status: 400}, false, "")
 		frames := sseFrames(t, w.Body.String())
 		require.Len(t, frames, 2)
 		require.JSONEq(t, `{"error":{"type":"server_error","message":"bad"}}`, frames[0].Raw)
@@ -1098,6 +1118,290 @@ func TestResponsesInputErrorSIWCGuard(t *testing.T) {
 				require.Contains(t, body, ": keepalive")
 				require.Equal(t, []string{"error", "response.failed"}, sseTopLevelTypes(body))
 				requireInputErrorFrames(t, body, "context_length_exceeded", "input too long")
+			})
+		}
+	}
+}
+
+func TestResponsesPublicErrorSources(t *testing.T) {
+	const marker = "private-marker"
+	for _, tc := range []struct{ name, raw, want string }{
+		{"inner code only", `{"type":"error","error":{"code":"Invalid_Prompt"},"message":"private-marker"}`, ""},
+		{"outer code only", `{"type":"error","code":"Invalid_Prompt","error":{"message":"private-marker"}}`, ""},
+		{"outer owns both", `{"type":"error","code":"Invalid_Prompt","message":"outer","error":{"message":"private-marker"}}`, "outer"},
+		{"inner owns both", `{"type":"error","message":"private-marker","error":{"code":"Invalid_Prompt","message":"inner"}}`, "inner"},
+		{"object", `{"type":"error","message":"private-marker","error":{"code":"Invalid_Prompt","message":{"private-marker":1}}}`, ""},
+		{"array", `{"type":"error","message":"private-marker","error":{"code":"Invalid_Prompt","message":["private-marker"]}}`, ""},
+		{"number", `{"type":"error","message":"private-marker","error":{"code":"Invalid_Prompt","message":71}}`, ""},
+		{"missing", `{"type":"error","error":{"code":"Invalid_Prompt"}}`, ""},
+	} {
+		for _, lane := range []string{"static", "codex"} {
+			for _, stage := range []string{"previous", "heartbeat", "business"} {
+				t.Run(lane+"/"+stage+"/"+tc.name, func(t *testing.T) {
+					prefix := preDeliveryPingFrame
+					switch stage {
+					case "previous":
+						prefix = ""
+					case "business":
+						prefix = sseData("response.output_text.delta", retryDelta)
+					}
+					posts := 0
+					rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+						defer r.Body.Close()
+						posts++
+						if stage == "previous" && posts == 1 {
+							return reasoningReply(r, 200, preDeliveryPreludeScript), nil
+						}
+						return reasoningReply(r, 200, prefix+sseData("error", tc.raw)), nil
+					})
+					f := newRetryFixture(t, rt, "http", 2, true)
+					if lane == "static" {
+						f.staticOnly(t, rt, "http://127.0.0.1:1")
+					}
+					w := f.serve(contResponsesReq(retryRequest))
+					_, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					require.Len(t, es, 1)
+					require.Equal(t, 400, es[0].StatusCode)
+					if tc.name == "inner code only" || tc.name == "outer code only" {
+						require.Contains(t, *es[0].ErrorMessage, marker, "the private payload retains per-field fallback")
+					}
+					wire := w.Body.String()
+					require.Equal(t, 200, w.Code)
+					require.NotContains(t, wire, marker)
+					requireInputErrorFrames(t, wire, "invalid_prompt", tc.want)
+					requireResponsesFailure(t, wire, tc.want)
+				})
+			}
+		}
+	}
+	// The relay's private decoder can select a different object even when
+	// its code is identical. Neither the caller nor a later sink may borrow
+	// the other object's text. Keep the relay's own last-key diagnostics.
+	for _, tc := range []struct{ name, raw, private, want string }{
+		{"duplicate error", `{"type":"error","error":{"code":"invalid_prompt","message":"private-marker"},"error":{"code":"invalid_prompt"}}`, "", ""},
+		{"duplicate empty error", `{"type":"error","code":"invalid_prompt","message":"private-marker","error":{},"error":{"code":"invalid_prompt"}}`, marker, ""},
+		{"escaped error", `{"type":"error","code":"invalid_prompt","message":"private-marker","error":{},"err\u006fr":{"code":"invalid_prompt"}}`, marker, ""},
+		{"folded error", `{"type":"error","code":"invalid_prompt","message":"private-marker","Error":{"code":"invalid_prompt"}}`, marker, ""},
+		{"folded code", `{"type":"error","code":"invalid_prompt","message":"private-marker","error":{"Code":"invalid_prompt"}}`, marker, ""},
+		{"folded code in escaped error", `{"type":"error","code":"invalid_prompt","message":"private-marker","er\u0072or":{"\u0043ode":"invalid_prompt"}}`, marker, ""},
+		{"duplicate code", `{"type":"error","code":"invalid_prompt","c\u006fde":"invalid_prompt","message":"private-marker"}`, marker, ""},
+		{"duplicate message", `{"type":"error","error":{"code":"invalid_prompt","message":"private-marker","Message":"diagnostic"}}`, "diagnostic", ""},
+		{"escaped folded message", `{"type":"error","code":"invalid_prompt","message":"private-marker","me\u017fsage":"diagnostic"}`, "diagnostic", ""},
+		{"unique outer", `{"type":"error","code":"invalid_prompt","message":"safe","error":{"message":"private-marker"}}`, marker, "safe"},
+		{"unique inner", `{"type":"error","code":"invalid_prompt","message":"private-marker","err\u006fr":{"c\u006fde":"invalid_prompt","message":"safe"}}`, "safe", "safe"},
+	} {
+		for _, stage := range []string{"heartbeat", "previous"} {
+			t.Run("payload/"+stage+"/"+tc.name, func(t *testing.T) {
+				frame := sseData("error", tc.raw)
+				replies := []preDeliveryReply{{200, preDeliveryPingFrame + frame}}
+				attempts := 0
+				if stage == "previous" {
+					replies = []preDeliveryReply{{200, preDeliveryPreludeScript}, {200, frame}}
+					attempts = 2
+				}
+				f, _ := newStaticFailureFixture(t, replies...)
+				w := f.serve(contResponsesReq(retryRequest))
+				row := f.drain(t, attempts, 400)
+				if tc.private != "" {
+					require.NotNil(t, row.ErrorMessage)
+					require.Contains(t, *row.ErrorMessage, tc.private)
+				} else if row.ErrorMessage != nil {
+					require.NotContains(t, *row.ErrorMessage, marker)
+				}
+				wire := w.Body.String()
+				require.Equal(t, 200, w.Code)
+				require.NotContains(t, wire, marker)
+				requireInputErrorFrames(t, wire, "invalid_prompt", tc.want)
+				requireResponsesFailure(t, wire, tc.want)
+			})
+		}
+	}
+	t.Run("payload/uncoded", func(t *testing.T) {
+		const raw = `{"type":"error","message":"first","Message":"private-marker"}`
+		f, _ := newStaticFailureFixture(t, preDeliveryReply{200, sseData("response.output_text.delta", retryDelta) + sseData("error", raw)})
+		wire := f.serve(contResponsesReq(retryRequest)).Body.String()
+		_, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+		require.Len(t, es, 1)
+		require.NotNil(t, es[0].ErrorMessage)
+		require.Equal(t, marker, *es[0].ErrorMessage)
+		require.NotContains(t, wire, marker)
+		requireResponsesFailure(t, wire, "upstream connection error")
+	})
+	for _, value := range []string{`{"private-marker":true}`, `["private-marker"]`, `71`, `null`} {
+		raw := `{"error":{"message":` + value + `},"selector":"private-marker"}`
+		t.Run("HTTP/"+value, func(t *testing.T) {
+			f, _ := newStaticFailureFixture(t, preDeliveryReply{400, raw})
+			require.Equal(t, raw, f.serve(contResponsesReq(retryRequest)).Body.String())
+			require.Contains(t, *f.drain(t, 1, 400).ErrorMessage, marker)
+			f, _ = newStaticFailureFixture(t, preDeliveryReply{200, preDeliveryPreludeScript}, preDeliveryReply{400, raw})
+			wire := f.serve(contResponsesReq(retryRequest)).Body.String()
+			require.Contains(t, *f.drain(t, 2, 400).ErrorMessage, marker)
+			require.NotContains(t, wire, marker)
+			requireResponsesFailure(t, wire, "upstream rejected request")
+		})
+		t.Run("converted/"+value, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			out := sserelay.NewOutput(w, 0, sserelay.OutputOptions{Ctx: t.Context()})
+			defer out.Release()
+			require.NoError(t, out.Heartbeat())
+			writeConvertedStreamError(out, nil, domain.FormatOpenAIResponses, &fakeEnvelope{400, raw}, streamFailure{Status: 400}, false, "")
+			requireResponsesFailure(t, w.Body.String(), "upstream connection error")
+		})
+	}
+	t.Run("converted reader cannot supply a historical payload", func(t *testing.T) {
+		const start = `{"type":"message_start","message":{"id":"msg_demo","type":"message","role":"assistant","content":[]}}`
+		rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			prior := &sserelay.PayloadError{Code: "invalid_prompt", Message: marker}
+			reader := io.MultiReader(strings.NewReader(sseData("message_start", start)), iotest.ErrReader(prior))
+			return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(reader)}, nil
+		})
+		f := newRetryFixture(t, rt, "http", 2, true)
+		f.staticOnly(t, rt, "http://127.0.0.1:1")
+		f.accounts[0].Template.SupportedFormats = []domain.RequestFormat{domain.FormatAnthropic}
+		f.reload(t)
+		f.key("ck-1", 1, domain.ProtocolConvertRespToMess)
+		wire := f.serve(contResponsesReq(retryRequest)).Body.String()
+		require.Contains(t, wire, "response.created")
+		require.NotContains(t, wire, marker)
+		requireResponsesFailure(t, wire, "upstream connection error")
+	})
+	t.Run("uncommitted payload", func(t *testing.T) {
+		const raw = `{"type":"error","error":{"code":"invalid_prompt"},"message":"private-marker"}`
+		f, _ := newStaticFailureFixture(t, preDeliveryReply{200, sseData("error", raw)})
+		w := f.serve(contResponsesReq(retryRequest))
+		require.Equal(t, 400, w.Code)
+		require.Contains(t, *f.drain(t, 1, 400).ErrorMessage, marker)
+		require.JSONEq(t, `{"error":{"code":"invalid_prompt","message":"","type":"invalid_request_error"}}`, w.Body.String())
+	})
+	t.Run("redact before clipping", func(t *testing.T) {
+		prefix := strings.Repeat("界", 490)
+		raw := `{"type":"error","code":"invalid_prompt","message":"` + prefix + staticFirstKey + `"}`
+		f, _ := newStaticFailureFixture(t, preDeliveryReply{200, preDeliveryPingFrame + sseData("error", raw)})
+		w := f.serve(contResponsesReq(retryRequest))
+		requireInputErrorFrames(t, w.Body.String(), "invalid_prompt", prefix+"[redacted]")
+		require.Equal(t, prefix+"[redacted]", *f.drain(t, 0, 400).ErrorMessage)
+	})
+	for _, kind := range []string{"payload", "http", "custom"} {
+		t.Run("rule/"+kind, func(t *testing.T) {
+			const raw = `{"type":"error","error":{"code":"invalid_prompt"},"message":"private-marker"}`
+			then := domain.RuleThen{ResponseCode: new(422)}
+			want := "upstream rejected request"
+			if kind == "custom" {
+				then.CustomMessage = new("rule-message fixture")
+				want = "rule-message [redacted]"
+			}
+			posts := 0
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				posts++
+				if posts == 1 {
+					return reasoningReply(r, 200, preDeliveryPreludeScript), nil
+				}
+				if kind == "http" {
+					return reasoningReply(r, 400, raw), nil
+				}
+				return reasoningReply(r, 200, sseData("error", raw)), nil
+			})
+			f := newRetryFixture(t, rt, "http", 2, true, domain.Rule{Name: "private text matches", Enabled: true, Priority: 1,
+				When: domain.RuleWhen{Kind: new("4xx"), ErrorMessageContains: new(marker)}, Then: then})
+			f.staticOnly(t, rt, "http://127.0.0.1:1")
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, 200, w.Code)
+			require.Contains(t, *f.drain(t, 2, 400).ErrorMessage, marker)
+			require.NotContains(t, w.Body.String(), marker)
+			require.NotContains(t, w.Body.String(), "invalid_prompt")
+			requireResponsesFailure(t, w.Body.String(), want)
+		})
+	}
+	t.Run("unsafe", func(t *testing.T) {
+		const raw = `{"type":"error","error":{"code":"insufficient_quota","code":"invalid_prompt","message":"private-marker"}}`
+		f, _ := rejectionSSE(t, sseData("", retryDelta)+sseData("error", raw))
+		wire := f.serve(contResponsesReq(retryRequest)).Body.String()
+		require.NotContains(t, wire, marker)
+		requireResponsesFailure(t, wire, "upstream rejected request")
+	})
+	for _, fatal := range []bool{false, true} {
+		t.Run(fmt.Sprint("WS fatal=", fatal), func(t *testing.T) {
+			ws := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) {
+				_ = c.Write(t.Context(), websocket.MessageText, []byte(retryDelta))
+				if fatal {
+					_ = c.Write(t.Context(), websocket.MessageText, []byte(`{"type":"error","status":400,"error":{"type":"deactivated_workspace","code":"invalid_prompt","message":"private-marker"}}`))
+				}
+				_ = c.Close(websocket.StatusInternalError, marker)
+			}}
+			up := newCodexWSServer(t, ws)
+			f := newRetryFixture(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), "ws", 1, true)
+			wire := f.serve(contResponsesReq(retryRequest)).Body.String()
+			require.NotContains(t, wire, marker)
+			if fatal {
+				require.Equal(t, 1, recorderCalls(&f.failures))
+				requireResponsesFailure(t, wire, "upstream rejected request")
+			} else {
+				requireResponsesFailure(t, wire, "上游在终态前结束（ws close 1011；已交付内容）")
+			}
+		})
+	}
+}
+
+func TestResponses429Outlets(t *testing.T) {
+	const raw = `{"type":"error","error":{"code":"rate_limit_exceeded","message":"upstream-sample"}}`
+	for _, custom := range []bool{false, true} {
+		for _, stage := range []string{"uncommitted", "previous", "bound", "heartbeat", "business"} {
+			t.Run(fmt.Sprintf("%s/custom=%t", stage, custom), func(t *testing.T) {
+				var rules []domain.Rule
+				want := "rate limited"
+				if custom {
+					want = "rule-message"
+					rules = []domain.Rule{{Name: "ordinary", Enabled: true, Priority: 1, When: domain.RuleWhen{Kind: new("429"), ErrorMessageContains: new("upstream-sample")}, Then: domain.RuleThen{CustomMessage: new("rule-message")}}}
+				}
+				posts := 0
+				f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					posts++
+					prefix := ""
+					switch stage {
+					case "previous":
+						if posts == 1 {
+							return reasoningReply(r, 200, preDeliveryPreludeScript), nil
+						}
+					case "heartbeat":
+						prefix = preDeliveryPingFrame
+					case "business":
+						prefix = sseData("response.output_text.delta", retryDelta)
+					}
+					return reasoningReply(r, 200, prefix+sseData("error", raw)), nil
+				}), "http", 2, true, rules...)
+				f.cfg.FailoverAttempts = 1
+				if stage == "previous" || stage == "bound" {
+					f.cfg.FailoverAttempts = 2
+				}
+				if stage == "bound" {
+					const format = domain.FormatOpenAIResponses
+					f.callers[format] = &frozenResponseCaller{UpstreamCaller: f.callers[format], ret: streamReturn{route: routeBound}, code: 429, body: []byte(raw)}
+				}
+				w := f.serve(contResponsesReq(retryRequest))
+				us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				require.Len(t, es, 1)
+				require.Equal(t, 429, es[0].StatusCode)
+				require.Equal(t, "upstream-sample", *es[0].ErrorMessage)
+				if stage == "uncommitted" {
+					require.Equal(t, 429, w.Code)
+					require.Equal(t, want, gjson.Get(w.Body.String(), "error.message").Str)
+					return
+				}
+				require.Equal(t, 200, w.Code)
+				require.Empty(t, w.Header().Get("Retry-After"))
+				if stage == "heartbeat" || stage == "business" {
+					want = "upstream-sample"
+					require.Empty(t, f.attempts.snapshot())
+				} else if stage == "bound" {
+					require.Len(t, f.attempts.snapshot(), 1)
+				} else {
+					require.Len(t, f.attempts.snapshot(), 2)
+				}
+				require.Equal(t, stage == "business", len(us) == 1)
+				requireResponsesFailure(t, w.Body.String(), want)
 			})
 		}
 	}

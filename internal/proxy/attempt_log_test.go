@@ -507,7 +507,7 @@ func TestAttemptLogLaneAndFormatProjection(t *testing.T) {
 			p := &Proxy{}
 			p.SetAttemptLogs(sink)
 			attempt := scheduler.Attempt{Ordinal: 3, AccountID: 7, Lane: tc.lane}
-			p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
+			p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, false),
 				"req-proj", tc.format, nil, "boom", 12*time.Millisecond)
 
 			rows := sink.snapshot()
@@ -531,7 +531,7 @@ func TestSetAttemptLogsRejectsTypedNil(t *testing.T) {
 	require.Nil(t, p.attemptLogs, "typed nil 必须折成未装配（nil 接口）")
 	require.NotPanics(t, func() {
 		attempt := scheduler.Attempt{Ordinal: 1, AccountID: 1}
-		p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, t.Context()),
+		p.recordFailedDispatch(t.Context(), retryOutcomeForAttempt(attempt, http.StatusBadGateway, nil, false),
 			"req", domain.FormatOpenAIChat, nil, "x", time.Millisecond)
 	}, "未装配/typed nil ⇒ 写点 no-op，不得 panic")
 }

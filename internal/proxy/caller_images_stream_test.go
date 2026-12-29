@@ -280,10 +280,10 @@ func TestStreamImageZeroImagesSuccess(t *testing.T) {
 // 后回填，否则观测到的 AttemptTiming.TTFTMS 为 nil（恢复零事件成功的 TTFT 记录行为）。
 func TestStreamImageZeroEventSuccessBackfillsTTFT(t *testing.T) {
 	p, _ := newImageStreamTestProxy(t, nil)
-	base := planBase(t, p)
+	attempt := planAttempt(t, p)
 	var got AttemptOutcome
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { got = o }, nil)
-	d := &dispatchObservation{observer: obs, base: base}
+	d := &dispatchScope{observer: obs, attempt: attempt}
 	ctx := context.WithValue(context.Background(), ctxKeyDispatch{}, d)
 	r, rec := streamImageReq(t, nil)
 	code, _, handled, err := p.streamImageGeneration(ctx, rec, r, "req-1", 10, time.Now(), streamImageSel(), "gpt-image-2", streamImageCred(), streamImageParams(), fakeStreamGen(nil, nil, nil))

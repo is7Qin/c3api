@@ -353,7 +353,7 @@ func (a *geminiCountTokensAttempt) call(ctx context.Context, w http.ResponseWrit
 	n, err := w.Write(data)
 	// 只在完整写出后完成本跳观测；计数不记用量、不投递健康事件。
 	if d := dispatchFromContext(ctx); d != nil && err == nil && n == len(data) {
-		a.p.observeDispatchOutcome(ctx, chatOutcomeForSuccess(d.base, nil, usageTuple{}), nil)
+		a.p.observeDispatchOutcome(ctx, chatOutcomeForSuccess(pipelineBase(d.attempt), nil, usageTuple{}), nil)
 	}
 	// 成功出口同样归还并发槽（同上，幂等）：第 ≥2 跳成功时没人替它释放。
 	sel.HandleOrDetached().Release()

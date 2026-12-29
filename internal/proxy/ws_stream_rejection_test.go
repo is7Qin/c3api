@@ -399,27 +399,36 @@ func testFinalGeneration(t *testing.T, frame, generation, phase, timing string, 
 
 func TestWSFinalHandoffMerge(t *testing.T) {
 	t.Run("empty_or_borrowed", func(t *testing.T) {
-		d := &dispatchObservation{}
-		ctx := context.WithValue(t.Context(), ctxKeyDispatch{}, d)
-		prior := preDeliveryFailure{err: withRetryAdvice(context.Canceled, sdkbridge.RetryAdvice{Forbidden: true})}
-		carryPreDelivery(ctx, false, wsPressure{}, AttemptUsage{}, nil)
-		require.Equal(t, prior, codexHandoffError(ctx, prior, false))
+		d := &dispatchScope{}
+		delivery := responseDelivery{scope: d}
+		delivery.handoff(streamReturn{}, false, wsPressure{}, AttemptUsage{}, nil)
 		require.Nil(t, d.handoff)
-		require.Equal(t, prior, codexHandoffError(t.Context(), prior, true)) // no owner
+		prior := withRetryAdvice(context.Canceled, sdkbridge.RetryAdvice{Forbidden: true})
+		err := delivery.externalReadCause(responseExitFacts{err: prior})
+		_, advice := unwrapRecoveryEvidence(err)
+		require.Zero(t, advice)
+		require.Zero(t, currentCorrection(err))
+		require.Nil(t, d.handoff)
+		require.Equal(t, routeLocal, routeResponsesExit(responseExitFacts{
+			state: sserelay.OutputState{Delivery: sserelay.DeliveryEnvelope}, err: prior, recognized: true,
+		})) // no owner
 	})
 	for _, tc := range []struct{ name, frame string }{
 		{"fatal", codexWSIneligibleFrame}, {"quota", wsErrFrame429}, {"ordinary", wsRoundLimit}, {"input", rejectionErr},
 		{"statusless_quota", codexWSQuotaNoStatusFrame},
 		{"unsafe", `{"type":"error","error":{"code":"usage_limit_reached","message":"private-marker"}`},
-		{"borrowed", wsRoundLimit},
+		{"borrowed", wsRoundLimit}, {"borrowed_raw", wsRoundLimit},
 	} {
 		t.Run("no_quality/"+tc.name, func(t *testing.T) {
 			up, _ := newCodexWSScriptUpstream(t, tc.frame)
 			f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), "ws", 1, true)
-			if tc.name == "borrowed" {
-				original, raw := f.streamFailure(t, "ws")
-				require.True(t, sdkbridge.IsWSReadRejection(original, raw))
-				prior := preDeliveryFailure{err: withRetryAdvice(raw, sdkbridge.RetryAdvice{Forbidden: true})}
+			borrowed := tc.name == "borrowed" || tc.name == "borrowed_raw"
+			if borrowed {
+				original, prior := f.streamFailure(t, "ws")
+				require.True(t, sdkbridge.IsWSReadRejection(original, prior))
+				if tc.name == "borrowed" {
+					prior = withRetryAdvice(prior, sdkbridge.RetryAdvice{Forbidden: true})
+				}
 				f = newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
 					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(iotest.ErrReader(prior))}, nil
 				}), "http", 1, true)
@@ -431,62 +440,65 @@ func TestWSFinalHandoffMerge(t *testing.T) {
 			ctx, d := f.beginDispatch(r.Context(), sel, attempt, nil, domain.EgressPin{})
 			require.NotNil(t, d)
 			defer d.abandon()
+			defer d.write.release()
 			code, body, handled, err := f.streamCodexResponsesCore(ctx, httptest.NewRecorder(), r, "handoff", 10, time.Now(), sel,
-				"gpt-4o", &cred, []byte(retryRequest), codexDirectStreamPlan(), nil)
+				"gpt-4o", &cred, []byte(retryRequest), codexDirectStreamPlan(), responseDelivery{scope: d})
 			require.Error(t, err)
 			require.False(t, handled)
-			if tc.name == "borrowed" {
-				require.Nil(t, d.handoff)
+			require.NotNil(t, d.handoff)
+			require.Equal(t, routeUncommitted, d.handoff.stream.route)
+			require.Equal(t, !borrowed && tc.name != "unsafe", d.handoff.recognized)
+			require.False(t, d.handoff.writeExpired)
+			require.Zero(t, d.handoff.pressure)
+			require.Zero(t, d.handoff.stream.correction)
+			if borrowed {
 				require.Zero(t, currentCorrection(err))
 				_, advice := unwrapRecoveryEvidence(err)
 				require.Zero(t, advice)
-				return
+				require.Zero(t, d.handoff.stream.evidence)
 			}
 			if tc.name == "unsafe" {
 				require.Zero(t, code)
 				require.Empty(t, body)
 				require.NotContains(t, err.Error(), "private-marker")
-				require.Nil(t, d.handoff)
-				return
+				require.False(t, d.handoff.stream.evidence.unsent)
+				require.Zero(t, d.handoff.stream.evidence.notBefore)
 			}
-			require.NotNil(t, d.handoff)
-			require.True(t, d.handoff.wsRejected)
-			require.False(t, d.handoff.heartbeatCommitted)
-			require.False(t, d.handoff.writeExpired)
-			require.Zero(t, d.handoff.pressure)
 		})
 	}
 	for _, order := range []string{"deadline_first", "heartbeat_first"} {
 		t.Run(order, func(t *testing.T) {
-			d := &dispatchObservation{}
+			d := &dispatchScope{}
+			delivery := responseDelivery{scope: d}
 			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKeyDispatch{}, d))
 			defer cancel()
 			w := &pressureDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), first: make(chan struct{})}
 			out := sserelay.NewOutput(w, 0, sserelay.OutputOptions{Ctx: ctx, WriteTimeout: managedWSWriteTimeout})
 			require.NoError(t, out.Heartbeat())
-			committed := out.Committed()
-			require.True(t, committed)
+			write := dispatchWrite{out: out}
+			defer write.release()
+			facts := responseExitFacts{state: out.State(), hasOwner: true, recognized: true, err: context.DeadlineExceeded}
+			receipt := facts.receipt(routeResponsesExit(facts))
+			require.Equal(t, routeHeartbeat, receipt.route)
 			pressure := wsPressure{"frames_timeout", time.Second}
 			if order == "heartbeat_first" {
-				carryPreDelivery(ctx, committed, wsPressure{}, AttemptUsage{}, nil)
+				delivery.handoff(receipt, facts.recognized, wsPressure{}, AttemptUsage{}, nil)
 			}
 			first := d.handoff
 			cancel()
 			waitAdmissionWSDone(t, w.first)
-			releaseStreamOutput(ctx, out)
+			write.releaseLocal(ctx)
 			require.NotNil(t, d.handoff)
 			if order == "deadline_first" {
 				first = d.handoff
-				pressure.carry(ctx, false)
-				_ = codexHandoffError(ctx, context.DeadlineExceeded, true)
-				carryPreDelivery(ctx, committed, wsPressure{}, AttemptUsage{}, nil)
+				pressure.carry(ctx)
+				delivery.handoff(receipt, facts.recognized, wsPressure{}, AttemptUsage{}, nil)
 			} else {
-				_ = codexHandoffError(ctx, context.DeadlineExceeded, true)
-				pressure.carry(ctx, false)
+				pressure.carry(ctx)
 			}
 			require.True(t, d.handoff.writeExpired)
-			require.True(t, d.handoff.heartbeatCommitted)
-			require.True(t, d.handoff.wsRejected)
+			require.Equal(t, routeHeartbeat, d.handoff.stream.route)
+			require.True(t, d.handoff.recognized)
 			require.Equal(t, pressure, d.handoff.pressure)
 			require.Same(t, first, d.handoff)
 		})

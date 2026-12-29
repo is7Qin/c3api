@@ -57,10 +57,25 @@ const (
 	respFrameOutputDone
 )
 
-// 结构帧（Lifecycle）与协议帧（Protocol）的字面量。**只**在本文件使用；`strip_scan.go`
-// 的字节常量组不为它们扩表（那里是 usage 键与既有事件名）。
+// The HTTP prelude needs the exact literal, not just Lifecycle or Protocol.
+// Keep only its discriminator; the relay owns the frame bytes.
+type responsePreludeKind uint8
+
+const (
+	preludeUnknown responsePreludeKind = iota
+	preludeCodexMetadata
+	preludeWebsocketTiming
+	preludeCreated
+	preludeProgress
+	preludeQueued
+	preludeMetadata
+	preludeItemAdded
+	preludePartAdded
+)
+
+// 结构帧（Lifecycle）与协议帧（Protocol）的字面量。
 var (
-	// 15 字节桶与 response.failed 共桶（见 respFrameKindOf 的长度桶注释）。
+	// 15 字节桶与 response.failed 共桶（见 responsesTypeKinds 的长度桶注释）。
 	queuedTypeBytes = []byte("response.queued")
 	// 17 / 20 字节桶：单字面量。
 	metadataTypeBytes   = []byte("response.metadata")
@@ -111,6 +126,8 @@ type responsesFrameInfo struct {
 	Rejected     bool // Declaration only: does not change delivery or terminal semantics.
 	FailureEvent bool // SDK candidate, including escaped and unterminated declarations. Not a replay or risk signal.
 	Protocol     bool // Source kind before the blank-line gate; excludes only these events from TTFT.
+
+	prelude responsePreludeKind // Complete candidate only, not permission to disclose it.
 }
 
 // usageTerminal usage 口径的终态（info 版）：`Completed || Incomplete`。
@@ -155,7 +172,7 @@ func classifyResponsesSource(ev sserelay.Event, checkCancellation bool) (respons
 	if len(typ) >= len("error") && len(typ) <= 6*len("error") && (typ[0] == 'e' || typ[0] == '\\') {
 		declared = string(typ) == "error" || modelStringEquals(raw, "error")
 	}
-	kind := respFrameKindOf(typ)
+	kind, prelude := responsesTypeKinds(typ)
 	rejected := string(typ) == "response.rejected" || string(ev.Event) == "response.rejected"
 	failure := eventError || declared || event == respFrameFailed || kind == respFrameFailed || rejected
 	var cancelled bool
@@ -172,10 +189,11 @@ func classifyResponsesSource(ev sserelay.Event, checkCancellation bool) (respons
 	// kind for usage and content, and construct the return value just once.
 	delivered, terminal := kind, kind.terminal() || event != respFrameOther
 	if (kind != respFrameOther || terminal) && !endsWithBlankLine(ev.Raw) {
-		delivered, terminal = respFrameOther, false
+		delivered, terminal, prelude = respFrameOther, false, preludeUnknown
 	}
 	return responsesFrameInfo{
 		Kind:         delivered,
+		prelude:      prelude,
 		ErrorEvent:   eventError || declared && (string(typ) == "error" || endsWithBlankLine(ev.Raw)),
 		Rejected:     rejected,
 		FailureEvent: failure,
@@ -347,67 +365,72 @@ func classifyResponsesWSData(data []byte) respFrameKind {
 	return kind
 }
 
-// respFrameKindOf 按 type 长度分桶再逐字面比较。
+func respFrameKindOf(typ []byte) respFrameKind {
+	kind, _ := responsesTypeKinds(typ)
+	return kind
+}
+
+// responsesTypeKinds 按 type 长度分桶再逐字面比较。
 //
 // **长度桶陷阱**：`len(某个 []byte var)` 不是常量 ⇒ 两个 case 长度相同时后者是
 // **静默死分支**（首匹配者胜，编译不报错）。所以 response.queued(15) 必须并入
 // response.failed 的 case 用第二个 bytes.Equal 判，而 26 字节桶里
 // response.output_item.added 与主流 delta response.output_text.delta 共桶 ⇒
 // 先用判别字节 typ[16] 筛掉 delta（'t'），再付一次 memequal。
-func respFrameKindOf(typ []byte) respFrameKind {
+func responsesTypeKinds(typ []byte) (respFrameKind, responsePreludeKind) {
 	switch len(typ) {
 	case len(createdTypeBytes): // 16 = "response.created"
 		if bytes.Equal(typ, createdTypeBytes) {
-			return respFrameCreated
+			return respFrameCreated, preludeCreated
 		}
 	case len(failedTypeBytes): // 15 = "response.failed" / "response.queued"
 		if bytes.Equal(typ, failedTypeBytes) {
-			return respFrameFailed
+			return respFrameFailed, preludeUnknown
 		}
 		if bytes.Equal(typ, queuedTypeBytes) {
-			return respFrameLifecycle
+			return respFrameLifecycle, preludeQueued
 		}
 	case len(metadataTypeBytes): // 17 = "response.metadata"
 		if bytes.Equal(typ, metadataTypeBytes) {
-			return respFrameLifecycle
+			return respFrameLifecycle, preludeMetadata
 		}
 	case len(completedTypeBytes): // 18
 		if bytes.Equal(typ, completedTypeBytes) {
-			return respFrameCompleted
+			return respFrameCompleted, preludeUnknown
 		}
 	case len(incompleteTypeBytes): // 19
 		if bytes.Equal(typ, incompleteTypeBytes) {
-			return respFrameIncomplete
+			return respFrameIncomplete, preludeUnknown
 		}
 	case len(inProgressTypeBytes): // 20 = "response.in_progress"
 		if bytes.Equal(typ, inProgressTypeBytes) {
-			return respFrameLifecycle
+			return respFrameLifecycle, preludeProgress
 		}
 	case len(outputItemDoneTypeBytes): // 25
 		if bytes.Equal(typ, outputItemDoneTypeBytes) {
-			return respFrameItemDone
+			return respFrameItemDone, preludeUnknown
 		}
 	case len(outputItemAddedTypeBytes): // 26 = output_item.added / output_text.delta
 		// 判别字节：'i' 才是 output_item.added；主流 delta 在此停手（一次字节比较）。
 		if typ[16] == 'i' && bytes.Equal(typ, outputItemAddedTypeBytes) {
-			return respFrameLifecycle
+			return respFrameLifecycle, preludeItemAdded
 		}
 	case len(contentPartAddedTypeBytes): // 27 = "response.content_part.added"
 		if bytes.Equal(typ, contentPartAddedTypeBytes) {
-			return respFrameLifecycle
+			return respFrameLifecycle, preludePartAdded
 		}
 	case len(codexMetadataTypeBytes): // 23
 		if bytes.Equal(typ, codexMetadataTypeBytes) {
-			return respFrameProtocol
+			return respFrameProtocol, preludeCodexMetadata
 		}
 	case len(websocketTimingTypeBytes): // 29
 		if bytes.Equal(typ, websocketTimingTypeBytes) {
-			return respFrameProtocol
+			return respFrameProtocol, preludeWebsocketTiming
 		}
 	case 0:
 		if typ == nil {
-			return respFrameUnparsed
+			return respFrameUnparsed, preludeUnknown
 		}
 	}
-	return respFrameOther
+	return respFrameOther, preludeUnknown
 }

@@ -125,8 +125,8 @@ func TestShouldRetryWithPlan_PlanlessNeverRetries(t *testing.T) {
 
 	// attempt identity threads by value — the zero attempt has no failover lane.
 	ctx := t.Context()
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, 0, errors.New("network"), ctx), false))
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, http.StatusTooManyRequests, nil, ctx), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, 0, errors.New("network"), false), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(scheduler.Attempt{}, http.StatusTooManyRequests, nil, false), false))
 }
 
 func TestShouldRetryWithPlan_UsesCanonicalAttemptVerdicts(t *testing.T) {
@@ -142,21 +142,21 @@ func TestShouldRetryWithPlan_UsesCanonicalAttemptVerdicts(t *testing.T) {
 	defer sel.HandleOrDetached().Release()
 
 	ctx := t.Context()
-	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), ctx), false),
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), false), false),
 		"not-sent network failure is retryable")
-	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, ctx), false),
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, false), false),
 		"ordinary 429 is retryable")
 	// 行为变更（spec-retry-5xx）：零业务字节的可重试 5xx 现在可以换号；
 	// 501/505 等非白名单 5xx 仍然不再派发。
-	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, ctx), false),
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, false), false),
 		"zero-byte retryable 5xx replays")
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, ctx), false),
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, false), false),
 		"501 is permanently incompatible")
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, ctx), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, false), false))
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	require.False(t, p.shouldRetryWithPlan(cancelled, retryOutcomeForAttempt(attempt, 0, errors.New("canceled"), cancelled), false),
+	require.False(t, p.shouldRetryWithPlan(cancelled, retryOutcomeForAttempt(attempt, 0, errors.New("canceled"), true), false),
 		"client cancel is never a failover")
 }
 
@@ -175,7 +175,7 @@ func TestRetryOutcomeForAttempt_CarriesCanonicalIdentity(t *testing.T) {
 	require.Equal(t, attempt, current)
 	require.NoError(t, attempt.Validate())
 
-	o := retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, context.Background())
+	o := retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, false)
 	require.NoError(t, o.Validate())
 	require.Equal(t, AttemptID(attempt.AttemptID), o.ID)
 	require.Equal(t, RouteClassID(attempt.RouteClassID), o.RouteClassID)

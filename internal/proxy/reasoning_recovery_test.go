@@ -384,26 +384,30 @@ func TestReasoningRecoveryProtocolPreludeCommitted(t *testing.T) {
 			up := newCodexWSServer(t, ws)
 			f := newRetryFixture(t, newFirstFrameGuardTransport(t, up.URL), domain.CodexResponsesTransportWS, 2, true)
 			f.useSIWC(t)
+			var flow *flowCapture
 			if tc.name == "heartbeat" {
 				f.cfg.StreamKeepaliveInterval = 10 * time.Millisecond
+			} else {
+				_, flow = wireObserverHarness(t, f.Proxy)
 			}
 			AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(reasoningRequest(true)))
-			require.Len(t, ws.framesSnapshot(), 1)
+			wires := ws.framesSnapshot()
+			require.Len(t, wires, 1)
 			require.Equal(t, 200, w.status)
 			requireInputErrorFrames(t, w.body.String(), rejectionCode, "upstream rejected request")
-			require.Empty(t, f.attempts.snapshot())
 			usage, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
 			require.Len(t, errs, 1)
 			require.Equal(t, 400, errs[0].StatusCode)
+			require.Empty(t, usage)
 			if tc.name == "heartbeat" {
+				require.Empty(t, f.attempts.snapshot())
 				require.Contains(t, w.body.String(), ": keepalive")
 				require.NotContains(t, w.body.String(), "codex.response.metadata")
-				require.Empty(t, usage)
 				requireCommitState(t, errs[0], CommitUpstreamResponded)
 			} else {
+				require.True(t, reasoningShape([]byte(wires[0]), false))
 				require.Equal(t, 65, countType(sseTopLevelTypes(w.body.String()), "codex.response.metadata"))
-				require.Len(t, usage, 1)
-				requireCommitState(t, errs[0], CommitSentAmbiguous)
+				requireBoundInputFailure(t, f, flow, w.body.String(), errs[0])
 			}
 		})
 	}
@@ -868,12 +872,15 @@ func TestReasoningRecoveryVetoes(t *testing.T) {
 			require.True(t, ok)
 			var call upstreamAttempt = f.chatAttempt
 			if mode == "borrowed handoff" {
-				// A genuine correction under an unrelated pre-delivery wrapper must not be promoted.
+				// A genuine correction under an unrelated wrapper must not be promoted.
 				prior, _ := f.hold(t, format)
-				code, _, handled, err := f.callCodexResponses(ctx, w, r, "prior", 10, start, prior, body, true, nil)
+				owner := &dispatchScope{}
+				code, _, handled, err := f.callCodexResponses(ctx, w, r, "prior", 10, start, prior, body, true, responseDelivery{scope: owner})
+				owner.write.release()
 				prior.Handle.Release()
-				require.True(t, !handled && code == 400 && currentCorrection(err).Available())
-				call = fatalPipelineAttempt{code: code, err: fmt.Errorf("other: %w", preDeliveryFailure{err: err})}
+				require.True(t, !handled && code == 400 && owner.handoff.stream.correction.Available())
+				err = &attemptRetryFailure{error: err, correction: owner.handoff.stream.correction}
+				call = fatalPipelineAttempt{code: code, err: fmt.Errorf("other: %w", err)}
 			}
 			sel, plan, attempt, err := f.selectWithPlan(10, format, "gpt-4o", api.AttemptPlanIdentity{RequestID: "pinned", UserID: 1}, scheduler.Execution{})
 			require.NoError(t, err)
@@ -982,14 +989,13 @@ func TestReasoningRecoveryStops(t *testing.T) {
 				w := f.serve(contResponsesReq(body).WithContext(ctx))
 				require.Equal(t, tc.sends, sends)
 				row := f.drain(t, sends, tc.status)
+				require.Equal(t, tc.prices, prices.call) // prechecks only: no billable delivery
 				if tc.status == 400 {
-					require.Equal(t, tc.prices+1, prices.call) // prechecks plus the final recordAttemptLog resolution
 					require.Equal(t, 422, w.Code)
 					require.True(t, strings.Contains(w.Body.String(), "custom rejection"))
 					require.EqualValues(t, sends, *row.AttemptOrdinal)
 					require.EqualValues(t, 1, row.AccountID)
 				} else {
-					require.Equal(t, tc.prices, prices.call)
 					require.Nil(t, row.AttemptOrdinal)
 					if tc.status == 499 {
 						require.Zero(t, w.Body.Len())
