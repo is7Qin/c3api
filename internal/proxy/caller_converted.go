@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -59,14 +60,27 @@ func (m *convertedStreamMapper) mapEvent(ev sserelay.Event) ([]byte, bool) {
 }
 
 func (m *convertedStreamMapper) encodeMapped(frame []byte, drop bool) ([]byte, bool) {
-	if drop {
+	if drop || len(frame) == 0 {
 		return nil, true
 	}
-	return m.encode(frame, false), false
+	// Gemini's array delimiter belongs in the same write as the terminal object.
+	return m.encode(frame, m.Done()), false
+}
+
+// Done can also mean a dropped failure. Only the transition that actually
+// produced target bytes may ask the relay for a flush receipt.
+func mappedTerminal(m *protoconv.StreamMapper, wasDone bool, frame []byte, drop bool) bool {
+	return !wasDone && m.Done() && !drop && len(frame) != 0
+}
+
+// An explicit reader cancellation must reach classifyStreamExit even when
+// the request is still live. A reader-only deadline can settle after a flush.
+func canSettleConvertedTail(through bool, err error) bool {
+	return through && (err == nil || !errors.Is(err, context.Canceled))
 }
 
 func (m *convertedStreamMapper) finish() []byte {
-	// FinishOnce 是唯一终态门。已交付终态时返回 nil，数组仍须补上 ]。
+	// FinishOnce 是唯一终态门；数组已闭合时 close 也不再产出。
 	return m.encode(m.FinishOnce(), true)
 }
 
@@ -232,7 +246,6 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		// 异步续接（仅 resp→mess 方向）：首个可续接映射结果 id 出现时快照入队
 		// 一次。id 由 mapper 显式返回（BindableID），不从映射帧机械解析。
 		var contEnqueued bool
-		var lastDrop bool
 		fromMessages := target == domain.FormatAnthropic
 		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
@@ -242,10 +255,12 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 				return mapper.finish()
 			},
-			Mapper: func(ev sserelay.Event) ([]byte, bool) {
+			ProcessFrame: func(ev sserelay.Event, _ sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
 				// 映射器自产的 response.failed 是正常返回的帧，不经过 relay 错误出口。
 				project := func(text string) string { return responsePublicField(text, upstreamKeyOf(sel)) }
+				wasDone := mapper.Done()
 				var mapped []byte
+				var drop bool
 				if fromMessages {
 					// 映射与原帧采样共用一次事件名推断，不跨回调保留帧字节。
 					name := string(ev.EventName())
@@ -253,14 +268,14 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 						sampled.sourceTerminal = domain.StreamTerminalSeen
 					}
 					seal := func() { sampled.sealMessages(mapper.StreamMapper) }
-					mapped, lastDrop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal, project))
+					mapped, drop = mapper.encodeMapped(mapper.MapMessages(name, ev.Data, seal, project))
 					sampled.observeMessages(name, ev.Data)
+				} else if wasDone && target == domain.FormatOpenAIResponses && client != domain.FormatGemini && isSourceSSEDone(ev) {
+					// Chat/Messages 已产出终态；Gemini 自行统计尾帧丢弃。
+					drop = true
 				} else {
-					mapped, lastDrop = mapper.encodeMapped(mapper.MapWithResponseErrorText(string(ev.Event), ev.Data, project))
+					mapped, drop = mapper.encodeMapped(mapper.MapWithResponseErrorText(string(ev.Event), ev.Data, project))
 				}
-				return mapped, lastDrop
-			},
-			OnEvent: func(ev sserelay.Event) {
 				// 仅 Responses 的协议帧不计时，仍按源帧采样（含 mapper drop）。
 				var info responsesFrameInfo
 				if target == domain.FormatOpenAIResponses {
@@ -306,31 +321,29 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 				}
 				// 续接入队（W4）：Codex 凭据在上方已分流到 callConvertedCodexResponses，
 				// 此处只有 API key 账号；Codex 不绑定续接。
-				if !lastDrop && !contEnqueued && p.contBindWired() && c.dir == domain.ProtocolConvertRespToMess {
+				if !drop && !contEnqueued && p.contBindWired() && c.dir == domain.ProtocolConvertRespToMess {
 					if id := mapper.BindableID(); id != "" {
 						p.contEnqueue(ctx, contProtocolREST, id, groupID)
 						contEnqueued = true
 					}
 				}
+				if mappedTerminal(mapper.StreamMapper, wasDone, mapped, drop) {
+					return mapped, sserelay.WriteThrough, nil
+				}
+				if drop {
+					return nil, sserelay.Drop, nil
+				}
+				return mapped, sserelay.Write, nil
 			},
 		})
 		err = result.Err
 		source := sampleStreamSource(result, sampled.sourceTerminal, nil)
 		upstream.close()
-		// 已见客户端终态（mapper 自产的 completed/failed）后上游尾块读错/多垃圾：
-		// 客户端已拿到终态 ⇒ 不翻失败、不追加第二条终态（§3.3；写失败是客户端侧
-		// 事实，仍走失败出口）。
-		//
-		// `mapper.Done()` 在这里是**谓词用途**（"客户端已收到过终态"，terminalCloseOut
-		// 的形参是 bool），**不是幂等门**：幂等门唯一在 protoconv 的 FinishOnce。
-		if terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed()) {
-			// 【P6b】这是**第三个收尾点**：relay 只在 `err == nil` 时调
-			// `cfg.Terminal`，所以「已发 `[DONE]` + 上游非常规终止」既没走
-			// `gw.close` 也没走 `errFrame` ⇒ gemini 数组模式少收尾 `]`
-			// （体成 `[{…},{…}` 且 200，`json.Valid=false`；A/B 各自实测复现）。
-			// 只补分隔符、不补终止帧内容（终态已由 `[DONE]` 那帧交付），
-			// `close` 的 `closed` 位保证与正常路径不会各写一次 `]`。
-			err = gw.closeArrayIfNeeded(out)
+		// A flushed target survives gateway timeout, not ingress loss or write failure.
+		if err != nil && canSettleConvertedTail(result.Through, err) {
+			facts := directResponseExit(out, result, nil)
+			facts.finishRead(ctx, r.Context())
+			err = facts.err
 		}
 		if target == domain.FormatGemini {
 			sampled.it, sampled.ot, sampled.cr = gusage.tuple()
@@ -379,7 +392,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					// status and diagnostics, not a potentially borrowed RawJSON.
 					publicErr = nil
 				}
-				writeConvertedStreamError(out, gw, client, publicErr, f, mapper.Done(), upstreamKeyOf(sel))
+				writeConvertedStreamError(out, gw, client, publicErr, f, result.Through, upstreamKeyOf(sel))
 			}
 			// 客户端取消与上游中断区分：取消不计健康惩罚，两者都仍需计费落账。
 			var outcome AttemptOutcome

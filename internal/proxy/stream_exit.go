@@ -80,19 +80,6 @@ func carryStreamUsage(ctx context.Context, usage AttemptUsage, ttft *int64) {
 	}
 }
 
-// terminalCloseOut 报告「尾随错误是否可以按成功收口」：客户端已拿到终态，且错误
-// 不是取消类、也不是真实下行写失败（spec-responses-terminal-truth §3.3）。
-//
-// 取消**必须**排除：classifyStreamExit 的 streamExitClientCancel 负责 abort 记账
-// （ResultClientCancel）与槽位释放口径；把取消吞成 success 会让一次「客户端已
-// 收到终态后断开」的尝试漏记客户端侧结束。"已见终态"只说明交付完成，不说明本次
-// 尝试以成功结束。四条车道（responses 透传 / codex 直连 / 转换 / codex converted）
-// 共用本谓词，避免各写一套漏项（R2 评审 must-fix）。
-func terminalCloseOut(ctx context.Context, err error, terminalSeen, writeFailed bool) bool {
-	return err != nil && terminalSeen && !writeFailed &&
-		!errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled)
-}
-
 // code 仅用于已知输入拒绝；限流是独立类别，不借用输入错误码。
 type clientStreamError struct {
 	message, code string

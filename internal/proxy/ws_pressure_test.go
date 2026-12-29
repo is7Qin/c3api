@@ -1576,7 +1576,7 @@ func TestWSPressureWriteDeadlineOrder(t *testing.T) {
 type pressureTailWriter struct{ *filesBlockedWriter }
 
 func (w *pressureTailWriter) Write(p []byte) (int, error) {
-	if string(p) == "]" || strings.Contains(string(p), "event: error") {
+	if strings.HasSuffix(string(p), "]") || strings.Contains(string(p), "event: error") {
 		return w.filesBlockedWriter.Write(p)
 	}
 	return w.ResponseRecorder.Write(p)

@@ -38,11 +38,9 @@
   **流内错误帧也走同一个写出器**（`geminiFrameWriter.errFrame` +
   `geminiWriteStreamError`，由 `caller_converted.go` 的调用点分派）：`?alt=sse` → data-only
   google 信封；数组模式 → `,{…}]`，**`]` 必须在这一步闭合**（`sserelay.Terminal` 在
-  `err != nil` 时不会被调用）。数组模式有**两个**收尾点、靠 `geminiFrameWriter.closed`
-  幂等：①正常 EOF 的 `Terminal` → `close`；②**已发终态后的非常规终止**
-  （RST/截断/`UpstreamStreamTimeout`）——relay 因 `err != nil` 跳过 `Terminal`，而
-  普通或 Codex 转换的 `terminalCloseOut` 又吞掉读错走成功出口，此时由
-  `gw.closeArrayIfNeeded(out)` 只补 `]`、不补终止帧内容。
+  `err != nil` 时不会被调用）。普通和 Codex 转换都用 `gw.close(frame)` 把数组的 `]`
+  和目标终态一起编码、一起刷新。干净 EOF 的 `Terminal` 仍经 `close` 补尾，`closed` 防重复；
+  读错后不再补数组分隔符。`closeArrayIfNeeded` 只供未装 `Terminal` 的原生流使用。
   错误 `code` 由 `geminiErrorStatus` 归一
   （上游给过 4xx/5xx 原样用；`statusOf=0` 的传输层中断 → 超时 504 / 其余 502，
   **禁止 code:0**）。三个 gemini **客户端**方向（`gemini_to_chat` / `gemini_to_resp` /
@@ -81,21 +79,17 @@
   `protoconv.StreamMapper.FinishOnce()` 的返回值回答（本就无所产的方向返回 nil ⇒ 零字节，
   `TestConvertedCleanEOFNoTerminalDirectionAppendsNothing`）；新增方向不再需要来这里裁决
   （十二方向产/不产的真值表在 `internal/protoconv/finish_once_test.go`）。
-  **幂等门唯一在 protoconv**：代理侧**禁止**再写 `if mapper.Done()` 守卫——
-  `Done()` 只是谓词（"客户端已收到过终态"，`terminalCloseOut` / `writeClientStreamError`
-  的 bool 形参），把它当门会让 `gw.close(nil)` 永不可达 ⇒ gemini 客户端的 JSON 数组模式
-  停在不闭合的 `[{…}`（`TestConvertedCleanEOFArrayModeClosesArrayAfterUpstreamTerminal`
-  三方向钉住，加门即红）。
-  **附带效应（S1，同一个 `m.done` 的另一面）**：`FinishOnce` 首调即置 `m.done` ⇒ 终态写出后
-  `Done()` 恒真，于是 `caller_converted.go:288` 的
-  `terminalCloseOut(ctx, err, mapper.Done(), out.WriteFailed())` 在「终态已写出、这次尝试随后
-  再报错（`err != nil`）」时按「已见终态」处理：不翻失败、不补第二条终态。这条**只对
-  `chat_to_resp` / `mess_to_resp` 是新增语义**——它们的 `Finish()` 分支不置 `done`；
-  `chat_to_gemini` 走 `geminiChatClientTerminal()` 自置位（口径见 `internal/protoconv/AGENTS.md`
-  同条）。**别把 `DrainFlush`/`WriteFrame` 失败读成这个场景**：`relay.go:350-357` 的写错都经
-  `failLocked`（`output.go:428`）置 `writeFailed`，而 `terminalCloseOut`（`stream_exit.go:86`）
-  要求 `!writeFailed` ⇒ 那条路径恒走失败出口（`classifyStreamExit` →
-  `streamExitWriteFailed`），与 `Done()` 无关。
+  **转换状态不等于交付**：`FinishOnce` 和 `AbortOnce` 共用 protoconv 的幂等门，禁止按
+  `mapper.Done()` 跳过干净 EOF 的收尾。普通和 Codex 转换在 `ProcessFrame` 中映射一次，
+  `mappedTerminal` 只为本帧由未结束变为 `Done()` 且非丢弃、非空的目标字节选择 `WriteThrough`。
+  仅 `RelayResult.Through` 证明该终态已刷新，允许忽略后续读错或网关超时；真实写败、入口取消
+  或入口期限到期仍优先。干净 EOF 的补帧不提供这份凭据，转换也不按直连规则判截断。
+  普通 watcher 由 relay 汇合；仅 managed 转换流在已刷新终态或干净 EOF 后、关闭上游前调用
+  `Finish`，仍可补写错误的流保留写权。Responses 源在 Chat/Messages
+  已产出终态后不得再透传 `[DONE]`，仍按原帧采样（包括丢弃帧、残帧；静态取末次、Codex 取首次）。
+  Codex 只有成功、取得用量且有交付凭据才在 `Body.Close` 后推进身份。额度复核还要求首个完整
+  源终态经 SDK 确认 completed 且正是这次目标终态；早先 delta、迟到的 completed 或 EOF 补尾都不能
+  替代。见 `TestResponsesTerminalDelivery` / `TestTerminalDeliveryRefused` / `TestTerminalDeliveryConverted*`。
   HTTP 面错误信封唯一在 `errors_envelope.go`（6 个格式感知 helper：
   非 gemini 原样走今天的写出函数、gemini 走 `{"error":{code,message,status}}`）。
 - **Gemini 原生直通车道**（spec `gemini-native-passthrough` §5.1 S1，`caller_gemini.go`
