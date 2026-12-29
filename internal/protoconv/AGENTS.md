@@ -52,29 +52,23 @@
   - 编译器只能强制"必须二选一"，**拦不住选错面** ⇒ 真正的守卫是文件归属 + 落点测试
     （`dropsink_test.go` 的 `|req|` / `usageclamp_test.go` 的 `|resp|` 断言）。
   - 计数键用**可比较的事件值**而不是拼接字符串（逐块热路径，拼串每次都要分配）。
-- **终态与幂等：门只有 `FinishOnce` 一处**（spec `backlog-behavior-fixes` S1）。
+- **终态与幂等：`FinishOnce` 和 `AbortOnce` 共用 `finishOnce`**。
   `Finish()` 按方向构造收尾字节（空 mapper 有 11 条非 nil；`chat_to_mess` 仅在收到
   `message_delta` 后补终态），**不承担通用幂等**——`ChatToResp` 无条件返回 `data: [DONE]`、
   `MessToResp` 自身不置 `m.done`，连调两次就产两帧。`FinishOnce()` =
-  `if m.done { return nil }` + `Finish()` + 置位，是**唯一**幂等门：代理的
-  `sserelay.Config.Terminal` 装配点与 codex 转换适配层一律接它，
-  **禁止**各写一版 `if Done() { return nil }`。`Done()` 只是谓词（"已交付过终态"，
-  `terminalCloseOut` / `writeClientStreamError` 的 bool 形参用途），不是门。
+  `if m.done { return nil }` + `Finish()` + 置位；代理的 `sserelay.Config.Terminal`
+  一律接它，**禁止**各写一版 `if Done() { return nil }`。`AbortOnce` 只关 Messages
+  已打开的块，不造成功终态；两条路径互斥。
   置位**必须在 `Finish()` 之后**：`messChatTerminal` / `respTerminal` / `chatTerminal` /
   `geminiChatFinish` / `geminiChatClientTerminal` / `geminiRespClientTerminal` /
   `geminiMessClientTerminal` 自己检查 `m.done`，提前置位会让它们在干净 EOF 处一律返回 nil。
   真值表 = `finish_once_test.go` 的 `TestFinishOnceTwelveDirections`（12 方向 × 产/不产
   + 幂等），`TestFinishOnceIsTheOnlyGate` 钉住"Finish 不幂等"这半边。**"要不要补终态"
   不再有第二张需求表**：新增方向只在这里裁决，proxy 侧不需要改安装规则。
-  **附带效应（spec §4 S1 要求登记）**：`FinishOnce` 首调即置 `m.done`，此后 `Done()` 恒真。
-  **发出终态时只有 `chat_to_resp` / `mess_to_resp` 靠这次置位才得到 `done`**——它们的
-  `Finish()` 分支不置位（`MessToResp` 直接拼 `message_delta` + `message_stop`、`ChatToResp`
-  无条件返回 `data: [DONE]`）；`chat_to_gemini` 则由 `geminiChatClientTerminal()` 自己置位。
-  效应是：**终态已写出后同一尝试再报错（`err != nil`）时，这两个方向不再按「终态未交付」处理**——不翻失败、不补
-  第二条终态，与其余方向一致。**别把 `DrainFlush` 失败当成这个场景**：`WriteFrame` /
-  `DrainFlush` 的错误都经 `failLocked` 置 `writeFailed`（`pkg/sserelay/output.go:428`），而
-  `terminalCloseOut` 的 `!writeFailed`（`internal/proxy/stream_exit.go:86`）先返回 false ⇒
-  那条路径与 `Done()` 无关、恒走失败出口。
+  `Done()` 只表示转换器已收尾，不代表已交付。丢弃的失败帧（如 Gemini 客户端遇到
+  `response.failed`）、干净 EOF 的补帧和 `AbortOnce` 都可置位。仅映射当次由未结束变为
+  `Done()` 并产出非空、非丢弃的目标帧，代理才用 `WriteThrough` 请求刷新；交付凭据由
+  `sserelay.RelayResult.Through` 提供，不能从转换器或已写出的早先增量推断。
 - **Messages 上游的三种客户端共用 `MapMessages`**：只在识别到 `message_stop` 或有效 `error`
   后、构造终态字节前同步冻结用量（`response.failed` 也带用量）。没有源终态时由代理在干净 EOF
   的 `FinishOnce` 前或失败出口冻结。`ApplyMessagesUsage` 接收计费同源的净输入、输出、读、写总量；

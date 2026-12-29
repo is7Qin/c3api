@@ -30,6 +30,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
+	"github.com/is7qin/c3api/internal/protoconv"
 	"github.com/is7qin/c3api/internal/rule"
 	"github.com/is7qin/c3api/internal/usage"
 	"github.com/is7qin/c3api/pkg/sserelay"
@@ -940,11 +941,9 @@ func TestCodexResponsesDirectErrorAfterTerminalStaysSuccess(t *testing.T) {
 	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "客户端已收到终态 ⇒ 成功收口")
 }
 
-// TestCodexConvertedLaneTerminalComesFromPlan spec §3.2：转换车道的「客户端已见
-// 终态」由 plan 提供（terminalDone = mapper.Done），**不**由上游帧协议嗅探兜底
-// ——干净 EOF 时该车道的终态责任在 plan（plan.finish 补发），即使 Done 仍为 false
-// 也不得按截断记失败。白盒：core 只接受注入 plan，故直接构造一个「终态由 plan
-// 自报、finish 为空」的 plan 来钉住这条分工。
+// TestCodexConvertedLaneTerminalComesFromPlan：转换车道的终态责任在 plan，
+// 不由上游帧协议嗅探兜底。即使干净 EOF 时 finish 无产出、转换器仍未收尾，
+// 也不得按直连截断记失败。
 func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	testHealthSink.reset()
 	up, _ := newCodexRawSSEUpstream(t, sseData("response.created", respTermCreated))
@@ -956,10 +955,10 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	plan := codexStreamPlan{
 		// 任意帧原样写出（业务帧 ⇒ Output 已提交）。
-		mapper:       func(ev sserelay.Event) ([]byte, bool) { return ev.Raw, false },
-		finish:       func() []byte { return nil },
-		terminalDone: func() bool { return false },
-		logFormat:    domain.FormatOpenAIResponses,
+		mapper:     func(ev sserelay.Event) ([]byte, bool) { return ev.Raw, false },
+		finish:     func() []byte { return nil },
+		conversion: protoconv.NewStreamMapper(domain.ProtocolConvertChatToResp),
+		logFormat:  domain.FormatOpenAIResponses,
 	}
 	w := httptest.NewRecorder()
 	code, respBody, handled, err := p.streamCodexResponsesCore(req.Context(), w, req, "req-1", 10, time.Now(), sel, "gpt-4o", &cred,
@@ -968,6 +967,8 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, "成功收口（不是失败折返 0）")
 	require.Nil(t, respBody)
 	require.NoError(t, err)
+	require.False(t, plan.conversion.Done())
+	require.Equal(t, sseData("response.created", respTermCreated), w.Body.String())
 	require.NotContains(t, w.Body.String(), "response.failed", "转换车道的终态由 plan 负责，不由上游帧嗅探")
 	require.NotContains(t, w.Body.String(), "event: error")
 
@@ -975,7 +976,7 @@ func TestCodexConvertedLaneTerminalComesFromPlan(t *testing.T) {
 	require.Eventually(t, func() bool { return len(uniqRows(logRows(store))) >= 1 },
 		3*time.Second, 10*time.Millisecond, "行必须落袋")
 	rows := uniqRows(logRows(store))
-	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "plan 自报终态 ⇒ 成功（不得按截断记失败）")
+	require.Equal(t, domain.ErrNone, rows[0].ErrorType, "转换车道干净 EOF 不得按直连截断记失败")
 }
 
 // Observe the real lease advance, not just the caller's usage or terminal flags.

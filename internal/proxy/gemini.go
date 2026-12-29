@@ -239,8 +239,7 @@ func (g *geminiFrameWriter) frame(obj []byte) []byte {
 	return append(out, obj...)
 }
 
-// close 终止帧（`obj` 可为 nil：mapper 已在 `[DONE]` 出过终止帧时 `Finish()`
-// 返回 nil，此时数组仍必须闭合）。**幂等**：`]` 写过一次后再调用返回 nil。
+// close 终止帧并闭合数组。干净 EOF 即使没有补帧也可传 nil；已闭合则不重复。
 func (g *geminiFrameWriter) close(obj []byte) []byte {
 	if g.closed {
 		return nil
@@ -263,9 +262,8 @@ func (g *geminiFrameWriter) close(obj []byte) []byte {
 	return append(out, ']')
 }
 
-// closeArrayIfNeeded 只补已打开数组的 `]`，不合成终态帧。原生流干净 EOF 没装
-// Terminal；转换流发出终态后又遇读错，relay 会跳过 Terminal。两者都必须把
-// 收尾写错交回既有失败出口；其它协议（nil）、SSE、零帧或已闭合时无需补写。
+// closeArrayIfNeeded 仅供原生流在干净 EOF 时补已打开数组的 `]`，不合成终态帧。
+// 转换流在编码终态时一并闭合，不在 relay 返回后补写。
 func (g *geminiFrameWriter) closeArrayIfNeeded(out *sserelay.Output) error {
 	if g == nil || !g.array || !g.open || g.closed {
 		return nil

@@ -741,8 +741,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	check := scheduler.QuotaCheckFor(sel)
 	sample.canConfirm = check != nil
 	sample.canOpen = delivery.scope != nil
-	// Capture the two callback pointers, not the entire stream plan.
-	mapper, terminalDone := plan.mapper, plan.terminalDone
+	// Capture the mapper and its state, not the entire stream plan.
+	mapper, conversion := plan.mapper, plan.conversion
 	direct := plan.holdPrelude
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
@@ -752,6 +752,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		Output:   out,
 		Terminal: plan.finish,
 		ProcessFrame: func(ev sserelay.Event, state sserelay.FrameState) ([]byte, sserelay.FrameAction, error) {
+			wasDone := conversion != nil && conversion.Done()
 			pending := sample.canConfirm && !sample.terminal.seen()
 			info, cancelled := classifyResponsesSource(ev, pending)
 			if info.Terminal {
@@ -778,8 +779,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 					}
 				}
 				if q := sdkbridge.ResponsesStreamQuota(resp, ev.Data); q.QuotaReason != "" || q.Unsafe {
-					if sample.terminal.completed() || direct && sample.terminal.seen() || terminalDone != nil && terminalDone() {
-						// A read error in this same batch skips the relay's final drain.
+					if sample.terminal.completed() || direct && sample.terminal.seen() || wasDone {
+						// Retain source precedence even for a dropped terminal.
 						return nil, sserelay.Drop, out.DrainFlush()
 					}
 					if face == credential.FaceCodexBackend && info.ErrorEvent {
@@ -856,29 +857,27 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 					sample.reviewPrelude(info, state, len(frame), drop || frame == nil)
 					return frame, action, nil
 				}
+			} else if mappedTerminal(conversion, wasDone, frame, drop) {
+				action = sserelay.WriteThrough
 			} else if drop {
 				action = sserelay.Drop
 			}
-			// Conversions observe source terminals even when the mapper drops
-			// them. Direct streams only nominate a terminal with actual output.
+			// The first source terminal wins even if dropped. A later target or
+			// a synthetic EOF footer cannot confirm that earlier completion.
 			if sample.terminal.observe(info) && sample.canConfirm {
 				// The fast classifier accepts a type prefix and merges event and
 				// data.type for billing. Only validate the winning source terminal.
 				data := jsontext.Value(ev.Data)
 				name := string(ev.Event)
-				sample.canConfirm = !info.Incomplete && (name == "" || name == "message" || name == "response.completed") &&
+				sample.canConfirm = action == sserelay.WriteThrough && !info.Incomplete && (name == "" || name == "message" || name == "response.completed") &&
 					(info.Kind == respFrameCompleted || info.Kind == respFrameUnparsed) && data.Kind() == '{' && data.IsValid() &&
 					sdkbridge.ResponsesStreamCompletion(resp, data)
 			}
 			return frame, action, nil
 		},
 	})
-	// Conversions retain the mapper's terminal contract, including a closing
-	// array bracket on trailing read errors. They never use a heartbeat route.
+	// Both lanes require a flushed terminal, including any array delimiter.
 	clientTerminalSeen := result.Through
-	if !direct && terminalDone != nil {
-		clientTerminalSeen = terminalDone()
-	}
 	read := sample.freezeRead(ctx, resp, result, out, delivery, face == credential.FaceCodexBackend, clientTerminalSeen)
 	var closeLog truncationDiagnostic
 	var reviewSIWC bool
@@ -894,8 +893,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			sdkbridge.ResponsesReadRejection(resp.Body, result.ReadErr) == (sdkbridge.QuotaRejection{}) &&
 			sdkbridge.ResponsesWSBodyBackpressure(resp.Body).Reason == ""
 	}
-	arrayTail := result.Err != nil && plan.gw != nil && plan.gw.array
-	if opts.WriteTimeout > 0 && !arrayTail {
+	if opts.WriteTimeout > 0 {
 		// No pending write: stop the watcher before Close, a credential callback
 		// or diagnostics can exhaust an otherwise reusable HTTP wire.
 		seal := clientTerminalSeen || !direct && (result.Err == nil || read.state.Delivery == sserelay.DeliveryNone)
@@ -913,26 +911,18 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	if read.fatal != nil {
 		p.codex.FatalPrepared(prep, read.fatal)
 	}
-	if !direct && terminalCloseOut(ctx, read.err, clientTerminalSeen, read.state.WriteFailed) {
-		read.err = plan.gw.closeArrayIfNeeded(out)
-		if arrayTail {
-			read.state = out.State()
-			if opts.WriteTimeout > 0 {
-				out.Finish()
-			}
-		}
-	}
 	var route responseRoute
-	if direct || read.wsRefusal && read.err != nil {
-		// A converted refusal has no dispatch writer: it can only be a
-		// local mapper failure or an uncommitted return, never a heartbeat.
+	if direct || read.through || read.wsRefusal && read.err != nil {
+		// A flushed conversion settles locally, with the same precedence for
+		// write failure and ingress loss as direct delivery. Never infer a
+		// direct truncation from a conversion's clean EOF.
 		route = read.finishRead(ctx, r.Context())
 	}
 	err = read.err
 	// 推进/退休（§3.3 顺序契约）：relay 读到终态 → Close（连接同步归还进 idle 表）
 	// → Step（退休此刻才看得见那条连接）→ finish。提前 Close / 取消 / 读取失败
 	// **不推进不退休**；failover 重试因此不可能"先推进再失败"。
-	if err == nil && sample.usageTaken && (!direct || read.through) {
+	if err == nil && sample.usageTaken && read.through {
 		sel.HandleOrDetached().StepIdentity()
 	}
 	ttft := sample.ttft
@@ -1079,8 +1069,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	l.TTFTMS = ttft
 	p.finish(ctx, start, sel, withCommit(l, CommitResponseStarted))
 	if check != nil {
-		delivered := read.through || !direct && read.state.Delivery == sserelay.DeliveryBusiness
-		check.Finish(ctx, sample.terminal.completed() && sample.canConfirm && delivered && !read.state.WriteFailed)
+		check.Finish(ctx, sample.terminal.completed() && sample.canConfirm && read.through && !read.state.WriteFailed)
 	}
 	return http.StatusOK, nil, true, nil
 }
@@ -1185,16 +1174,12 @@ func (t *codexStreamTerminal) observe(info responsesFrameInfo) bool {
 // 后写入 sserelay 统一 relay（完整帧转发/保活/采样）。
 type codexStreamPlan struct {
 	ws         *sdkbridge.ResponsesWSAttempt // conversion only; stored with the mapper
-	conversion *protoconv.StreamMapper       // mapper-owned block state for committed errors
+	conversion *protoconv.StreamMapper       // conversion only; owns Done and AbortOnce
 	// mapper sserelay 逐帧转换器；nil = 直连 verbatim（上游原始 SSE 字节含
 	// event:/[DONE] 原样透传）。
 	mapper func(sserelay.Event) ([]byte, bool)
 	// finish 流末按「目标终止帧尚未产生」条件补发（converted 专用；direct = nil）。
 	finish func() []byte
-	// terminalDone 客户端终态是否已产出（converted 专用 = mapper.Done；direct =
-	// nil）。用于（a）错误出口判断「客户端已见终态，不再追加第二条」，（b）尾随
-	// 读错时不把已完成的流翻成失败。direct 车道只认首终态的 RelayResult.Through。
-	terminalDone func() bool
 	// holdPrelude 开启 sserelay 的前导帧暂存（spec sse-predelivery-failover §4）：
 	// **只有直连 plan**（原样透传 Responses 字节、客户端协议 == 上游协议）置 true；
 	// 转换 plan 恒 false（转换帧的下行时机归 mapper/finish，暂存会打乱它们的
@@ -1224,13 +1209,12 @@ func codexConvertedStreamPlan(dir domain.ProtocolConvert, clientModel string) co
 	}
 	a.convertedStreamMapper = convertedStreamMapper{StreamMapper: protoconv.NewStreamMapper(dir), client: dir.Client(), clientModel: clientModel}
 	return codexStreamPlan{
-		ws:           &a.ws,
-		conversion:   a.StreamMapper,
-		mapper:       a.mapCodexEvent,
-		finish:       a.finish,
-		terminalDone: a.Done,
-		gw:           a.geminiWriter(),
-		logFormat:    a.client,
+		ws:         &a.ws,
+		conversion: a.StreamMapper,
+		mapper:     a.mapCodexEvent,
+		finish:     a.finish,
+		gw:         a.geminiWriter(),
+		logFormat:  a.client,
 	}
 }
 
@@ -1251,7 +1235,7 @@ func (plan codexStreamPlan) writeRejection(out *sserelay.Output, e clientStreamE
 	e.writeFrame(out, plan.logFormat, terminalSeen)
 }
 
-// 仅 Codex 过滤源协议的 [DONE]；客户端终态和编码由转换车道统一处理。
+// Codex 始终过滤源协议的 [DONE]；客户端终态和编码由转换车道统一处理。
 func (m *convertedStreamMapper) mapCodexEvent(ev sserelay.Event) ([]byte, bool) {
 	if isSourceSSEDone(ev) {
 		return nil, true

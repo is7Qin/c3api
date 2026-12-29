@@ -170,7 +170,7 @@ func TestGeminiIdleWireCodex(t *testing.T) {
 		)
 		defer src.Close()
 		require.NoError(t, sserelay.Relay(t.Context(), w, src, sserelay.Config{Output: out, Mapper: plan.mapper, Terminal: plan.finish}))
-		require.True(t, plan.terminalDone())
+		require.True(t, plan.conversion.Done())
 		requireGeminiIdleFrames(t, w.Body.String(), true)
 		require.Equal(t, 3, strings.Count(w.Body.String(), `"modelVersion":"gpt-4o"`))
 	})
