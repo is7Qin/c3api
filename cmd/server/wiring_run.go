@@ -24,12 +24,14 @@ import (
 	jwtauth "github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/billing"
 	"github.com/is7qin/c3api/internal/config"
+	"github.com/is7qin/c3api/internal/discovery"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/handler"
 	orgapi "github.com/is7qin/c3api/internal/handler/org"
 	paymentapi "github.com/is7qin/c3api/internal/handler/payment"
 	"github.com/is7qin/c3api/internal/handler/paymentadmin"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
+	"github.com/is7qin/c3api/internal/inflight"
 	"github.com/is7qin/c3api/internal/proxy"
 	"github.com/is7qin/c3api/internal/quality"
 	"github.com/is7qin/c3api/internal/scheduler"
@@ -119,6 +121,7 @@ var workerOrder = []workerSlot{
 	// Always reconcile expiry and releases, even when off. Drain after listener stops, before Redis closes.
 	{name: "risk"},
 	{name: "disco"},
+	{name: "inflight"}, // 心跳注册后异步首报；反向排空时先停上报，再退出成员集。
 	{name: "listener"},
 	{name: "authSync"},
 }
@@ -197,7 +200,9 @@ func assembleWorkers(set workerSet, cfg *config.Config) []workerEntry {
 func buildOps(plan []workerEntry, extra []handler.StatsProvider, log *logx.Logger) []handler.StatsProvider {
 	ws := make([]worker.Worker, 0, len(plan))
 	for _, e := range plan {
-		ws = append(ws, e.w)
+		if e.name != "inflight" { // 集群在途观测只进管理/供应商读面，不是本机运维指标。
+			ws = append(ws, e.w)
+		}
 	}
 	return append(statsProviders(ws, log), extra...)
 }
@@ -384,6 +389,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		supplierWorkers = supplierWorkersFor(cfg.Supplier.Enabled, cfg.Supplier.FreezeEnabled, thawW, creditW)
 	}
 
+	observer := inflight.New(rdb, in.src, auth.RangeInFlightUsers, sched.RangeInFlightAccounts, discovery.LiveMembers, log)
 	// 注册序 = workerOrder 表（唯一的顺序事实源）。缺席规则与 fail-fast 全在
 	// assembleWorkers 里：缺键与 nil 值同义，cfg 说不该缺席就必须有值。
 	byName := map[string]worker.Worker{
@@ -410,6 +416,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		"slotSessions":     slotSessions,
 		"risk":             bl.risk,
 		"disco":            disco,
+		"inflight":         observer,
 		"listener":         listener,
 		"authSync":         authSync,
 	}
@@ -458,10 +465,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 	opsWorkers := buildOps(plan, []handler.StatsProvider{
 		proxy.NewDispatchObserverStats(px), proxy.NewAdmissionStats(px),
 	}, log)
-	// /api/admin/overview + /api/admin/users-top（spec 2026-08-14）：门禁在途快照
-	// （Auth.InFlightUsers 只读访问器——零锁冷面）与 billing 游标积压 lag 族观测
-	// （flusher 直读；未装配 nil → 端点空/零值）经 OpsOptions 注入——不改
-	// service.New 签名（main.go:376-390 注入先例）。
+	// 总览、用户排行与两个作用域的账号列表共用注册的 observer 及其进程内缓存。
 	h := handler.New(svc, handler.OpsOptions{
 		Workers:   opsWorkers,
 		Risk:      riskAdmin{bl.risk, in.pub},
@@ -474,7 +478,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		PricingSync:       pricingSync, // 价格手动同步/预览：sync 端点经构造直调 worker（零 service 中介）
 		Log:               log,         // fan-out 未知上游错误 Warn
 		Snapshots:         func() []handler.SnapshotState { return snapshotStates(snapReg.Status()) },
-		InFlightUsers:     auth.InFlightUsers,
+		Inflight:          observer.Read,
 		// /ops/attempts/{request_id} 的 sampling 段：只注入「读丢弃总数」这一件事
 		// （函数值），不把整个 worker 交给 handler。worker 恒非 nil（健康阶段构造
 		// 失败即 fatalf），仍显式判空以保留「未装配 ⇒ 省略字段」的语义。

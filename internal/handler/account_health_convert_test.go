@@ -20,7 +20,7 @@ func TestToAPIAccountViewMapsHealth(t *testing.T) {
 	out := toAPIAccountView(domain.PlatformAccountScope(), &service.AccountView{
 		Account: &domain.Account{ID: 7, Name: "acc-7"},
 		Health:  &service.AccountHealthView{State: "retry_after", Until: &until, Routes: 2},
-	})
+	}, domain.InflightSnapshot{})
 	require.NotNil(t, out.Health)
 	require.Equal(t, "retry_after", out.Health.State)
 	require.NotNil(t, out.Health.Until)
@@ -43,7 +43,7 @@ func TestToAPIAccountViewMapsHealth(t *testing.T) {
 	require.Equal(t, 2, wire.Health.Routes)
 
 	// 无 cooling 记录：字段缺席（omitempty），不是 {"state":null}。
-	plain := toAPIAccountView(domain.PlatformAccountScope(), &service.AccountView{Account: &domain.Account{ID: 8, Name: "acc-8"}})
+	plain := toAPIAccountView(domain.PlatformAccountScope(), &service.AccountView{Account: &domain.Account{ID: 8, Name: "acc-8"}}, domain.InflightSnapshot{})
 	require.Nil(t, plain.Health)
 	raw, err = json.Marshal(plain)
 	require.NoError(t, err)

@@ -75,7 +75,7 @@ var frozenWorkerOrder = []string{
 	"contBindW", "convW", "quotaW", "siwcEligibility", "pricingSync", "retention", "tempReclaim",
 	"subscriptionSweep", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
-	"accConcSync", "slotSessions", "risk", "disco", "listener", "authSync",
+	"accConcSync", "slotSessions", "risk", "disco", "inflight", "listener", "authSync",
 }
 
 // TestWorkerOrderTable 钉住表本身：名字序列、可缺席槽恰好 6 个、可展开槽只有一个。
@@ -284,12 +284,13 @@ func (s statsWorker) Stats() any { return s.stats }
 func TestBuildOps(t *testing.T) {
 	plan := []workerEntry{
 		{name: "a", w: statsWorker{namedWorker: namedWorker{name: "a"}, stats: 1}},
+		{name: "inflight", w: statsWorker{namedWorker: namedWorker{name: "inflight"}}}, // 只供三个读面，不进 ops。
 		{name: "b", w: statsWorker{namedWorker: namedWorker{name: "b"}, stats: 2}},
 	}
 	extra := []handler.StatsProvider{statsWorker{namedWorker: namedWorker{name: "dispatch-observer"}, stats: 3}}
 
 	got := buildOps(plan, extra, (*logx.Logger)(nil))
-	require.Len(t, got, len(plan)+len(extra))
+	require.Len(t, got, len(plan)-1+len(extra))
 
 	names := make([]string, 0, len(got))
 	observer := 0

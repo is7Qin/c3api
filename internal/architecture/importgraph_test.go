@@ -522,6 +522,7 @@ var allowRules = []allowRule{
 	// leafRule"：两个内部依赖都是叶子（domain 值类型、service/errors 哨兵与线缆载体），
 	// 而 leafRule 不含 service/errors。
 	{from: "internal/httpface", to: []string{"internal/domain", "internal/service/errors"}},
+	{from: "internal/inflight", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
 	{from: "internal/invalidate", to: []string{"internal/worker", "pkg/logx"}},
 	{from: "internal/latch", to: []string{"internal/rule"}},
 	{from: "internal/notification", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
@@ -842,7 +843,8 @@ const (
 	// bounded-admission：新增 internal/admission 显式空白名单；仅 scheduler 的 to
 	// 加 internal/admission（账号容量信号与首次预留票据），不改 all/deny 或债务账本。
 	// risk：新增独立会话计费策略 worker 的窄白名单，未改其它包、all/deny 或账本。
-	allowMatrixFingerprint = "0ff6cc158587ade4ce5414c4a198fe2fcb174aef2002cb09cb39a8a746d14b03"
+	// inflight：在途观测只依赖领域值、worker 和日志；本机计数与实例发现由组合根注入。
+	allowMatrixFingerprint = "8f80e932c40a8dc9dc235875fd9206dc7dfb8fcb9eda7709455ff78bb92c7e02"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy

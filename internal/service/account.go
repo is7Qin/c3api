@@ -400,18 +400,15 @@ func groupsOfPatch(p inputmodel.AccountPatch) []int64 {
 	return *p.GroupIDs
 }
 
-// AccountView 是账号的管理端视图（含调度器运行时信息）。运行时并发/EWMA
-// 指标与请求路径同源（快照原子读）；账号生命周期（enabled/failed_at）与失效
-// 恢复走 fenced 端点，不在视图内重复。
+// AccountView 合并持久化账号与调度器的 EWMA、健康信息；并发由 handler 按页投影集群观测。
 //
 // Health 是**冷却明细**（spec 2026-11-14 §3.2）：nil = 该账号无健康记录
 // （与「READY 但记录存在」区分——后者 State="ready"）。
 type AccountView struct {
 	*domain.Account
-	Concurrency int64              `json:"concurrency"`
-	ErrRate     float64            `json:"err_rate"`
-	ErrCount    int                `json:"err_count"`
-	Health      *AccountHealthView `json:"health"`
+	ErrRate  float64            `json:"err_rate"`
+	ErrCount int                `json:"err_count"`
+	Health   *AccountHealthView `json:"health"`
 }
 
 // AccountHealthView 账号级冷却明细（调度器健康投影的管理端副本）。
@@ -476,7 +473,7 @@ func (s *Service) ListAccountViews(ctx context.Context, q inputmodel.ListQuery) 
 		v := &AccountView{Account: a}
 		if s.sched != nil {
 			if ri, ok := s.sched.Runtime(a.ID); ok {
-				v.Concurrency, v.ErrRate, v.ErrCount = ri.Concurrency, ri.ErrRate, ri.ErrCount
+				v.ErrRate, v.ErrCount = ri.ErrRate, ri.ErrCount
 			}
 			if hp, ok := s.sched.(accountHealthProvider); ok {
 				v.Health = toAccountHealthView(hp.AccountHealth(a.ID))

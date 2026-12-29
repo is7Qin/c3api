@@ -37,12 +37,10 @@ type AdminAPI struct {
 	// （pricing_port.go），刻意不写成具体 worker 类型。
 	pricingSync PricingSync
 	// log fan-out 未知上游错误 Warn（nil = 静默；生产经 OpsOptions 注入）。
-	log *logx.Logger
-	// overview/users-top 聚合面缓存（spec 2026-08-14 TTL：30s/2s——dashboard
-	// 轮询频率下无陈旧感；键含参数、请求时区与本地日界；无 singleflight）。
-	overviewCache *ttlCache
-	usersTopCache *ttlCache
-	// now 可注入时钟（默认 time.Now；测试注入断言缓存键日界滚转）。
+	log           *logx.Logger
+	overviewCache *ttlCache     // 统计面 30s；键含参数、请求时区与本地日界。
+	usersTopCache usersTopCache // 榜单只随在途快照换代，不另起 TTL。
+	// now 可注入时钟（默认 time.Now；测试注入断言日界滚转和快照到期）。
 	now func() time.Time
 	// 无统计时区字段：`timezone` 每请求解析（stats_zone.go），进程零可变时区。
 }
@@ -66,7 +64,7 @@ func New(svc *service.Service, ops ...OpsOptions) *AdminAPI {
 		pricingSync:       o.PricingSync,
 		log:               o.Log,
 		overviewCache:     newTTLCache(30 * time.Second),
-		usersTopCache:     newTTLCache(2 * time.Second),
+		usersTopCache:     usersTopCache{items: make(map[int]cachedUsersTop)},
 		now:               time.Now,
 	}
 }

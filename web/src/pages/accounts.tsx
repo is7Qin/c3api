@@ -18,6 +18,7 @@ import { CatalogPager, CatalogSelect } from '@/components/account-choices'
 import { useGroupWindow, useTemplateWindow } from '@/lib/use-choice-window'
 import { buildBatchProxyFields } from '@/lib/account-proxy'
 import { isCooling } from '@/lib/account-health'
+import { accountConcurrency, inflightStatus } from '@/lib/inflight'
 import { isSIWCCredentialType } from '@/lib/siwc-login'
 import {
   assertCreate,
@@ -336,7 +337,7 @@ export default function Accounts() {
   const [groupIdFilter, setGroupIdFilter] = useState(GROUP_FILTER_ALL) // 三态 sentinel：all / ungrouped / String(groupId)
   const [enabledFilter, setEnabledFilter] = useState('all') // 'all' | 'true' | 'false'（管理面启停，与失效无关）
 
-  const { data, isLoading, isError, error } = useQuery({
+  const accountsQ = useQuery({
     queryKey: [
       'accounts',
       { kind, limit, offset, name, sort: activeSort ?? 'id', order, template_id: templateId === 'all' ? undefined : Number(templateId), enabled: enabledFilter === 'all' ? undefined : enabledFilter === 'true', group_id: groupFilterValue(groupIdFilter) },
@@ -355,6 +356,7 @@ export default function Accounts() {
       }),
     refetchInterval: 10_000,
   })
+  const { data, isLoading, isError, error } = accountsQ
   const templateFilter = useTemplateWindow(true, templateId)
   const completeCatalog = templateFilter.complete
   // Shared login accepts Codex OAuth / BPS device-code templates and SIWC templates.
@@ -366,6 +368,7 @@ export default function Accounts() {
   const groupFilter = useGroupWindow(true, groupIdFilter)
   const groupOptions = groupFilterOptions(groupFilter.rows)
   const rows = useMemo(() => data?.rows ?? [], [data?.rows])
+  const concurrencyStatus = inflightStatus(data?.inflight_status, accountsQ)
 
   // 行勾选（跨页保留，筛选/翻页后清空）——
   const [selected, setSelected] = useState<number[]>([])
@@ -1142,7 +1145,12 @@ export default function Accounts() {
       </ListToolbar>
 
       {/* 列设置（usage 列开关控制懒加载查询） */}
-      <div className="flex justify-end">
+      <div className="flex items-center justify-end gap-3">
+        {!isError && data && isColVisible('curConcurrency') && concurrencyStatus !== 'complete' && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {concurrencyStatus === 'partial' ? t('accounts.inflightPartial') : t('inflight.unavailable')}
+          </p>
+        )}
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="outline" size="sm"><SlidersHorizontal className="size-4" />{t('accounts.columnSettings')}</Button>} />
           <DropdownMenuContent align="end" className="w-48">
@@ -1234,7 +1242,7 @@ export default function Accounts() {
                       </TableCell>
                     )}
                     {isColVisible('maxConcurrency') && <TableCell className="text-right tabular-nums">{a.MaxConcurrency ?? 8}</TableCell>}
-                    {isColVisible('curConcurrency') && <TableCell className="text-right tabular-nums">{a.concurrency ?? 0}</TableCell>}
+                    {isColVisible('curConcurrency') && <TableCell className="text-right tabular-nums">{accountConcurrency(concurrencyStatus, a.concurrency)}</TableCell>}
                     {isColVisible('errRate') && <TableCell className="text-right tabular-nums">{formatPercent(a.err_rate)}</TableCell>}
                     {isColVisible('errCount') && <TableCell className="text-right tabular-nums">{a.err_count ?? 0}</TableCell>}
                     {isColVisible('costMultiplier') && (

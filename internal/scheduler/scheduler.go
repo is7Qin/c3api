@@ -1047,7 +1047,22 @@ func (s *Scheduler) InvalidateAllSyncCtx(ctx context.Context) error {
 	return s.reload(ctx)
 }
 
-// Runtime 供管理端展示运行时视图。快照未加载（启动中/首刷失败）→ 返回
+// RangeInFlightAccounts 只读已发布的本机账号正计数。按 ID 采样，跨组、跨出口不重复。
+// 未发布静态视图返回 false；成功空载时 byID 是非 nil 空表。
+func (s *Scheduler) RangeInFlightAccounts(emit func(id, n int64)) bool {
+	byID := s.view.Load().byIDReadOnly()
+	if byID == nil {
+		return false
+	}
+	for id, a := range byID {
+		if n := a.runtime.concurrency.Load(); n > 0 {
+			emit(id, n)
+		}
+	}
+	return true
+}
+
+// Runtime 供管理端展示本机运行时视图。快照未加载（启动中/首刷失败）→ 返回
 // false（同 Select 模式——裸断言在此 panic，Warn-and-serve 语义下管理端应见
 // 未就绪而非进程崩溃）。
 func (s *Scheduler) Runtime(accountID int64) (RuntimeInfo, bool) {
@@ -1095,8 +1110,7 @@ type AccountRuntime struct {
 	ErrCount       int
 }
 
-// Runtimes 全部账号运行时快照（overview 聚合面：账号健康分布/并发水位/err_top
-// 与账号列表运行时视图同源）。遍历 byID 快照 map（整体原子换入不可变）零锁；
+// Runtimes 本机全部账号运行时快照（与 Runtime 同源）。遍历 byID 快照 map 免锁；
 // 冷面调用（管理端聚合 + TTL 缓存摊薄），不涉请求热路径。快照未加载 → nil。
 func (s *Scheduler) Runtimes() []AccountRuntime {
 	v := s.view.Load()

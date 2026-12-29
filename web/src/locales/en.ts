@@ -453,9 +453,13 @@ export default {
     },
     "loginEntry": "Sign in"
   },
+  "inflight": {
+    "partial": "Incomplete data",
+    "unavailable": "Cluster concurrency temporarily unavailable"
+  },
   "dashboard": {
     "title": "Overview",
-    "subtitle": "Aggregated overview refreshes every 30s; live concurrency every 10s",
+    "subtitle": "The overview and cluster concurrency level refresh every 30s; cluster user rankings refresh every 10s",
     "loadFailedTitle": "Failed to load data",
     "loadFailedWarning": "Refresh failed — showing the last data",
     "summaryCards": {
@@ -482,18 +486,19 @@ export default {
       "groups": "Total groups",
       "users": "Total users"
     },
-    "waterTitle": "Concurrency level",
-    "waterDesc": "Current concurrency {{cur}} / total limit {{max}}",
+    "waterTitle": "Cluster account concurrency",
+    "waterDesc": "Cluster concurrency {{cur}} / combined account limit {{max}}",
+    "waterPartial": "Observed concurrency: {{cur}}. Actual concurrency may be higher.",
     "waterValue": "Level {{percent}}",
     "waterWarning": "— near the limit, consider scaling up",
     "resourcesTitle": "Resource totals",
     "trendTitle": "Traffic trend",
     "trendDesc": "Requests per day (browser timezone), last 7 days · Long-lived (WS) connections count one upstream round each, not one per connection",
     "trendEmpty": "No usage in this period",
-    "usersTopTitle": "Live concurrency top",
-    "usersTopDesc": "In-flight requests per user, refreshes every 10s (this instance)",
+    "usersTopTitle": "Top users by cluster concurrency",
+    "usersTopDesc": "Sampled in-flight requests per user across the cluster, refreshed every 10s",
     "usersTopEmpty": "No in-flight requests",
-    "usersTopLoadFailed": "Failed to load live concurrency",
+    "usersTopPartialEmpty": "There are too few samples to tell whether requests are in flight.",
     "otherRow": "Other users",
     "errTopTitle": "Top 5 error rates",
     "errTopDesc": "Accounts with the highest err_rate",
@@ -903,6 +908,7 @@ export default {
     "noTemplate": "Create a template first",
     "emptyTitle": "No accounts yet",
     "emptyDesc": "A template is required before creating an account",
+    "inflightPartial": "Cluster concurrency data is incomplete. Counts may be low; — means unknown.",
     "table": {
       "name": "Name",
       "template": "Template",
@@ -912,7 +918,7 @@ export default {
       "revision": "Rev.",
       "revisionHint": "Lifecycle revision (CAS generation; +1 on every lifecycle write)",
       "maxConcurrency": "Max concurrency",
-      "curConcurrency": "Current concurrency",
+      "curConcurrency": "Cluster concurrency",
       "errRate": "Error rate",
       "errCount": "Errors",
       "lastError": "Last error",

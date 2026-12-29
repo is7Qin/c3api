@@ -100,6 +100,13 @@ const (
 	Public  GroupVisibility = "public"
 )
 
+// Defines values for InflightStatus.
+const (
+	Complete    InflightStatus = "complete"
+	Partial     InflightStatus = "partial"
+	Unavailable InflightStatus = "unavailable"
+)
+
 // Defines values for ModelMappingEntryMode.
 const (
 	Explicit ModelMappingEntryMode = "explicit"
@@ -376,8 +383,12 @@ type AccountHealth struct {
 
 // AccountListResponse defines model for AccountListResponse.
 type AccountListResponse struct {
-	Rows  []AccountView `json:"rows"`
-	Total int64         `json:"total"`
+	// InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
+	// partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
+	// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+	InflightStatus InflightStatus `json:"inflight_status"`
+	Rows           []AccountView  `json:"rows"`
+	Total          int64          `json:"total"`
 }
 
 // AccountProxyIDs 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。
@@ -540,9 +551,11 @@ type AccountView struct {
 	// UpstreamCostMultiplier 采购成本倍率（正常值，1 = ×1，0 = 免费，上限 10 = ×10；API 边界与 basis points 换算——存储 25000 ↔ 显示 2.5；写面 PATCH /accounts/{id} 的 upstream_cost_multiplier 字段）；**非零值最小 0.0001（1bp）**：0 < v < 0.0001 无法用 basis point 表示 → 400（不静默舍成 0 = 免费）
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
-	Concurrency            *int64   `json:"concurrency,omitempty"`
-	ErrCount               *int     `json:"err_count,omitempty"`
-	ErrRate                *float64 `json:"err_rate,omitempty"`
+
+	// Concurrency 集群账号在途租约数；complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
+	Concurrency *int64   `json:"concurrency,omitempty"`
+	ErrCount    *int     `json:"err_count,omitempty"`
+	ErrRate     *float64 `json:"err_rate,omitempty"`
 
 	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 	Health *AccountHealth `json:"health,omitempty"`
@@ -831,6 +844,11 @@ type ImportResult struct {
 	// Updated 键存在更新凭据数（含命中已软删账号：换凭据 + 复活，同样计这里）
 	Updated int `json:"updated"`
 }
+
+// InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
+// partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
+// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+type InflightStatus string
 
 // ModelMappingEntry defines model for ModelMappingEntry.
 type ModelMappingEntry struct {

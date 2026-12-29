@@ -170,10 +170,8 @@ func (d *Discovery) Close(ctx context.Context) error {
 // ZREMRANGEBYSCORE 的 max 是闭区间 ⇒ 存活 = score > cutoff，这里用 `(` 前缀表达开
 // 区间），所以「这里返回空」等价于「下一个 tick 之后 ZSET 里也不会有别人」。
 //
-// 存在的唯一理由：需要问「现在还有谁在跑」而不是「本实例看到的 N」。当前唯一调用方
-// 是 `-migrate up` 的混合版本 preflight（cmd/server/migrate_preflight.go）——金额单位
-// 整体缩放必须先把所有实例缩到 0，而 Redis 心跳是仓库里唯一的在线实例事实源（没有
-// 版本注册表：main.go 的 version 不进 /healthz，心跳 member 也不带版本）。
+// 迁移停机闸门与集群在途观测都需要知道「现在还有谁在跑」，而不是本机冻结的成员集。
+// Redis 心跳是唯一的在线实例事实源，member 不带版本。
 //
 // 只读、无副作用；Redis 错误原样返回（由调用方决定 fail-open 还是 fail-closed——
 // 迁移场景必须 fail-closed，理由见调用点注释）。

@@ -453,9 +453,13 @@ export default {
     },
     "loginEntry": "登录"
   },
+  "inflight": {
+    "partial": "数据不完整",
+    "unavailable": "集群并发暂不可用"
+  },
   "dashboard": {
     "title": "总览",
-    "subtitle": "聚合总览每 30 秒刷新；实时并发每 10 秒刷新",
+    "subtitle": "总览和集群并发水位每 30 秒刷新；集群用户并发排行每 10 秒刷新",
     "loadFailedTitle": "数据加载失败",
     "loadFailedWarning": "刷新失败，正在显示上一次数据",
     "summaryCards": {
@@ -482,18 +486,19 @@ export default {
       "groups": "分组总数",
       "users": "用户总数"
     },
-    "waterTitle": "并发水位",
-    "waterDesc": "当前并发 {{cur}} / 总上限 {{max}}",
+    "waterTitle": "集群账号并发水位",
+    "waterDesc": "集群并发 {{cur}} / 账号上限合计 {{max}}",
+    "waterPartial": "已观测并发 {{cur}}，实际并发可能更高",
     "waterValue": "水位 {{percent}}",
     "waterWarning": "— 接近上限，建议扩容",
     "resourcesTitle": "资源总数",
     "trendTitle": "流量趋势",
     "trendDesc": "近 7 天每日请求量（浏览器时区）· 长连接（WS）每轮上游调用计一次，与连接数不同",
     "trendEmpty": "该时段暂无用量",
-    "usersTopTitle": "实时并发排行",
-    "usersTopDesc": "每用户实时在途请求（每 10 秒刷新；本实例视角）",
+    "usersTopTitle": "集群用户并发排行",
+    "usersTopDesc": "按用户汇总集群在途请求采样，每 10 秒刷新",
     "usersTopEmpty": "暂无在途请求",
-    "usersTopLoadFailed": "实时并发加载失败",
+    "usersTopPartialEmpty": "现有样本不足以判断集群是否有在途请求",
     "otherRow": "其他用户",
     "errTopTitle": "错误率排行 Top 5",
     "errTopDesc": "err_rate 最高的账号",
@@ -903,6 +908,7 @@ export default {
     "noTemplate": "请先创建模板",
     "emptyTitle": "暂无账号",
     "emptyDesc": "创建账号前需先有模板",
+    "inflightPartial": "集群并发数据不完整，数值可能偏低，— 表示未知",
     "table": {
       "name": "名称",
       "template": "模板",
@@ -912,7 +918,7 @@ export default {
       "revision": "代际",
       "revisionHint": "生命周期代际（CAS 版本；每次生命周期写入 +1）",
       "maxConcurrency": "最大并发",
-      "curConcurrency": "当前并发",
+      "curConcurrency": "集群并发",
       "errRate": "错误率",
       "errCount": "错误数",
       "lastError": "最近错误",

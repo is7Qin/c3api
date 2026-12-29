@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,9 +14,70 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// /api/admin/users-top 数据源（spec 2026-08-14）：Auth.InFlightUsers 只读
-// 访问器——acquire/release 后反映在途数（gateSnapshot 原子换入，store.Load()
-// 零锁遍历）；含 0 值条目（过滤由 handler 做）；跨 reload 在途继承不丢。
+func TestRangeInFlightUsers(t *testing.T) {
+	keys := &mutKeyLoader{}
+	org := &fakeOrgMembershipLoader{err: context.Canceled}
+	a := NewAuthWithMembership(keys, noopUserLoader{}, nil, org, nil, true)
+	sample := func(want ...[2]int64) bool {
+		t.Helper()
+		var got [][2]int64
+		ok := a.RangeInFlightUsers(func(id, n int64) { got = append(got, [2]int64{id, n}) })
+		require.Equal(t, want, got)
+		return ok
+	}
+	require.False(t, sample())
+	a.SetInstancesProvider(fakeInstances(2))
+	require.False(t, sample())
+	require.ErrorIs(t, a.Reload(t.Context()), context.Canceled)
+	require.False(t, sample())
+	org.err = nil
+	require.NoError(t, a.Reload(t.Context()))
+	require.True(t, sample())
+
+	first, second := activeKey(1, 42, 10), activeKey(2, 42, 20)
+	keys.keys = map[string]domain.KeyMeta{"k1": first, "k2": second, "idle": activeKey(3, 43, 10)}
+	require.NoError(t, a.Reload(t.Context()))
+	l1, ok := a.Acquire(first)
+	require.True(t, ok)
+	l2, ok := a.Acquire(second)
+	require.True(t, ok)
+	require.True(t, sample([2]int64{42, 2}))
+	require.NoError(t, a.Reload(t.Context()))
+	require.True(t, sample([2]int64{42, 2}))
+	org.err = context.Canceled
+	require.ErrorIs(t, a.Reload(t.Context()), context.Canceled)
+	require.True(t, sample([2]int64{42, 2}))
+	a.Release(first, l1)
+	a.Release(second, l2)
+	require.True(t, sample())
+}
+
+func BenchmarkInFlightUsers(b *testing.B) {
+	const size = 50_000
+	keys := make(map[string]domain.KeyMeta, size)
+	for i := 1; i <= size; i++ {
+		keys[strconv.Itoa(i)] = activeKey(int64(i), int64(i), 10)
+	}
+	a := NewAuth(noopKeyLoader{keys: keys}, noopUserLoader{}, nil, nil, true)
+	require.NoError(b, a.Reload(b.Context()))
+	for _, active := range []int{50, size} {
+		b.Run(strconv.Itoa(active), func(b *testing.B) {
+			for id, c := range a.gate.store.Load().users {
+				c.Store(0)
+				if id%int64(size/active) == 0 {
+					c.Store(1)
+				}
+			}
+			var total int64
+			for b.Loop() {
+				a.RangeInFlightUsers(func(_, n int64) { total += n })
+			}
+			require.Equal(b, int64(b.N*active), total)
+		})
+	}
+}
+
+// Auth.InFlightUsers 保留本机全量（含 0）只读契约，跨 reload 继承在途数。
 func TestAuthInFlightUsersAcquireRelease(t *testing.T) {
 	loader := &mutKeyLoader{keys: map[string]domain.KeyMeta{
 		"k1": activeKeyWithMax(1, 1, 10), // user 1, user 上限 10
@@ -28,7 +90,7 @@ func TestAuthInFlightUsersAcquireRelease(t *testing.T) {
 	m1 := domain.KeyMeta{KeyID: 1, UserID: 1, UserMaxConc: 10, KeyMaxConc: 10,
 		KeyStatus: domain.KeyStatusActive, UserStatus: domain.UserStatusActive}
 
-	// 初始无在途：全部 0（访问器含 0 值条目——过滤由 handler 做）。
+	// 初始无在途：全部 0（访问器保留 0 值条目）。
 	got := a.InFlightUsers()
 	require.Len(t, got, 3, "快照 3 用户全在 map（含 0 在途）")
 	require.Equal(t, int64(0), got[1])

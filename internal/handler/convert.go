@@ -136,9 +136,9 @@ func supplierUserIDPtr(uid int64) *int64 {
 
 // toAPIAccountView 账号运行时视图 → 契约类型（AccountView 是平铺结构，
 // 非 allOf 嵌入：所有 Account 字段内联 + concurrency/err_rate/err_count）。
-func toAPIAccountView(scope domain.AccountScope, v *service.AccountView) AccountView {
+func toAPIAccountView(scope domain.AccountScope, v *service.AccountView, snap domain.InflightSnapshot) AccountView {
 	base := toAPIAccount(scope, v.Account)
-	return AccountView{
+	out := AccountView{
 		ID:         base.ID,
 		Name:       base.Name,
 		TemplateID: base.TemplateID,
@@ -165,10 +165,13 @@ func toAPIAccountView(scope domain.AccountScope, v *service.AccountView) Account
 		CreatedAt:              base.CreatedAt,
 		UpdatedAt:              base.UpdatedAt,
 		Health:                 toAPIAccountHealth(v.Health), // 冷却明细（nil = 无健康记录）
-		Concurrency:            &v.Concurrency,
 		ErrRate:                &v.ErrRate,
 		ErrCount:               &v.ErrCount,
 	}
+	if n, ok := snap.AccountCount(v.ID); ok {
+		out.Concurrency = &n
+	}
+	return out
 }
 
 // toAPIAccountHealth 账号级冷却明细 → 契约类型（spec 2026-11-14 §3.3）。

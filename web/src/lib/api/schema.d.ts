@@ -3085,7 +3085,7 @@ export interface paths {
          *     今日汇总（请求浏览器时区日界，缺省 UTC；cost 单位 ÷1e9 → USD，与价格
          *     API 口径一致）；trend = 近 N 天日桶（SQL 侧按请求时区日界分组；
          *     DST/半小时时区扫描原始明细、窗口超保留期支持范围 → 400；days 上限
-         *     30）；accounts = 账号健康分布 + 并发水位（调度器快照同源）；err_top =
+         *     30）；accounts = 账号健康分布 + 并发水位（集群在途数和观测状态不走 30s 缓存）；err_top =
          *     账号维度 err_rate Top5（调度器 EWMA，name = 账号名）；alerts = billing
          *     游标积压观测（lag 族，注入面读取）。
          */
@@ -3106,11 +3106,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 实时在途并发排行 TopN（本实例视角）
-         * @description 实时并发排行：读门禁快照在途计数（Auth.InFlightUsers 只读访问器——
-         *     零锁零热路径），过滤 0 → 降序 → TopN + other 归并（其余在途用户合计，
-         *     非伪用户条目）；email = TopN user_id 一次 IN 查询回填。内部 TTL 2s 缓存
-         *     （top 并入缓存键）。多实例部署下为**本实例**在途并发（各实例独立计数）。
+         * 集群用户在途并发排行 TopN
+         * @description 按用户汇总集群门禁在途数，再按正计数降序、同分按 user_id 升序取 TopN。
+         *     other_concurrency 为其余用户在途数之和；只为榜内用户批量查询邮箱。
+         *     与账号在途数共享 2s 集群观测，但用户门禁与账号租约的计数不必相等。
          */
         get: operations["GetAdminUsersTop"];
         put?: never;
@@ -4493,7 +4492,10 @@ export interface components {
             routes?: number;
         };
         AccountView: components["schemas"]["Account"] & {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 集群账号在途租约数；complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
+             */
             concurrency?: number;
             /** Format: double */
             err_rate?: number;
@@ -4986,7 +4988,15 @@ export interface components {
             total: number;
             rows: components["schemas"]["Template"][];
         };
+        /**
+         * @description 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
+         *     partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
+         *     混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+         * @enum {string}
+         */
+        InflightStatus: "complete" | "partial" | "unavailable";
         AccountListResponse: {
+            inflight_status: components["schemas"]["InflightStatus"];
             /** Format: int64 */
             total: number;
             rows: components["schemas"]["AccountView"][];
@@ -7114,8 +7124,9 @@ export interface components {
             /** Format: int64 */
             ttft_p99_ms: number;
         };
-        /** @description 账号健康分布（两轴三桶：手动停用 / 运行时失效 / 正常服务；调度器快照同源——与账号列表运行时视图一致）+ 并发水位 */
+        /** @description 账号健康分布及并发上限取调度器快照；当前在途数取集群观测，不按分组筛选。 */
         OverviewAccounts: {
+            inflight_status: components["schemas"]["InflightStatus"];
             /** @description 正常服务（enabled 且未失效） */
             active: number;
             /** @description 运行时失效（enabled 且 failed_at 置位） */
@@ -7124,7 +7135,7 @@ export interface components {
             disabled: number;
             /**
              * Format: int64
-             * @description 在途并发合计
+             * @description 集群账号在途租约数合计；partial 为部分合计，unavailable 时 0 仅作占位
              */
             concurrency: number;
             /** @description 并发上限合计（水位 = concurrency / max_concurrency） */
@@ -7182,8 +7193,9 @@ export interface components {
              */
             concurrency: number;
         };
-        /** @description 实时并发排行（本实例视角；TopN + other 归并） */
+        /** @description 集群在途排行；partial 时排名与其余合计仅基于有效样本，unavailable 时以空榜和 0 占位。 */
         UsersTopResponse: {
+            inflight_status: components["schemas"]["InflightStatus"];
             users: components["schemas"]["UsersTopEntry"][];
             /**
              * Format: int64

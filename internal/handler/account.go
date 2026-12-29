@@ -97,10 +97,11 @@ func (h *AdminAPI) GetAccounts(w http.ResponseWriter, r *http.Request, params Ge
 	}
 	out := make([]AccountView, 0, len(rows))
 	scope := domain.AccountScopeFrom(r.Context())
+	snap := h.inflight(r.Context())
 	for _, v := range rows {
-		out = append(out, toAPIAccountView(scope, v))
+		out = append(out, toAPIAccountView(scope, v, snap))
 	}
-	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out})
+	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out, InflightStatus: InflightStatus(snap.Status())})
 }
 
 // GetAccountsId 账号详情（ServerInterface）。

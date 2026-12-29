@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -86,6 +87,11 @@ func overviewSeedBuckets(t *testing.T, repos *repository.Repository, buckets ...
 type stubSched struct{ rt []scheduler.AccountRuntime }
 
 func (s stubSched) Runtime(id int64) (scheduler.RuntimeInfo, bool) {
+	for _, rt := range s.rt {
+		if rt.AccountID == id {
+			return scheduler.RuntimeInfo{Concurrency: rt.Concurrency, ErrRate: rt.ErrRate, ErrCount: rt.ErrCount}, true
+		}
+	}
 	return scheduler.RuntimeInfo{}, false
 }
 func (s stubSched) Runtimes() []scheduler.AccountRuntime { return s.rt }
@@ -96,6 +102,7 @@ type countingStore struct {
 	service.Store
 	statAggs   atomic.Int64 // SummarizeStats + ScanStatsDays + CountOverviewResources
 	emailCalls atomic.Int64 // ListUserEmails
+	onEmail    func([]int64)
 }
 
 func (c *countingStore) SummarizeStatsCube(ctx context.Context, from, to time.Time, groupID int64, zone *time.Location) (*repository.StatSummary, error) {
@@ -120,6 +127,9 @@ func (c *countingStore) CountOverviewResources(ctx context.Context) (*repository
 }
 func (c *countingStore) ListUserEmails(ctx context.Context, ids []int64) (map[int64]string, error) {
 	c.emailCalls.Add(1)
+	if c.onEmail != nil {
+		c.onEmail(ids)
+	}
 	return c.Store.ListUserEmails(ctx, ids)
 }
 
@@ -203,9 +213,13 @@ func TestPGOverviewSummaryAndTrend(t *testing.T) {
 		{AccountID: 3, Name: "account-03", Status: domain.StatusActive, Enabled: false, MaxConcurrency: 5, Concurrency: 0, ErrRate: 0, ErrCount: 0},
 		{AccountID: 4, Name: "account-04", Status: domain.StatusDisabled, Enabled: false, MaxConcurrency: 8, Concurrency: 0, ErrRate: 0.09, ErrCount: 3},
 	}}
-	_, router := overviewPGRouter(t, repos, sched, OpsOptions{
+	h, router := overviewPGRouter(t, repos, sched, OpsOptions{
+		Inflight: func(context.Context) domain.InflightSnapshot {
+			return domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, nil, map[int64]int64{1: 5, 2: 2})
+		},
 		BillingAlerts: func() BillingAlerts { return BillingAlerts{LagMs: 12345, UnbilledRows: 123, QuarantinedRows: 2} },
 	})
+	h.now = func() time.Time { return now }
 
 	w := router("GET", "/api/admin/overview")
 	require.Equal(t, http.StatusOK, w.Code)
@@ -261,7 +275,8 @@ func TestPGOverviewSummaryAndTrend(t *testing.T) {
 	require.Equal(t, 2, resp.Accounts.Disabled)
 	// 完备性不变量：三桶互斥完备，求和 == 快照（已分组账号）条数
 	require.Equal(t, len(sched.rt), resp.Accounts.Active+resp.Accounts.Failed+resp.Accounts.Disabled)
-	require.Equal(t, int64(4), resp.Accounts.Concurrency)
+	require.Equal(t, "complete", string(resp.Accounts.InflightStatus))
+	require.Equal(t, int64(7), resp.Accounts.Concurrency, "集群在途数，不是本机 3+1")
 	require.Equal(t, 43, resp.Accounts.MaxConcurrency)
 
 	// err_top：账号维度 err_rate 降序 Top5（0 率账号排除；name = 账号名）
@@ -365,7 +380,10 @@ func TestPGOverviewCacheHit(t *testing.T) {
 		overviewBucket(day0.Add(3*time.Hour), 7, 10, 1, 100, 50, 150, 0, 100_000),
 	)
 	cnt := &countingStore{Store: repos}
-	_, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{})
+	until := day0.Add(2 * time.Second)
+	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, nil, map[int64]int64{1: 7})
+	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
+	h.now = func() time.Time { return day0 }
 
 	w := router("GET", "/api/admin/overview")
 	require.Equal(t, http.StatusOK, w.Code)
@@ -374,12 +392,33 @@ func TestPGOverviewCacheHit(t *testing.T) {
 	aggs := cnt.statAggs.Load()
 	require.Equal(t, int64(3), aggs, "首次调用 = summary+trend+resources 三次聚合")
 
-	// TTL 内二次调用：缓存命中 → 零聚合（statAggs 不变），响应一致
+	// 慢面按值缓存；实时数与状态只写响应副本，换代不刷新慢面的 TTL。
+	require.EqualValues(t, 7, first.Accounts.Concurrency)
+	require.Equal(t, 30*time.Second, h.overviewCache.ttl)
+	require.Len(t, h.overviewCache.items, 1)
+	cached := maps.Clone(h.overviewCache.items)
+	for _, it := range cached {
+		base := it.value.(OverviewResponse)
+		require.Zero(t, base.Accounts.Concurrency)
+		require.Empty(t, base.Accounts.InflightStatus)
+	}
+	snap = domain.NewInflightSnapshot(2, until, domain.InflightPartial, nil, map[int64]int64{1: 2})
 	w = router("GET", "/api/admin/overview")
 	var second OverviewResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &second))
 	require.Equal(t, aggs, cnt.statAggs.Load(), "TTL 内二次调用零聚合")
 	require.Equal(t, first.Summary.Requests, second.Summary.Requests)
+	require.Equal(t, int64(2), second.Accounts.Concurrency, "30s 内也要看到换代后的在途数")
+	require.Equal(t, "partial", string(second.Accounts.InflightStatus))
+	snap = domain.NewInflightSnapshot(3, until, domain.InflightUnavailable, nil, nil)
+	w = router("GET", "/api/admin/overview")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &second))
+	require.Zero(t, second.Accounts.Concurrency)
+	require.Equal(t, "unavailable", string(second.Accounts.InflightStatus))
+	require.Equal(t, first.Summary, second.Summary)
+	require.Equal(t, aggs, cnt.statAggs.Load())
+	require.Equal(t, cached, h.overviewCache.items)
 
 	// 不同参数 → 缓存键分离 → 重新聚合
 	w = router("GET", "/api/admin/overview?days=2")
@@ -417,10 +456,15 @@ func TestPGOverviewCacheDayRollover(t *testing.T) {
 }
 
 func TestPGUsersTopTopNOtherAndEmail(t *testing.T) {
-	repos := overviewPGTestDB(t, time.Now().UTC().Truncate(24*time.Hour), time.Now().UTC().Truncate(24*time.Hour).Add(24*time.Hour))
-	seedUsersPG(t, repos, 4)                                    // u1..u4@x.test
-	inflight := map[int64]int64{1: 12, 2: 9, 3: 5, 4: 2, 99: 1} // 99 = 不存在用户 → email 空串
-	_, router := overviewPGRouter(t, repos, stubSched{}, OpsOptions{InFlightUsers: func() map[int64]int64 { return inflight }})
+	repos, _ := probePGBase(t)
+	seedUsersPG(t, repos, 4)
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	// 两地第一名各 5，第二名同为用户 3；合并后 4+4 反超。99 不存在。
+	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 5, 2: 5, 3: 4 + 4, 4: 2, 99: 1}, nil)
+	var queried []int64
+	cnt := &countingStore{Store: repos, onEmail: func(ids []int64) { queried = ids }}
+	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
+	h.now = func() time.Time { return now }
 
 	// 缺省 top=20 → 全部在途（过滤 0），降序；other = 0
 	w := router("GET", "/api/admin/users-top")
@@ -428,10 +472,9 @@ func TestPGUsersTopTopNOtherAndEmail(t *testing.T) {
 	var resp UsersTopResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Len(t, resp.Users, 5)
-	require.Equal(t, int64(12), resp.Users[0].Concurrency)
-	require.Equal(t, "u1@x.test", resp.Users[0].Email)
-	require.Equal(t, int64(9), resp.Users[1].Concurrency)
-	require.Equal(t, "u2@x.test", resp.Users[1].Email)
+	require.Equal(t, UsersTopEntry{UserId: 3, Email: "u3@x.test", Concurrency: 8}, resp.Users[0])
+	require.Equal(t, UsersTopEntry{UserId: 1, Email: "u1@x.test", Concurrency: 5}, resp.Users[1])
+	require.Equal(t, UsersTopEntry{UserId: 2, Email: "u2@x.test", Concurrency: 5}, resp.Users[2])
 	require.Equal(t, int64(1), resp.Users[4].Concurrency)
 	require.Equal(t, int64(99), resp.Users[4].UserId)
 	require.Equal(t, "", resp.Users[4].Email, "缺失用户 email 空串兜底")
@@ -441,25 +484,42 @@ func TestPGUsersTopTopNOtherAndEmail(t *testing.T) {
 	w = router("GET", "/api/admin/users-top?top=2")
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Len(t, resp.Users, 2)
-	require.Equal(t, int64(12), resp.Users[0].Concurrency)
-	require.Equal(t, int64(9), resp.Users[1].Concurrency)
+	require.Equal(t, int64(8), resp.Users[0].Concurrency)
+	require.Equal(t, int64(5), resp.Users[1].Concurrency)
 	require.Equal(t, int64(8), resp.OtherConcurrency)
+	require.Equal(t, []int64{3, 1}, queried, "只批量查榜内邮箱")
+	require.EqualValues(t, 2, cnt.emailCalls.Load())
 
-	// top=500 → 钳制 100（数据 5 条全出）；top=0 → 回落缺省 20
-	w = router("GET", "/api/admin/users-top?top=500")
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Len(t, resp.Users, 5)
-	w = router("GET", "/api/admin/users-top?top=0")
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Len(t, resp.Users, 5)
+	// 换代后相同 top 也不能复用旧榜；用超过上限的数据验证钳制。
+	users := make(map[int64]int64)
+	for id := int64(1); id <= 101; id++ {
+		users[id] = 1
+	}
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, users, nil)
+	for _, tc := range []struct {
+		query string
+		n     int
+	}{{"", 20}, {"?top=0", 20}, {"?top=500", 100}} {
+		w = router("GET", "/api/admin/users-top"+tc.query)
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		require.Equal(t, "partial", string(resp.InflightStatus))
+		require.Len(t, resp.Users, tc.n)
+		require.Len(t, queried, tc.n)
+		require.EqualValues(t, 101-tc.n, resp.OtherConcurrency)
+	}
+	require.EqualValues(t, 4, cnt.emailCalls.Load())
+	require.Len(t, h.usersTopCache.items, 3, "缓存仅按归一化 top 分槽，不累计历史代")
 }
 
 func TestPGUsersTopCacheHitAndEmpty(t *testing.T) {
-	repos := overviewPGTestDB(t, time.Now().UTC().Truncate(24*time.Hour), time.Now().UTC().Truncate(24*time.Hour).Add(24*time.Hour))
+	repos, _ := probePGBase(t)
 	seedUsersPG(t, repos, 3)
-	inflight := map[int64]int64{1: 12, 2: 9, 3: 5}
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	until := now.Add(2 * time.Second)
+	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, map[int64]int64{1: 12, 2: 9, 3: 5}, nil)
 	cnt := &countingStore{Store: repos}
-	_, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{InFlightUsers: func() map[int64]int64 { return inflight }})
+	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
+	h.now = func() time.Time { return now }
 
 	w := router("GET", "/api/admin/users-top")
 	require.Equal(t, http.StatusOK, w.Code)
@@ -468,18 +528,89 @@ func TestPGUsersTopCacheHitAndEmpty(t *testing.T) {
 	require.Len(t, resp.Users, 3)
 	require.Equal(t, int64(1), cnt.emailCalls.Load(), "首次调用一次 IN 查询")
 
-	// TTL 内二次调用 → 缓存命中 → 零 email 查询（快照遍历 + IN 均摊薄）
+	// 同代命中，不查邮箱，不延长 TTL。
+	require.Equal(t, "complete", string(resp.InflightStatus))
+	cached := maps.Clone(h.usersTopCache.items)
+	now = until.Add(-time.Nanosecond)
 	w = router("GET", "/api/admin/users-top")
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, int64(1), cnt.emailCalls.Load(), "TTL 内二次调用零查询")
 	require.Len(t, resp.Users, 3)
 
-	// 无在途（全 0）→ 空列表 + other 0（0 过滤；未装配注入面 = 空）
-	_, router2 := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{})
-	w = router2("GET", "/api/admin/users-top")
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Empty(t, resp.Users)
-	require.Equal(t, int64(0), resp.OtherConcurrency)
+	now = until // 取到快照后、响应前恰好过期，命中也不能返回旧榜或重查邮箱。
+	w = router("GET", "/api/admin/users-top")
+	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, w.Body.String())
+	require.Equal(t, cached, h.usersTopCache.items)
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightUnavailable, nil, nil)
+	w = router("GET", "/api/admin/users-top")
+	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, w.Body.String())
+	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightComplete, nil, nil)
+	w = router("GET", "/api/admin/users-top")
+	require.JSONEq(t, `{"inflight_status":"complete","users":[],"other_concurrency":0}`, w.Body.String())
+	require.EqualValues(t, 1, cnt.emailCalls.Load(), "空榜不查邮箱")
+}
+
+func TestPGUsersTopSlowGeneration(t *testing.T) {
+	repos, _ := probePGBase(t)
+	seedUsersPG(t, repos, 2)
+	started := make(chan struct{})
+	barrier, resume := context.WithTimeout(t.Context(), 5*time.Second)
+	defer resume()
+	cnt := &countingStore{Store: repos, onEmail: func(ids []int64) {
+		if len(ids) == 1 && ids[0] == 1 {
+			close(started)
+			<-barrier.Done()
+		}
+	}}
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 4, 2: 3}, nil)
+	reads := 0
+	h, get := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot {
+		reads++
+		return snap
+	}})
+	h.now = func() time.Time { return now }
+	const path = "/api/admin/users-top?top=1"
+	old := make(chan *httptest.ResponseRecorder, 1)
+	go func() { old <- get("GET", path) }()
+	select {
+	case <-started:
+	case <-barrier.Done():
+		t.Fatal("old generation did not reach email lookup")
+	}
+	now = now.Add(9 * time.Second) // 旧请求仍在等邮箱，已超过 6s 报告 TTL + 2s 共享窗口。
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{2: 7}, nil)
+	current := get("GET", path)
+	require.NoError(t, barrier.Err(), "新代不等待旧代查询")
+	resume()
+	late := <-old
+	require.Equal(t, http.StatusOK, late.Code)
+	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, late.Body.String())
+	require.Equal(t, http.StatusOK, current.Code)
+	require.Contains(t, current.Body.String(), `"user_id":2`)
+	require.JSONEq(t, current.Body.String(), get("GET", path).Body.String(), "旧代慢查询不能冒用新代")
+	require.EqualValues(t, 2, cnt.emailCalls.Load(), "旧代不能挤掉同代缓存")
+
+	// 新一轮读数到达时仅剩 500ms，即便没有其他请求换代，邮箱返回时也不能重新起算 TTL。
+	cached := maps.Clone(h.usersTopCache.items)
+	now = now.Add(2 * time.Second)
+	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{1: 5, 2: 4}, nil)
+	now = now.Add(1500 * time.Millisecond)
+	cnt.onEmail = func([]int64) { now = now.Add(500 * time.Millisecond) }
+	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, get("GET", path).Body.String())
+	require.Equal(t, cached, h.usersTopCache.items, "过期响应不落缓存")
+	require.Equal(t, 4, reads, "不额外读聚合")
+	require.EqualValues(t, 3, cnt.emailCalls.Load(), "不补查邮箱")
+
+	// 邮箱查询本身失败时，观测过期不能把原有服务错误吞成 200。
+	snap = domain.NewInflightSnapshot(4, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 1}, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cnt.onEmail = func([]int64) { now = now.Add(2 * time.Second); cancel() }
+	w := httptest.NewRecorder()
+	h.GetAdminUsersTop(w, httptest.NewRequestWithContext(ctx, "GET", path, nil), GetAdminUsersTopParams{Top: new(1)})
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.Equal(t, cached, h.usersTopCache.items)
 }
 
 // TestPGOverviewTrendUTCDayBoundary 非 UTC 会话日界回归：trend

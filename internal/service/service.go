@@ -525,8 +525,7 @@ type Publisher interface {
 	Publish(ctx context.Context, ch notify.Change) error
 }
 
-// RuntimeProvider 由 scheduler 实现，供账号运行时视图（Runtimes = overview
-// 聚合面：账号健康分布/并发水位/err_top 与列表运行时视图同源）。
+// RuntimeProvider 由 scheduler 实现，供列表读取错误率、总览聚合健康分布、并发上限与 err_top。
 type RuntimeProvider interface {
 	Runtime(accountID int64) (scheduler.RuntimeInfo, bool)
 	Runtimes() []scheduler.AccountRuntime

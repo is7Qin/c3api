@@ -17,7 +17,7 @@ import (
 
 // GET /api/admin/overview 管理端总览（spec 2026-08-14）：一站式聚合端点——
 // summary（今日请求浏览器时区日界，cost 单位 /1e9 → USD）+ trend（近 N 天日
-// 桶，SQL 侧按请求时区分组）+ accounts（调度器快照健康分布/并发水位）+
+// 桶，SQL 侧按请求时区分组）+ accounts（调度器健康分布/上限、集群在途数）+
 // resources（三表冷面 count）+ err_top（账号维度 EWMA Top5）+ alerts（billing
 // 游标积压 lag 族注入面）。全冷面（聚合查询 + 快照遍历）；内部 TTL 30s 缓存，
 // 键含 days/group_id + 请求时区规范名 + 该时区日界（summary"今日"跨午夜滚转
@@ -39,17 +39,21 @@ func (h *AdminAPI) GetAdminOverview(w http.ResponseWriter, r *http.Request, para
 	groupID := httpface.Deref(params.GroupId)
 	day := dayStart(h.now(), zone) // 缓存键与聚合区间同一日界源（请求时区）
 	key := fmt.Sprintf("o:%d:%d:%s:%s", days, groupID, zone.String(), day.Format("2006-01-02"))
-	if v, ok := h.overviewCache.get(key); ok {
-		httpface.WriteJSON(w, http.StatusOK, v)
-		return
+	v, _ := h.overviewCache.get(key)
+	resp, ok := v.(OverviewResponse)
+	if !ok {
+		data, err := h.svc.Overview(r.Context(), day, days, groupID, zone)
+		if err != nil {
+			httpface.WriteServiceErr(w, err)
+			return
+		}
+		resp = overviewResponse(data, h.ops.BillingAlerts)
+		h.overviewCache.set(key, resp)
 	}
-	data, err := h.svc.Overview(r.Context(), day, days, groupID, zone)
-	if err != nil {
-		httpface.WriteServiceErr(w, err)
-		return
-	}
-	resp := overviewResponse(data, h.ops.BillingAlerts)
-	h.overviewCache.set(key, resp)
+	// 慢聚合按值缓存；每次只更新响应副本，不把 2s 观测延长到 30s。
+	snap := h.inflight(r.Context())
+	resp.Accounts.Concurrency = snap.AccountTotal()
+	resp.Accounts.InflightStatus = InflightStatus(snap.Status())
 	httpface.WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -108,7 +112,6 @@ func overviewResponse(d *service.OverviewData, alerts func() BillingAlerts) Over
 			Active:         d.Accounts.Active,
 			Failed:         d.Accounts.Failed,
 			Disabled:       d.Accounts.Disabled,
-			Concurrency:    d.Accounts.Concurrency,
 			MaxConcurrency: int(d.Accounts.MaxConcurrency),
 		},
 		Resources: OverviewResources{

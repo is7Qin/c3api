@@ -5,9 +5,11 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"time"
 
+	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -45,10 +47,8 @@ type StatsProvider interface {
 type OpsOptions struct {
 	Workers   []StatsProvider
 	Snapshots func() []SnapshotState // nil = 快照区返回空
-	// InFlightUsers 实时在途并发快照提供面（/api/admin/users-top；实现 =
-	// proxy.Auth.InFlightUsers——门禁快照只读访问器，零锁冷面。nil = 未装配 →
-	// 端点返回空列表）。
-	InFlightUsers func() map[int64]int64
+	// Inflight 账号列表、总览和用户排行共享的集群在途观测。未装配即不可用。
+	Inflight func(context.Context) domain.InflightSnapshot
 	// BillingAlerts 计费告警面（/api/admin/overview alerts 段；实现 = billing
 	// 游标消费者 lag 族观测直读（ledger-cursor）。nil = 未装配 → alerts 全零）。
 	BillingAlerts func() BillingAlerts
@@ -80,6 +80,13 @@ type OpsOptions struct {
 	AttemptSampling func() int64
 	// Log fan-out 未知上游错误 Warn（nil = 静默；生产由组合根注入）。
 	Log *logx.Logger
+}
+
+func (h *AdminAPI) inflight(ctx context.Context) domain.InflightSnapshot {
+	if h.ops.Inflight == nil {
+		return domain.InflightSnapshot{}
+	}
+	return h.ops.Inflight(ctx)
 }
 
 // BillingAlerts overview.alerts 数据（billing 游标积压 lag 族三真值原样直出

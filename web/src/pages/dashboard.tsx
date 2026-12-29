@@ -7,6 +7,7 @@ import { motion } from 'framer-motion'
 import { Activity, AlertTriangle, Boxes, Coins, FolderOpen, PowerOff, Users, Zap } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import type { DynamicKey } from '@/lib/i18n'
+import { inflightStatus } from '@/lib/inflight'
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from 'recharts'
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
 import { api } from '@/App'
@@ -41,8 +42,7 @@ function formatCompact(n: number): string {
 
 export default function Dashboard() {
   const { t } = useTranslation()
-  // 总览聚合面 30s 轮询（服务端 TTL 30s 缓存）+ 实时并发排行 10s 轮询（服务端
-  // TTL 2s 缓存）——两端点轮询频率各自独立（spec 2026-08-14 §3）。
+  // 总览和用户排行独立轮询，分别判断各次响应的集群观测状态。
   const overviewQ = useQuery({ queryKey: ['overview', browserTimeZone()], queryFn: () => api.getOverview({ timezone: browserTimeZone() }), refetchInterval: 30_000 })
   const usersTopQ = useQuery({ queryKey: ['users-top'], queryFn: () => api.getUsersTop(), refetchInterval: 10_000 })
 
@@ -54,10 +54,11 @@ export default function Dashboard() {
     disabled: accounts?.disabled ?? 0,
   } as const
 
-  // 并发水位：concurrency / max_concurrency 合计（服务端聚合）。
-  const totalCur = accounts?.concurrency ?? 0
-  const totalMax = accounts?.max_concurrency ?? 0
-  const water = totalMax > 0 ? Math.min(totalCur / totalMax, 1) : 0
+  // 部分样本只能给出已观测量，不能据此判断水位。
+  const waterStatus = inflightStatus(accounts?.inflight_status, overviewQ)
+  const water = waterStatus === 'complete' && accounts
+    ? (accounts.max_concurrency > 0 ? Math.min(accounts.concurrency / accounts.max_concurrency, 1) : 0)
+    : null
 
   // err_rate Top 5（账号维度，服务端排序）。
   const errData: ErrRow[] = (ov?.err_top ?? []).map(e => ({
@@ -75,7 +76,7 @@ export default function Dashboard() {
     tokens: d.tokens,
   }))
 
-  // 实时并发排行（本实例视角）+ other 归并。
+  const topStatus = inflightStatus(usersTopQ.data?.inflight_status, usersTopQ)
   const usersTop = usersTopQ.data?.users ?? []
   const otherConc = usersTopQ.data?.other_concurrency ?? 0
 
@@ -124,8 +125,7 @@ export default function Dashboard() {
     { key: 'users', labelKey: 'dashboard.totalCards.users', value: ov?.resources.users ?? 0, icon: Users },
   ] as const
 
-  // 首次加载失败（无数据）仍整页错误；轮询失败（有数据——isRefetchError）保留
-  // 上一次数据继续渲染 + 顶部警示条（瞬态刷新失败不整页替换，至多一个轮询周期自愈）。
+  // 总览首次加载失败仍整页报错；轮询失败时保留水位以外的总览数据。
   if (overviewQ.isError && !overviewQ.isRefetchError) {
     return (
       <Alert variant="destructive">
@@ -315,29 +315,23 @@ export default function Dashboard() {
               </Card>
             </motion.div>
 
-            {/* 实时并发排行（本实例视角；TopN + other 归并） */}
+            {/* 集群用户并发排行（TopN + other 归并） */}
             <motion.div {...fadeUp} transition={{ duration: 0.25, delay: 0.66 }}>
               <Card className="h-full">
                 <CardHeader>
                   <CardTitle>{t('dashboard.usersTopTitle')}</CardTitle>
                   <CardDescription>{t('dashboard.usersTopDesc')}</CardDescription>
+                  {topStatus === 'partial' && (
+                    <CardAction><Badge variant="outline" role="status">{t('inflight.partial')}</Badge></CardAction>
+                  )}
                 </CardHeader>
                 <CardContent>
-                  {/* 轮询失败警示条（有旧数据）：不替换排行数据，保留上次渲染 */}
-                  {usersTopQ.isRefetchError && (
-                    <Alert variant="destructive" className="mb-3">
-                      <AlertTitle>{t('dashboard.loadFailedWarning')}</AlertTitle>
-                      <AlertDescription>{(usersTopQ.error as Error).message}</AlertDescription>
-                    </Alert>
-                  )}
-                  {usersTopQ.isError && !usersTopQ.isRefetchError ? (
-                    <Alert variant="destructive">
-                      <AlertTitle>{t('dashboard.usersTopLoadFailed')}</AlertTitle>
-                      <AlertDescription>{(usersTopQ.error as Error).message}</AlertDescription>
-                    </Alert>
-                  ) : usersTop.length === 0 ? (
-                    <p className="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
-                      {t('dashboard.usersTopEmpty')}
+                  {usersTopQ.isLoading ? (
+                    <Skeleton className="h-[280px]" />
+                  ) : topStatus === 'unavailable' || usersTop.length === 0 ? (
+                    <p role="status" className="flex h-[280px] items-center justify-center text-sm text-muted-foreground">
+                      {topStatus === 'unavailable' ? t('inflight.unavailable')
+                        : topStatus === 'partial' ? t('dashboard.usersTopPartialEmpty') : t('dashboard.usersTopEmpty')}
                     </p>
                   ) : (
                     <div className="overflow-hidden rounded-lg">
@@ -455,20 +449,34 @@ export default function Dashboard() {
               <Card className="h-full">
                 <CardHeader>
                   <CardTitle>{t('dashboard.waterTitle')}</CardTitle>
-                  <CardDescription>{t('dashboard.waterDesc', { cur: totalCur, max: totalMax })}</CardDescription>
+                  {water !== null && accounts && (
+                    <CardDescription>{t('dashboard.waterDesc', { cur: accounts.concurrency, max: accounts.max_concurrency })}</CardDescription>
+                  )}
+                  {waterStatus === 'partial' && (
+                    <CardAction><Badge variant="outline" role="status">{t('inflight.partial')}</Badge></CardAction>
+                  )}
                 </CardHeader>
                 <CardContent className="flex h-[320px] flex-col justify-center">
-                  <div className="h-3 w-full overflow-hidden rounded-full bg-foreground/10 dark:bg-white/10 border border-foreground/5">
-                    <motion.div
-                      className="h-full rounded-full bg-primary shadow-sm"
-                      initial={{ width: 0 }}
-                      animate={{ width: `${Math.max(water * 100, water > 0 ? 2 : 0)}%` }}
-                      transition={{ duration: 0.5 }}
-                    />
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {t('dashboard.waterValue', { percent: formatPercent(water) })} {water > 0.8 && t('dashboard.waterWarning')}
-                  </p>
+                  {water === null ? (
+                    <p role="status" className="text-center text-sm text-muted-foreground">
+                      {waterStatus === 'partial' && accounts
+                        ? t('dashboard.waterPartial', { cur: accounts.concurrency }) : t('inflight.unavailable')}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="h-3 w-full overflow-hidden rounded-full bg-foreground/10 dark:bg-white/10 border border-foreground/5">
+                        <motion.div
+                          className="h-full rounded-full bg-primary shadow-sm"
+                          initial={{ width: 0 }}
+                          animate={{ width: `${Math.max(water * 100, water > 0 ? 2 : 0)}%` }}
+                          transition={{ duration: 0.5 }}
+                        />
+                      </div>
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        {t('dashboard.waterValue', { percent: formatPercent(water) })} {water > 0.8 && t('dashboard.waterWarning')}
+                      </p>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             </motion.div>

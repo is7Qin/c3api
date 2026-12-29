@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
@@ -64,6 +65,8 @@ type Auth struct {
 	keysGen   uint64
 	statesGen uint64
 	mgmtGen   uint64
+
+	gateReady atomic.Bool // 仅成功 Reload 后就绪；构造和 SetInstancesProvider 也会发布空门禁。
 }
 
 // NewAuth 构造鉴权快照（空表——首载统一由快照注册表 ReloadAll 承担，单一启动
@@ -173,6 +176,7 @@ func (a *Auth) Reload(ctx context.Context) error {
 	// iteration and map write" fatal（上机 128 并发建用户实测崩溃；map 赋值只换引用，
 	// 写仍落 m）。
 	a.gate.reload(a.keys)
+	a.gateReady.Store(true)
 	a.mu.Unlock()
 	return nil
 }
@@ -331,7 +335,7 @@ func (a *Auth) SetInstancesProvider(p InstancesProvider) {
 
 // Acquire 两级并发门禁：user → key 依次 CAS 抢占；key 失败回滚 user 计数
 // （防泄漏）。返回已 acquire 层级位掩码（release 仅释放已 acquire
-// 层级）。未设置上限（max=0）或计数器缺失（跨 reload 竞态窗口）→ 该层跳过。
+// 层级）。不限并发的用户仍计数；不限并发的 key 或缺失的计数器则跳过。
 func (a *Auth) Acquire(meta domain.KeyMeta) (int, bool) {
 	return a.gate.acquire(meta)
 }
@@ -354,11 +358,20 @@ func (a *Auth) DeductQuota(keyID, cost int64) int64 {
 	return a.gate.deductQuota(keyID, cost)
 }
 
-// InFlightUsers 门禁在途并发只读快照（/api/admin/users-top 端点用；spec 2026-08-14
-// gateSnapshot.users 未导出，经本访问器只读暴露）：gateSnapshot 整体
-// 原子换入换出（reload/upsert 重建，不可变），store.Load() 零锁取当前引用后
-// 遍历 + 原子读各计数器 → map[int64]int64 拷贝（含 0——过滤由调用方做）。
-// 冷面调用（管理端聚合，不涉请求热路径）；多实例部署下为本实例在途计数。
+// RangeInFlightUsers 在同一份门禁快照上逐用户采样本机正计数。首载未成功返回 false。
+func (a *Auth) RangeInFlightUsers(emit func(id, n int64)) bool {
+	if !a.gateReady.Load() {
+		return false
+	}
+	for id, c := range a.gate.store.Load().users {
+		if n := c.Load(); n > 0 {
+			emit(id, n)
+		}
+	}
+	return true
+}
+
+// InFlightUsers 返回本机门禁在途计数的全量拷贝（含 0）。
 func (a *Auth) InFlightUsers() map[int64]int64 {
 	snap := a.gate.store.Load()
 	out := make(map[int64]int64, len(snap.users))

@@ -28,7 +28,7 @@ func (f *fakeRuntimeProvider) Runtime(accountID int64) (scheduler.RuntimeInfo, b
 func (f *fakeRuntimeProvider) Runtimes() []scheduler.AccountRuntime { return nil }
 
 // TestListAccountViewsMergesRuntimeMetrics 列表视图的运行时指标合并：
-// Concurrency/ErrRate/ErrCount 与调度器内存同源（快照原子读）；sched 未装配
+// ErrRate/ErrCount 与调度器内存同源（快照原子读）；sched 未装配
 // 与 Runtime 未命中 → 零值回退。生命周期（enabled/failed_at）直接来自持久
 // 字段，视图不做运行时覆盖。
 func TestListAccountViewsMergesRuntimeMetrics(t *testing.T) {
@@ -45,7 +45,7 @@ func TestListAccountViewsMergesRuntimeMetrics(t *testing.T) {
 	require.NoError(t, err)
 
 	fake := &fakeRuntimeProvider{ri: scheduler.RuntimeInfo{
-		Concurrency: 2, ErrRate: 0.5, ErrCount: 3,
+		ErrRate: 0.5, ErrCount: 3,
 	}, ok: true}
 	svc := &Service{store: fs, sched: fake, log: nil}
 
@@ -54,7 +54,6 @@ func TestListAccountViewsMergesRuntimeMetrics(t *testing.T) {
 	require.Equal(t, int64(1), total)
 	require.Len(t, views, 1)
 	v := views[0]
-	require.Equal(t, int64(2), v.Concurrency, "并发合并（内存权威）")
 	require.Equal(t, 0.5, v.ErrRate, "err_rate 合并")
 	require.Equal(t, 3, v.ErrCount, "err_count 合并")
 	require.True(t, v.Enabled, "生命周期字段直取持久值")
@@ -63,11 +62,13 @@ func TestListAccountViewsMergesRuntimeMetrics(t *testing.T) {
 	svcNil := &Service{store: fs, log: nil}
 	views, _, err = svcNil.ListAccountViews(ctx, repository.ListQuery{})
 	require.NoError(t, err)
-	require.Zero(t, views[0].Concurrency, "sched nil → 零值")
+	require.Zero(t, views[0].ErrRate)
+	require.Zero(t, views[0].ErrCount)
 
 	// Runtime 未命中（快照外账号/快照未加载）→ 指标零值
-	svcMiss := &Service{store: fs, sched: &fakeRuntimeProvider{ok: false}, log: nil}
+	svcMiss := &Service{store: fs, sched: &fakeRuntimeProvider{ri: fake.ri, ok: false}, log: nil}
 	views, _, err = svcMiss.ListAccountViews(ctx, repository.ListQuery{})
 	require.NoError(t, err)
-	require.Zero(t, views[0].Concurrency, "Runtime 未命中 → 零值")
+	require.Zero(t, views[0].ErrRate)
+	require.Zero(t, views[0].ErrCount)
 }
