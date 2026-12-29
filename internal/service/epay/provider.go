@@ -119,10 +119,11 @@ type Provider struct {
 	now    func() time.Time
 }
 
-// 编译期断言：协议面 + 可选查单能力。
+// 编译期断言：协议面 + GET 通知验签 + 可选查单能力。
 var (
-	_ domain.PaymentProvider = (*Provider)(nil)
-	_ domain.OrderQuerier    = (*Provider)(nil)
+	_ domain.PaymentProvider     = (*Provider)(nil)
+	_ domain.QueryNotifyVerifier = (*Provider)(nil)
+	_ domain.OrderQuerier        = (*Provider)(nil)
 )
 
 // New 构造协议实现。
@@ -346,7 +347,7 @@ func (p *Provider) VerifyNotify(cfg domain.AccountConfig, params url.Values) (do
 	ev.Status = domain.NotifyStatusPaid
 	// 第 8 步：金额解析（>2 位小数/非数字不四舍五入，B34）。失败也必须回填单号：
 	// 此刻钱可能真收了、只是格式不可解析——静默丢弃等于资损无痕（§16/L8）。
-	paidMinor, err := parseMoney(params.Get("money"))
+	paidMinor, err := domain.ParsePayMinor(params.Get("money"))
 	if err != nil {
 		return ev, &notifyRejection{
 			sentinel: ErrMoneyMalformed,

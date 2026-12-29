@@ -345,14 +345,14 @@ type CreateOrderRequest struct {
 
 // CreateOrderResponse defines model for CreateOrderResponse.
 type CreateOrderResponse struct {
-	// Account 本次下单冻结的上游账户 key（= pay_url 的 `/api/payment/{account}` 段）
+	// Account 本次下单冻结的上游账户 key（notify/return 路径的 `/api/payment/{account}` 段）
 	Account string `json:"account"`
 
 	// AmountUsd 规范化后的 USD 金额（%d.%02d）
 	AmountUsd string `json:"amount_usd"`
 	Currency  string `json:"currency"`
 
-	// ExpiresAt 支付截止时刻（过期仍可入账，见 OrderStatus）
+	// ExpiresAt 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者）
 	ExpiresAt time.Time `json:"expires_at"`
 
 	// OrderNo 订单号（`P` + UTC `yyyyMMddHHmmss` + 10 位 base32）
@@ -361,7 +361,7 @@ type CreateOrderResponse struct {
 	// PayAmount 实付金额（渠道币种，%d.%02d）——**权威值**，前端必须在跳转前展示并要求确认（methods.rate 仅为参考值）
 	PayAmount string `json:"pay_amount"`
 
-	// PayUrl 已签名的网关跳转 URL（GET；notify/return 路径带本账户 key）
+	// PayUrl 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接）
 	PayUrl string `json:"pay_url"`
 
 	// Rate 汇率快照（%d.%06d）
@@ -645,7 +645,7 @@ type MyOrgMembership struct {
 // MyOrgMembershipRole defines model for MyOrgMembership.Role.
 type MyOrgMembershipRole string
 
-// OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+// OrderStatus 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 type OrderStatus string
 
 // OrgMemberRemoval defines model for OrgMemberRemoval.
@@ -733,15 +733,17 @@ type PostUserSubscriptionCheckoutResponse struct {
 	Account string `json:"account"`
 
 	// AmountUsd 入账 USD 金额（%d.%02d；与充值单同为 string，不经 float）
-	AmountUsd string    `json:"amount_usd"`
-	Currency  string    `json:"currency"`
+	AmountUsd string `json:"amount_usd"`
+	Currency  string `json:"currency"`
+
+	// ExpiresAt 付款截止时间（托管收银台须早于本地订单到期，为确认预留时间）
 	ExpiresAt time.Time `json:"expires_at"`
 	OrderNo   string    `json:"order_no"`
 
 	// PayAmount 实付金额（渠道币种 %d.%02d）——权威值，跳转前必须展示
 	PayAmount string `json:"pay_amount"`
 
-	// PayUrl 已签名的网关跳转 URL（GET）
+	// PayUrl 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接）
 	PayUrl string `json:"pay_url"`
 
 	// Rate 汇率快照（%d.%06d）
@@ -1283,9 +1285,11 @@ type UserOrder struct {
 	Account *string `json:"account,omitempty"`
 
 	// AmountUsd 入账 USD 金额（%d.%02d）
-	AmountUsd string     `json:"amount_usd"`
-	CreatedAt time.Time  `json:"created_at"`
-	Currency  string     `json:"currency"`
+	AmountUsd string    `json:"amount_usd"`
+	CreatedAt time.Time `json:"created_at"`
+	Currency  string    `json:"currency"`
+
+	// ExpiresAt 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者）
 	ExpiresAt time.Time  `json:"expires_at"`
 	Id        int64      `json:"id"`
 	OrderNo   string     `json:"order_no"`
@@ -1295,14 +1299,14 @@ type UserOrder struct {
 	PayAmount string `json:"pay_amount"`
 	PayType   string `json:"pay_type"`
 
-	// PayUrl 仅 pending 且未过期时返回（实时重签）；其余/签名不可用 → null
+	// PayUrl 仅 pending 且付款截止前本地重签或重建已绑定的收银台链接；未绑定、链接不可用或其余状态 → null
 	PayUrl   *string `json:"pay_url"`
 	Provider string  `json:"provider"`
 
 	// Rate 汇率快照（%d.%06d）
 	Rate string `json:"rate"`
 
-	// Status 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+	// Status 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 	Status OrderStatus `json:"status"`
 }
 
@@ -1740,10 +1744,10 @@ type ServerInterface interface {
 	// 我的订单（分页 + status；只返回本人，越权 = 404）
 	// (GET /api/user/orders)
 	GetUserOrders(w http.ResponseWriter, r *http.Request, params GetUserOrdersParams)
-	// 创建充值订单（400 金额/pay_type 非法；503 支付未启用或渠道未配置）
+	// 创建充值订单（400 金额/pay_type 非法；503 支付未启用、渠道不可用或托管收银台建单失败）
 	// (POST /api/user/orders)
 	PostUserOrders(w http.ResponseWriter, r *http.Request)
-	// 我的订单详情（pending 且未过期时返回实时重签的 pay_url；非本人 → 404）
+	// 我的订单详情（pending 且未到付款截止时间时可重开支付链接，不重复建单；非本人 → 404）
 	// (GET /api/user/orders/{id})
 	GetUserOrdersId(w http.ResponseWriter, r *http.Request, id int64)
 	// 可售渠道列表（三层开关过滤后；max_usd 为按汇率收敛的**生效**上限）
@@ -1773,7 +1777,7 @@ type ServerInterface interface {
 	// 我的订阅（当前页每行带周期历史 + 授信余额；默认 20、上限 20，page_size>20 ⇒ 400；page 大到 (page-1)*page_size 会溢出 ⇒ 400，绝不 500；page<=0 按第 1 页）
 	// (GET /api/user/subscriptions)
 	GetUserSubscriptions(w http.ResponseWriter, r *http.Request, params GetUserSubscriptionsParams)
-	// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503）
+	// 订阅下单（建 pending 订阅行 + 订阅订单；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅或支付未启用或托管收银台建单失败 ⇒ 503）
 	// (POST /api/user/subscriptions/checkout)
 	PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request)
 	// 开/关自动续费（关 = 不再续订；非本人 ⇒ 404；已 expired/canceled ⇒ 409；订阅总开关关闭 ⇒ 503，任何写之前）
@@ -1983,13 +1987,13 @@ func (_ Unimplemented) GetUserOrders(w http.ResponseWriter, r *http.Request, par
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 创建充值订单（400 金额/pay_type 非法；503 支付未启用或渠道未配置）
+// 创建充值订单（400 金额/pay_type 非法；503 支付未启用、渠道不可用或托管收银台建单失败）
 // (POST /api/user/orders)
 func (_ Unimplemented) PostUserOrders(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 我的订单详情（pending 且未过期时返回实时重签的 pay_url；非本人 → 404）
+// 我的订单详情（pending 且未到付款截止时间时可重开支付链接，不重复建单；非本人 → 404）
 // (GET /api/user/orders/{id})
 func (_ Unimplemented) GetUserOrdersId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -2049,7 +2053,7 @@ func (_ Unimplemented) GetUserSubscriptions(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503）
+// 订阅下单（建 pending 订阅行 + 订阅订单；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅或支付未启用或托管收银台建单失败 ⇒ 503）
 // (POST /api/user/subscriptions/checkout)
 func (_ Unimplemented) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)

@@ -3,7 +3,7 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // Package payment 实现支付网关的**公开回调面**（OpenAPI tag: payment 的独立
-// ServerInterface）：GET /api/payment/{account}/notify 与 .../return。
+// ServerInterface）：GET/POST /api/payment/{account}/notify 与 GET .../return。
 //
 // 这个面没有身份鉴权（网关不会带 JWT），所以它是全仓唯一由陌生方直接驱动的写
 // 入口。设计上只有三条允许的来源：账户行（路径即账户）、注册表里的协议实现
@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 
@@ -69,7 +70,17 @@ func Mount(api *API) http.Handler {
 	})
 }
 
-// PaymentNotify 异步通知——**10 步契约**（spec §6-2，顺序即规范）：
+// PaymentNotify 接收 GET 查询参数通知。
+func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account string) {
+	h.notify(w, r, account)
+}
+
+// PaymentNotifyJSON 接收 POST JSON 通知。
+func (h *API) PaymentNotifyJSON(w http.ResponseWriter, r *http.Request, account string) {
+	h.notify(w, r, account)
+}
+
+// notify 异步通知——**10 步契约**（spec §6-2，顺序即规范）：
 //
 //	 1 按路径 account key 加载账户（不存在 → 404）
 //	 2 解析/取缓存配置（失败 → 503）
@@ -82,11 +93,10 @@ func Mount(api *API) http.Handler {
 //	 9 校验 订单.provider == 账户.provider（不符 → 200 fail + fail_reason=provider）
 //	10 幂等分支（paid → success）→ 状态/金额/币种 → 入账
 //
-// 4/5 由协议实现一次完成（`VerifyNotify` 拿到的就是原始 url.Values，任何一步失败
-// 都不返回半成品事件）；7–10 由 `CompleteOrder` 在**同一个事务**里完成。
+// 4–6 由账户协议处理，验签前绝不信任单号。7–10 由 `CompleteOrder` 在同一个事务里完成。
 // 8/9 在 10 的幂等分支之前——否则已 paid 的订单收到错账户的通知会被幂等分支
 // 吞掉、回 success（M23 的资损形态）。
-func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account string) {
+func (h *API) notify(w http.ResponseWriter, r *http.Request, account string) {
 	ctx := r.Context()
 
 	// ① 账户：不存在 → 404（这个 URL 从来不属于任何账户）。
@@ -126,9 +136,8 @@ func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 
-	// ④⑤ 重复键 / 必填存在性 / sign_type 硬校验 / 验签 / pid / 状态 / 金额解析。
-	params := r.URL.Query()
-	ev, err := p.VerifyNotify(cfg, params)
+	// ④⑤ 按传输方式交给协议验签，不跨来源合并参数。
+	ev, err := verifyNotify(r, p, cfg)
 	if err != nil {
 		h.verifyErr(w, ctx, account, ev, err)
 		return
@@ -151,6 +160,30 @@ func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	writeText(w, http.StatusOK, notifySuccess)
+}
+
+// verifyNotify 只分发当前方法对应的证明。JSON 由协议解析，保留签名所需的原始字节。
+func verifyNotify(r *http.Request, p domain.PaymentProvider, cfg domain.AccountConfig) (domain.NotifyEvent, error) {
+	switch r.Method {
+	case http.MethodGet:
+		if verifier, ok := p.(domain.QueryNotifyVerifier); ok {
+			return verifier.VerifyNotify(cfg, r.URL.Query())
+		}
+	case http.MethodPost:
+		verifier, ok := p.(domain.JSONNotifyVerifier)
+		if !ok || r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Content-Type")) != 1 {
+			break
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			break
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 16<<10))
+		if err == nil {
+			return verifier.VerifyNotifyJSON(cfg, body)
+		}
+	}
+	return domain.NotifyEvent{}, errors.New("payment: invalid notification transport")
 }
 
 // verifyErr 验签族的错误映射（§8）：
@@ -294,5 +327,5 @@ func writeText(w http.ResponseWriter, status int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-// 编译期断言：生成的契约必须有这两条路由，少一条都说明 openapi tag 掉了。
+// 编译期断言：公开面必须实现生成的全部回调方法。
 var _ ServerInterface = (*API)(nil)

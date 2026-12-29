@@ -136,7 +136,7 @@ func parseQueryResponse(body []byte, publicKeyPEM string) (domain.NotifyEvent, e
 	if code != 0 {
 		return domain.NotifyEvent{}, fmt.Errorf("epay: query refused: code=%d msg=%q", code, params.Get("msg"))
 	}
-	paidMinor, err := parseMoney(params.Get("money"))
+	paidMinor, err := domain.ParsePayMinor(params.Get("money"))
 	if err != nil {
 		return domain.NotifyEvent{}, fmt.Errorf("epay: query response money: %w", err)
 	}
@@ -176,48 +176,4 @@ func flattenJSON(body []byte) (map[string]string, error) {
 		out[k] = string(raw) // 数字/布尔/null：取字面文本（网关按字符串签名）
 	}
 	return out, nil
-}
-
-// parseMoney 把网关金额字符串解析为最小单位整数（分），**全程整数**：
-// `^\d+(\.\d{1,2})?$`；>2 位小数 / 非数字 / 负数 → 错误（不四舍五入，B34）。
-// 溢出按除法判（先判 major > (MaxInt64-cents)/100，不做乘法）。
-func parseMoney(s string) (int64, error) {
-	if s == "" {
-		return 0, errors.New("empty money")
-	}
-	major, frac, hasDot := strings.Cut(s, ".")
-	if major == "" || len(major) > 18 {
-		return 0, fmt.Errorf("money %q is not a decimal amount", s)
-	}
-	for _, r := range major {
-		if r < '0' || r > '9' {
-			return 0, fmt.Errorf("money %q is not a decimal amount", s)
-		}
-	}
-	if hasDot && (len(frac) == 0 || len(frac) > 2) {
-		return 0, fmt.Errorf("money %q has more than 2 decimals", s)
-	}
-	for _, r := range frac {
-		if r < '0' || r > '9' {
-			return 0, fmt.Errorf("money %q is not a decimal amount", s)
-		}
-	}
-	dollars, err := strconv.ParseInt(major, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("money %q is not a decimal amount", s)
-	}
-	cents := int64(0)
-	if hasDot {
-		padded := frac + strings.Repeat("0", 2-len(frac))
-		cents, err = strconv.ParseInt(padded, 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("money %q is not a decimal amount", s)
-		}
-	}
-	// 溢出判据用除法：dollars*100 不得越过 MaxInt64。
-	const maxInt64 = int64(^uint64(0) >> 1)
-	if dollars > (maxInt64-cents)/100 {
-		return 0, fmt.Errorf("money %q overflows minor units", s)
-	}
-	return dollars*100 + cents, nil
 }

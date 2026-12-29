@@ -8,8 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/url"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,9 +33,11 @@ import (
 // 再与订单快照做一致性校验（§6-2 第 9 步）。
 type ProviderName string
 
-// ProviderEpayV2 易支付 V2（首个实现）。注册表只增不减（v1 F48/F19）：下线协议
-// 也必须保留实现与公钥以完成对账/补单，故本常量不随任何开关消失。
-const ProviderEpayV2 ProviderName = "epay_v2"
+// 协议注册表只增不减：下线协议也必须保留实现与验签材料以处理历史订单。
+const (
+	ProviderEpayV2 ProviderName = "epay_v2"
+	ProviderGMPay  ProviderName = "gmpay"
+)
 
 // NotifyStatus 网关通知的归一状态：paid = 已收款（才进完成流程）；other = 其余
 // 一切（调用方按 trade_status 原文落 fail_reason=status，不入账）。
@@ -71,7 +77,7 @@ type AccountConfigSeal struct{}
 
 func (AccountConfigSeal) isAccountConfig() {}
 
-// PayRequest 发起支付的全部输入（service 组装；协议只做校验、签名、拼 URL）。
+// PayRequest 发起或重开支付的全部输入（service 组装）。
 //
 // **不含定价字段**（account_key / rate_micro / min_usd / max_usd 是 service 的
 // 选路与账本职责，协议不需要）：协议要的只是「哪一种支付方式、多少钱、回哪里」。
@@ -81,6 +87,8 @@ type PayRequest struct {
 	Currency string
 	// OutTradeNo 订单号（P{UTC yyyyMMddHHmmss}{10 位 base32}）。
 	OutTradeNo string
+	// TradeNo 已绑定的托管收银台流水；建单前或本地签名协议为空。
+	TradeNo string
 	// Subject 即网关的 name 参数：`[A-Za-z0-9_-]`（含空格/中文的通知验签不稳，
 	// 构造期就不可能产生——service 用固定前缀 + 单号）。
 	Subject string
@@ -162,10 +170,32 @@ type PaymentProvider interface {
 	// ParseConfig 解析并校验账户凭据（写入与读缓存共用）；同时给出
 	// MerchantRef（唯一索引键）。失败 → 管理面 config_error + 选路跳过 + 指标。
 	ParseConfig(raw []byte) (AccountConfig, error)
-	// BuildPayURL 构造已签名的支付跳转 URL。
+	// BuildPayURL 仅在本地签名或从已绑定的流水重建收银台 URL，不发起远程请求。
 	BuildPayURL(cfg AccountConfig, in PayRequest) (string, error)
-	// VerifyNotify 校验并归一一条异步通知（顺序见 spec §6-2 第 4–6 步）。
+}
+
+// QueryNotifyVerifier 和 JSONNotifyVerifier 至少实现一个。验签或商户校验失败时
+// 必须返回空事件；仅在单号已验证、需要记录失败审计时才随错误回填 OutTradeNo。
+type QueryNotifyVerifier interface {
 	VerifyNotify(cfg AccountConfig, params url.Values) (NotifyEvent, error)
+}
+
+// JSONNotifyVerifier 校验 POST 的原始 JSON 字节，保留数字字面量和重复键。
+type JSONNotifyVerifier interface {
+	VerifyNotifyJSON(cfg AccountConfig, body []byte) (NotifyEvent, error)
+}
+
+// Checkout 远程建单后必须持久化的流水与收银台截止时间，不代表已支付。
+type Checkout struct {
+	TradeNo   string
+	ExpiresAt time.Time
+}
+
+// CheckoutCreator 可选的托管收银台能力。仅新订单提交后调用 CreateCheckout；
+// 账户自检走 ValidateCheckout，只在本地构造并校验同一请求。
+type CheckoutCreator interface {
+	CreateCheckout(ctx context.Context, cfg AccountConfig, in PayRequest) (Checkout, error)
+	ValidateCheckout(cfg AccountConfig, in PayRequest) error
 }
 
 // OrderQuerier 可选能力：向网关查单（管理面 sync、关单前置校验）。协议实现不
@@ -289,7 +319,9 @@ type Order struct {
 	ResolvedAt       *time.Time // 人工处置完成标记（防重复补账，F48/F20）
 	CreatedAt        time.Time
 	PaidAt           *time.Time
-	ExpiresAt        time.Time
+	ExpiresAt        time.Time // 原始订单寿命；弃单清理只看此时间
+
+	CheckoutExpiresAt *time.Time // 托管收银台截止时间；本地签名协议为 nil
 
 	// --- 订阅单的 raw 列（迁移 0023；ent 实体不认识 ⇒ 读回恒为零值） ---
 	//
@@ -300,6 +332,14 @@ type Order struct {
 	SubscriptionID *int64 // 该单履约的订阅行（0023 的 FK，ON DELETE SET NULL）
 	CycleIndex     *int   // 槽号（边界槽号 n；NULL = 非订阅单）
 	Segment        *int   // 槽内段号（0 = 首发，1.. = 周期内升级段）
+}
+
+// PaymentDeadline 用户付款链接的截止时间，不影响原始订单寿命或迟到通知处理。
+func (o Order) PaymentDeadline() time.Time {
+	if o.CheckoutExpiresAt != nil && o.CheckoutExpiresAt.Before(o.ExpiresAt) {
+		return *o.CheckoutExpiresAt
+	}
+	return o.ExpiresAt
 }
 
 // 订单 fail_reason 枚举（spec v2 §3-3 内联全枚举）：运维闭环的唯一信号载体——任何
@@ -315,10 +355,52 @@ const (
 	OrderFailReasonClosed    = "closed"   // 已关单收到成功通知（必须人工介入）
 	OrderFailReasonProvider  = "provider" // 回调账户的协议与订单快照不符（跨协议回调）
 	OrderFailReasonAccount   = "account"  // 回调路径账户与订单快照不符（v2 新增，第 8 步）
+	OrderFailReasonTradeNo   = "trade_no" // 回调流水与已绑定的托管收银台流水不符
 	OrderFailReasonUser      = "user"     // 用户被禁/被删 → 不入账
 	OrderFailReasonInternal  = "internal" // 事务/DB/未知状态；网关应重试
 	OrderFailReasonForced    = "forced"   // 管理员强制关单
 )
+
+// ParsePayMinor 将渠道金额解析为最小单位（分），全程整数，不四舍五入。
+// 接受 `^\d+(\.\d{1,2})?$`（整数部分至多 18 位）；零值是否可付由调用方判断。
+func ParsePayMinor(s string) (int64, error) {
+	if s == "" {
+		return 0, errors.New("empty money")
+	}
+	major, frac, hasDot := strings.Cut(s, ".")
+	if major == "" || len(major) > 18 {
+		return 0, fmt.Errorf("money %q is not a decimal amount", s)
+	}
+	for _, r := range major {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("money %q is not a decimal amount", s)
+		}
+	}
+	if hasDot && (len(frac) == 0 || len(frac) > 2) {
+		return 0, fmt.Errorf("money %q has more than 2 decimals", s)
+	}
+	for _, r := range frac {
+		if r < '0' || r > '9' {
+			return 0, fmt.Errorf("money %q is not a decimal amount", s)
+		}
+	}
+	dollars, err := strconv.ParseInt(major, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("money %q is not a decimal amount", s)
+	}
+	cents := int64(0)
+	if hasDot {
+		padded := frac + strings.Repeat("0", 2-len(frac))
+		cents, err = strconv.ParseInt(padded, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("money %q is not a decimal amount", s)
+		}
+	}
+	if dollars > (math.MaxInt64-cents)/100 {
+		return 0, fmt.Errorf("money %q overflows minor units", s)
+	}
+	return dollars*100 + cents, nil
+}
 
 // paymentCurrencies 渠道币种白名单（§6）：两位小数货币，且都是本系统能整数
 // 换算的币种。不在表内 → 渠道不可用 503（B20：JPY 必须 503）。

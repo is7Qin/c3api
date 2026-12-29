@@ -141,7 +141,7 @@ type PaymentAccountTestResponse struct {
 	// Error 失败原因（已脱敏；ok=true 时不出现）
 	Error *string `json:"error"`
 
-	// Ok 签名与网络自检是否通过（不落库、不改状态）
+	// Ok 本地构造并签名支付请求是否成功（不检测网关连通性）
 	Ok bool `json:"ok"`
 }
 
@@ -277,7 +277,7 @@ type ServerInterface interface {
 	// upsert 单渠道（按 pay_type 寻址；pay_type 不在协议 capabilities → 400）
 	// (PUT /payment/accounts/{key}/channels/{pay_type})
 	PutPaymentAccountsKeyChannelsPayType(w http.ResponseWriter, r *http.Request, key string, payType string)
-	// 签名/连通性自检（上线前对备用账户跑一次——唯一探活手段；不落库、不改状态）
+	// 离线校验账户配置和支付请求签名（不访问网关、不创建订单、不检测连通性）
 	// (POST /payment/accounts/{key}/test)
 	PostPaymentAccountsKeyTest(w http.ResponseWriter, r *http.Request, key string)
 	// 协议元数据（协议自述的配置形状；管理面表单据此驱动，前端不维护协议镜像）
@@ -325,7 +325,7 @@ func (_ Unimplemented) PutPaymentAccountsKeyChannelsPayType(w http.ResponseWrite
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 签名/连通性自检（上线前对备用账户跑一次——唯一探活手段；不落库、不改状态）
+// 离线校验账户配置和支付请求签名（不访问网关、不创建订单、不检测连通性）
 // (POST /payment/accounts/{key}/test)
 func (_ Unimplemented) PostPaymentAccountsKeyTest(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNotImplemented)

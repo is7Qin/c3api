@@ -23,9 +23,11 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -129,8 +131,8 @@ func testKeys(t *testing.T) testKeyPair {
 	return testKey
 }
 
-// newNotifyHandler 装配真实协议 + 真实 service + 账户/审计桩 store。
-func newNotifyHandler(t *testing.T) (http.Handler, *auditStore) {
+// newNotifyHandler 装配指定协议 + 真实 service + 账户/审计桩 store。
+func newNotifyHandler(t *testing.T, provider domain.PaymentProvider) (http.Handler, *auditStore) {
 	t.Helper()
 	keys := testKeys(t)
 	cfg, err := json.Marshal(map[string]string{
@@ -146,7 +148,7 @@ func newNotifyHandler(t *testing.T) (http.Handler, *auditStore) {
 			MerchantRef: notifyMerchantID, Enabled: true, Config: cfg, ConfigRevision: 1,
 		},
 	}}
-	registry, err := domain.NewProviderRegistry([]domain.PaymentProvider{epay.New(nil)})
+	registry, err := domain.NewProviderRegistry([]domain.PaymentProvider{provider})
 	require.NoError(t, err)
 	svc := service.New(service.Deps{
 		Store:            store,
@@ -191,7 +193,7 @@ func getNotify(h http.Handler, account string, params url.Values) *httptest.Resp
 // TestNotifyPostVerifyFailureIsAudited §16/L8：验签通过后的失败必须落审计；验签
 // 失败的同一形状**不得**落审计。
 func TestNotifyPostVerifyFailureIsAudited(t *testing.T) {
-	h, store := newNotifyHandler(t)
+	h, store := newNotifyHandler(t, epay.New(nil))
 	keys := testKeys(t)
 
 	// ① 验签通过 + money 三位小数：200 fail + 一次 reason=amount 的审计
@@ -228,10 +230,102 @@ func TestNotifyPostVerifyFailureIsAudited(t *testing.T) {
 // TestNotifyUnknownAccountIs404 第 1 步就 404（B52）：未知账户没有任何可落库的
 // 单号，也不该进入验签——回 200 fail 会让网关误以为"已处理"。
 func TestNotifyUnknownAccountIs404(t *testing.T) {
-	h, store := newNotifyHandler(t)
+	h, store := newNotifyHandler(t, epay.New(nil))
 	keys := testKeys(t)
 	rec := getNotify(h, "nope", signedNotify(t, keys, nil))
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 	require.Equal(t, "fail", rec.Body.String())
 	require.Empty(t, store.recorded(), "404 不得写审计")
+}
+
+// 复用账户配置解析，但只暴露 JSON 通知能力，不继承具体实现的 GET 验签。
+type jsonNotifyProvider struct {
+	domain.PaymentProvider
+	received []byte
+}
+
+func (p *jsonNotifyProvider) VerifyNotifyJSON(cfg domain.AccountConfig, body []byte) (domain.NotifyEvent, error) {
+	p.received = body
+	if cfg.MerchantRef() != notifyMerchantID || !json.Valid(body) {
+		return domain.NotifyEvent{}, errors.New("invalid proof")
+	}
+	return domain.NotifyEvent{OutTradeNo: notifyOrderNo, Status: domain.NotifyStatusOther}, nil
+}
+
+func TestProviderRegistryRequiresNotifyVerifier(t *testing.T) {
+	base := epay.New(nil)
+	for _, p := range []domain.PaymentProvider{base, &jsonNotifyProvider{PaymentProvider: base}} {
+		_, err := domain.NewProviderRegistry([]domain.PaymentProvider{p})
+		require.NoError(t, err)
+	}
+	withoutVerifier := struct{ domain.PaymentProvider }{base}
+	_, err := domain.NewProviderRegistry([]domain.PaymentProvider{withoutVerifier})
+	require.Error(t, err)
+}
+
+func TestPaymentNotifyJSON(t *testing.T) {
+	p := &jsonNotifyProvider{PaymentProvider: epay.New(nil)}
+	h, store := newNotifyHandler(t, p)
+	store.accounts[notifyAccountKey].Enabled = false // 停售不影响历史订单验签
+	store.accounts["broken"] = &domain.PaymentAccount{Key: "broken", Provider: p.Name(), Config: []byte(`{}`)}
+	const path = "/api/payment/" + notifyAccountKey + "/notify"
+	post := func(handler http.Handler, target, body string, types ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req.ContentLength = -1 // 正文上限必须按实际读取字节数执行
+		for _, typ := range types {
+			req.Header.Add("Content-Type", typ)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	t.Run("wrong method for account", func(t *testing.T) {
+		waiting := signedNotify(t, testKeys(t), func(q url.Values) { q.Set("trade_status", "WAIT") })
+		w := getNotify(h, notifyAccountKey, waiting)
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, "fail", w.Body.String())
+		require.Empty(t, store.recorded())
+		getOnly, getStore := newNotifyHandler(t, epay.New(nil))
+		w = post(getOnly, path, `{}`, "application/json")
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, "fail", w.Body.String())
+		require.Empty(t, getStore.recorded())
+	})
+	const proof = `{"account":"other", "amount":7.20}`
+	full := proof + strings.Repeat(" ", 16384-len(proof))
+	for _, tc := range []struct {
+		name, target, body string
+		types              []string
+		status             int
+	}{
+		{"query", path + "?x=1", proof, []string{"application/json"}, 200},
+		{"empty query", path + "?", proof, []string{"application/json"}, 200},
+		{"missing type", path, proof, nil, 200},
+		{"wrong type", path, proof, []string{"text/plain"}, 200},
+		{"malformed type", path, proof, []string{"application/json; charset"}, 200},
+		{"ambiguous type", path, proof, []string{"application/json", "text/plain"}, 200},
+		{"too large", path, full + " ", []string{"application/json"}, 200},
+		{"unknown account", "/api/payment/missing/notify", proof, []string{"application/json"}, 404},
+		{"bad config", "/api/payment/broken/notify", proof, []string{"application/json"}, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := post(h, tc.target, tc.body, tc.types...)
+			require.Equal(t, tc.status, w.Code)
+			require.Equal(t, "fail", w.Body.String())
+			require.Nil(t, p.received)
+			require.Empty(t, store.recorded())
+		})
+	}
+	w := post(h, path, `{`, "application/json")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "fail", w.Body.String())
+	require.Equal(t, "{", string(p.received))
+	require.Empty(t, store.recorded())
+
+	w = post(h, path, full, "application/json; charset=utf-8")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "text/plain; charset=utf-8", w.Header().Get("Content-Type"))
+	require.Equal(t, "fail", w.Body.String())
+	require.Equal(t, full, string(p.received))
+	require.Equal(t, []auditCall{{notifyOrderNo, domain.OrderFailReasonStatus}}, store.recorded())
 }

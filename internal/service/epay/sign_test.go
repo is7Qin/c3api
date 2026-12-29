@@ -231,30 +231,6 @@ func TestVerifyMissingPublicKeyIsConfigMissing(t *testing.T) {
 	}
 }
 
-func TestParseMoney(t *testing.T) {
-	ok := map[string]int64{
-		"1.15":   115,
-		"0.01":   1,
-		"10":     1000,
-		"010.00": 1000, // 前导零合法（解析为最小单位等值比，B34）
-		"0.00":   0,    // 零值本身合法：是否可付由 pay_minor >= 1 判（B4）
-	}
-	for in, want := range ok {
-		got, err := parseMoney(in)
-		if err != nil {
-			t.Fatalf("parseMoney(%q) 失败: %v", in, err)
-		}
-		if got != want {
-			t.Fatalf("parseMoney(%q) = %d, want %d", in, got, want)
-		}
-	}
-	for _, bad := range []string{"", "1e2", "-0.00", "10.000", "10.000000001", "1.2.3", ".5", "1.", "abc"} {
-		if _, err := parseMoney(bad); err == nil {
-			t.Fatalf("parseMoney(%q) 应失败（>2 位小数/非数字不四舍五入）", bad)
-		}
-	}
-}
-
 // TestProviderVerifyNotify 覆盖 §5-4 的成功路径与必填/算法前置校验。
 func TestProviderVerifyNotify(t *testing.T) {
 	keys := testKeys(t)

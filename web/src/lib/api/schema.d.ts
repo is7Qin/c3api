@@ -1220,7 +1220,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 签名/连通性自检（上线前对备用账户跑一次——唯一探活手段；不落库、不改状态） */
+        /** 离线校验账户配置和支付请求签名（不访问网关、不创建订单、不检测连通性） */
         post: operations["PostPaymentAccountsKeyTest"];
         delete?: never;
         options?: never;
@@ -2173,7 +2173,7 @@ export interface paths {
         /** 我的订单（分页 + status；只返回本人，越权 = 404） */
         get: operations["GetUserOrders"];
         put?: never;
-        /** 创建充值订单（400 金额/pay_type 非法；503 支付未启用或渠道未配置） */
+        /** 创建充值订单（400 金额/pay_type 非法；503 支付未启用、渠道不可用或托管收银台建单失败） */
         post: operations["PostUserOrders"];
         delete?: never;
         options?: never;
@@ -2190,7 +2190,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 我的订单详情（pending 且未过期时返回实时重签的 pay_url；非本人 → 404） */
+        /** 我的订单详情（pending 且未到付款截止时间时可重开支付链接，不重复建单；非本人 → 404） */
         get: operations["GetUserOrdersId"];
         put?: never;
         post?: never;
@@ -2598,7 +2598,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503） */
+        /** 订阅下单（建 pending 订阅行 + 订阅订单；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅或支付未启用或托管收银台建单失败 ⇒ 503） */
         post: operations["PostUserSubscriptionCheckout"];
         delete?: never;
         options?: never;
@@ -2636,7 +2636,7 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * 异步通知（按账户路由 → 10 步契约 → 单事务入账；可判定输入错误 200 fail，内部错误 5xx 让网关重试）
+         * 支付网关异步通知（GET 查询参数验签；仅支持 JSON 通知的账户返回 200 fail）
          * @description 顺序是硬约束（spec §6-2，10 步）：① 按路径 key 加载账户（不存在 → 404）
          *     → ② 解析/取缓存配置（失败 → 503，**不得**让网关放弃）→ ③ 取协议实现
          *     （未注册 → 503）→ ④ 用该账户 cfg 验签（失败 → 200 fail，不写审计）→ ⑤ 重复键/
@@ -2651,7 +2651,13 @@ export interface paths {
          */
         get: operations["PaymentNotify"];
         put?: never;
-        post?: never;
+        /**
+         * 支付网关异步通知（POST 原始 JSON 验签；仅支持查询参数通知的账户返回 200 fail）
+         * @description 仅按路径账户解析配置并验签，停售账户仍可回调。禁止查询参数，正文上限 16 KiB。
+         *     传输方式、媒体类型、正文或签名无效 → 200 fail，不写审计。验签后与 GET 共用入账流程；
+         *     托管订单须核对已绑定的流水号、金额和币种，流水不符 → 200 fail，未入账订单记录 fail_reason=trade_no。
+         */
+        post: operations["PaymentNotifyJSON"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7297,7 +7303,7 @@ export interface components {
             rows: components["schemas"]["ProxyImportRowResult"][];
         };
         /**
-         * @description 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+         * @description 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
          * @enum {string}
          */
         OrderStatus: "pending" | "paid" | "closed";
@@ -7438,7 +7444,7 @@ export interface components {
             expected_config_revision?: number;
         };
         PaymentAccountTestResponse: {
-            /** @description 签名与网络自检是否通过（不落库、不改状态） */
+            /** @description 本地构造并签名支付请求是否成功（不检测网关连通性） */
             ok: boolean;
             /** @description 失败原因（已脱敏；ok=true 时不出现） */
             error?: string | null;
@@ -7481,9 +7487,9 @@ export interface components {
         CreateOrderResponse: {
             /** @description 订单号（`P` + UTC `yyyyMMddHHmmss` + 10 位 base32） */
             order_no: string;
-            /** @description 已签名的网关跳转 URL（GET；notify/return 路径带本账户 key） */
+            /** @description 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接） */
             pay_url: string;
-            /** @description 本次下单冻结的上游账户 key（= pay_url 的 `/api/payment/{account}` 段） */
+            /** @description 本次下单冻结的上游账户 key（notify/return 路径的 `/api/payment/{account}` 段） */
             account: string;
             /** @description 规范化后的 USD 金额（%d.%02d） */
             amount_usd: string;
@@ -7494,7 +7500,7 @@ export interface components {
             rate: string;
             /**
              * Format: date-time
-             * @description 支付截止时刻（过期仍可入账，见 OrderStatus）
+             * @description 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者）
              */
             expires_at: string;
         };
@@ -7514,11 +7520,14 @@ export interface components {
             provider: string;
             /** @description 上游账户 key（列表返回；**详情可不返回**——spec §10-1 规定用户详情不外泄 account_key） */
             account?: string;
-            /** @description 仅 pending 且未过期时返回（实时重签）；其余/签名不可用 → null */
+            /** @description 仅 pending 且付款截止前本地重签或重建已绑定的收银台链接；未绑定、链接不可用或其余状态 → null */
             pay_url?: string | null;
             /** Format: date-time */
             created_at: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者）
+             */
             expires_at: string;
             /** Format: date-time */
             paid_at?: string | null;
@@ -7556,7 +7565,7 @@ export interface components {
              * @description 实付最小单位（渠道币种分）
              */
             pay_minor: number;
-            /** @description 网关流水号 */
+            /** @description 网关流水号（托管收银台建单时即绑定，非付款凭据） */
             trade_no?: string | null;
             /**
              * Format: int64
@@ -7565,7 +7574,7 @@ export interface components {
             redemption_code_id?: number | null;
             /** @description 清洗后的通知原文（≤4 KiB 合法 UTF-8 JSON；含买家信息，仅管理面可见） */
             raw_notify?: string | null;
-            /** @description 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/user/internal/forced；null = 无异常） */
+            /** @description 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null = 无异常） */
             fail_reason?: string | null;
             /** @description 尽力计数（不承担对账职责） */
             fail_count: number;
@@ -7580,7 +7589,10 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             paid_at?: string | null;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 原始本地订单到期时间，不因托管收银台截止而提前
+             */
             expires_at: string;
         };
         OrderListResponse: {
@@ -9204,7 +9216,7 @@ export interface components {
         /** @description = 既有 CreateOrderResponse 同形 + subscription_id（三个金额/汇率字段保持 string 表示） */
         PostUserSubscriptionCheckoutResponse: {
             order_no: string;
-            /** @description 已签名的网关跳转 URL（GET） */
+            /** @description 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接） */
             pay_url: string;
             /** @description 本次下单冻结的上游账户 key */
             account: string;
@@ -9215,7 +9227,10 @@ export interface components {
             currency: string;
             /** @description 汇率快照（%d.%06d） */
             rate: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description 付款截止时间（托管收银台须早于本地订单到期，为确认预留时间）
+             */
             expires_at: string;
             /**
              * Format: int64
@@ -13288,7 +13303,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 订单已创建（pay_url 已签名） */
+            /** @description 订单已创建（pay_url 为本地签名链接或已绑定的托管收银台链接） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -13939,7 +13954,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 订单已创建（pay_url 已签名；amount_usd/pay_amount/rate 与充值单同为 string 表示） */
+            /** @description 订单已创建（pay_url 为本地签名链接或已绑定的托管收银台链接；amount_usd/pay_amount/rate 与充值单同为 string 表示） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -13989,6 +14004,62 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description success = 已入账或幂等重放；fail = 可判定输入错误（网关通常不重试） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": "success" | "fail";
+                };
+            };
+            /** @description 账户 key 不存在（这个回调 URL 从来不属于任何账户） */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description 内部错误/死锁重试耗尽（body 恒为 fail，网关应重试） */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description 账户配置不可解析 / 协议未注册（body 恒为 fail，网关应重试，不得让它放弃） */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+        };
+    };
+    PaymentNotifyJSON: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 账户 key（payment_accounts.key；不存在 → 404） */
+                account: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    [key: string]: unknown;
+                };
+            };
+        };
         responses: {
             /** @description success = 已入账或幂等重放；fail = 可判定输入错误（网关通常不重试） */
             200: {
