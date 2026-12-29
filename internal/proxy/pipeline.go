@@ -444,6 +444,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		var advice recoveryEvidence
 		var correction sdkbridge.InputCorrection
 		var pressure wsPressure
+		var reviewSIWC bool
 		if handled {
 			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			if callErr == nil {
@@ -462,6 +463,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			if dispatch != nil && dispatch.handoff != nil {
 				pressure, committed = dispatch.handoff.pressure, dispatch.handoff.heartbeatCommitted
 				restoredFatal = dispatch.handoff.restoredFatal
+				reviewSIWC = dispatch.handoff.reviewSIWC && !dispatch.handoff.writeExpired
 				st.writeExpired = st.writeExpired || dispatch.handoff.writeExpired
 			}
 			callErr = unwrapPreDelivery(callErr, st, committed)
@@ -531,6 +533,13 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		openDispatch = nil
 		p.recordFailedDispatch(ctx, failure, reqID, format, callErr, last.message, latency)
 
+		// A fast review can disable this account. Submit only after the original
+		// failure, while this dispatch still owns its lease and budget.
+		if reviewSIWC && last.status == 0 && last.kind == rule.Kind5xx && !last.localPressure && callCtx.Err() == nil {
+			if ticket, ok := scheduler.SIWCReviewFor(sel); ok {
+				p.siwcEligibility.TrySubmit(ticket)
+			}
+		}
 		if last.face == accountFatalAudit {
 			l := p.failoverAttemptLog(ctx, reqID, groupID, sel.AccountID, reqModel, mapped, format, start, attempt.Ordinal, last)
 			p.recordAttemptLog(ctx, start, sel, l) // Separate audit; the loop still owns the lease.

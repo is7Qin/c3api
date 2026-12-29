@@ -44,8 +44,9 @@ import (
 var _ service.CompileTrigger = (*scheduler.Scheduler)(nil)
 
 type codexFace struct {
-	quotaResolvers *scheduler.QuotaResolvers
-	quotaW         *scheduler.QuotaWorker
+	quotaResolvers  *scheduler.QuotaResolvers
+	quotaW          *scheduler.QuotaWorker
+	siwcEligibility *sdkbridge.SIWCEligibilityWorker
 
 	contStore *continuation.Store
 	contBindW *proxy.ContBindWorker
@@ -184,7 +185,7 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 新字段放在 Latch 之前：装配门 `TestProductionWiresFailureFenceDeps` 钉的是
 	// `, Latch: latchStore, Publisher: schedGroupPub{pub}, }` 这段相邻序列。
 	warnGate := sdkbridge.NewWarnGate(time.Minute, nil)
-	failureHandler := sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{
+	failureDeps := sdkbridge.FailureDeps{
 		Store:       repos.Accounts,
 		Failer:      sched,
 		Log:         log,
@@ -192,7 +193,9 @@ func newCodexFace(d codexDeps) *codexFace {
 		WarnGate:    warnGate,
 		Latch:       latchStore,
 		Publisher:   schedGroupPub{pub},
-	})
+	}
+	failureHandler := sdkbridge.NewFailureHandler(failureDeps)
+	f.siwcEligibility = sdkbridge.NewSIWCEligibilityWorker(failureDeps, repos.AccountExts.GetOwnedAccountCredential, sched.SIWCReviewEgress)
 	// 轮转面（spec credential-rotation-propagation §N1/§N3/§N4）：写面走**带旧 AT
 	// 围栏**的 CAS（并发轮转只有一个写者成功，失败方按陈旧事件采纳 DB、不判死）；
 	// 本地只标记账号，组加载留给去抖器；成功后经 `Change{Groups}` 链广播（schedGroupPub，与失效链同一个
@@ -260,13 +263,14 @@ func newCodexFace(d codexDeps) *codexFace {
 		AffinityWaitTimeout:          cfg.Proxy.AffinityWaitTimeout,
 		MaxWaiting:                   int(min(int64(cfg.Proxy.MaxWaiting), effectiveInflight)),
 	}, sched, rec, clients, auth, log, d.billHooks, errlogW, proxy.Deps{
-		Codex:         codexAdapter,
-		BPS:           bpsAdapter,
-		Recorder:      qualityRecorder,
-		Continuation:  contStore,
-		ContBind:      contBindW,
-		Conversations: convBook,
-		Risk:          d.risk,
+		Codex:           codexAdapter,
+		SIWCEligibility: f.siwcEligibility,
+		BPS:             bpsAdapter,
+		Recorder:        qualityRecorder,
+		Continuation:    contStore,
+		ContBind:        contBindW,
+		Conversations:   convBook,
+		Risk:            d.risk,
 	})
 	f.px = px
 	// attempt_logs 投递面（spec 2026-11-18 retry-observability §3.2）：写点在

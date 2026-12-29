@@ -72,7 +72,7 @@ func TestWorkerOrderSingleOwner(t *testing.T) {
 var frozenWorkerOrder = []string{
 	"mailW", "warningWorker", "billingWorker", "orgFundLoader", "inv", "schedW", "ruleEngine",
 	"retryWorker", "healthW", "supplierWorkers", "rec", "errlogW", "attemptlogW",
-	"contBindW", "convW", "quotaW", "pricingSync", "retention", "tempReclaim",
+	"contBindW", "convW", "quotaW", "siwcEligibility", "pricingSync", "retention", "tempReclaim",
 	"subscriptionSweep", "statsAgg",
 	"qualityFlowOwner", "qualitySync", "probeRules", "supplierViewLoader", "concSync",
 	"accConcSync", "slotSessions", "risk", "disco", "listener", "authSync",

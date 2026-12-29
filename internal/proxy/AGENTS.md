@@ -545,6 +545,14 @@
   `TestStreamFatalQuotaFrameNotReported`（V4 明确耗尽不判死、按 429 暂停）/
   `TestStreamFatalNoReportOnClose1011Only`（V5 仅 1011：零内容 ⇒ 5xx+10m，内容之后 ⇒
   network + 无健康事件）。
+- **SIWC 资格复核**：仅 `streamCodexResponsesCore` 在 `classifyStreamExit` 后，凭本次受管 WS
+  读的重放否决直接包装的 1011、零内容、零业务交付、无终态，只在本跳 `dispatchHandoff` 标记复核意图。
+  `failoverLoopWithPlan` 在原 5xx 健康投递（如适用）、观测和失败尝试记录返回后、释放本跳租约前，
+  复核本跳归因、写期限及 `callCtx` 仍有效，才经 `scheduler.SIWCReviewFor` 签票并异步提交。
+  暂存前导和单纯心跳允许；取消、写错、遮蔽读错、背压、拒绝、额度事实（含 Unsafe）和半开租约均排除。
+  读后核实 `ManagedWSBody`，HTTP 回退、聚合、转换和原生 WS 不复核。1011 本身不判死或授权重放；
+  `siwc-eligibility` 独立异步请求只用合成输入，未经业务链、不计客户用量，确认后走原 K/E 失效围栏。
+  见 `TestSIWCReviewStream` / `TestSIWCReviewExcluded` / `TestSIWCReviewPG`。
 - **原生 Responses WS 一轮一结算**（`ws_relay.go` / `ws_rounds.go` / `round.go` / `ws_report.go`）：
   - `relayWS` 上游读循环单写轮状态，先 `round.observeWS` 再过续接 ACK 闸门。`wsFrameDecision`
     分开决定交付资格和透传、丢弃或安全拒绝；只有合格且实际写出的帧计入 `businessN`（包括 `response.created`，
@@ -815,8 +823,8 @@
     再判 `WSCloseBeforeTerminal`。归一化必须排在序 0b'（SDK 空闲超时 / 网关预算）
     **之后**（I2：那两条优先，归一化会丢掉原始错误链）。`caller_converted` 等不产
     截断错误（`*streamTruncated`）的车道因此不必新增包装代码，归因入口自己收口。
-  - **关闭码只作事实**（同 spec §3 D3）：`sdkbridge.WSCloseBeforeTerminal` 取
-    `(code, reason)`；`closeWord(code)` 产唯一的码词（`ws close 1011` / `无关闭码`），
+  - **关闭码只作事实**（同 spec §3 D3）：`sdkbridge.WSCloseBeforeTerminalSource` 同次取
+    `(code, reason)` 和直接来源位；历史错误链只保留原归因，不触发复核。`closeWord(code)` 产唯一的码词（`ws close 1011` / `无关闭码`），
     `streamTruncated.Error()` 是**唯一**外壳组装点。`reason` 只落进程日志
     （`upstream ws closed before terminal` + `ws_close_code`/`ws_close_reason`），
     **永不**进 error/health message——否则 `error_message_contains: "overload"` 的

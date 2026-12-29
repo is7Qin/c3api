@@ -55,8 +55,8 @@ var errGatewayUpstreamTimeout = errors.New("proxy: gateway upstream stream budge
 // 为什么是类型不是一个哨兵：旧实现只有一句英文文案，于是「有没有交付过内容」这个
 // 布尔被塞进「文案种类」里（两个哨兵），归因点再按文案反推。现在事实是字段。
 type streamTruncated struct {
-	content bool
-	code    int
+	content, immediateClose bool
+	code                    int
 }
 
 // closeWord 是**唯一**的码词构造函数（只产码词：不含外壳、不含括号）。
@@ -120,13 +120,13 @@ func classifyTruncation(content bool) streamFailure {
 // 误触发 `error_message_contains: "overload"`，使 seed-5xx-503-overload 或
 // seed-network-overload 跳过原有的 10m 或 5s 冷却。关闭原因不是可公开的拒绝正文。
 func truncationCause(cause error, content bool, log *logx.Logger) *streamTruncated {
-	code, reason, ok := sdkbridge.WSCloseBeforeTerminal(cause)
+	code, reason, ok, immediate := sdkbridge.WSCloseBeforeTerminalSource(cause)
 	if !ok {
 		return nil
 	}
 	log.Debug("upstream ws closed before terminal",
 		logx.Int("ws_close_code", code), logx.String("ws_close_reason", reason))
-	return &streamTruncated{content: content, code: code}
+	return &streamTruncated{content: content, code: code, immediateClose: immediate}
 }
 
 // truncationOf 把一个「终态前结束」的 cause 收成一条 *streamTruncated

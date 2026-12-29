@@ -265,8 +265,8 @@ func (s wsPressure) carry(ctx context.Context, committed bool) {
 	if s.reason == "" && !committed {
 		return
 	}
-	if d := dispatchFromContext(ctx); d != nil {
-		d.handoff = &dispatchHandoff{pressure: s, heartbeatCommitted: committed}
+	if h := ensureDispatchHandoff(ctx); h != nil {
+		h.pressure, h.heartbeatCommitted = s, committed
 	}
 }
 
@@ -578,7 +578,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	direct := mapper == nil
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
-	backend := sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend
+	face := sel.CredentialType.UpstreamFace()
+	backend := face == credential.FaceCodexBackend
 	observeError := func(data []byte) {
 		if backend {
 			sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
@@ -759,6 +760,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	var advice sdkbridge.RetryAdvice
 	var quota sdkbridge.QuotaRejection
 	var pressure wsPressure
+	var bodyPressured bool
 	if err != nil {
 		advice = codexReadAdvice(ctx, resp.Body, relayErr)
 		if sample.quota != nil {
@@ -769,7 +771,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		// The pump can fail on the tail of an accepted event or rendering
 		// error. Only transport failure or a later relay stop can use its cause.
-		if s := sdkbridge.ResponsesWSBodyBackpressure(resp.Body); s.Reason != "" && !clientTerminalSeen &&
+		s := sdkbridge.ResponsesWSBodyBackpressure(resp.Body)
+		bodyPressured = s.Reason != ""
+		if bodyPressured && !clientTerminalSeen &&
 			(sdkbridge.IsWSBackpressure(err) || errors.Is(err, context.DeadlineExceeded) || out.WriteFailed()) {
 			pressure = wsPressure{s.Reason, s.Wait}
 		}
@@ -779,9 +783,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	// spec ws-close-truth §3 D2/D3）。**必须早于 StepIdentity**：否则截断仍推进
 	// 身份/退休。转换子车道由 plan.finish 自己保证终态（Finish 对不支持的方向返回
 	// nil，无终态即该方向既有语义）。
+	var truncated *streamTruncated
 	if !clientTerminalSeen && direct {
-		if t := p.truncationOf(err, sawContent); t != nil {
-			err = t
+		truncated = p.truncationOf(err, sawContent)
+		if truncated != nil {
+			err = truncated
 		}
 	}
 	// 推进/退休（§3.3 顺序契约）：relay 读到终态 → Close（连接同步归还进 idle 表）
@@ -825,6 +831,18 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 		exit := classifyStreamExit(ctx, out, err, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}, ttft)
+		// Only a direct, pre-terminal read can set truncated. A 1011 is a
+		// trigger for independent review, never a refusal or replay license.
+		if truncated != nil && truncated.code == 1011 && truncated.immediateClose && !truncated.content &&
+			plan.holdPrelude && !terminalSeen && face == credential.FaceSIWCPlatform &&
+			p.siwcEligibility != nil && advice.Forbidden && !writerWon && maskedRead == nil && !bodyPressured &&
+			!fatal && !sample.verifiedReject && quota == (sdkbridge.QuotaRejection{}) && check == nil &&
+			(exit == streamExitUncommitted || exit == streamExitCommitted) && !out.BusinessFrameSent() &&
+			sdkbridge.ManagedWSBody(resp.Body) && ctx.Err() == nil {
+			if h := ensureDispatchHandoff(ctx); h != nil {
+				h.reviewSIWC = true
+			}
+		}
 		// Only uncommitted failures are reported by the pipeline. A deadline or
 		// cancel during Body.Close can prevent a write, not revoke a read refusal.
 		confirmed := quota.QuotaReason != ""
@@ -875,8 +893,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				err = markGatewayBudget(ctx, err)
 			} else if code == 0 && fatal {
 				// A shared dispatch deadline must not relabel this rejection either.
-				if d := dispatchFromContext(ctx); d != nil {
-					d.handoff = &dispatchHandoff{restoredFatal: true}
+				if h := ensureDispatchHandoff(ctx); h != nil {
+					h.restoredFatal = true
 				}
 			} else if code == http.StatusTooManyRequests && quota == (sdkbridge.QuotaRejection{}) {
 				// Restore only the ordinary 429 hint, never the permission to retry.

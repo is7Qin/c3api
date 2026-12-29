@@ -19,6 +19,7 @@ import (
 	"github.com/is7qin/c3api/internal/ent/group"
 	"github.com/is7qin/c3api/internal/ent/predicate"
 	"github.com/is7qin/c3api/internal/ent/proxy"
+	"github.com/is7qin/c3api/internal/ent/templateext"
 	"github.com/is7qin/c3api/internal/storeerr"
 )
 
@@ -197,7 +198,9 @@ func (r *AccountRepo) GetAccountWithTemplate(ctx context.Context, id int64) (*do
 	row, err := r.client.Account.Query().
 		Where(account.IDEQ(id)).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
-		WithTemplate().WithExt().Only(ctx)
+		WithTemplate(func(q *ent.TemplateQuery) {
+			q.WithExt(func(ext *ent.TemplateExtQuery) { ext.Select(templateext.FieldStripImageTools) })
+		}).WithExt().Only(ctx)
 	if err != nil {
 		return nil, errMissingID(err, id)
 	}

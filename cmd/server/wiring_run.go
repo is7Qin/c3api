@@ -87,6 +87,7 @@ var workerOrder = []workerSlot{
 	{name: "contBindW"},
 	{name: "convW"},
 	{name: "quotaW"},
+	{name: "siwcEligibility"}, // Reverse drain stops reviews before failure retries.
 	{name: "pricingSync"},
 	{name: "retention"},
 	// tempReclaim 孤儿授信回收（spec temp-grant-reclaim 切片 C）：与 retention 同段
@@ -398,6 +399,7 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		"contBindW":        contBindW,
 		"convW":            convW,
 		"quotaW":           quotaW,
+		"siwcEligibility":  cx.siwcEligibility,
 		"pricingSync":      pricingSync,
 		"retention":        retention,
 		"statsAgg":         statsAgg,
