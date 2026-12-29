@@ -236,6 +236,7 @@ var postBaselineUpFiles = []string{
 	groupPriceOverridesUpFile,
 	priceCacheTTLUpFile,
 	"0025_account_egress.up.sql",
+	"0026_order_checkout_expiry.up.sql",
 }
 
 // TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后

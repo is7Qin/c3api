@@ -48,7 +48,8 @@ func (Order) Fields() []ent.Field {
 		field.Time("resolved_at").Optional().Nillable(),                  // 人工处置完成（防重复补账）
 		field.Time("created_at").Default(time.Now),
 		field.Time("paid_at").Optional().Nillable(),
-		field.Time("expires_at"), // now + payment.order_ttl_minutes（过期只是派生视图）
+		field.Time("expires_at"),                                // now + payment.order_ttl_minutes（过期只是派生视图）
+		field.Time("checkout_expires_at").Optional().Nillable(), // 托管收银台截止时间，不改变订单寿命
 	}
 }
 

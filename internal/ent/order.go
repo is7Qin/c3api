@@ -56,8 +56,10 @@ type Order struct {
 	// PaidAt holds the value of the "paid_at" field.
 	PaidAt *time.Time `json:"paid_at,omitempty"`
 	// ExpiresAt holds the value of the "expires_at" field.
-	ExpiresAt    time.Time `json:"expires_at,omitempty"`
-	selectValues sql.SelectValues
+	ExpiresAt time.Time `json:"expires_at,omitempty"`
+	// CheckoutExpiresAt holds the value of the "checkout_expires_at" field.
+	CheckoutExpiresAt *time.Time `json:"checkout_expires_at,omitempty"`
+	selectValues      sql.SelectValues
 }
 
 // scanValues returns the types for scanning values from sql.Rows.
@@ -69,7 +71,7 @@ func (*Order) scanValues(columns []string) ([]any, error) {
 			values[i] = new(sql.NullInt64)
 		case order.FieldOutTradeNo, order.FieldProvider, order.FieldAccountKey, order.FieldStatus, order.FieldCurrency, order.FieldPayType, order.FieldTradeNo, order.FieldRawNotify, order.FieldFailReason:
 			values[i] = new(sql.NullString)
-		case order.FieldLastNotifyAt, order.FieldResolvedAt, order.FieldCreatedAt, order.FieldPaidAt, order.FieldExpiresAt:
+		case order.FieldLastNotifyAt, order.FieldResolvedAt, order.FieldCreatedAt, order.FieldPaidAt, order.FieldExpiresAt, order.FieldCheckoutExpiresAt:
 			values[i] = new(sql.NullTime)
 		default:
 			values[i] = new(sql.UnknownType)
@@ -219,6 +221,13 @@ func (_m *Order) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ExpiresAt = value.Time
 			}
+		case order.FieldCheckoutExpiresAt:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field checkout_expires_at", values[i])
+			} else if value.Valid {
+				_m.CheckoutExpiresAt = new(time.Time)
+				*_m.CheckoutExpiresAt = value.Time
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -328,6 +337,11 @@ func (_m *Order) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("expires_at=")
 	builder.WriteString(_m.ExpiresAt.Format(time.ANSIC))
+	builder.WriteString(", ")
+	if v := _m.CheckoutExpiresAt; v != nil {
+		builder.WriteString("checkout_expires_at=")
+		builder.WriteString(v.Format(time.ANSIC))
+	}
 	builder.WriteByte(')')
 	return builder.String()
 }

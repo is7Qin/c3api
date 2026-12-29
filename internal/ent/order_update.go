@@ -392,6 +392,26 @@ func (_u *OrderUpdate) SetNillableExpiresAt(v *time.Time) *OrderUpdate {
 	return _u
 }
 
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (_u *OrderUpdate) SetCheckoutExpiresAt(v time.Time) *OrderUpdate {
+	_u.mutation.SetCheckoutExpiresAt(v)
+	return _u
+}
+
+// SetNillableCheckoutExpiresAt sets the "checkout_expires_at" field if the given value is not nil.
+func (_u *OrderUpdate) SetNillableCheckoutExpiresAt(v *time.Time) *OrderUpdate {
+	if v != nil {
+		_u.SetCheckoutExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (_u *OrderUpdate) ClearCheckoutExpiresAt() *OrderUpdate {
+	_u.mutation.ClearCheckoutExpiresAt()
+	return _u
+}
+
 // Mutation returns the OrderMutation object of the builder.
 func (_u *OrderUpdate) Mutation() *OrderMutation {
 	return _u.mutation
@@ -544,6 +564,12 @@ func (_u *OrderUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.ExpiresAt(); ok {
 		_spec.SetField(order.FieldExpiresAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.CheckoutExpiresAt(); ok {
+		_spec.SetField(order.FieldCheckoutExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.CheckoutExpiresAtCleared() {
+		_spec.ClearField(order.FieldCheckoutExpiresAt, field.TypeTime)
 	}
 	if _node, err = sqlgraph.UpdateNodes(ctx, _u.driver, _spec); err != nil {
 		if _, ok := err.(*sqlgraph.NotFoundError); ok {
@@ -929,6 +955,26 @@ func (_u *OrderUpdateOne) SetNillableExpiresAt(v *time.Time) *OrderUpdateOne {
 	return _u
 }
 
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (_u *OrderUpdateOne) SetCheckoutExpiresAt(v time.Time) *OrderUpdateOne {
+	_u.mutation.SetCheckoutExpiresAt(v)
+	return _u
+}
+
+// SetNillableCheckoutExpiresAt sets the "checkout_expires_at" field if the given value is not nil.
+func (_u *OrderUpdateOne) SetNillableCheckoutExpiresAt(v *time.Time) *OrderUpdateOne {
+	if v != nil {
+		_u.SetCheckoutExpiresAt(*v)
+	}
+	return _u
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (_u *OrderUpdateOne) ClearCheckoutExpiresAt() *OrderUpdateOne {
+	_u.mutation.ClearCheckoutExpiresAt()
+	return _u
+}
+
 // Mutation returns the OrderMutation object of the builder.
 func (_u *OrderUpdateOne) Mutation() *OrderMutation {
 	return _u.mutation
@@ -1111,6 +1157,12 @@ func (_u *OrderUpdateOne) sqlSave(ctx context.Context) (_node *Order, err error)
 	}
 	if value, ok := _u.mutation.ExpiresAt(); ok {
 		_spec.SetField(order.FieldExpiresAt, field.TypeTime, value)
+	}
+	if value, ok := _u.mutation.CheckoutExpiresAt(); ok {
+		_spec.SetField(order.FieldCheckoutExpiresAt, field.TypeTime, value)
+	}
+	if _u.mutation.CheckoutExpiresAtCleared() {
+		_spec.ClearField(order.FieldCheckoutExpiresAt, field.TypeTime)
 	}
 	_node = &Order{config: _u.config}
 	_spec.Assign = _node.assignValues

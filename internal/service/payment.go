@@ -55,6 +55,8 @@ import (
 // 账户/渠道永远不参与支付事务（一次账户编辑不该把入账事务拖成锁竞争）。
 type PaymentStore interface {
 	CreateOrder(ctx context.Context, o *domain.Order) (*domain.Order, error)
+	// BindOrderCheckout 仅绑定仍有效的未决空单；未命中返回 (false, nil)。
+	BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error)
 	GetOrderByID(ctx context.Context, id int64) (*domain.Order, error)
 	ListOrders(ctx context.Context, q inputmodel.OrderQuery) ([]*domain.Order, int64, error)
 	// MarkOrderNotifyFailure 失败审计（非事务；WHERE status <> 'paid'）。**验签/

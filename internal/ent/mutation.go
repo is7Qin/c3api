@@ -9813,6 +9813,7 @@ type OrderMutation struct {
 	created_at            *time.Time
 	paid_at               *time.Time
 	expires_at            *time.Time
+	checkout_expires_at   *time.Time
 	clearedFields         map[string]struct{}
 	done                  bool
 	oldValue              func(context.Context) (*Order, error)
@@ -10855,6 +10856,55 @@ func (m *OrderMutation) ResetExpiresAt() {
 	m.expires_at = nil
 }
 
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (m *OrderMutation) SetCheckoutExpiresAt(t time.Time) {
+	m.checkout_expires_at = &t
+}
+
+// CheckoutExpiresAt returns the value of the "checkout_expires_at" field in the mutation.
+func (m *OrderMutation) CheckoutExpiresAt() (r time.Time, exists bool) {
+	v := m.checkout_expires_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCheckoutExpiresAt returns the old "checkout_expires_at" field's value of the Order entity.
+// If the Order object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *OrderMutation) OldCheckoutExpiresAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCheckoutExpiresAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCheckoutExpiresAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCheckoutExpiresAt: %w", err)
+	}
+	return oldValue.CheckoutExpiresAt, nil
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (m *OrderMutation) ClearCheckoutExpiresAt() {
+	m.checkout_expires_at = nil
+	m.clearedFields[order.FieldCheckoutExpiresAt] = struct{}{}
+}
+
+// CheckoutExpiresAtCleared returns if the "checkout_expires_at" field was cleared in this mutation.
+func (m *OrderMutation) CheckoutExpiresAtCleared() bool {
+	_, ok := m.clearedFields[order.FieldCheckoutExpiresAt]
+	return ok
+}
+
+// ResetCheckoutExpiresAt resets all changes to the "checkout_expires_at" field.
+func (m *OrderMutation) ResetCheckoutExpiresAt() {
+	m.checkout_expires_at = nil
+	delete(m.clearedFields, order.FieldCheckoutExpiresAt)
+}
+
 // Where appends a list predicates to the OrderMutation builder.
 func (m *OrderMutation) Where(ps ...predicate.Order) {
 	m.predicates = append(m.predicates, ps...)
@@ -10889,7 +10939,7 @@ func (m *OrderMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *OrderMutation) Fields() []string {
-	fields := make([]string, 0, 20)
+	fields := make([]string, 0, 21)
 	if m.out_trade_no != nil {
 		fields = append(fields, order.FieldOutTradeNo)
 	}
@@ -10950,6 +11000,9 @@ func (m *OrderMutation) Fields() []string {
 	if m.expires_at != nil {
 		fields = append(fields, order.FieldExpiresAt)
 	}
+	if m.checkout_expires_at != nil {
+		fields = append(fields, order.FieldCheckoutExpiresAt)
+	}
 	return fields
 }
 
@@ -10998,6 +11051,8 @@ func (m *OrderMutation) Field(name string) (ent.Value, bool) {
 		return m.PaidAt()
 	case order.FieldExpiresAt:
 		return m.ExpiresAt()
+	case order.FieldCheckoutExpiresAt:
+		return m.CheckoutExpiresAt()
 	}
 	return nil, false
 }
@@ -11047,6 +11102,8 @@ func (m *OrderMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldPaidAt(ctx)
 	case order.FieldExpiresAt:
 		return m.OldExpiresAt(ctx)
+	case order.FieldCheckoutExpiresAt:
+		return m.OldCheckoutExpiresAt(ctx)
 	}
 	return nil, fmt.Errorf("unknown Order field %s", name)
 }
@@ -11196,6 +11253,13 @@ func (m *OrderMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetExpiresAt(v)
 		return nil
+	case order.FieldCheckoutExpiresAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCheckoutExpiresAt(v)
+		return nil
 	}
 	return fmt.Errorf("unknown Order field %s", name)
 }
@@ -11322,6 +11386,9 @@ func (m *OrderMutation) ClearedFields() []string {
 	if m.FieldCleared(order.FieldPaidAt) {
 		fields = append(fields, order.FieldPaidAt)
 	}
+	if m.FieldCleared(order.FieldCheckoutExpiresAt) {
+		fields = append(fields, order.FieldCheckoutExpiresAt)
+	}
 	return fields
 }
 
@@ -11356,6 +11423,9 @@ func (m *OrderMutation) ClearField(name string) error {
 		return nil
 	case order.FieldPaidAt:
 		m.ClearPaidAt()
+		return nil
+	case order.FieldCheckoutExpiresAt:
+		m.ClearCheckoutExpiresAt()
 		return nil
 	}
 	return fmt.Errorf("unknown Order nullable field %s", name)
@@ -11424,6 +11494,9 @@ func (m *OrderMutation) ResetField(name string) error {
 		return nil
 	case order.FieldExpiresAt:
 		m.ResetExpiresAt()
+		return nil
+	case order.FieldCheckoutExpiresAt:
+		m.ResetCheckoutExpiresAt()
 		return nil
 	}
 	return fmt.Errorf("unknown Order field %s", name)

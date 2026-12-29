@@ -54,6 +54,8 @@ const (
 	FieldPaidAt = "paid_at"
 	// FieldExpiresAt holds the string denoting the expires_at field in the database.
 	FieldExpiresAt = "expires_at"
+	// FieldCheckoutExpiresAt holds the string denoting the checkout_expires_at field in the database.
+	FieldCheckoutExpiresAt = "checkout_expires_at"
 	// Table holds the table name of the order in the database.
 	Table = "orders"
 )
@@ -81,6 +83,7 @@ var Columns = []string{
 	FieldCreatedAt,
 	FieldPaidAt,
 	FieldExpiresAt,
+	FieldCheckoutExpiresAt,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -233,4 +236,9 @@ func ByPaidAt(opts ...sql.OrderTermOption) OrderOption {
 // ByExpiresAt orders the results by the expires_at field.
 func ByExpiresAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldExpiresAt, opts...).ToFunc()
+}
+
+// ByCheckoutExpiresAt orders the results by the checkout_expires_at field.
+func ByCheckoutExpiresAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldCheckoutExpiresAt, opts...).ToFunc()
 }

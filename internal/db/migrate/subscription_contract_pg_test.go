@@ -86,9 +86,10 @@ func TestPGMigration0024ContractUpDown(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ledger.Applied, migrationCountThrough(t, 23),
 		"拒绝必须发生在写入之前：账本仍停在 23")
-	require.Len(t, ledger.Pending, 2)
+	require.Len(t, ledger.Pending, 3)
 	require.Equal(t, int64(24), ledger.Pending[0].Version)
 	require.Equal(t, int64(25), ledger.Pending[1].Version)
+	require.Equal(t, int64(26), ledger.Pending[2].Version)
 
 	// —— C24-7 正面：显式允许后单步应用 ——
 	res, err := Up(ctx, db, UpOptions{Target: 24, AllowContract: true})
@@ -383,9 +384,10 @@ VALUES ($1, $2, 'days', 30, 0, 0, 'canceled', 'purchase', now(), now(),
 	ledger, err := Status(ctx, db)
 	require.NoError(t, err)
 	require.Len(t, ledger.Applied, migrationCountThrough(t, 23), "失败的 up 必须整体回滚：账本仍停在 23")
-	require.Len(t, ledger.Pending, 2)
+	require.Len(t, ledger.Pending, 3)
 	require.Equal(t, int64(24), ledger.Pending[0].Version)
 	require.Equal(t, int64(25), ledger.Pending[1].Version)
+	require.Equal(t, int64(26), ledger.Pending[2].Version)
 	for _, index := range []string{
 		"orders_one_pending_subscription_per_user",
 		"orders_one_pending_segment",

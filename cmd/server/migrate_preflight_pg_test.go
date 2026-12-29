@@ -37,7 +37,7 @@ import (
 func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 	ctx := context.Background()
 
-	// 模板库是 head 形状（25）：先把 0025（账号出口）、0024（契约步）、
+	// 模板库是 head 形状（26）：先把 0026（收银台截止时间）、0025（账号出口）、0024（契约步）、
 	// 0023（订阅四表 + orders 四列）、0022（钱包部分索引）与组织面五条
 	// expand（0021…0017）回滚掉，再回滚 0016，得到「0016 还没应用」的现场（数据为空，
 	// 单位往返的正确性由 internal/db/migrate 的 money_unit_scale_pg_test 证明）。
@@ -47,7 +47,7 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		db, err := sql.Open("pgx", dsn)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		for _, want := range []int64{25, 24, 23, 22, 21, 20, 19, 18, 17} {
+		for _, want := range []int64{26, 25, 24, 23, 22, 21, 20, 19, 18, 17} {
 			rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 			require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 			require.Len(t, rolled.Rolled, 1)
@@ -99,7 +99,8 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		}), "-allow-live-members 是显式承认，闸门必须放行")
 		require.True(t, ledgerHasVersion(t, db, 16), "放行后 0016 必须真的应用")
 		require.True(t, ledgerHasVersion(t, db, 24), "0024 也落地")
-		require.True(t, ledgerHasVersion(t, db, 25), "一路升到 head（0025 也落地）")
+		require.True(t, ledgerHasVersion(t, db, 25), "0025 也落地")
+		require.True(t, ledgerHasVersion(t, db, 26), "一路升到 head（0026 也落地）")
 	})
 
 	t.Run("expired heartbeat does not block", func(t *testing.T) {

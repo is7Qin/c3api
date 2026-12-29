@@ -222,6 +222,20 @@ func (_c *OrderCreate) SetExpiresAt(v time.Time) *OrderCreate {
 	return _c
 }
 
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (_c *OrderCreate) SetCheckoutExpiresAt(v time.Time) *OrderCreate {
+	_c.mutation.SetCheckoutExpiresAt(v)
+	return _c
+}
+
+// SetNillableCheckoutExpiresAt sets the "checkout_expires_at" field if the given value is not nil.
+func (_c *OrderCreate) SetNillableCheckoutExpiresAt(v *time.Time) *OrderCreate {
+	if v != nil {
+		_c.SetCheckoutExpiresAt(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *OrderCreate) SetID(v int64) *OrderCreate {
 	_c.mutation.SetID(v)
@@ -435,6 +449,10 @@ func (_c *OrderCreate) createSpec() (*Order, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ExpiresAt(); ok {
 		_spec.SetField(order.FieldExpiresAt, field.TypeTime, value)
 		_node.ExpiresAt = value
+	}
+	if value, ok := _c.mutation.CheckoutExpiresAt(); ok {
+		_spec.SetField(order.FieldCheckoutExpiresAt, field.TypeTime, value)
+		_node.CheckoutExpiresAt = &value
 	}
 	return _node, _spec
 }
@@ -803,6 +821,24 @@ func (u *OrderUpsert) SetExpiresAt(v time.Time) *OrderUpsert {
 // UpdateExpiresAt sets the "expires_at" field to the value that was provided on create.
 func (u *OrderUpsert) UpdateExpiresAt() *OrderUpsert {
 	u.SetExcluded(order.FieldExpiresAt)
+	return u
+}
+
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (u *OrderUpsert) SetCheckoutExpiresAt(v time.Time) *OrderUpsert {
+	u.Set(order.FieldCheckoutExpiresAt, v)
+	return u
+}
+
+// UpdateCheckoutExpiresAt sets the "checkout_expires_at" field to the value that was provided on create.
+func (u *OrderUpsert) UpdateCheckoutExpiresAt() *OrderUpsert {
+	u.SetExcluded(order.FieldCheckoutExpiresAt)
+	return u
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (u *OrderUpsert) ClearCheckoutExpiresAt() *OrderUpsert {
+	u.SetNull(order.FieldCheckoutExpiresAt)
 	return u
 }
 
@@ -1222,6 +1258,27 @@ func (u *OrderUpsertOne) SetExpiresAt(v time.Time) *OrderUpsertOne {
 func (u *OrderUpsertOne) UpdateExpiresAt() *OrderUpsertOne {
 	return u.Update(func(s *OrderUpsert) {
 		s.UpdateExpiresAt()
+	})
+}
+
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (u *OrderUpsertOne) SetCheckoutExpiresAt(v time.Time) *OrderUpsertOne {
+	return u.Update(func(s *OrderUpsert) {
+		s.SetCheckoutExpiresAt(v)
+	})
+}
+
+// UpdateCheckoutExpiresAt sets the "checkout_expires_at" field to the value that was provided on create.
+func (u *OrderUpsertOne) UpdateCheckoutExpiresAt() *OrderUpsertOne {
+	return u.Update(func(s *OrderUpsert) {
+		s.UpdateCheckoutExpiresAt()
+	})
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (u *OrderUpsertOne) ClearCheckoutExpiresAt() *OrderUpsertOne {
+	return u.Update(func(s *OrderUpsert) {
+		s.ClearCheckoutExpiresAt()
 	})
 }
 
@@ -1807,6 +1864,27 @@ func (u *OrderUpsertBulk) SetExpiresAt(v time.Time) *OrderUpsertBulk {
 func (u *OrderUpsertBulk) UpdateExpiresAt() *OrderUpsertBulk {
 	return u.Update(func(s *OrderUpsert) {
 		s.UpdateExpiresAt()
+	})
+}
+
+// SetCheckoutExpiresAt sets the "checkout_expires_at" field.
+func (u *OrderUpsertBulk) SetCheckoutExpiresAt(v time.Time) *OrderUpsertBulk {
+	return u.Update(func(s *OrderUpsert) {
+		s.SetCheckoutExpiresAt(v)
+	})
+}
+
+// UpdateCheckoutExpiresAt sets the "checkout_expires_at" field to the value that was provided on create.
+func (u *OrderUpsertBulk) UpdateCheckoutExpiresAt() *OrderUpsertBulk {
+	return u.Update(func(s *OrderUpsert) {
+		s.UpdateCheckoutExpiresAt()
+	})
+}
+
+// ClearCheckoutExpiresAt clears the value of the "checkout_expires_at" field.
+func (u *OrderUpsertBulk) ClearCheckoutExpiresAt() *OrderUpsertBulk {
+	return u.Update(func(s *OrderUpsert) {
+		s.ClearCheckoutExpiresAt()
 	})
 }
 
