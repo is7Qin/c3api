@@ -7,5 +7,5 @@
 //    epay.ConfigField* 常量 + 各协议 ConfigSchema() 做**集合等号**核对——改后端字段
 //    必须同步这里，否则 Go 门禁红。**顺序在这里没有语义**：表单顺序来自元数据里
 //    各协议的 config_schema.fields（§18-2）。
-export const PAYMENT_CONFIG_FIELDS = ['base_url', 'pid', 'private_key', 'public_key'] as const
-export const PAYMENT_PROVIDER_NAMES = ['epay_v2'] as const
+export const PAYMENT_CONFIG_FIELDS = ['base_url', 'pid', 'private_key', 'public_key', 'secret_key', 'previous_secret_key'] as const
+export const PAYMENT_PROVIDER_NAMES = ['epay_v2', 'gmpay'] as const

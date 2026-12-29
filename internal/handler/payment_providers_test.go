@@ -32,6 +32,7 @@ import (
 	"github.com/is7qin/c3api/internal/auth"
 	"github.com/is7qin/c3api/internal/domain"
 	paymentadminapi "github.com/is7qin/c3api/internal/handler/paymentadmin"
+	"github.com/is7qin/c3api/internal/paymentregistry"
 	"github.com/is7qin/c3api/internal/server"
 )
 
@@ -132,6 +133,29 @@ func TestPaymentProvidersMetadataShapeAndOrder(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.Equal(t, `{"providers":[]}`, strings.TrimSpace(rec.Body.String()),
 		"空注册表必须回空数组（null 会让前端 caps/fields 遍历炸在渲染里）")
+}
+
+func TestPaymentProvidersGMPay(t *testing.T) {
+	registry, err := paymentregistry.Registry(nil)
+	require.NoError(t, err)
+	p := newPaymentHarnessBare(t, registry.All()...)
+	rec := p.do(p.adminPay, http.MethodGet, "/api/admin/payment/providers", "", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	var list paymentadminapi.ProviderMetadataList
+	decodeInto(t, rec, &list)
+	require.Len(t, list.Providers, 2)
+	require.Equal(t, "epay_v2", list.Providers[0].Name)
+	gm := list.Providers[1]
+	require.Equal(t, "gmpay", gm.Name)
+	require.Equal(t, []string{"gmpay"}, gm.Capabilities)
+	fields := gm.ConfigSchema.Fields
+	require.Equal(t, []string{"base_url", "pid", "secret_key", "previous_secret_key"}, metaFieldNames(fields))
+	for i, kind := range []string{"url", "text", "password", "password"} {
+		require.Equal(t, kind, fields[i].Kind)
+		require.Equal(t, i >= 2, fields[i].Secret)
+		require.Equal(t, i != 3, fields[i].Required)
+		require.NotEmpty(t, fields[i].Label)
+	}
 }
 
 // TestPaymentProvidersResponseKeyWhitelist P48：响应结构白名单 + 探针只落在 example。

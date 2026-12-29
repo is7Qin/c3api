@@ -528,7 +528,7 @@ var allowRules = []allowRule{
 	{from: "internal/latch", to: []string{"internal/rule"}},
 	{from: "internal/notification", to: []string{"internal/domain", "internal/worker", "pkg/logx"}},
 	{from: "internal/notify", to: []string{"internal/worker", "pkg/logx"}},
-	{from: "internal/paymentregistry", to: []string{"internal/domain", "internal/service/epay"}},
+	{from: "internal/paymentregistry", to: []string{"internal/domain", "internal/service/epay", "internal/service/gmpay"}},
 	// P6-1 加 internal/pricingresult：三个结果类型（SyncStats/Preview/PreviewEntry）
 	// 的 canonical 定义下沉到该叶子包，本包留**别名**；fetch 失败同时产出
 	// &pricingresult.FetchError 供 handler 用 errors.As 判定。
@@ -636,6 +636,9 @@ var testFixtureAllow = []string{
 	// 与上面 internal/sdkbridge 那条同型（测试要真实装配，生产不需要）。
 	// testFixtureAllow 只加宽 TestImports 口径，不影响 Imports 口径。
 	"internal/server",
+	// 支付 HTTP/PG 测试需要装配与组合根相同的协议清单，避免在夹具里绕过注册；
+	// 生产 handler 仍只消费 service，不负责构造注册表。
+	"internal/paymentregistry",
 	// P4-c-2：repository 的 PG 集成测试要装配**真实**的计费组件
 	// （billing.NewBalances / NewFlusher）来验证余额告警、计费游标三车道
 	// 这类"扣费事务与游标推进"的端到端行为——那是 billing 的语义，
@@ -846,7 +849,8 @@ const (
 	// risk：新增独立会话计费策略 worker 的窄白名单，未改其它包、all/deny 或账本。
 	// inflight：在途观测只依赖领域值、worker 和日志；本机计数与实例发现由组合根注入。
 	// gmpay：与 epay 一样，协议实现只依赖 domain 的支付契约，不继承 service 的宽规则。
-	allowMatrixFingerprint = "0c2830b3a8498df723af6ec1491ba0d1a153c584d6fc9f65e1cda684b273f339"
+	// 激活托管支付：仅 paymentregistry 新增到 internal/service/gmpay 的生产边。
+	allowMatrixFingerprint = "7c632d7629fd2735dec188d704599e59ee7f27abed86b30c27fa571b29df32bc"
 
 	// allMax 限制 all: true 的规则条数，精确相等、只许改小。5 条分别是
 	// cmd/server（唯一装配点）、tools/、demo/（消费者入口）、internal/proxy

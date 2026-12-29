@@ -10,8 +10,8 @@ package main
 // 断言，任一层单独失效都会被其它层补齐——但每层都必须能**自己**说明问题：
 //
 //	① cmd/server 的 internal import 集合**取等号**（逐条列出；新增依赖必须改表）；
-//	② 仓级：非测试文件 import `internal/service/epay` 的文件全集 == {internal/paymentregistry/*}；
-//	③ `go list -deps`：service 不得依赖 epay（否则"换协议"要动 service），
+//	② 仓级：epay、gmpay 的非测试 import 方分别恰为 internal/paymentregistry/registry.go；
+//	③ `go list -deps`：service 不得依赖具体协议（否则"换协议"要动 service），
 //	   cmd/server 必须依赖 paymentregistry（否则门禁在空转）；
 //	④ main.go 的 AST 形状：无 []domain.PaymentProvider 字面量、Deps 里
 //	   PaymentRegistry 恰 1 次 / PaymentProviders 0 次、paymentregistry.Registry
@@ -44,13 +44,13 @@ import (
 )
 
 const (
-	wiringModulePath      = "github.com/is7qin/c3api"
-	wiringEpayPkg         = wiringModulePath + "/internal/service/epay"
-	wiringRegistryPkg     = wiringModulePath + "/internal/paymentregistry"
-	wiringDomainPkg       = wiringModulePath + "/internal/domain"
-	wiringServicePkg      = wiringModulePath + "/internal/service"
-	wiringRegistryRelGlob = "internal/paymentregistry/"
+	wiringModulePath  = "github.com/is7qin/c3api"
+	wiringRegistryPkg = wiringModulePath + "/internal/paymentregistry"
+	wiringDomainPkg   = wiringModulePath + "/internal/domain"
+	wiringServicePkg  = wiringModulePath + "/internal/service"
 )
+
+var wiringProtocolPkgs = []string{wiringServicePkg + "/epay", wiringServicePkg + "/gmpay"}
 
 // cmdServerInternalImports 层 ① 的等号右侧：`cmd/server` 的**非测试** `.go` 文件
 // import 的 internal 包全集（本次快照）。
@@ -200,19 +200,17 @@ func TestPaymentWiringGate1CmdServerInternalImports(t *testing.T) {
 
 	require.Equal(t, want, gotList,
 		"cmd/server 的 internal import 集合必须与 cmdServerInternalImports 逐条相等（新增 internal 依赖请改表）")
-	require.False(t, got[wiringEpayPkg], "协议实现包不得出现在装配根（构造只能发生在 internal/paymentregistry）")
+	for _, pkg := range wiringProtocolPkgs {
+		require.False(t, got[pkg], "装配根不得直接 import %s", pkg)
+	}
 }
 
-// TestPaymentWiringGate2EpayImportedOnlyByRegistry 层 ②：仓级文件全集相等。
-//
-// 扫 `internal/` + `cmd/` 的**非测试**文件（递归）：测试文件可以用 epay（表驱动、
-// 真实 PEM 等都要它），生产代码只有清单包可以。等号是双向的——把 paymentregistry
-// 改成不 import epay 也会红（那意味着清单包空了）。
-func TestPaymentWiringGate2EpayImportedOnlyByRegistry(t *testing.T) {
+// 每个协议单独比对：清单漏接任一协议或其它生产文件直接依赖协议都必须报错。
+func TestPaymentWiringGate2ProtocolsImportedOnlyByRegistry(t *testing.T) {
 	root := wiringRepoRoot(t)
-	var importers []string
+	importers := make(map[string][]string)
 	scanned := 0
-	for _, base := range []string{"internal", "cmd"} {
+	for _, base := range []string{"internal", "cmd", "pkg", "tools"} {
 		basePath := filepath.Join(root, base)
 		walkErr := filepath.WalkDir(basePath, func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
@@ -231,13 +229,12 @@ func TestPaymentWiringGate2EpayImportedOnlyByRegistry(t *testing.T) {
 			_, file := wiringParse(t, path)
 			scanned++
 			for _, spec := range file.Imports {
-				if wiringImportPath(t, spec) == wiringEpayPkg {
+				if pkg := wiringImportPath(t, spec); slices.Contains(wiringProtocolPkgs, pkg) {
 					rel, relErr := filepath.Rel(root, path)
 					if relErr != nil {
 						return relErr
 					}
-					importers = append(importers, filepath.ToSlash(rel))
-					break
+					importers[pkg] = append(importers[pkg], filepath.ToSlash(rel))
 				}
 			}
 			return nil
@@ -245,15 +242,8 @@ func TestPaymentWiringGate2EpayImportedOnlyByRegistry(t *testing.T) {
 		require.NoError(t, walkErr, "扫面 %s", base)
 	}
 	require.Greater(t, scanned, 500, "扫面文件数异常（实际 %d）：门禁在空转", scanned)
-	sort.Strings(importers)
-
-	require.NotEmpty(t, importers, "清单包必须 import 协议实现（否则协议清单是空的）")
-	require.True(t, slices.ContainsFunc(importers, func(p string) bool {
-		return strings.HasPrefix(p, wiringRegistryRelGlob)
-	}), "internal/paymentregistry 必须出现在 epay 的 import 方集合里，实际：%v", importers)
-	for _, importer := range importers {
-		require.True(t, strings.HasPrefix(importer, wiringRegistryRelGlob),
-			"%s import 了 %s：具体协议构造只能出现在 internal/paymentregistry", importer, wiringEpayPkg)
+	for _, pkg := range wiringProtocolPkgs {
+		require.Equal(t, []string{"internal/paymentregistry/registry.go"}, importers[pkg], "协议实现 %s 的生产 import 方", pkg)
 	}
 }
 
@@ -279,10 +269,11 @@ func TestPaymentWiringGate3DependencyGraph(t *testing.T) {
 	serviceDeps := listDeps("./internal/service")
 	require.True(t, slices.Contains(serviceDeps, wiringModulePath+"/internal/domain"),
 		"/internal/service 的依赖图里没有 domain？go list 结果可疑（门禁空转）")
-	require.False(t, slices.Contains(serviceDeps, wiringEpayPkg),
-		"/internal/service 不得依赖 %s：service 只认 domain.PaymentProvider（否则换协议要动 service）", wiringEpayPkg)
-
 	serverDeps := listDeps("./cmd/server")
+	for _, pkg := range wiringProtocolPkgs {
+		require.False(t, slices.Contains(serviceDeps, pkg), "service 不得依赖 %s", pkg)
+		require.True(t, slices.Contains(serverDeps, pkg), "装配根必须经 paymentregistry 引入 %s", pkg)
+	}
 	require.True(t, slices.Contains(serverDeps, wiringRegistryPkg),
 		"/cmd/server 必须依赖 %s：否则本门禁与层 ② 都在对一棵不含清单的依赖树说话", wiringRegistryPkg)
 }

@@ -3670,6 +3670,8 @@ export default {
       "status": "状态非成功",
       "closed": "关单后收到成功",
       "provider": "协议不符",
+      "account": "支付账户不符",
+      "trade_no": "上游交易流水号不符",
       "user": "用户不可用",
       "internal": "内部错误",
       "forced": "强制关单"

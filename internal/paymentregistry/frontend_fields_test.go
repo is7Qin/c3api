@@ -14,7 +14,7 @@ package paymentregistry
 // 三方等号（缺一条就会留一条漂移路径）：
 //
 //	① TS 清单  ==  全部注册协议字段名的**集合**   —— 前端少/多一个字段即红（M43）
-//	② 常量      ==  `epay.Provider.ConfigSchema()` 的字段名（**含顺序**）—— 常量自己不许漂
+//	② 表单契约  ==  各协议 `ConfigSchema()` 的字段名（**含顺序**）
 //	③ TS 协议名 ==  `Registry(nil).All()` 的名字 —— 协议改名/新增未同步即红
 //
 // ① 刻意是**集合**而不是逐位相等：`payment-fields.ts` 是"哪些键属于本二进制"的
@@ -47,37 +47,22 @@ func TestFrontendPaymentConfigFieldsMirror(t *testing.T) {
 	ts := readFrontendFields(t)
 
 	tsFields := tsStringArray(t, ts, "PAYMENT_CONFIG_FIELDS")
-	// ① epay 的字段必须在清单里（少一项 = 表单少一个框 = 严格 JSON 下必然 400）。
-	wantFields := []string{
-		epay.ConfigFieldBaseURL,
-		epay.ConfigFieldPID,
-		epay.ConfigFieldPrivateKey,
-		epay.ConfigFieldPublicKey,
-	}
-	for _, name := range wantFields {
-		require.Contains(t, tsFields, name,
-			"%s 的 PAYMENT_CONFIG_FIELDS 缺少 epay 字段 %q（M43）", frontendFieldsRel, name)
-	}
-
-	// ② 常量 ↔ 真实协议的 schema（**含顺序**）：常量不能自成一份真相。
 	registry, err := Registry(nil)
 	require.NoError(t, err)
-	epayProvider, ok := registry.Get(domain.ProviderEpayV2)
-	require.True(t, ok, "epay 必须在注册表里（本门禁的核对基准）")
-	schema := epayProvider.ConfigSchema()
-	schemaNames := make([]string, 0, len(schema.Fields))
-	for _, f := range schema.Fields {
-		schemaNames = append(schemaNames, f.Name)
+	wantFields := map[domain.ProviderName][]string{
+		domain.ProviderEpayV2: {epay.ConfigFieldBaseURL, epay.ConfigFieldPID, epay.ConfigFieldPrivateKey, epay.ConfigFieldPublicKey},
+		domain.ProviderGMPay:  {"base_url", "pid", "secret_key", "previous_secret_key"},
 	}
-	require.Equal(t, wantFields, schemaNames,
-		"epay.ConfigSchema() 的字段名（含顺序）必须与 ConfigField* 常量一致（两边都不许单独改）")
-
-	// ① 的反向：清单不得比"所有注册协议的字段并集"多一项（多出来的项是一份会腐烂的副本）。
-	all := make(map[string]struct{}, len(wantFields))
-	for _, p := range registry.All() {
+	providers := registry.All()
+	require.Len(t, providers, len(wantFields))
+	all := make(map[string]struct{})
+	for _, p := range providers {
+		var names []string
 		for _, f := range p.ConfigSchema().Fields {
+			names = append(names, f.Name)
 			all[f.Name] = struct{}{}
 		}
+		require.Equal(t, wantFields[p.Name()], names, "%s 的字段顺序必须与表单契约一致", p.Name())
 	}
 	for name := range all {
 		require.Contains(t, tsFields, name,

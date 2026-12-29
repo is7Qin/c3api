@@ -3670,6 +3670,8 @@ export default {
       "status": "Not successful",
       "closed": "Paid after close",
       "provider": "Provider mismatch",
+      "account": "Payment account mismatch",
+      "trade_no": "Provider trade ID mismatch",
       "user": "User unavailable",
       "internal": "Internal error",
       "forced": "Forced close"

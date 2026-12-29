@@ -40,7 +40,7 @@ export type FormState = {
   submittable: boolean
   /** ready 时来自 schema（保持协议声明顺序，**不排序**） */
   fields: ConfigField[]
-  /** 表单初值；secret 字段回落到 `***`（新建时全为空串） */
+  /** 表单初值；必填密钥回落到 `***`（新建时全为空串） */
   config: Record<string, string>
 }
 
@@ -63,7 +63,7 @@ export type FormStateInput = {
  *
  * - `loading` / `failed`：一律关死。**绝不能**返回一个"看起来可提交的空配置"——那正是
  *   密钥被清空的根源（§18-3 / N49）：空串不会被 `***` 合并当成"保持原值"。
- * - `ready`：fields = schema（原样、不排序），config 按字段名从账户取值，secret 回落 `***`。
+ * - `ready`：fields = schema（原样、不排序），config 按字段名从账户取值，必填密钥回落 `***`。
  * - `account === null`（新建）：fields/config 来自 schema 的空串初值（secret 也要用户手填）。
  */
 export function resolveFormState({ metaState, account, fields = [] }: FormStateInput): FormState {
@@ -76,8 +76,8 @@ export function resolveFormState({ metaState, account, fields = [] }: FormStateI
     }
     const raw = account.config?.[f.name]
     const value = typeof raw === 'string' ? raw : ''
-    // secret 回落 `***`：键缺席或空串都按"保持原值"提交，绝不会退化成"清空"。
-    config[f.name] = f.secret === true && value === '' ? SECRET_MASK : value
+    // 只为必填密钥兜底；可选密钥可能从未配置，不能用 *** 保留不存在的值。
+    config[f.name] = f.secret && f.required && value === '' ? SECRET_MASK : value
   }
   return { openable: true, submittable: true, fields: [...fields], config }
 }
