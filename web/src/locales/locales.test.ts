@@ -22,6 +22,8 @@ function leafKeys(obj: Dict, onlyEmpty = false, prefix = '', out: string[] = [])
 
 // 代表性子集：这些 key 由运行时代码拼接 / 传入，抽取器不可见。
 const DYNAMIC_SENTINELS = [
+  'orders.failReason.trade_no',
+  'orders.failReason.account',
   'errorType.abort',
   'logs.view.errors',
   'logs.view.aborts',

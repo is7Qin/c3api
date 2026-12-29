@@ -100,7 +100,20 @@ describe('resolveFormState：元数据三态（P52）', () => {
     assert.deepEqual(emptyStrings(state.config), [])
   })
 
-  it('ready：secret 字段在账户里缺席或是空串时回落 ***（绝不留空串）', () => {
+  it('ready：可选密钥只有已保存的掩码才回传 ***；缺席或显式清空都保留空串', () => {
+    const fields = [
+      { name: 'secret_key', kind: 'password', required: true, secret: true, label: '', example: '' },
+      { name: 'previous_secret_key', kind: 'password', required: false, secret: true, label: '', example: '' },
+    ]
+    for (const previous of [undefined, SECRET_MASK, '']) {
+      const config: Record<string, string> = { secret_key: SECRET_MASK }
+      if (previous !== undefined) config.previous_secret_key = previous
+      const state = resolveFormState({ metaState: 'ready', account: { config }, fields })
+      assert.deepEqual(state.config, { secret_key: SECRET_MASK, previous_secret_key: previous ?? '' })
+    }
+  })
+
+  it('ready：必填密钥在账户里缺席或是空串时回落 ***（绝不留空串）', () => {
     for (const config of [{}, { private_key: '' }, { private_key: null }]) {
       const state = resolveFormState({ metaState: 'ready', account: { config }, fields: SCHEMA })
       assert.equal(state.config.private_key, SECRET_MASK, JSON.stringify(config))

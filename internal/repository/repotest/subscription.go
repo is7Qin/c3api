@@ -7,6 +7,7 @@ package repotest
 import (
 	"cmp"
 	"slices"
+	"time"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/inputmodel"
@@ -47,6 +48,28 @@ func NextCycleIndex(cycles map[int64]*domain.SubscriptionCycle, subID int64) int
 // HasForeignOrder checks the user boundary on a prefiltered slot.
 func HasForeignOrder(orders []*domain.Order, userID int64) bool {
 	return slices.ContainsFunc(orders, func(o *domain.Order) bool { return o.UserID != userID })
+}
+
+// BindOrderCheckout mirrors the conditional update under the fake store lock.
+func BindOrderCheckout(o *domain.Order, c domain.Checkout) bool {
+	now := time.Now()
+	if o == nil || o.Status != domain.OrderStatusPending || o.TradeNo != nil || c.TradeNo == "" ||
+		!o.ExpiresAt.After(now) || !c.ExpiresAt.After(now) ||
+		(o.Kind == domain.OrderKindSubscription && !c.ExpiresAt.Before(o.ExpiresAt)) {
+		return false
+	}
+	o.TradeNo, o.CheckoutExpiresAt = &c.TradeNo, &c.ExpiresAt
+	return true
+}
+
+// CloseUnboundOrder compensates on the transaction's private copy only.
+func CloseUnboundOrder(o *domain.Order) bool {
+	if o == nil || o.Status != domain.OrderStatusPending || o.TradeNo != nil {
+		return false
+	}
+	reason := domain.OrderFailReasonInternal
+	o.Status, o.FailReason = domain.OrderStatusClosed, &reason
+	return true
 }
 
 // ClosePendingSubscriptionOrders mirrors subscriptionClosePendingOrdersSQL in place.

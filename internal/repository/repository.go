@@ -386,6 +386,8 @@ type TxStore interface {
 	// switch（F37）。
 	LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (*domain.Order, error)
 	MarkOrderPaid(ctx context.Context, id, codeID int64, tradeNo string, rawNotify *string) error
+	// 建收银台失败时，只有成功关闭未绑定订单的事务才可继续取消订阅。
+	CloseUnboundOrder(ctx context.Context, id int64) (bool, error)
 	// 组织政策轴的替换写（spec 2026-12-12-org-shared-balance P1）：成员与组织级
 	// 分组授予都是「列表 = 目标集合」的替换语义，删不在列表的行 + upsert 列表行
 	// 必须与调用方事务同连接（先例 SetGroupAssignments 的 applyGroupAssignments）。

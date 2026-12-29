@@ -11,11 +11,20 @@ import (
 	"github.com/oapi-codegen/runtime"
 )
 
+// PaymentNotifyJSONJSONBody defines parameters for PaymentNotifyJSON.
+type PaymentNotifyJSONJSONBody map[string]interface{}
+
+// PaymentNotifyJSONJSONRequestBody defines body for PaymentNotifyJSON for application/json ContentType.
+type PaymentNotifyJSONJSONRequestBody PaymentNotifyJSONJSONBody
+
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
-	// 异步通知（按账户路由 → 10 步契约 → 单事务入账；可判定输入错误 200 fail，内部错误 5xx 让网关重试）
+	// 支付网关异步通知（GET 查询参数验签；仅支持 JSON 通知的账户返回 200 fail）
 	// (GET /api/payment/{account}/notify)
 	PaymentNotify(w http.ResponseWriter, r *http.Request, account string)
+	// 支付网关异步通知（POST 原始 JSON 验签；仅支持查询参数通知的账户返回 200 fail）
+	// (POST /api/payment/{account}/notify)
+	PaymentNotifyJSON(w http.ResponseWriter, r *http.Request, account string)
 	// 同步跳转回门户（校验 order 形状 → 302 到 {portal_base}/user/wallet?order=…；不落账、不改状态）
 	// (GET /api/payment/{account}/return)
 	PaymentReturn(w http.ResponseWriter, r *http.Request, account string)
@@ -25,9 +34,15 @@ type ServerInterface interface {
 
 type Unimplemented struct{}
 
-// 异步通知（按账户路由 → 10 步契约 → 单事务入账；可判定输入错误 200 fail，内部错误 5xx 让网关重试）
+// 支付网关异步通知（GET 查询参数验签；仅支持 JSON 通知的账户返回 200 fail）
 // (GET /api/payment/{account}/notify)
 func (_ Unimplemented) PaymentNotify(w http.ResponseWriter, r *http.Request, account string) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 支付网关异步通知（POST 原始 JSON 验签；仅支持查询参数通知的账户返回 200 fail）
+// (POST /api/payment/{account}/notify)
+func (_ Unimplemented) PaymentNotifyJSON(w http.ResponseWriter, r *http.Request, account string) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -62,6 +77,31 @@ func (siw *ServerInterfaceWrapper) PaymentNotify(w http.ResponseWriter, r *http.
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PaymentNotify(w, r, account)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PaymentNotifyJSON operation middleware
+func (siw *ServerInterfaceWrapper) PaymentNotifyJSON(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "account" -------------
+	var account string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "account", chi.URLParam(r, "account"), &account, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "account", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PaymentNotifyJSON(w, r, account)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -211,6 +251,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/payment/{account}/notify", wrapper.PaymentNotify)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/payment/{account}/notify", wrapper.PaymentNotifyJSON)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/payment/{account}/return", wrapper.PaymentReturn)

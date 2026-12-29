@@ -53,7 +53,7 @@ type Options struct {
 	PaymentAdminHandler http.Handler
 	// PaymentHandler 支付公开回调面（/api/payment/*，spec 支付网关 §7-2）：网关
 	// 不带 JWT，故**不进 admin 鉴权组**；暴露面由 openapi tag `payment` 决定
-	// （只有 notify/return 两条 GET），协议真伪由 provider 验签判定。nil = 不挂载。
+	// （notify 支持 GET/POST，return 仅 GET），协议真伪由 provider 验签判定。nil = 不挂载。
 	PaymentHandler http.Handler
 	AIHandler      http.Handler // proxy 三个端点
 	WebFS          fs.FS        // 前端构建产物（nil = 不挂静态资源）
@@ -131,10 +131,8 @@ func NewServer(opts Options) *Server {
 
 	// 支付公开回调面（/api/payment/*，spec 支付网关 §7-2）：**非 admin 鉴权组**
 	// ——网关不会带 JWT，挂进上面那组会把每一条合法通知都变成 401（= 收了钱但
-	// 永远不入账）。暴露面只有 openapi tag `payment` 的两条 GET（生成的子路由），
-	// 协议真伪由 provider 验签判定；未知 provider 由 handler 回 404。
-	// 该前缀下的 access log 只记 path（accessLog 统一不记 query）：notify 的 query
-	// 里带签名与买家信息。
+	// 永远不入账）。只暴露 tag `payment` 的生成路由。未知账户回 404；通知按账户
+	// 支持的传输方式验签。access log 只记 path，query 与正文含签名和买家信息。
 	if opts.PaymentHandler != nil {
 		r.Handle("/api/payment/*", opts.PaymentHandler)
 	}

@@ -285,6 +285,8 @@ func Head() (version int64, phase string) {
 //     凭据代际，需停机切换。
 //   - 26 = `0026_stream_observation`（expand）：ent 查询 err_logs 时读取三列流式观测，
 //     head<26 会报 42703。旧写者三列均为 NULL，不变更 contract 或停机清单。
+//   - 27 = `0027_order_checkout_expiry`（expand）：ent 与订阅订单查询都读取
+//     orders.checkout_expires_at，head<27 会报 42703。既有订单仍为 NULL。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -293,7 +295,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 26
+const RequiredVersion int64 = 27
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -341,7 +343,8 @@ const LegacyFixture = "aba8042e.sql"
 //     快照**：它比 0023 快照少了旧外键定义、多了三条索引——逐字节比对因此是「契约真的
 //     落地」的机械证据。
 //   - "0025" 是历史 shape：accounts 新增出口尾项与 BPS 凭据代际列和约束。
-//   - "0026" 是当前 head：err_logs 新增三列可空流式观测。
+//   - "0026" 是历史 shape：err_logs 新增三列可空流式观测。
+//   - "0027" 是当前 head：orders 新增可空的 checkout_expires_at。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -513,7 +516,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0025" 历史冻结、"0026" 当前 head；停机清单里的版本不可收养；"0012"/"0014" 与
+	// "0003" … "0026" 历史冻结、"0027" 当前 head；停机清单里的版本不可收养；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。

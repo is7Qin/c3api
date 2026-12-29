@@ -8,12 +8,166 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
+
+func TestOrderCheckoutBindingPG(t *testing.T) {
+	repos := newPGReposShared(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	// 绑定与弃单都以数据库时钟为准，时间相差整分钟，不依赖竞速。
+	var now time.Time
+	require.NoError(t, pgSharedPool(t).QueryRow(ctx, `SELECT now()`).Scan(&now))
+	expires := now.Add(30 * time.Minute)
+	checkout := domain.Checkout{TradeNo: "hosted_1", ExpiresAt: now.Add(10 * time.Minute)}
+	user := pgSubUser(t, repos, "checkout@example.com", 0)
+	newOrder := func(no string, status domain.OrderStatus, expiry time.Time) *domain.Order {
+		t.Helper()
+		o, err := repos.CreateOrder(ctx, &domain.Order{
+			OutTradeNo: no, UserID: user.ID, Provider: domain.ProviderGMPay, AccountKey: "hosted",
+			Status: status, CreditMilli: domain.MoneyUnitsPerUSD, PayMinor: 100, Currency: "USD",
+			RateMicro: 1_000_000, PayType: "gmpay", ExpiresAt: expiry,
+		})
+		require.NoError(t, err)
+		require.Nil(t, o.CheckoutExpiresAt)
+		return o
+	}
+	compensate := func(id int64) (bool, error) {
+		var won bool
+		err := repos.WithTx(ctx, func(tx repository.TxStore) error {
+			var err error
+			won, err = tx.CloseUnboundOrder(ctx, id)
+			return err
+		})
+		return won, err
+	}
+	checkBinding := func(o *domain.Order) {
+		t.Helper()
+		require.NotNil(t, o)
+		require.Equal(t, domain.OrderStatusPending, o.Status)
+		require.Equal(t, &checkout.TradeNo, o.TradeNo)
+		require.NotNil(t, o.CheckoutExpiresAt)
+		require.True(t, checkout.ExpiresAt.Equal(*o.CheckoutExpiresAt))
+		require.True(t, expires.Equal(o.ExpiresAt))
+	}
+
+	// 只有更早的收银台截止时间才能给订阅留出确认期；判断依据必须是库中的 kind。
+	plan := pgSubPlan(t, repos, "checkout", domain.MoneyUnitsPerUSD, domain.MoneyUnitsPerUSD, 1)
+	sub := pgSubInsert(t, repos, pgSubFor(t, user, plan, time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)))
+	o, err := repos.CreateSubscriptionOrder(ctx, &domain.Order{
+		OutTradeNo: "subscription", UserID: user.ID, Provider: domain.ProviderGMPay, AccountKey: "hosted",
+		Status: domain.OrderStatusPending, CreditMilli: plan.Price, PayMinor: 100, Currency: "USD",
+		RateMicro: 1_000_000, PayType: "gmpay", CreatedAt: now, ExpiresAt: expires,
+		Kind: domain.OrderKindSubscription, SubscriptionID: &sub.ID, CycleIndex: pgIntp(0), Segment: pgIntp(0),
+	})
+	require.NoError(t, err)
+	for _, cutoff := range []time.Time{now.Add(-time.Minute), expires, expires.Add(time.Minute)} {
+		won, err := repos.BindOrderCheckout(ctx, o.ID, domain.Checkout{TradeNo: "invalid", ExpiresAt: cutoff})
+		require.NoError(t, err)
+		require.False(t, won)
+	}
+	won, err := repos.BindOrderCheckout(ctx, o.ID, checkout)
+	require.NoError(t, err)
+	require.True(t, won)
+	won, err = repos.BindOrderCheckout(ctx, o.ID, domain.Checkout{TradeNo: "other", ExpiresAt: now.Add(time.Minute)})
+	require.NoError(t, err)
+	require.False(t, won)
+	won, err = compensate(o.ID)
+	require.NoError(t, err)
+	require.False(t, won)
+	detail, err := repos.GetOrderByID(ctx, o.ID)
+	require.NoError(t, err)
+	checkBinding(detail)
+	list, _, err := repos.ListOrders(ctx, repository.OrderQuery{UserID: user.ID})
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	checkBinding(list[0])
+	raw, err := repos.GetPendingOrderBySubscription(ctx, sub.ID)
+	require.NoError(t, err)
+	checkBinding(raw)
+	var locked *domain.Order
+	require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
+		var err error
+		locked, err = tx.LockOrderByOutTradeNo(ctx, o.OutTradeNo)
+		return err
+	}))
+	checkBinding(locked)
+
+	topup := newOrder("topup", domain.OrderStatusPending, expires)
+	won, err = repos.BindOrderCheckout(ctx, topup.ID, domain.Checkout{ExpiresAt: checkout.ExpiresAt})
+	require.NoError(t, err)
+	require.False(t, won, "空流水不能占用绑定")
+	later := domain.Checkout{TradeNo: "later", ExpiresAt: expires.Add(time.Minute)}
+	won, err = repos.BindOrderCheckout(ctx, topup.ID, later)
+	require.NoError(t, err)
+	require.True(t, won, "充值单允许收银台比订单晚过期")
+	detail, err = repos.GetOrderByID(ctx, topup.ID)
+	require.NoError(t, err)
+	require.NotNil(t, detail.CheckoutExpiresAt)
+	require.True(t, later.ExpiresAt.Equal(*detail.CheckoutExpiresAt))
+	require.True(t, expires.Equal(detail.ExpiresAt))
+
+	for _, terminal := range []domain.OrderStatus{domain.OrderStatusClosed, domain.OrderStatusPaid} {
+		done := newOrder(string(terminal), terminal, expires)
+		won, err = repos.BindOrderCheckout(ctx, done.ID, checkout)
+		require.NoError(t, err)
+		require.False(t, won)
+		won, err = compensate(done.ID)
+		require.NoError(t, err)
+		require.False(t, won)
+	}
+	expired := newOrder("expired", domain.OrderStatusPending, now.Add(-time.Minute))
+	won, err = repos.BindOrderCheckout(ctx, expired.ID, checkout)
+	require.NoError(t, err)
+	require.False(t, won)
+	// 补偿必须在调用方的事务里，后续取消订阅失败也要能撤销关单。
+	err = repos.WithTx(ctx, func(tx repository.TxStore) error {
+		closed, err := tx.CloseUnboundOrder(ctx, expired.ID)
+		require.NoError(t, err)
+		require.True(t, closed)
+		return repository.ErrConflict
+	})
+	require.ErrorIs(t, err, repository.ErrConflict)
+	won, err = compensate(expired.ID)
+	require.NoError(t, err)
+	require.True(t, won)
+	detail, err = repos.GetOrderByID(ctx, expired.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, detail.Status)
+	require.Equal(t, pgStrp(domain.OrderFailReasonInternal), detail.FailReason)
+	require.Nil(t, detail.TradeNo)
+	require.Nil(t, detail.CheckoutExpiresAt)
+	require.True(t, expired.ExpiresAt.Equal(detail.ExpiresAt))
+
+	// 补偿已更新但尚未提交。等到绑定真的在等这把锁再提交，绑定必须重判并输掉竞争。
+	race := newOrder("race", domain.OrderStatusPending, expires)
+	done := make(chan error, 1)
+	var bound bool
+	require.NoError(t, repos.WithTx(ctx, func(tx repository.TxStore) error {
+		closed, err := tx.CloseUnboundOrder(ctx, race.ID)
+		require.NoError(t, err)
+		require.True(t, closed)
+		go func() {
+			var bindErr error
+			bound, bindErr = repos.BindOrderCheckout(ctx, race.ID, checkout)
+			done <- bindErr
+		}()
+		waitProxyLock(t) // pg_stat_activity，只观察本用例的私库
+		return nil
+	}))
+	require.NoError(t, <-done)
+	require.False(t, bound)
+	detail, err = repos.GetOrderByID(ctx, race.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, detail.Status)
+	require.Nil(t, detail.TradeNo)
+	require.Nil(t, detail.CheckoutExpiresAt)
+}
 
 // 支付账户 / 渠道的真实 PostgreSQL 面（spec 支付网关 v2 §3-1 / §3-2 / §10-3）。
 //

@@ -87,6 +87,25 @@ func (r *OrderRepo) CreateOrder(ctx context.Context, o *domain.Order) (*domain.O
 	return toDomainOrder(row), nil
 }
 
+// BindOrderCheckout 在同一条语句内先锁候选单再判两道期限，避免等行锁期间过期。
+// 订阅必须给确认留出时间；kind 是 raw 列，不能依赖 ent 读回的订单。
+func (r *OrderRepo) BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error) {
+	if c.TradeNo == "" {
+		return false, nil
+	}
+	const q = `WITH candidate AS (
+		SELECT id, expires_at FROM public.orders
+		WHERE id = $1 AND status = 'pending' AND trade_no IS NULL
+		  AND (kind <> 'subscription' OR $3::timestamptz < expires_at)
+		FOR UPDATE
+	)
+	UPDATE public.orders o SET trade_no = $2, checkout_expires_at = $3
+	FROM candidate c WHERE o.id = c.id AND LEAST(c.expires_at, $3) > clock_timestamp()`
+	exe := entSettleTx{drv: r.driver}
+	n, err := exe.ExecAffected(ctx, q, []any{id, c.TradeNo, c.ExpiresAt})
+	return n == 1, err
+}
+
 // GetOrderByID 按 id 取订单；缺失 → ErrNotFound（含 id）。
 func (r *OrderRepo) GetOrderByID(ctx context.Context, id int64) (*domain.Order, error) {
 	row, err := r.client.Order.Get(ctx, id)
@@ -196,6 +215,16 @@ func (r *OrderRepo) CloseOrder(ctx context.Context, id int64, failReason *string
 	return n > 0, nil
 }
 
+// CloseUnboundOrder 仅补偿未绑定的未决单；过期不影响补偿，已绑定的单不能被撤销。
+func (r *OrderRepo) CloseUnboundOrder(ctx context.Context, id int64) (bool, error) {
+	n, err := r.client.Order.Update().
+		Where(order.IDEQ(id), order.StatusEQ(order.StatusPending), order.TradeNoIsNil()).
+		SetStatus(order.StatusClosed).
+		SetFailReason(domain.OrderFailReasonInternal).
+		Save(ctx)
+	return n == 1, err
+}
+
 // ResolveOrder 人工处置标记（§7-3 / F48）：写 resolved_at 防同一订单被补两次。
 // 条件 `resolved_at IS NULL`：已标记 → (false, nil)（管理面 409，B41）。
 func (r *OrderRepo) ResolveOrder(ctx context.Context, id int64) (bool, error) {
@@ -290,6 +319,7 @@ func toDomainOrder(o *ent.Order) *domain.Order {
 		RawNotify: o.RawNotify, FailReason: o.FailReason, FailCount: o.FailCount,
 		LastNotifyAt: o.LastNotifyAt, ResolvedAt: o.ResolvedAt,
 		CreatedAt: o.CreatedAt, PaidAt: o.PaidAt, ExpiresAt: o.ExpiresAt,
+		CheckoutExpiresAt: o.CheckoutExpiresAt,
 	}
 }
 
@@ -297,6 +327,10 @@ func toDomainOrder(o *ent.Order) *domain.Order {
 
 func (r *Repository) CreateOrder(ctx context.Context, o *domain.Order) (*domain.Order, error) {
 	return r.Orders.CreateOrder(ctx, o)
+}
+
+func (r *Repository) BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error) {
+	return r.Orders.BindOrderCheckout(ctx, id, c)
 }
 
 func (r *Repository) GetOrderByID(ctx context.Context, id int64) (*domain.Order, error) {
@@ -323,7 +357,11 @@ func (r *Repository) UpdateOrderRawNotify(ctx context.Context, id int64, rawNoti
 	return r.Orders.UpdateOrderRawNotify(ctx, id, rawNotify)
 }
 
-// --- 事务面（repository.TxStore：完成订单的唯一入账路径） ---
+// --- 事务面（repository.TxStore：完成订单与建单失败补偿） ---
+
+func (r *Repository) CloseUnboundOrder(ctx context.Context, id int64) (bool, error) {
+	return r.Orders.CloseUnboundOrder(ctx, id)
+}
 
 func (r *Repository) LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (*domain.Order, error) {
 	return r.Orders.LockOrderByOutTradeNo(ctx, outTradeNo)

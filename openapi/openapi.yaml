@@ -1672,7 +1672,7 @@ paths:
     post:
       operationId: PostPaymentAccountsKeyTest
       tags: [payment-admin]
-      summary: 签名/连通性自检（上线前对备用账户跑一次——唯一探活手段；不落库、不改状态）
+      summary: 离线校验账户配置和支付请求签名（不访问网关、不创建订单、不检测连通性）
       responses:
         '200':
           description: 自检结果（ok=false 时 error 为已脱敏原因）
@@ -2891,7 +2891,7 @@ paths:
     post:
       operationId: PostUserOrders
       tags: [user]
-      summary: 创建充值订单（400 金额/pay_type 非法；503 支付未启用或渠道未配置）
+      summary: 创建充值订单（400 金额/pay_type 非法；503 支付未启用、渠道不可用或托管收银台建单失败）
       requestBody:
         required: true
         content:
@@ -2899,7 +2899,7 @@ paths:
             schema: { $ref: '#/components/schemas/CreateOrderRequest' }
       responses:
         '200':
-          description: 订单已创建（pay_url 已签名）
+          description: 订单已创建（pay_url 为本地签名链接或已绑定的托管收银台链接）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CreateOrderResponse' }
@@ -2927,7 +2927,7 @@ paths:
     get:
       operationId: GetUserOrdersId
       tags: [user]
-      summary: 我的订单详情（pending 且未过期时返回实时重签的 pay_url；非本人 → 404）
+      summary: 我的订单详情（pending 且未到付款截止时间时可重开支付链接，不重复建单；非本人 → 404）
       responses:
         '200':
           description: 订单详情
@@ -3458,7 +3458,7 @@ paths:
     post:
       operationId: PostUserSubscriptionCheckout
       tags: [user]
-      summary: 订阅下单（建 pending 订阅行 + 订阅订单；返回支付参数；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅总开关或支付未启用 ⇒ 503）
+      summary: 订阅下单（建 pending 订阅行 + 订阅订单；已有活跃 ⇒ 409、套餐不可用 ⇒ 404、订阅或支付未启用或托管收银台建单失败 ⇒ 503）
       requestBody:
         required: true
         content:
@@ -3466,7 +3466,7 @@ paths:
             schema: { $ref: '#/components/schemas/PostUserSubscriptionCheckoutRequest' }
       responses:
         '200':
-          description: 订单已创建（pay_url 已签名；amount_usd/pay_amount/rate 与充值单同为 string 表示）
+          description: 订单已创建（pay_url 为本地签名链接或已绑定的托管收银台链接；amount_usd/pay_amount/rate 与充值单同为 string 表示）
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PostUserSubscriptionCheckoutResponse' }
@@ -3502,7 +3502,7 @@ paths:
     get:
       operationId: PaymentNotify
       tags: [payment]
-      summary: 异步通知（按账户路由 → 10 步契约 → 单事务入账；可判定输入错误 200 fail，内部错误 5xx 让网关重试）
+      summary: 支付网关异步通知（GET 查询参数验签；仅支持 JSON 通知的账户返回 200 fail）
       description: |
         顺序是硬约束（spec §6-2，10 步）：① 按路径 key 加载账户（不存在 → 404）
         → ② 解析/取缓存配置（失败 → 503，**不得**让网关放弃）→ ③ 取协议实现
@@ -3515,7 +3515,7 @@ paths:
         错误映射见 spec §8（**不复用** httpface.WriteServiceErr）：金额、状态、closed、
         provider、account、user → 200 fail 且落 fail_reason；冲突/死锁/内部/币种解析异常
         → 500 fail 且落 internal（网关重试）；配置不可解析/协议未注册 → 503 fail（重试）。
-      responses:
+      responses: &paymentNotifyResponses
         '200':
           description: success = 已入账或幂等重放；fail = 可判定输入错误（网关通常不重试）
           content:
@@ -3536,6 +3536,20 @@ paths:
           content:
             text/plain:
               schema: { type: string }
+    post:
+      operationId: PaymentNotifyJSON
+      tags: [payment]
+      summary: 支付网关异步通知（POST 原始 JSON 验签；仅支持查询参数通知的账户返回 200 fail）
+      description: |
+        仅按路径账户解析配置并验签，停售账户仍可回调。禁止查询参数，正文上限 16 KiB。
+        传输方式、媒体类型、正文或签名无效 → 200 fail，不写审计。验签后与 GET 共用入账流程；
+        托管订单须核对已绑定的流水号、金额和币种，流水不符 → 200 fail，未入账订单记录 fail_reason=trade_no。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses: *paymentNotifyResponses
   /api/payment/{account}/return:
     parameters:
       - { name: account, in: path, required: true, schema: { type: string, pattern: '^[a-z][a-z0-9_]{2,31}$' }, description: 账户 key（payment_accounts.key；不存在 → 404） }
@@ -8637,7 +8651,7 @@ components:
     OrderStatus:
       type: string
       enum: [pending, paid, closed]
-      description: 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+      description: 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
     PaymentMethod:
       type: object
       required: [pay_type, provider, currency, rate, min_usd, max_usd]
@@ -8736,7 +8750,7 @@ components:
       type: object
       required: [ok]
       properties:
-        ok: { type: boolean, description: 签名与网络自检是否通过（不落库、不改状态） }
+        ok: { type: boolean, description: 本地构造并签名支付请求是否成功（不检测网关连通性） }
         error: { type: string, nullable: true, description: 失败原因（已脱敏；ok=true 时不出现） }
     # ---- 协议元数据（spec v2 §18-2 / §10-3 的 GET /payment/providers）----
     # **只回形状与标志，永不回任何配置值**（连掩码后的 `***` 也不回）：账户级的值只
@@ -8798,13 +8812,13 @@ components:
         order_no:
           type: string
           description: 订单号（`P` + UTC `yyyyMMddHHmmss` + 10 位 base32）
-        pay_url: { type: string, description: 已签名的网关跳转 URL（GET；notify/return 路径带本账户 key） }
-        account: { type: string, description: '本次下单冻结的上游账户 key（= pay_url 的 `/api/payment/{account}` 段）' }
+        pay_url: { type: string, description: 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接） }
+        account: { type: string, description: '本次下单冻结的上游账户 key（notify/return 路径的 `/api/payment/{account}` 段）' }
         amount_usd: { type: string, description: 规范化后的 USD 金额（%d.%02d） }
         pay_amount: { type: string, description: '实付金额（渠道币种，%d.%02d）——**权威值**，前端必须在跳转前展示并要求确认（methods.rate 仅为参考值）' }
         currency: { type: string }
         rate: { type: string, description: 汇率快照（%d.%06d） }
-        expires_at: { type: string, format: date-time, description: 支付截止时刻（过期仍可入账，见 OrderStatus） }
+        expires_at: { type: string, format: date-time, description: 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者） }
     UserOrder:
       type: object
       required: [id, order_no, status, amount_usd, pay_amount, currency, rate, pay_type, provider, created_at, expires_at]
@@ -8824,9 +8838,9 @@ components:
         pay_url:
           type: string
           nullable: true
-          description: 仅 pending 且未过期时返回（实时重签）；其余/签名不可用 → null
+          description: 仅 pending 且付款截止前本地重签或重建已绑定的收银台链接；未绑定、链接不可用或其余状态 → null
         created_at: { type: string, format: date-time }
-        expires_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: 付款截止时间（本地订单到期时间与托管收银台截止时间取较早者） }
         paid_at:
           type: string
           format: date-time
@@ -8856,19 +8870,19 @@ components:
         rate: { type: string, description: 汇率快照（%d.%06d） }
         credit_milli: { type: integer, format: int64, description: 入账单位（权威账本值） }
         pay_minor: { type: integer, format: int64, description: 实付最小单位（渠道币种分） }
-        trade_no: { type: string, nullable: true, description: 网关流水号 }
+        trade_no: { type: string, nullable: true, description: 网关流水号（托管收银台建单时即绑定，非付款凭据） }
         redemption_code_id: { type: integer, format: int64, nullable: true, description: 自动到账凭据（同一订单只入账一次） }
         raw_notify: { type: string, nullable: true, description: 清洗后的通知原文（≤4 KiB 合法 UTF-8 JSON；含买家信息，仅管理面可见） }
         fail_reason:
           type: string
           nullable: true
-          description: 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/user/internal/forced；null = 无异常）
+          description: 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null = 无异常）
         fail_count: { type: integer, description: 尽力计数（不承担对账职责） }
         last_notify_at: { type: string, format: date-time, nullable: true }
         resolved_at: { type: string, format: date-time, nullable: true, description: 人工处置完成时刻（防重复补账） }
         created_at: { type: string, format: date-time }
         paid_at: { type: string, format: date-time, nullable: true }
-        expires_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: 原始本地订单到期时间，不因托管收银台截止而提前 }
     OrderListResponse:
       type: object
       required: [total, rows]
@@ -10451,13 +10465,13 @@ components:
       required: [order_no, pay_url, account, amount_usd, pay_amount, currency, rate, expires_at, subscription_id]
       properties:
         order_no: { type: string }
-        pay_url: { type: string, description: "已签名的网关跳转 URL（GET）" }
+        pay_url: { type: string, description: 支付跳转 URL（GET；本地签名链接或已绑定的托管收银台链接） }
         account: { type: string, description: "本次下单冻结的上游账户 key" }
         amount_usd: { type: string, description: "入账 USD 金额（%d.%02d；与充值单同为 string，不经 float）" }
         pay_amount: { type: string, description: "实付金额（渠道币种 %d.%02d）——权威值，跳转前必须展示" }
         currency: { type: string }
         rate: { type: string, description: "汇率快照（%d.%06d）" }
-        expires_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, description: 付款截止时间（托管收银台须早于本地订单到期，为确认预留时间） }
         subscription_id: { type: integer, format: int64, description: "本单预付的 pending 订阅行 id（履约时转 active）" }
     PostUserSubscriptionAutoRenewRequest:
       type: object

@@ -3318,7 +3318,7 @@ export default {
     "wallet": {
       "status": {
         "pending": "待支付",
-        "paid": "已到账",
+        "paid": "已支付",
         "closed": "已关闭"
       },
       "created": "订单已创建",
@@ -3355,8 +3355,8 @@ export default {
       "polling": "每 3 秒自动刷新，最多 2 分钟…",
       "pollExpired": "已停止自动刷新，请点刷新查看最新状态",
       "refresh": "刷新",
-      "paidTitle": "已到账",
-      "paidDesc": "已入账 {{amount}} USD，余额已更新",
+      "paidTitle": "付款已确认",
+      "paidDesc": "该订单已支付 {{amount}}。",
       "closedDesc": "该订单已关闭，未完成支付。如已扣款请联系管理员。",
       "continuePay": "继续支付",
       "topupTitle": "余额充值",
@@ -3389,10 +3389,10 @@ export default {
       "table": {
         "orderNo": "订单号",
         "status": "状态",
-        "amount": "入账金额",
+        "amount": "订单金额",
         "payAmount": "实付",
         "createdAt": "创建时间",
-        "paidAt": "到账时间",
+        "paidAt": "支付时间",
         "actions": "操作",
         "code": "兑换码",
         "type": "类型",
@@ -3401,7 +3401,7 @@ export default {
         "expiresAt": "资源到期",
         "redeemedAt": "兑换时间"
       },
-      "expired": "已过期"
+      "paymentUnavailable": "支付链接不可用，请核对订单状态。"
     }
   },
   "error404": {
@@ -3670,6 +3670,8 @@ export default {
       "status": "状态非成功",
       "closed": "关单后收到成功",
       "provider": "协议不符",
+      "account": "支付账户不符",
+      "trade_no": "上游交易流水号不符",
       "user": "用户不可用",
       "internal": "内部错误",
       "forced": "强制关单"

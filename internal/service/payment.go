@@ -20,9 +20,8 @@ package service
 //
 // 三条铁律不变：
 //   - 余额只经兑换 applier 变动（同事务建码 + 立即应用）；
-//   - 契约可替换（本文件只见 domain.PaymentProvider / domain.OrderQuerier）；
-//   - 金额全程整数（credit_milli = usd_cents*1000，
-//     pay_minor = (credit_milli*rate_micro + 5e8)/1e9，溢出判据用除法）。
+//   - 契约可替换（只依赖 domain 的支付协议与可选能力）；
+//   - 金额全程整数（见下方金额换算常量）。
 
 import (
 	"context"
@@ -55,6 +54,8 @@ import (
 // 账户/渠道永远不参与支付事务（一次账户编辑不该把入账事务拖成锁竞争）。
 type PaymentStore interface {
 	CreateOrder(ctx context.Context, o *domain.Order) (*domain.Order, error)
+	// BindOrderCheckout 仅绑定仍有效的未决空单；未命中返回 (false, nil)。
+	BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error)
 	GetOrderByID(ctx context.Context, id int64) (*domain.Order, error)
 	ListOrders(ctx context.Context, q inputmodel.OrderQuery) ([]*domain.Order, int64, error)
 	// MarkOrderNotifyFailure 失败审计（非事务；WHERE status <> 'paid'）。**验签/
@@ -88,12 +89,15 @@ type PaymentStore interface {
 var (
 	// ErrProviderMismatch 回调协议与订单快照不符（跨协议回调）→ fail + provider。
 	ErrProviderMismatch = errors.New("payment: provider mismatch")
+	// ErrCheckoutUnbound 托管通知抢在流水绑定之前到达 → 503，等待网关重试。
+	ErrCheckoutUnbound = fmt.Errorf("%w: checkout not bound", ErrUnavailable)
+	// ErrTradeNoMismatch 托管流水与已绑定的订单不符 → fail + trade_no。
+	ErrTradeNoMismatch = errors.New("payment: trade number mismatch")
 	// ErrAmountMismatch 金额或币种不等值 → fail + amount。
 	ErrAmountMismatch = errors.New("payment: amount mismatch")
-	// ErrOrderClosed 已关单收到成功通知 → fail + closed + ERROR 日志（必须人工介入）。
+	// ErrOrderClosed 已关单收到通知 → fail + closed；已付款时额外告警（须人工介入）。
 	ErrOrderClosed = errors.New("payment: order closed")
-	// ErrStatusNotPaid 非成功状态进入完成流程（纵深防御：handler 已按 trade_status
-	// 分流，走到这里说明调用面写错了，必须 fail-closed 不入账）→ fail + status。
+	// ErrStatusNotPaid 已验签但未付款的通知 → fail + status，不入账。
 	ErrStatusNotPaid = errors.New("payment: notify status is not paid")
 	// ErrPaymentProviderMissing 账户声明的协议没有注册（spec §4：管理面红标 +
 	// ERROR + 指标，选路跳过，回调 503 让网关重试）。**不是** ErrConflict：管理面
@@ -173,7 +177,7 @@ type CreateOrderInput struct {
 	PayType   string
 }
 
-// CreateOrderResult 创建订单结果（含已签名的跳转 URL 与订单快照）。
+// CreateOrderResult 创建订单结果（含可用的支付链接与订单快照）。
 type CreateOrderResult struct {
 	Order  *domain.Order
 	PayURL string
@@ -294,6 +298,8 @@ func OrderFailReason(err error) string {
 		return domain.OrderFailReasonAccount
 	case errors.Is(err, ErrProviderMismatch):
 		return domain.OrderFailReasonProvider
+	case errors.Is(err, ErrTradeNoMismatch):
+		return domain.OrderFailReasonTradeNo
 	case errors.Is(err, ErrAmountMismatch):
 		return domain.OrderFailReasonAmount
 	case errors.Is(err, ErrOrderClosed):
@@ -614,7 +620,7 @@ func (s *Service) warnPaymentAccount(acct *domain.PaymentAccount, err error) {
 //
 //	① 总开关（只管创建，F16）→ ② 金额整数解析 → ③ ResolveChannel（同一入口）
 //	→ ④ 生效上限/换算（禁 float）→ ⑤ 事务外生成单号 → ⑥ 插库（冲突换号 ≤3）
-//	→ ⑦ 用**选路快照的 cfg** 签名（N3）
+//	→ ⑦ 提交后用**选路快照的 cfg** 发起支付（N3）
 func (s *Service) CreateOrder(ctx context.Context, userID int64, in CreateOrderInput) (*CreateOrderResult, error) {
 	if userID <= 0 {
 		return nil, fmt.Errorf("%w: missing user", ErrInvalidInput)
@@ -696,59 +702,24 @@ func (s *Service) CreateOrder(ctx context.Context, userID int64, in CreateOrderI
 		return nil, fmt.Errorf("%w: create order: out of attempts", domain.ErrInternal)
 	}
 
-	// ⑦ 用**选路时那份 cfg** 签名（TOCTOU：账户随后被禁用/改配置不影响本单）。
-	payURL, err := s.buildPayURL(created, resolved.Config)
+	payURL, err := s.createOrderPayURL(ctx, created, resolved.Config)
 	if err != nil {
-		reason := domain.OrderFailReasonInternal
-		if closeErr := s.closeOrderAfterPayURLFailure(ctx, created.ID, &reason); closeErr != nil {
-			// 关单也失败 → 订单留 pending（TTL 兜底，不 panic、不回滚）。
-			s.log.Error("payment: close order after pay url failure",
-				logx.String("out_trade_no", created.OutTradeNo),
-				logx.Bool("pay_url_close_failed", true), logx.Error(closeErr))
-		}
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return nil, err
 	}
 	return &CreateOrderResult{Order: created, PayURL: payURL}, nil
 }
 
-// payURLCleanupAttempts BuildPayURL 失败后关单的尝试次数（M3：有界 2 次）。
-const payURLCleanupAttempts = 2
-
-// payURLCleanupBackoff 两次关单之间的退避：极短（建单请求不该被关单拖住）。
-// 用 time.After 而非 time.Sleep——等待必须可被 ctx 取消打断。
-const payURLCleanupBackoff = 20 * time.Millisecond
-
-// closeOrderAfterPayURLFailure 关掉「签名失败」的订单（M3）：CloseOrder 是单语句
-// 原子更新，连接抖动/死锁这类瞬时故障值得有界重试——不重试就会把一张
-// BuildPayURL 已失败的 pending 单留在库里（用户收到 503，订单却显示待支付）。
-func (s *Service) closeOrderAfterPayURLFailure(ctx context.Context, id int64, reason *string) error {
-	var err error
-	for attempt := 0; attempt < payURLCleanupAttempts; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return err // 客户端已断开：不再占用连接，把上次错误交回调用方
-			case <-time.After(payURLCleanupBackoff):
-			}
-		}
-		if _, err = s.store.CloseOrder(ctx, id, reason); err == nil {
-			return nil
-		}
-	}
-	return err
-}
-
 // CompleteOrder 完成订单——**唯一入账路径**（单事务，§6-2 第 7–10 步）：
 //
-//	FOR UPDATE 行锁 → **账户一致（8）→ 协议一致（9）** → 状态 switch →
-//	金额与币种等值 → 用户状态 → 建单次码 → applyInTx → CreateUse →
-//	IncrementUsed（检查 bool）→ MarkOrderPaid
+//	FOR UPDATE 行锁 → 账户/协议一致 → 关闭与未知状态拒绝 → 付款凭据 → 用户状态 → 订阅或余额履约
 //
-// 8/9 必须在 paid 幂等分支**之前**：否则已 paid 的订单收到错误账户的通知会被
-// 幂等分支吞掉、回 success（M23 的资损形态）。
+// 账户、协议和托管收银台的流水/金额/币种都在 paid 幂等分支之前核对，
+// 不能让不匹配的重复通知拿到 success。付款截止不等于关单，pending 仍可收款。
 func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyPaid bool, err error) {
-	// 纵深防御：非成功状态绝不入账（handler 已按 trade_status 分流，M4 的第二道锁）。
-	if in.Status != domain.NotifyStatusPaid {
+	// 本地签名协议仍在事务前拒绝未付款通知；托管协议先在行锁内核对绑定。
+	p, _ := s.paymentRegistry.Get(in.Provider)
+	_, hosted := p.(domain.CheckoutCreator)
+	if !hosted && in.Status != domain.NotifyStatusPaid {
 		return false, fmt.Errorf("%w: %q", ErrStatusNotPaid, in.Status)
 	}
 	for attempt := 0; attempt < completeOrderAttempts; attempt++ {
@@ -781,28 +752,40 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 				return fmt.Errorf("%w: order %s provider %s, callback %s",
 					ErrProviderMismatch, o.OutTradeNo, o.Provider, in.Provider)
 			}
-			switch o.Status {
-			case domain.OrderStatusPaid:
-				alreadyPaid = true // 幂等：重复通知也回 success
-				return nil
-			case domain.OrderStatusClosed:
+			if o.Status == domain.OrderStatusClosed {
 				return fmt.Errorf("%w: order %s", ErrOrderClosed, o.OutTradeNo)
-			default:
-				if o.Status != domain.OrderStatusPending {
-					// 未知状态禁止入账（F43）。
-					return fmt.Errorf("%w: unknown status %q", domain.ErrInternal, o.Status)
+			}
+			if !o.Status.Valid() {
+				return fmt.Errorf("%w: unknown status %q", domain.ErrInternal, o.Status)
+			}
+			// ⑩ 托管协议必须匹配建单时绑定的流水；绑定前收到通知请网关重试。
+			if hosted {
+				if o.TradeNo == nil || *o.TradeNo == "" {
+					return ErrCheckoutUnbound
+				}
+				if *o.TradeNo != in.TradeNo {
+					return ErrTradeNoMismatch
+				}
+				if in.Status != domain.NotifyStatusPaid {
+					return ErrStatusNotPaid
 				}
 			}
-			// ⑩ 金额与币种都必须等值（P21：跨协议等额同币由 ⑧/⑨ 拦，这里拦金额/币种
-			// 漂移）。上游不带币种时（epay notify 只有 money）以订单快照为币种——
-			// 币种是渠道行的属性，不是通知的属性。
+			// 未提供币种时沿用订单快照。本地签名协议保留原有的 paid 幂等语义。
 			paidCurrency := in.PaidCurrency
 			if paidCurrency == "" {
 				paidCurrency = o.Currency
 			}
-			if in.MoneyMinor != o.PayMinor || paidCurrency != o.Currency {
+			checkAmount := hosted || o.Status == domain.OrderStatusPending
+			if checkAmount && (in.MoneyMinor != o.PayMinor || paidCurrency != o.Currency) {
+				if hosted {
+					return ErrAmountMismatch
+				}
 				return fmt.Errorf("%w: order %s expects %d/%s, notified %d/%s",
 					ErrAmountMismatch, o.OutTradeNo, o.PayMinor, o.Currency, in.MoneyMinor, paidCurrency)
+			}
+			if o.Status == domain.OrderStatusPaid {
+				alreadyPaid = true
+				return nil
 			}
 			u, userErr := tx.GetUser(ctx, o.UserID)
 			if userErr != nil {
@@ -1119,14 +1102,19 @@ func (s *Service) GetOrder(ctx context.Context, id int64) (*domain.Order, error)
 	return o, nil
 }
 
-// OrderPayURL 订单的**实时重签**跳转 URL（§10-1 详情面：pending 且未过期才返回
-// pay_url）。
-//
-// 账户与配置按订单快照的 account_key 取（详情页访问时主账户可能已经切换）；
-// 签名入参与建单逐字段一致，详情里再点支付才会得到与首次语义相同的签名串。
+// OrderPayURL 只在本地重建链接。列表/详情按 PaymentDeadline 过滤可付订单；
+// 托管单尚未绑定时返回空链接，不触发再次建单或读取当前回调基址。
 func (s *Service) OrderPayURL(ctx context.Context, o *domain.Order) (string, error) {
 	if o == nil {
 		return "", fmt.Errorf("%w: nil order", ErrInvalidInput)
+	}
+	p, ok := s.paymentRegistry.Get(o.Provider)
+	if !ok {
+		return "", fmt.Errorf("%w: provider %q", ErrUnavailable, o.Provider)
+	}
+	_, hosted := p.(domain.CheckoutCreator)
+	if hosted && (o.TradeNo == nil || *o.TradeNo == "") {
+		return "", nil
 	}
 	acct, err := s.store.GetPaymentAccountByKey(ctx, o.AccountKey)
 	if err != nil {
@@ -1136,21 +1124,28 @@ func (s *Service) OrderPayURL(ctx context.Context, o *domain.Order) (string, err
 		}
 		return "", fmt.Errorf("%w: get payment account %q: %w", domain.ErrInternal, o.AccountKey, err)
 	}
-	p, ok := s.paymentRegistry.Get(acct.Provider)
-	if !ok {
-		return "", fmt.Errorf("%w: provider %q", ErrUnavailable, acct.Provider)
+	if acct.Provider != o.Provider {
+		return "", domain.ErrConfigProviderMismatch
 	}
 	cfg, err := s.paymentAccountConfig(ctx, acct, p)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	// 主题按订单自己的 Kind 选，而 ent 读回的行 `Kind` **恒为空串** ⇒ 这里恒得充值
-	// 前缀。对订阅单这条路径**可达**：订单详情/列表对「pending 且未过期」的订单实时
-	// 重签（`handler/user/orders.go` 的 `userOrder`），而 checkout 建的订阅单在付款
-	// 前正是 pending。已知残差：订阅单的重签主题退回 `Balance_topup_`——它**只**是
-	// 网关账单上的展示串，不参与验签/金额/入账判定；ent 认识 `orders.kind` 后消除
-	// （现状由 `TestPendingSubscriptionOrderResignsWithTopupPrefix` 钉住）。
-	return s.buildPayURL(o, cfg)
+	if cfg == nil || cfg.Provider() != p.Name() {
+		return "", domain.ErrConfigProviderMismatch
+	}
+	if hosted {
+		link, err := p.BuildPayURL(cfg, domain.PayRequest{TradeNo: *o.TradeNo})
+		if err != nil {
+			return "", errCheckoutFailed
+		}
+		return link, nil
+	}
+	in, err := s.payRequest(o)
+	if err != nil {
+		return "", err
+	}
+	return p.BuildPayURL(cfg, in)
 }
 
 // RecordNotifyFailure 通知失败的审计入口（§4-4/F21：**事务外**副作用；审计失败
@@ -1206,13 +1201,9 @@ const (
 // 因此「刚建的订单」带着类型，「ent 读回来的订单」恒为空串（`orders.kind` 是 raw
 // 列，见 `domain.Order` 与 `repository.SubscriptionOrderMeta` 的注释）。
 //
-// 已知残差（有意接受，写进 `internal/service/AGENTS.md`）：详情页重签
-// （`OrderPayURL`）拿到的是 ent 读回的行 ⇒ `Kind` 为空 ⇒ 主题退回充值前缀
-// `Balance_topup_`。这条路径**可达**（不是"假想但走不到"）：`handler/user/orders.go`
-// 的 `userOrder` 对任何「`pending` 且未过期」的订单实时重签 `pay_url`，而 checkout
-// 建的订阅单在付款前正是 `pending`——用户在订单详情里再点支付，主题就是充值前缀。
-// 主题只是网关账单上的**展示串**，不参与验签/金额/入账判定，所以残差可接受；
-// ent 认识 `orders.kind` 后消除。两条用例分别钉住两端：
+// 本地签名协议的已知残差：详情页重签时只拿到 ent 读回的行，主题退回充值前缀。
+// 主题只是网关账单上的展示串，不参与验签/金额/入账判定。托管单重开只使用已绑定的
+// 流水，不重建主题。两条用例分别钉住建单与本地重签：
 //   - `TestPaymentSubjectPrefixByOrderKind`：建单路径（刚建的订阅单）是 `Subscription_`；
 //   - `TestPendingSubscriptionOrderResignsWithTopupPrefix`：重签路径退回 `Balance_topup_`。
 func paySubject(o *domain.Order) string {
@@ -1222,10 +1213,8 @@ func paySubject(o *domain.Order) string {
 	return paySubjectTopup
 }
 
-// payRequest 组装协议入参（建单与详情重签的唯一形状来源）。
-//
-// 回调/跳转地址按**订单快照的 account_key** 拼（§6-1："路径即账户"），协议实现
-// 只把这两个 URL 原样放进待签串——它不知道也不该知道账户有几家。
+// payRequest 组装建单与本地重签入参。回调/跳转地址按订单快照的 account_key
+// 拼接（§6-1："路径即账户"），具体签名和跳转参数由协议实现负责。
 func (s *Service) payRequest(o *domain.Order) (domain.PayRequest, error) {
 	notifyBase := s.notifyBaseURL()
 	if notifyBase == "" {
@@ -1245,27 +1234,6 @@ func (s *Service) payRequest(o *domain.Order) (domain.PayRequest, error) {
 		NotifyURL:  prefix + "/notify",
 		ReturnURL:  prefix + "/return",
 	}, nil
-}
-
-// buildPayURL 用**调用方给的 cfg 快照**签名跳转 URL（N3：建单后账户被改动不影响
-// 本单）。纵深防御：cfg 的协议必须与订单快照的协议一致（N31 的服务层那一层）。
-func (s *Service) buildPayURL(o *domain.Order, cfg domain.AccountConfig) (string, error) {
-	p, ok := s.paymentRegistry.Get(o.Provider)
-	if !ok {
-		return "", fmt.Errorf("%w: provider %q is not registered", ErrUnavailable, o.Provider)
-	}
-	if cfg == nil {
-		return "", fmt.Errorf("%w: order %s has no config snapshot", domain.ErrConfigMissing, o.OutTradeNo)
-	}
-	if cfg.Provider() != p.Name() {
-		return "", fmt.Errorf("%w: order %s config is %q, provider is %q",
-			domain.ErrConfigProviderMismatch, o.OutTradeNo, cfg.Provider(), p.Name())
-	}
-	in, err := s.payRequest(o)
-	if err != nil {
-		return "", err
-	}
-	return p.BuildPayURL(cfg, in)
 }
 
 // markNotifyFailure 尽力记录一次失败审计（失败只告警：审计不得回滚/阻断入账）。
@@ -1562,8 +1530,7 @@ type PaymentAccountTest struct {
 
 // ProbePaymentAccount 签名自检（§5-4：上线前对备用账户跑一次，是唯一探活手段）。
 //
-// 只验**配置与签名**：用账户 cfg 构造一个形状合法的签名 URL，不发网络请求、
-// 不落库、不改状态。查单探活需要真实订单号，属于 `/orders/{id}/sync` 的职责。
+// 只在本地构造签名 URL 或校验托管建单请求，不发网络请求、不落库、不改状态。
 func (s *Service) ProbePaymentAccount(ctx context.Context, key string) (PaymentAccountTest, error) {
 	acct, err := s.GetPaymentAccount(ctx, key)
 	if err != nil {
@@ -1588,15 +1555,23 @@ func (s *Service) ProbePaymentAccount(ctx context.Context, key string) (PaymentA
 	}
 	const probeOrderNo = "P19700101000000AAAAAAAAAA" // 形状合法即可（不落库）
 	probeURL := "https://example.invalid/api/payment/" + acct.Key
-	if _, err := p.BuildPayURL(cfg, domain.PayRequest{
+	in := domain.PayRequest{
 		PayType:    payType,
 		Currency:   "CNY",
 		OutTradeNo: probeOrderNo,
-		Subject:    "Balance_topup_" + probeOrderNo,
+		Subject:    paySubjectTopup + probeOrderNo,
 		Money:      "1.00",
 		NotifyURL:  probeURL + "/notify",
 		ReturnURL:  probeURL + "/return",
-	}); err != nil {
+	}
+	if cfg == nil || cfg.Provider() != p.Name() {
+		return fail(domain.ErrConfigProviderMismatch)
+	}
+	if creator, hosted := p.(domain.CheckoutCreator); hosted {
+		if err := creator.ValidateCheckout(cfg, in); err != nil {
+			return fail(errCheckoutFailed)
+		}
+	} else if _, err := p.BuildPayURL(cfg, in); err != nil {
 		return fail(err)
 	}
 	return PaymentAccountTest{OK: true}, nil
@@ -1647,7 +1622,8 @@ func maskSecretFields(secretFields []string, raw json.RawMessage) map[string]any
 		return map[string]any{}
 	}
 	for _, name := range secretFields {
-		if _, ok := fields[name]; ok {
+		// 空串表示已清除的可选密钥；不能让表单把它显示成仍有值。
+		if v, ok := fields[name]; ok && v != "" {
 			fields[name] = secretPlaceholder
 		}
 	}

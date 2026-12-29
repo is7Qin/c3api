@@ -15,6 +15,33 @@
 //
 // 运行：`node --test`，见 wallet-mode.test.ts。
 
+import type { components } from './api/schema.d.ts'
+
+type WalletOrder = components['schemas']['UserOrder'] | components['schemas']['CreateOrderResponse']
+
+// 新单回执只有单号和付款截止；列表/详情还必须是 pending。截止不等于关单。
+export function paymentLink(order: WalletOrder, now: number) {
+  if (!order.pay_url || ('id' in order && order.status !== 'pending')) return null
+  const deadline = Date.parse(order.expires_at)
+  return deadline > now ? { url: order.pay_url, deadline } : null
+}
+
+export function nextPaymentDeadline(orders: (WalletOrder | null | undefined)[], now: number) {
+  let next = Infinity
+  for (const order of orders) {
+    const link = order && paymentLink(order, now)
+    if (link) next = Math.min(next, link.deadline)
+  }
+  return Number.isFinite(next) ? next : null
+}
+
+// 订单没有购买类型：支付后同时刷新永久余额和临时授信。
+export function orderRefreshKeys(status: components['schemas']['OrderStatus']) {
+  return status === 'paid'
+    ? [['user', 'orders'], ['user', 'me'], ['user', 'temp-balances']]
+    : [['user', 'orders']]
+}
+
 // 渠道（GET /api/user/payment/methods）三态：支付关闭时查询被禁用，不会进入 loading。
 export type ChannelsState = 'loading' | 'ready' | 'empty'
 

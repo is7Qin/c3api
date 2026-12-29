@@ -47,7 +47,7 @@ func (h *UserAPI) PostUserOrders(w http.ResponseWriter, r *http.Request) {
 		PayAmount: httpface.FormatMinor(res.Order.PayMinor),
 		Currency:  res.Order.Currency,
 		Rate:      httpface.FormatRateMicro(res.Order.RateMicro),
-		ExpiresAt: res.Order.ExpiresAt,
+		ExpiresAt: res.Order.PaymentDeadline(),
 	})
 }
 
@@ -84,8 +84,7 @@ func (h *UserAPI) GetUserOrders(w http.ResponseWriter, r *http.Request, params G
 	httpface.WriteJSON(w, http.StatusOK, UserOrderListResponse{Total: total, Rows: out})
 }
 
-// GetUserOrdersId 我的订单详情（非本人 → 404；pending 且未过期时返回实时重签的
-// pay_url）。
+// GetUserOrdersId 我的订单详情（非本人 → 404；可付款时返回本地构造的 pay_url）。
 func (h *UserAPI) GetUserOrdersId(w http.ResponseWriter, r *http.Request, id int64) {
 	o, err := h.svc.GetOrder(r.Context(), id)
 	if err != nil {
@@ -100,9 +99,8 @@ func (h *UserAPI) GetUserOrdersId(w http.ResponseWriter, r *http.Request, id int
 	httpface.WriteJSON(w, http.StatusOK, h.userOrder(r.Context(), o, false))
 }
 
-// userOrder 领域订单 → 用户面契约。pay_url 只在 pending 且未过期时**实时重签**
-// （订单表没有 pay_url 列）；签名不可用（配置缺失等）→ null 并 Warn：读面不该
-// 因为"暂时不能付"整页 5xx——列表与详情仍然有价值。
+// userOrder 领域订单 → 用户面契约。仅在 pending 且未到付款截止时本地重建链接。
+// 未绑定的托管单返回 null；配置错误也返回 null，但记录 Warn，不影响整页读取。
 //
 // withAccount：列表返回 account（用户选"我刚付给哪家"），详情**不返回**
 // （spec §10-1：用户详情不外泄 account_key）。
@@ -118,22 +116,22 @@ func (h *UserAPI) userOrder(ctx context.Context, o *domain.Order, withAccount bo
 		PayType:   o.PayType,
 		Provider:  string(o.Provider),
 		CreatedAt: o.CreatedAt,
-		ExpiresAt: o.ExpiresAt,
+		ExpiresAt: o.PaymentDeadline(),
 		PaidAt:    o.PaidAt,
 	}
 	if withAccount {
 		key := o.AccountKey
 		out.Account = &key
 	}
-	if o.Status != domain.OrderStatusPending || !h.now().Before(o.ExpiresAt) {
+	if o.Status != domain.OrderStatusPending || !h.now().Before(out.ExpiresAt) {
 		return out
 	}
 	payURL, err := h.svc.OrderPayURL(ctx, o)
 	if err != nil {
-		h.log.Warn("user: re-sign order pay url",
+		h.log.Warn("user: rebuild order pay url",
 			logx.String("out_trade_no", o.OutTradeNo), logx.Error(err))
-		return out
+	} else if payURL != "" {
+		out.PayUrl = &payURL
 	}
-	out.PayUrl = &payURL
 	return out
 }

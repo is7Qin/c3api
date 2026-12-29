@@ -9,6 +9,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/group"
+	"github.com/is7qin/c3api/internal/ent/order"
 	"github.com/is7qin/c3api/internal/ent/priceentry"
 	"github.com/is7qin/c3api/internal/ent/templateext"
 )
@@ -54,6 +55,7 @@ func PostBaselineColumns() []PostBaselineColumn {
 		// 0025_account_egress：单出口列 proxy_id 仍在 0001，只裁掉新增两列。
 		{Table: account.Table, Column: "additional_proxy_ids"},
 		{Table: account.Table, Column: "bps_auth_epoch"},
+		{Table: order.Table, Column: order.FieldCheckoutExpiresAt},
 	}
 }
 

@@ -149,6 +149,11 @@ func ExpiresAt(v time.Time) predicate.Order {
 	return predicate.Order(sql.FieldEQ(FieldExpiresAt, v))
 }
 
+// CheckoutExpiresAt applies equality check predicate on the "checkout_expires_at" field. It's identical to CheckoutExpiresAtEQ.
+func CheckoutExpiresAt(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldEQ(FieldCheckoutExpiresAt, v))
+}
+
 // OutTradeNoEQ applies the EQ predicate on the "out_trade_no" field.
 func OutTradeNoEQ(v string) predicate.Order {
 	return predicate.Order(sql.FieldEQ(FieldOutTradeNo, v))
@@ -1197,6 +1202,56 @@ func ExpiresAtLT(v time.Time) predicate.Order {
 // ExpiresAtLTE applies the LTE predicate on the "expires_at" field.
 func ExpiresAtLTE(v time.Time) predicate.Order {
 	return predicate.Order(sql.FieldLTE(FieldExpiresAt, v))
+}
+
+// CheckoutExpiresAtEQ applies the EQ predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtEQ(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldEQ(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtNEQ applies the NEQ predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtNEQ(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldNEQ(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtIn applies the In predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtIn(vs ...time.Time) predicate.Order {
+	return predicate.Order(sql.FieldIn(FieldCheckoutExpiresAt, vs...))
+}
+
+// CheckoutExpiresAtNotIn applies the NotIn predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtNotIn(vs ...time.Time) predicate.Order {
+	return predicate.Order(sql.FieldNotIn(FieldCheckoutExpiresAt, vs...))
+}
+
+// CheckoutExpiresAtGT applies the GT predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtGT(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldGT(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtGTE applies the GTE predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtGTE(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldGTE(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtLT applies the LT predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtLT(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldLT(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtLTE applies the LTE predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtLTE(v time.Time) predicate.Order {
+	return predicate.Order(sql.FieldLTE(FieldCheckoutExpiresAt, v))
+}
+
+// CheckoutExpiresAtIsNil applies the IsNil predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtIsNil() predicate.Order {
+	return predicate.Order(sql.FieldIsNull(FieldCheckoutExpiresAt))
+}
+
+// CheckoutExpiresAtNotNil applies the NotNil predicate on the "checkout_expires_at" field.
+func CheckoutExpiresAtNotNil() predicate.Order {
+	return predicate.Order(sql.FieldNotNull(FieldCheckoutExpiresAt))
 }
 
 // And groups predicates with the AND operator between them.

@@ -3,7 +3,7 @@
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
 // Package payment 实现支付网关的**公开回调面**（OpenAPI tag: payment 的独立
-// ServerInterface）：GET /api/payment/{account}/notify 与 .../return。
+// ServerInterface）：GET/POST /api/payment/{account}/notify 与 GET .../return。
 //
 // 这个面没有身份鉴权（网关不会带 JWT），所以它是全仓唯一由陌生方直接驱动的写
 // 入口。设计上只有三条允许的来源：账户行（路径即账户）、注册表里的协议实现
@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 
@@ -69,24 +70,33 @@ func Mount(api *API) http.Handler {
 	})
 }
 
-// PaymentNotify 异步通知——**10 步契约**（spec §6-2，顺序即规范）：
+// PaymentNotify 接收 GET 查询参数通知。
+func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account string) {
+	h.notify(w, r, account)
+}
+
+// PaymentNotifyJSON 接收 POST JSON 通知。
+func (h *API) PaymentNotifyJSON(w http.ResponseWriter, r *http.Request, account string) {
+	h.notify(w, r, account)
+}
+
+// notify 异步通知——**10 步契约**（spec §6-2，顺序即规范）：
 //
 //	 1 按路径 account key 加载账户（不存在 → 404）
 //	 2 解析/取缓存配置（失败 → 503）
 //	 3 取协议实现（未注册 → 503 + ERROR）
 //	 4 用该账户 cfg 验签（失败 → 200 fail，不写审计）
 //	 5 重复键/值字符/必填存在性（失败 → 200 fail，不写审计）
-//	 6 提取 out_trade_no / money / trade_status
+//	 6 提取订单号、流水、金额、可选币种及支付状态
 //	 7 锁订单（FOR UPDATE；不存在 → 200 fail，不写审计）
 //	 8 校验 订单.account_key == 路径 account（不符 → 200 fail + fail_reason=account）
 //	 9 校验 订单.provider == 账户.provider（不符 → 200 fail + fail_reason=provider）
-//	10 幂等分支（paid → success）→ 状态/金额/币种 → 入账
+//	10 关单拒绝；托管单核对绑定流水（未绑定 → 503，不符 → 200 fail + trade_no）；
+//	   未决单与托管单核对金额和币种 → paid 幂等成功或履约
 //
-// 4/5 由协议实现一次完成（`VerifyNotify` 拿到的就是原始 url.Values，任何一步失败
-// 都不返回半成品事件）；7–10 由 `CompleteOrder` 在**同一个事务**里完成。
-// 8/9 在 10 的幂等分支之前——否则已 paid 的订单收到错账户的通知会被幂等分支
-// 吞掉、回 success（M23 的资损形态）。
-func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account string) {
+// 4–6 由账户协议处理，验签前绝不信任单号。成功通知的 7–10 由 CompleteOrder
+// 在同一个事务里完成，错账户、错协议、托管凭据不符均不能被 paid 幂等分支吞掉。
+func (h *API) notify(w http.ResponseWriter, r *http.Request, account string) {
 	ctx := r.Context()
 
 	// ① 账户：不存在 → 404（这个 URL 从来不属于任何账户）。
@@ -126,16 +136,15 @@ func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 
-	// ④⑤ 重复键 / 必填存在性 / sign_type 硬校验 / 验签 / pid / 状态 / 金额解析。
-	params := r.URL.Query()
-	ev, err := p.VerifyNotify(cfg, params)
+	// ④⑤ 按传输方式交给协议验签，不跨来源合并参数。
+	ev, err := verifyNotify(r, p, cfg)
 	if err != nil {
 		h.verifyErr(w, ctx, account, ev, err)
 		return
 	}
 
 	// ⑥ 提取字段（ev 已归一：OutTradeNo / TradeNo / PaidMinor / Status / Raw）。
-	// ⑦–⑩ 锁订单 → 账户/协议一致 → 幂等/金额/入账（单事务）。
+	// ⑦–⑩ 锁订单 → 账户/协议一致 → 核对付款凭据 → 幂等/履约（单事务）。
 	if _, err := h.svc.CompleteOrder(ctx, service.CompleteInput{
 		Provider:     acct.Provider, // ← 账户行，绝不从订单取（M18）
 		AccountKey:   acct.Key,      // ← 路径段（第 ⑧ 步的比对基准）
@@ -151,6 +160,30 @@ func (h *API) PaymentNotify(w http.ResponseWriter, r *http.Request, account stri
 		return
 	}
 	writeText(w, http.StatusOK, notifySuccess)
+}
+
+// verifyNotify 只分发当前方法对应的证明。JSON 由协议解析，保留签名所需的原始字节。
+func verifyNotify(r *http.Request, p domain.PaymentProvider, cfg domain.AccountConfig) (domain.NotifyEvent, error) {
+	switch r.Method {
+	case http.MethodGet:
+		if verifier, ok := p.(domain.QueryNotifyVerifier); ok {
+			return verifier.VerifyNotify(cfg, r.URL.Query())
+		}
+	case http.MethodPost:
+		verifier, ok := p.(domain.JSONNotifyVerifier)
+		if !ok || r.URL.RawQuery != "" || r.URL.ForceQuery || len(r.Header.Values("Content-Type")) != 1 {
+			break
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			break
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 16<<10))
+		if err == nil {
+			return verifier.VerifyNotifyJSON(cfg, body)
+		}
+	}
+	return domain.NotifyEvent{}, errors.New("payment: invalid notification transport")
 }
 
 // verifyErr 验签族的错误映射（§8）：
@@ -203,9 +236,10 @@ func (h *API) PaymentReturn(w http.ResponseWriter, r *http.Request, account stri
 }
 
 // completeErr 完成订单失败的**独立**映射（spec §8 表；不复用
-// httpface.WriteServiceErr）。只有两个出口族：
+// httpface.WriteServiceErr）。
 //
-//	可判定/资损信号 → 200 fail + fail_reason（网关不重试，人工处置）
+//	可判定/资损信号 → 200 fail，已知订单写 fail_reason（人工处置）
+//	尚未绑定       → 503 fail，等待重试，不写失败审计
 //	内部错误       → 500 fail + fail_reason=internal（网关重试）
 func (h *API) completeErr(w http.ResponseWriter, ctx context.Context, ev domain.NotifyEvent, err error) {
 	switch {
@@ -221,20 +255,15 @@ func (h *API) completeErr(w http.ResponseWriter, ctx context.Context, ev domain.
 			logx.String("out_trade_no", ev.OutTradeNo), logx.Error(err))
 		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonAccount, http.StatusOK)
 		return
-	case errors.Is(err, service.ErrProviderMismatch):
-		// 第 ⑨ 步：回调账户的协议与订单快照不符。
-		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonProvider, http.StatusOK)
-		return
-	case errors.Is(err, service.ErrAmountMismatch):
-		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonAmount, http.StatusOK)
-		return
-	case errors.Is(err, service.ErrStatusNotPaid):
-		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonStatus, http.StatusOK)
+	case errors.Is(err, service.ErrCheckoutUnbound):
+		writeText(w, http.StatusServiceUnavailable, notifyFail)
 		return
 	case errors.Is(err, service.ErrOrderClosed):
-		// 已关单却收到成功通知：资损信号，ERROR 日志 + fail_reason=closed（P10/B11）。
-		h.log.Error("payment: paid notify for closed order (manual follow-up required)",
-			logx.String("out_trade_no", ev.OutTradeNo), logx.String("trade_no", ev.TradeNo))
+		// 关单通知均留审计，只有确认收款才触发人工处置告警。
+		if ev.Status == domain.NotifyStatusPaid {
+			h.log.Error("payment: paid notify for closed order (manual follow-up required)",
+				logx.String("out_trade_no", ev.OutTradeNo), logx.String("trade_no", ev.TradeNo))
+		}
 		h.rejectNotify(w, ctx, ev, domain.OrderFailReasonClosed, http.StatusOK)
 		return
 	case errors.Is(err, domain.ErrUserUnavailable):
@@ -245,9 +274,7 @@ func (h *API) completeErr(w http.ResponseWriter, ctx context.Context, ev domain.
 		return
 	}
 
-	// 其余一律按 service 的分类表落信号：internal（码冲突/死锁重试耗尽/DB/未知
-	// 状态）是 500 fail——**唯一**让网关重试的出口。未归类错误 fail-closed 同样
-	// 按 internal 处理（绝不 200 吞掉）。
+	// 协议、流水、金额或状态不符按 service 分类落审计；内部或未归类错误一律 500 让网关重试。
 	reason := service.OrderFailReason(err)
 	if reason == "" || reason == domain.OrderFailReasonInternal {
 		h.log.Error("payment: notify internal error",
@@ -278,7 +305,7 @@ func postVerifyReason(err error) string {
 func (h *API) rejectNotify(w http.ResponseWriter, ctx context.Context, ev domain.NotifyEvent, reason string, status int) {
 	h.svc.RecordNotifyFailure(ctx, ev.OutTradeNo, reason)
 	if reason != domain.OrderFailReasonClosed {
-		// closed 已在调用点打过 ERROR；其余在这里留一条 Warn 便于串联审计。
+		// closed 的告警由调用点按支付状态决定；其余在这里留一条 Warn 便于串联审计。
 		h.log.Warn("payment: notify failed",
 			logx.String("out_trade_no", ev.OutTradeNo),
 			logx.String("reason", reason),
@@ -294,5 +321,5 @@ func writeText(w http.ResponseWriter, status int, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-// 编译期断言：生成的契约必须有这两条路由，少一条都说明 openapi tag 掉了。
+// 编译期断言：公开面必须实现生成的全部回调方法。
 var _ ServerInterface = (*API)(nil)

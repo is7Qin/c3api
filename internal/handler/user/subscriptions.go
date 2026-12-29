@@ -164,7 +164,7 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 }
 
 // PostUserSubscriptionCheckout 订阅下单（service 在单事务里建 pending 订阅行 +
-// 订阅订单，然后签 pay_url）。响应与充值单 `CreateOrderResponse` 同形 + 订阅行 id：
+// 订阅订单，提交后生成支付链接）。响应与充值单 `CreateOrderResponse` 同形 + 订阅行 id：
 // 三个金额/汇率字段保持 string（`FormatUSDFromMilli`/`FormatMinor`/`FormatRateMicro`），
 // 订阅侧的 USD number 字段**不混入**这个响应。
 //
@@ -174,7 +174,7 @@ func (h *UserAPI) GetUserSubscriptions(w http.ResponseWriter, r *http.Request, p
 func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Request) {
 	// 销售面看**支付总开关**（F16：开关管"能不能卖"，不管"能不能结算"）。D2a 的
 	// `CheckoutSubscription` 只判订阅总开关，不判 `payment.enabled`：若本层不拦，
-	// 关掉支付后用户仍能下订阅单并拿到已签名的 pay_url（钱收得到，而运营以为已停售）。
+	// 关掉支付后用户仍能下订阅单并拿到支付链接（钱收得到，而运营以为已停售）。
 	// 这是 handler 面的门（spec §4.2 的 503 面），不改 service 语义。
 	if !h.svc.PaymentEnabled() {
 		httpface.WriteServiceErr(w, paymentDisabledErr())
@@ -200,7 +200,7 @@ func (h *UserAPI) PostUserSubscriptionCheckout(w http.ResponseWriter, r *http.Re
 		PayAmount:      httpface.FormatMinor(res.Order.PayMinor),
 		Currency:       res.Order.Currency,
 		Rate:           httpface.FormatRateMicro(res.Order.RateMicro),
-		ExpiresAt:      res.Order.ExpiresAt,
+		ExpiresAt:      res.Order.PaymentDeadline(),
 		SubscriptionId: res.SubscriptionID,
 	})
 }

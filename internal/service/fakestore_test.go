@@ -3575,6 +3575,16 @@ func (f *fakeStore) MarkOrderNotifyFailure(ctx context.Context, outTradeNo, reas
 	return nil
 }
 
+func (f *fakeStore) BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return repotest.BindOrderCheckout(f.orders[id], c), nil
+}
+
+func (t *fakeTx) CloseUnboundOrder(ctx context.Context, id int64) (bool, error) {
+	return repotest.CloseUnboundOrder(t.orders[id]), nil
+}
+
 // CloseOrder 单语句原子关单（WHERE id=? AND status='pending'）。
 func (f *fakeStore) CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error) {
 	f.mu.Lock()

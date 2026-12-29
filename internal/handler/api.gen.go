@@ -1894,7 +1894,7 @@ type OrderCloseResponse struct {
 	Credited bool        `json:"credited"`
 	Order    OrderDetail `json:"order"`
 
-	// Status 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+	// Status 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 	Status OrderStatus `json:"status"`
 }
 
@@ -1908,14 +1908,16 @@ type OrderDetail struct {
 	CreatedAt time.Time `json:"created_at"`
 
 	// CreditMilli 入账单位（权威账本值）
-	CreditMilli int64     `json:"credit_milli"`
-	Currency    string    `json:"currency"`
-	ExpiresAt   time.Time `json:"expires_at"`
+	CreditMilli int64  `json:"credit_milli"`
+	Currency    string `json:"currency"`
+
+	// ExpiresAt 原始本地订单到期时间，不因托管收银台截止而提前
+	ExpiresAt time.Time `json:"expires_at"`
 
 	// FailCount 尽力计数（不承担对账职责）
 	FailCount int `json:"fail_count"`
 
-	// FailReason 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/user/internal/forced；null = 无异常）
+	// FailReason 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null = 无异常）
 	FailReason   *string    `json:"fail_reason"`
 	Id           int64      `json:"id"`
 	LastNotifyAt *time.Time `json:"last_notify_at"`
@@ -1942,10 +1944,10 @@ type OrderDetail struct {
 	// ResolvedAt 人工处置完成时刻（防重复补账）
 	ResolvedAt *time.Time `json:"resolved_at"`
 
-	// Status 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+	// Status 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 	Status OrderStatus `json:"status"`
 
-	// TradeNo 网关流水号
+	// TradeNo 网关流水号（托管收银台建单时即绑定，非付款凭据）
 	TradeNo *string `json:"trade_no"`
 	UserId  int64   `json:"user_id"`
 }
@@ -1964,7 +1966,7 @@ type OrderResolveResponse struct {
 	Resolved bool `json:"resolved"`
 }
 
-// OrderStatus 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+// OrderStatus 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 type OrderStatus string
 
 // OrderSyncResponse defines model for OrderSyncResponse.
@@ -1976,7 +1978,7 @@ type OrderSyncResponse struct {
 	Credited bool        `json:"credited"`
 	Order    OrderDetail `json:"order"`
 
-	// Status 订单状态（只有三态；过期是 pending && expires_at < now 的派生视图，**不是**状态）
+	// Status 订单只有三态；付款截止不是关单，仍处于 pending 的订单可接收经验证的迟到通知。
 	Status OrderStatus `json:"status"`
 }
 

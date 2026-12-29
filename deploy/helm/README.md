@@ -52,12 +52,25 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
-This image requires schema **0026**. `-migrate up -target N` stops at N (0 =
+This image requires schema **0027**. `-migrate up -target N` stops at N (0 =
 image head); it never downgrades a newer database. Even when nothing is applied,
 the CLI provisions daily partitions for the version **actually reached**: six
 parents from 0001, `attempt_logs` from 0003 and `usage_org_group_hourly` from
 0021. A missing required parent is an error. Check `-migrate status` before
 retrying: completed migrations have already committed.
+
+### Hosted checkout (0027)
+
+**From 0026**, run `-migrate up` before rolling out the pods. The additive
+`0027_order_checkout_expiry` migration adds nullable `orders.checkout_expires_at`
+without a backfill. It does not change `orders.expires_at` or the contract
+watermark. This image stays NotReady at 0026. Wait until **every replica** is
+updated before enabling [GMPay](../../README.md#gmpay-hosted-checkout).
+
+**Application rollback:** Disable GMPay sales first. Keep the new pods serving
+signed notifications until all outstanding orders settle. Only then roll back
+to the previous 0026 image, leaving schema 0027 in place. The previous image
+cannot verify GMPay callbacks. Do not run [the down migration](#rollback).
 
 ### Stream observations (0026)
 
@@ -164,7 +177,7 @@ A later release carries `0024_subscription_contract` — the tree's **third**
 
 For the **0024 binary only**, `migrate.RequiredVersion` stayed 23 while
 `DBContract` moved from 13 to 24. The following comparison describes that
-release, not the current image, which requires 0026:
+release, not the current image, which requires 0027:
 
 | binary \ database | head 23, contract 13 | head 24, contract 24 |
 |---|---|---|
@@ -289,10 +302,10 @@ rather than assuming silence means a stuck lock.
 
 **Prefer a forward fix or restore a verified backup**, especially after money,
 organization or subscription writes. `-migrate down -allow-destructive` removes
-**one** applied version. There is no `down -target`. From 0026 it reaches only
-0025, from 0025 only [0024](#account-egress-0025), from 0024 only 0023, from
-0023 only 0022, and from 0021 only 0020. **None of them permits starting a
-head-15 image.**
+**one** applied version. There is no `down -target`. From 0027 it reaches only
+0026, from 0026 only 0025, from 0025 only [0024](#account-egress-0025), from
+0024 only 0023, from 0023 only 0022, and from 0021 only 0020. **None of them
+permits starting a head-15 image.**
 
 Before considering a step, check `-migrate status` with the current image, read
 that version's `ROLLBACK DROPS` and prerequisites, drain work, stop all replicas
@@ -300,6 +313,9 @@ and other writers, and verify a restorable backup including the ledger. `down`
 does not check Redis. Check the applied head again after the step; a successful
 exit is not proof that the intended image can serve. In particular:
 
+- **0027 → 0026** drops `orders.checkout_expires_at` and all stored cashier
+  deadlines. Disable sales and settle outstanding hosted orders before stopping
+  the gateway. The current image cannot serve at 0026.
 - **0026 → 0025** drops the three stream observation columns and their data
   from every `err_logs` partition. The current image cannot serve at 0025.
 - **0024 → 0023** drops the two partial uniques and the slot index on `orders`

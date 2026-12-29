@@ -13,7 +13,7 @@ import (
 //
 // 为什么要有它：装配面此前是 main 里的一份 []PaymentProvider 字面量，"重名/空名"
 // 由 service 自查、每次读取线性遍历——"取到哪一份"于是变成装配顺序的函数。注册表
-// 把三条不变量收在一处：**元素非 nil、名字唯一、枚举定序**。
+// 把不变量收在一处：**元素非 nil、名字唯一、支持通知验签、枚举定序**。
 //
 // 错误一律在启动期炸掉（由 main 在 service.New 之前调用），运行期不猜"用哪个
 // 协议"。协议实现**永不删除**：下线只把账户 enabled=false，删实现会让该账户的
@@ -26,7 +26,7 @@ type ProviderRegistry struct {
 	sortedAll []PaymentProvider
 }
 
-// NewProviderRegistry 校验并定序装配协议表：nil 元素 / 空 Name() / 重名 → error。
+// NewProviderRegistry 校验并定序装配协议表：nil 元素 / 空 Name() / 重名 / 缺少验签能力 → error。
 //
 // 错误带上 name 或下标，装配失败时能直接定位是哪一行写错了（而不是"注册表坏了"）。
 func NewProviderRegistry(providers []PaymentProvider) (*ProviderRegistry, error) {
@@ -44,6 +44,11 @@ func NewProviderRegistry(providers []PaymentProvider) (*ProviderRegistry, error)
 		}
 		if _, dup := r.byName[name]; dup {
 			return nil, fmt.Errorf("domain: duplicate payment provider %q", name)
+		}
+		_, query := p.(QueryNotifyVerifier)
+		_, json := p.(JSONNotifyVerifier)
+		if !query && !json {
+			return nil, fmt.Errorf("domain: payment provider %q has no notification verifier", name)
 		}
 		r.byName[name] = p
 		r.sortedAll = append(r.sortedAll, p)

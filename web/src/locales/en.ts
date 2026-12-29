@@ -3356,7 +3356,7 @@ export default {
       "pollExpired": "Auto-refresh stopped — click refresh for the latest status",
       "refresh": "Refresh",
       "paidTitle": "Payment received",
-      "paidDesc": "{{amount}} USD credited; your balance is updated",
+      "paidDesc": "You paid {{amount}} for this order.",
       "closedDesc": "This order is closed and was not paid. Contact an administrator if you were charged.",
       "continuePay": "Continue payment",
       "topupTitle": "Balance top-up",
@@ -3389,7 +3389,7 @@ export default {
       "table": {
         "orderNo": "Order no.",
         "status": "Status",
-        "amount": "Credited",
+        "amount": "Order amount",
         "payAmount": "Payable",
         "createdAt": "Created",
         "paidAt": "Paid at",
@@ -3401,7 +3401,7 @@ export default {
         "expiresAt": "Resource expires",
         "redeemedAt": "Redeemed at"
       },
-      "expired": "Expired"
+      "paymentUnavailable": "Payment link unavailable. Check the order status."
     }
   },
   "error404": {
@@ -3670,6 +3670,8 @@ export default {
       "status": "Not successful",
       "closed": "Paid after close",
       "provider": "Provider mismatch",
+      "account": "Payment account mismatch",
+      "trade_no": "Provider trade ID mismatch",
       "user": "User unavailable",
       "internal": "Internal error",
       "forced": "Forced close"

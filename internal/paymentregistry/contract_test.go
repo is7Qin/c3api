@@ -49,8 +49,20 @@ func TestRegistryToleratesNilClient(t *testing.T) {
 	registry, err := Registry(nil)
 	require.NoError(t, err, "协议构造函数必须容忍 nil http client（spec v2 §4 / N67）")
 	require.NotNil(t, registry)
-	require.NotEmpty(t, registry.All(),
-		"本二进制至少要注册一个协议：0 个时下面那条表驱动门禁会空转成恒绿")
+	require.NotEmpty(t, registry.All())
+}
+
+func TestRegistryGMPayAndEpayNotifyMethods(t *testing.T) {
+	registry, err := Registry(nil)
+	require.NoError(t, err)
+	providers := registry.All()
+	require.Equal(t, []domain.ProviderName{"epay_v2", "gmpay"}, providerNames(providers))
+	for _, p := range providers {
+		_, get := p.(domain.QueryNotifyVerifier)
+		_, post := p.(domain.JSONNotifyVerifier)
+		require.Equal(t, p.Name() == domain.ProviderEpayV2, get, "%s GET notify", p.Name())
+		require.Equal(t, p.Name() == domain.ProviderGMPay, post, "%s POST notify", p.Name())
+	}
 }
 
 // orderingProvider 只用于"注册表定序"判据：Name() 是唯一有意义的成员，其余方法
@@ -80,9 +92,7 @@ func (orderingProvider) VerifyNotify(domain.AccountConfig, url.Values) (domain.N
 // TestProviderRegistryOrdersByName 注册表是**唯一**定序点（spec v2 §4 / N55）：插入
 // 序反着来也必须按 `name` 升序返回，且这个序与端点输出（P46）是同一个。
 //
-// 为什么要在这里（而不是只靠端点用例）钉一次：端点的用例依赖“至少两个真实协议”
-// 才能观测到顺序，而本二进制当前只编译进一个协议（epay_v2）——单个元素时插入序恰好
-// 等于升序。本用例用两个假协议把这条不变量**非空转**地钉住（M39 的杀手）。
+// 真实协议的注册序恰好是升序；用两个假协议反向注册，防止退回插入序。
 func TestProviderRegistryOrdersByName(t *testing.T) {
 	reverse, err := domain.NewProviderRegistry([]domain.PaymentProvider{
 		orderingProvider{name: "zeta_proto"}, // 先插字典序大的

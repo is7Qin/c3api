@@ -51,7 +51,7 @@ import (
 const orderRawColumns = `id, out_trade_no, user_id, provider, account_key, status,
 	credit_milli, pay_minor, currency, rate_micro, pay_type, trade_no, redemption_code_id,
 	raw_notify, fail_reason, fail_count, last_notify_at, resolved_at, created_at, paid_at,
-	expires_at, kind, subscription_id, cycle_index, segment`
+	expires_at, kind, subscription_id, cycle_index, segment, checkout_expires_at`
 
 // scanSubscriptionOrder 按 orderRawColumns 的列序扫描一行到 `domain.Order`
 // （含 ent 读不到的四个订阅列）。
@@ -65,7 +65,7 @@ func scanSubscriptionOrder(rows rowScanner) (*domain.Order, error) {
 		&o.CreditMilli, &o.PayMinor, &o.Currency, &o.RateMicro, &o.PayType, &o.TradeNo,
 		&o.RedemptionCodeID, &o.RawNotify, &o.FailReason, &o.FailCount, &o.LastNotifyAt,
 		&o.ResolvedAt, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt, &o.Kind, &o.SubscriptionID,
-		&o.CycleIndex, &o.Segment)
+		&o.CycleIndex, &o.Segment, &o.CheckoutExpiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +73,10 @@ func scanSubscriptionOrder(rows rowScanner) (*domain.Order, error) {
 	o.Status = domain.OrderStatus(status)
 	o.CreatedAt = o.CreatedAt.UTC()
 	o.ExpiresAt = o.ExpiresAt.UTC()
+	if o.CheckoutExpiresAt != nil {
+		at := o.CheckoutExpiresAt.UTC()
+		o.CheckoutExpiresAt = &at
+	}
 	if o.PaidAt != nil {
 		at := o.PaidAt.UTC()
 		o.PaidAt = &at

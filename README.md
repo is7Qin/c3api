@@ -166,6 +166,18 @@ See `config.example.toml` for the full schema (server, log, auth, db, redis, pro
 - **Invalid config fails fast at startup** with the offending key: non-positive durations/intervals, unknown keys (typos, removed keys), missing required secrets, and placeholder values (`change-me`, `dev-jwt-secret-for-local`, …) are all rejected.
 - **`proxy.behind_cdn` defaults to `true`**: the `client_ip` column (usage and error logs) trusts `CF-Connecting-IP` → `True-Client-IP` → `X-Real-IP` (first non-empty) and falls back to `RemoteAddr`. This assumes the origin receives traffic only through a CDN or reverse proxy; if the gateway is exposed directly to the internet, set it to `false`, because those headers are then client-forgeable (the column is a best-effort troubleshooting identifier, not a security boundary).
 
+### GMPay hosted checkout
+
+Apply migration `0027_order_checkout_expiry` and finish rolling out **all** gateway replicas before enabling GMPay. Older replicas cannot process its notifications. Before rolling back, disable GMPay sales and settle outstanding orders while the new replicas can still receive callbacks. Keep schema 0027 for an application rollback.
+
+1. In the admin console, enable `payment.enabled` and set `payment.notify_base_url` to the public HTTPS base of **this gateway**. Allow epusdt to reach `POST /api/payment/{account}/notify` (signed JSON) and browsers to reach `GET /api/payment/{account}/return?order=…`. `{account}` is the payment account key, not the PID. The return only redirects to the wallet.
+2. Create a `gmpay` payment account with the merchant `pid`, `secret_key` and `base_url`. Use the **same public HTTPS origin** as epusdt's `app_uri` (e.g. `https://pay.example.com`, no path prefix). Both gateway and browser must reach it. The origin and PID cannot change. The account test checks configuration and signing offline, not connectivity.
+3. Set `payment.order_ttl_minutes` to cover the full cashier window **plus** confirmation and notification retries. For example, 30 minutes locally and 10 minutes at epusdt leave about 20 minutes for confirmation. Subscription checkout fails if the cashier deadline is not earlier than local expiry. After the link expires, the pending subscription still reserves its slot until payment or cleanup. Enable the account and its `gmpay` channel, set the two-decimal fiat currency, exchange rate and limits, and enable the matching rates and assets in epusdt. Customers choose the token and network there.
+
+**Rotation:** Pause sales while changing keys. Save the old key as `previous_secret_key` and the new one as `secret_key`. Both verify notifications, but only the current key signs new orders. Clear the previous field (empty string, not `***`) once old orders and retries are settled.
+
+**Recovery:** Request a signed notification resend from epusdt. `/pay/check-status/{trade_id}` is read-only public status, not verified proof for sync or credit. Never replay order creation to check status. Admin sync and normal close return 409; force-close only after checking for outstanding transfers. A signed payment can still settle a pending order after the cashier cutoff. Closed orders never reopen automatically; reconcile late payments manually.
+
 ### Managed Files
 
 **Off by default (404).** Files is a separate, model-less REST resource for `user_data`, not an inference format. Enable only if you can dedicate a trusted Files-compatible provider project to this deployment. The provider must honor `expires_after`, return matching metadata and issue unique file IDs. No other template, endpoint, independent credential or deployment may reach that project. The gateway cannot infer project isolation from a hostname or key.

@@ -18,6 +18,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/service/epay"
+	"github.com/is7qin/c3api/internal/service/gmpay"
 )
 
 // Registry 构造本二进制的协议注册表；协议清单只此一份，main 不再拼字面量。
@@ -25,7 +26,7 @@ import (
 // 装配失败（nil 元素/空名/重名）原样回错、由 main 启动期炸掉——调用方拿不到
 // 半成品注册表，也就不会把"少一个协议"带进运行期。
 func Registry(hc *http.Client) (*domain.ProviderRegistry, error) {
-	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{epay.New(hc)})
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{epay.New(hc), gmpay.New(hc)})
 	if err != nil {
 		return nil, fmt.Errorf("paymentregistry: %w", err)
 	}
