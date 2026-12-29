@@ -1150,7 +1150,7 @@ func ceilCents(units int64) int64 {
 //
 //	① 总开关（否则 503）→ ② 套餐可用性（404）→ ③ 金额上界/报价（400）
 //	→ ④ 事务：清理陈旧 pending → recomputeStatus → 有活跃 ⇒ 409
-//	   → 建 pending 订阅行 + 订单 → ⑤ buildPayURL（失败 ⇒ 关单 + canceled + 事件）
+//	   → 建 pending 订阅行 + 订单 → ⑤ 提交后发起支付（失败时只补偿未绑定单）
 //	→ ⑥ publish{Users:true}
 //
 // 并发双开的兜底是 `subscriptions_one_active_user`（pending 在索引里）+
@@ -1357,13 +1357,10 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 	if err != nil {
 		return nil, mapSubscriptionWriteErr(err)
 	}
-	// ⑤ 签支付 URL（用选路时那份 cfg：TOCTOU 下账户随后改动不影响本单）。
-	// 失败 ⇒ `abandonCheckout`（关单 + pending 行 canceled + `checkout_payurl_failed`，
-	// 独立事务），然后按 503 返回。
-	payURL, err := s.buildPayURL(createdOrd, resolved.Config)
+	// ⑤ 发起支付必须在建单事务与重试循环之外。
+	payURL, err := s.createOrderPayURL(ctx, createdOrd, resolved.Config)
 	if err != nil {
-		s.abandonCheckout(ctx, createdSub, createdOrd, now)
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return nil, err
 	}
 	// ⑥ 发布一次 `{Users:true}`（成功路径的**唯一**发布点；失败路径在 abandonCheckout 里）。
 	s.publish(ctx, notify.Change{Users: true})
@@ -1371,33 +1368,6 @@ func (s *Service) CheckoutSubscription(ctx context.Context, userID int64, in Sub
 		logx.Int64("subscription_id", createdSub.ID), logx.Int64("plan_id", plan.ID),
 		logx.Int64("user_id", userID), logx.Int64("charged_units", plan.Price))
 	return &CheckoutResult{Order: createdOrd, PayURL: payURL, SubscriptionID: createdSub.ID}, nil
-}
-
-// abandonCheckout 签 URL 失败后的收尾（spec §1）：关单 + pending 行 `canceled`
-// + 事件 `checkout_payurl_failed`。
-//
-// **独立事务**：主事务已经提交（订单与 pending 行都在库里），失败在这里补偿；
-// 补偿本身再失败只记 Error 日志——DB 里留一张 pending 单 + 一行 pending 订阅行
-// 是"可自愈"的形态（checkout 的弃单清理会在下一次下单时收掉它）。
-func (s *Service) abandonCheckout(ctx context.Context, sub *domain.Subscription, ord *domain.Order, now time.Time) {
-	reason := domain.OrderFailReasonInternal
-	if err := s.closeOrderAfterPayURLFailure(ctx, ord.ID, &reason); err != nil {
-		s.log.Warn("subscription: close order after pay url failure",
-			logx.String("out_trade_no", ord.OutTradeNo), logx.Error(err))
-	}
-	err := s.store.WithTx(ctx, func(tx repository.TxStore) error {
-		if err := tx.SetCanceledAt(ctx, sub.ID, now); err != nil {
-			return err
-		}
-		return s.insertEventTx(ctx, tx, sub.ID, -1,
-			domain.SubscriptionEventCheckoutPayURLFailed, domain.SubscriptionActorUser,
-			sub.UserID, map[string]any{"out_trade_no": ord.OutTradeNo})
-	})
-	if err != nil {
-		s.log.Warn("subscription: cancel pending row after pay url failure",
-			logx.Int64("subscription_id", sub.ID), logx.Error(err))
-	}
-	s.publish(ctx, notify.Change{Users: true})
 }
 
 // --- 升级（`/change`，通过 / 立即生效 / 只能升不能降） ---

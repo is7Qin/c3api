@@ -83,6 +83,11 @@ func (c subTestConfig) MerchantRef() string           { return c.merchant }
 // 订阅总开关与支付开关都打开（否则 checkout 在门禁处就 503）。
 func newSubService(t *testing.T) (*Service, *fakeStore) {
 	t.Helper()
+	return newSubServiceWith(t, subTestProvider{name: "subpay"})
+}
+
+func newSubServiceWith(t *testing.T, provider domain.PaymentProvider) (*Service, *fakeStore) {
+	t.Helper()
 	ctx := context.Background()
 	fs := newFakeStore()
 	_, err := fs.SetSetting(ctx, domain.SettingSubscriptionEnabled, domain.SettingTypeSwitch, "true")
@@ -107,7 +112,7 @@ func newSubService(t *testing.T) (*Service, *fakeStore) {
 	}
 	snap := settingssnap.New(store, nil)
 	require.NoError(t, snap.Load(ctx))
-	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{subTestProvider{name: "subpay"}})
+	reg, err := domain.NewProviderRegistry([]domain.PaymentProvider{provider})
 	require.NoError(t, err)
 	svc := New(Deps{
 		Store: store, Invalidate: NopInvalidator{}, EmailCodeStore: fs,
@@ -1687,6 +1692,111 @@ func TestCheckoutPayURLFailure_PG(t *testing.T) {
 	ch := pr.last()
 	require.NotNil(t, ch)
 	require.True(t, ch.Users)
+}
+
+// 在远端建单与绑定之间用独立数据库操作抢先关单、绑定或履约；补偿只能动自己关掉的未绑定单。
+func TestHostedCheckoutCleanupPG(t *testing.T) {
+	ctx := context.Background()
+	p := &hostedProvider{subTestProvider: subTestProvider{name: "subpay"}}
+	svc, repos, pub := pgSubCheckoutSvcWith(t, p)
+	plan := pgSubPlanRow(t, repos, "hosted", domain.PeriodKindDays, 30, domain.MoneyUnitsPerUSD, domain.MoneyUnitsPerUSD)
+	for _, scenario := range []string{"cancel", "equal", "longer", "closed", "bound", "paid", "active"} {
+		t.Run(scenario, func(t *testing.T) {
+			user := pgSubUserRow(t, repos, scenario+"@example.com", 0)
+			callCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			before := pub.total()
+			var orderID, subID int64
+			creates := 0
+			p.create = func(remoteCtx context.Context, req domain.PayRequest) (domain.Checkout, error) {
+				creates++
+				rows, _, err := repos.ListOrders(ctx, inputmodel.OrderQuery{OutTradeNo: req.OutTradeNo})
+				require.NoError(t, err)
+				require.Len(t, rows, 1, "外部调用前主事务必须已经提交")
+				o := rows[0]
+				meta, err := repos.SubscriptionOrderMeta(ctx, o.ID)
+				require.NoError(t, err)
+				orderID, subID = o.ID, *meta.SubscriptionID
+				c := domain.Checkout{TradeNo: "new-trade", ExpiresAt: o.ExpiresAt.Add(-time.Minute)}
+				switch scenario {
+				case "cancel":
+					cancel()
+					require.ErrorIs(t, remoteCtx.Err(), context.Canceled)
+					return domain.Checkout{}, remoteCtx.Err()
+				case "equal":
+					c.ExpiresAt = o.ExpiresAt
+				case "longer":
+					c.ExpiresAt = o.ExpiresAt.Add(time.Second)
+				case "closed":
+					reason := domain.OrderFailReasonForced
+					won, err := repos.CloseOrder(ctx, orderID, &reason)
+					require.NoError(t, err)
+					require.True(t, won)
+				case "bound", "paid":
+					won, err := repos.BindOrderCheckout(ctx, orderID, domain.Checkout{TradeNo: "T-sub", ExpiresAt: c.ExpiresAt})
+					require.NoError(t, err)
+					require.True(t, won)
+					if scenario == "paid" {
+						for i := range 2 {
+							already, err := svc.CompleteOrder(ctx, subPaidInput(o))
+							require.NoError(t, err)
+							require.Equal(t, i > 0, already)
+						}
+					}
+				case "active":
+					require.NoError(t, repos.UpdateSubscriptionStatus(ctx, subID, domain.SubscriptionStatusActive))
+					return domain.Checkout{}, errors.New("private failure")
+				}
+				return c, nil
+			}
+			res, err := svc.CheckoutSubscription(callCtx, user.ID, SubscriptionCheckoutInput{PlanID: plan.ID, PayType: "alipay"})
+			require.Nil(t, res)
+			require.ErrorIs(t, err, ErrUnavailable)
+			require.EqualError(t, err, "service: unavailable: checkout failed")
+			require.Equal(t, 1, creates)
+			o, err := repos.GetOrderByID(ctx, orderID)
+			require.NoError(t, err)
+			sub, err := repos.GetSubscription(ctx, subID)
+			require.NoError(t, err)
+			actions := pgSubEventActions(t, repos, subID)
+			switch scenario {
+			case "cancel", "equal", "longer":
+				require.Nil(t, o.TradeNo)
+				require.Equal(t, domain.OrderStatusClosed, o.Status)
+				require.Equal(t, domain.SubscriptionStatusCanceled, sub.Status)
+				require.NotNil(t, sub.CanceledAt)
+				require.Equal(t, []string{domain.SubscriptionEventCheckoutPayURLFailed}, actions)
+				require.Equal(t, 1, pub.total()-before)
+				require.True(t, pub.last().Users)
+				require.False(t, pub.last().Keys)
+				return
+			case "closed":
+				require.Equal(t, domain.OrderFailReasonForced, *o.FailReason)
+				require.Equal(t, domain.SubscriptionStatusPending, sub.Status)
+			case "bound":
+				require.Equal(t, "T-sub", *o.TradeNo)
+				require.Equal(t, domain.OrderStatusPending, o.Status)
+				require.Equal(t, domain.SubscriptionStatusPending, sub.Status)
+			case "paid":
+				require.Equal(t, "T-sub", *o.TradeNo)
+				require.Equal(t, domain.OrderStatusPaid, o.Status)
+				require.Equal(t, domain.SubscriptionStatusActive, sub.Status)
+				cycles, err := repos.ListCycles(ctx, subID)
+				require.NoError(t, err)
+				require.Len(t, cycles, 1)
+				require.NotContains(t, actions, domain.SubscriptionEventCheckoutPayURLFailed)
+				require.Equal(t, 1, pub.total()-before)
+				require.True(t, pub.last().Keys)
+				return
+			case "active":
+				require.Equal(t, domain.OrderStatusClosed, o.Status)
+				require.Equal(t, domain.SubscriptionStatusActive, sub.Status)
+			}
+			require.Nil(t, sub.CanceledAt)
+			require.Empty(t, actions)
+			require.Equal(t, before, pub.total())
+		})
+	}
 }
 
 // TestCheckoutAbandonedCleanup_PG S9 的弃单清理：未决订单过期后，下一次 checkout
