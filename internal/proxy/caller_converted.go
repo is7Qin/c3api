@@ -73,6 +73,12 @@ func mappedTerminal(m *protoconv.StreamMapper, wasDone bool, frame []byte, drop 
 	return !wasDone && m.Done() && !drop && len(frame) != 0
 }
 
+// An explicit reader cancellation must reach classifyStreamExit even when
+// the request is still live. A reader-only deadline can settle after a flush.
+func canSettleConvertedTail(through bool, err error) bool {
+	return through && (err == nil || !errors.Is(err, context.Canceled))
+}
+
 func (m *convertedStreamMapper) finish() []byte {
 	// FinishOnce 是唯一终态门；数组已闭合时 close 也不再产出。
 	return m.encode(m.FinishOnce(), true)
@@ -333,9 +339,8 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		err = result.Err
 		source := sampleStreamSource(result, sampled.sourceTerminal, nil)
 		upstream.close()
-		// Preserve explicit cancellation. For other tails, a flushed target
-		// survives reader/gateway timeout, but not ingress loss or write failure.
-		if err != nil && result.Through && !errors.Is(err, context.Canceled) {
+		// A flushed target survives gateway timeout, not ingress loss or write failure.
+		if err != nil && canSettleConvertedTail(result.Through, err) {
 			facts := directResponseExit(out, result, nil)
 			facts.finishRead(ctx, r.Context())
 			err = facts.err

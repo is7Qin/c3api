@@ -912,7 +912,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		p.codex.FatalPrepared(prep, read.fatal)
 	}
 	var route responseRoute
-	if direct || read.through || read.wsRefusal && read.err != nil {
+	if direct || read.wsRefusal && read.err != nil || canSettleConvertedTail(read.through, read.err) {
 		// A flushed conversion settles locally, with the same precedence for
 		// write failure and ingress loss as direct delivery. Never infer a
 		// direct truncation from a conversion's clean EOF.

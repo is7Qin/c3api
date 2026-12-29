@@ -4,6 +4,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -235,6 +236,51 @@ func TestTerminalDeliveryConvertedTailOwner(t *testing.T) {
 				require.Nil(t, us[0].Stream)
 				require.Equal(t, ResultSuccess, obs[0].Result)
 			})
+		})
+	}
+}
+
+// The reader ends after the flushed target, without canceling the request.
+// Only a bare cancellation is evidence for the source signal, even though a
+// wrapped cancellation also prevents the conversion from approving a review.
+func TestTerminalDeliveryConvertedReaderTail(t *testing.T) {
+	raw := sseData("", t6RespDelta) + sseData("", t6RespDone)
+	for _, tc := range []struct {
+		name string
+		err  error
+		mask domain.StreamSignals
+	}{
+		{"cancel", context.Canceled, 32},
+		{"wrapped", fmt.Errorf("reader: %w", context.Canceled), 0},
+		{"deadline", context.DeadlineExceeded, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := io.MultiReader(strings.NewReader(raw), terminalTail(func() error { return tc.err }))
+			f, hr, _ := terminalFixture(t, "review", src)
+			w := rejectionLanes(true)[1].serve(f) // Chat
+			require.Equal(t, 200, w.Code)
+			require.Contains(t, w.Body.String(), "Hello")
+			require.Equal(t, 1, strings.Count(w.Body.String(), "data: [DONE]"))
+			stage, until, _ := reviewRecord(t, hr)
+			require.Zero(t, until)
+			if tc.err == context.DeadlineExceeded {
+				require.Zero(t, stage)
+				require.Nil(t, f.drain(t, 0, 200).Stream)
+				return
+			}
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Len(t, us, 1)
+			require.EqualValues(t, 30, us[0].TotalTokens)
+			require.Len(t, es, 1, "review stage=%d", stage)
+			require.EqualValues(t, 1, stage)
+			require.Equal(t, us[0].RequestID, es[0].RequestID)
+			require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+			require.Equal(t, http.StatusOK, es[0].StatusCode)
+			requireCommitState(t, es[0], CommitResponseStarted)
+			requireStreamObservation(t, es[0], tc.mask, w.Body.Len(), new(true))
+			require.Empty(t, f.attempts.snapshot())
+			require.Zero(t, f.sched.RuleEventsSubmitted())
+			f.requireReleased(t)
 		})
 	}
 }
@@ -541,15 +587,23 @@ func TestTerminalDeliveryConvertedStep(t *testing.T) {
 	delta, done := sseData("", t6RespDelta), sseData("", t6RespDone)
 	for _, tc := range []struct {
 		name, tail string
+		readErr    error
 		step       bool
 	}{
-		{"live", done, true},
-		{"flush", done, false},
-		{"synthetic EOF", sseData("message", t6RespDone), false},
-		{"incomplete", sseData("", convCodexRespIncomplete), true},
+		{"live", done, nil, true},
+		{"flush", done, nil, false},
+		{"synthetic EOF", sseData("message", t6RespDone), nil, false},
+		{"incomplete", sseData("", convCodexRespIncomplete), nil, true},
+		{"reader cancel", done, context.Canceled, false},
+		{"reader wrapped", done, fmt.Errorf("reader: %w", context.Canceled), false},
+		{"reader deadline", done, context.DeadlineExceeded, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _, closes := terminalFixture(t, "codex", strings.NewReader(delta+tc.tail))
+			var src io.Reader = strings.NewReader(delta + tc.tail)
+			if tc.readErr != nil {
+				src = io.MultiReader(src, terminalTail(func() error { return tc.readErr }))
+			}
+			f, _, closes := terminalFixture(t, "codex", src)
 			sel, _ := f.hold(t, domain.FormatOpenAIResponses)
 			h := &terminalHandle{SelectionHandle: sel.Handle, closes: closes}
 			sel.Handle = h
