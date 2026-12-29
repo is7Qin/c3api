@@ -385,7 +385,7 @@ func TestCodex403EvidenceHandoff(t *testing.T) {
 			defer sel.HandleOrDetached().Release()
 			req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			code, rb, handled, err := p.callCodexResponses(ctx, httptest.NewRecorder(), req, "req", 10, time.Now(), sel,
-				[]byte(`{"model":"gpt-4o","input":"hi"}`), tc.stream, nil)
+				[]byte(`{"model":"gpt-4o","input":"hi"}`), tc.stream, responseDelivery{})
 			require.False(t, handled)
 			require.Equal(t, tc.status, code)
 			require.Equal(t, body, string(rb))
@@ -394,7 +394,7 @@ func TestCodex403EvidenceHandoff(t *testing.T) {
 			if code == 403 {
 				require.Equal(t, env.Error(), err.Error())
 				require.Equal(t, tc.budget, errors.Is(err, errGatewayUpstreamTimeout))
-				err = errors.Unwrap(unwrapPreDelivery(err, attemptState{}, false))
+				err = errors.Unwrap(err)
 			}
 			if tc.budget {
 				require.IsType(t, gatewayBudgetError{}, err)

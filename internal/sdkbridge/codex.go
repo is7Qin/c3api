@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sync"
@@ -688,8 +689,26 @@ func (a *ResponsesWSAttempt) Value(key any) any {
 
 type responsesWSTransport struct{ http.RoundTripper }
 
+// Lazy fallback returns a non-200 POST rejection directly from the same Read
+// as errors from a successful POST's external body. The SDK already isolates
+// foreign HTTPError values, but not account errors. Preserve their chain
+// without letting them impersonate a direct SDK verdict.
+type fallbackResponseBody struct{ io.ReadCloser }
+
+func (b fallbackResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if directReadFatal(err) {
+		err = fmt.Errorf("%w", err)
+	}
+	return n, err
+}
+
 func (t responsesWSTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	post := r.Method == http.MethodPost
 	resp, err := t.RoundTripper.RoundTrip(r)
+	if post && err == nil && resp != nil && resp.StatusCode == http.StatusOK && resp.Body != nil {
+		resp.Body = fallbackResponseBody{resp.Body}
+	}
 	if a, ok := r.Context().Value(responsesWSAttemptKey{}).(*ResponsesWSAttempt); ok {
 		// A fatal handshake rejection has no DialError. A successful re-dial
 		// supersedes a rejection; a reused socket has no HTTP exchange.

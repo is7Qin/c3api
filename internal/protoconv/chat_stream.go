@@ -20,7 +20,7 @@ import (
 // 判据（spec §5.5 第 2 条）：优先 `object=="chat.completion.chunk"`，降级兼容
 // "choices 键存在" ∨ `data=="[DONE]"` ∨ "error 键存在"。**不看 event: 名、也不看
 // reasoning_content 是否存在**（那是第三方扩展）。
-func (m *StreamMapper) mapChatChunk(data []byte) ([]byte, bool) {
+func (m *StreamMapper) mapChatChunk(data []byte, project func(string) string) ([]byte, bool) {
 	if m.done {
 		// 终止帧已产出（[DONE] 或 Finish）：之后到达的任何帧一律丢弃并计数。
 		noteRespDrop(m.dir, "frame_after_terminal")
@@ -34,7 +34,7 @@ func (m *StreamMapper) mapChatChunk(data []byte) ([]byte, bool) {
 		return nil, true
 	}
 	if e, ok := ev["error"].(map[string]any); ok && e != nil {
-		return m.chatError(e), false
+		return m.chatError(e, project), false
 	}
 	return m.chatChunk(ev)
 }
@@ -524,30 +524,26 @@ func (m *StreamMapper) chatUsage() chatUsage {
 //     失败终态，而不是「一个通用 error + 静默结束」）；
 //   - mess 目标：保持原样的 error 事件（`{type, error:{type, message}}`），位置在
 //     关块之后（等价于 stop 帧之前）。
-func (m *StreamMapper) chatError(e map[string]any) []byte {
+func (m *StreamMapper) chatError(e map[string]any, project func(string) string) []byte {
 	if m.done {
 		noteRespDrop(m.dir, "frame_after_terminal")
 		return nil
 	}
 	m.done = true
 	m.ensureChat()
-	msg, _ := str(e, "message")
 	if m.dir == domain.ProtocolConvertRespToChat {
 		items := m.chatRespItems()
 		for _, it := range items {
 			delete(it, "__index")
 		}
 		resp := m.chatRespEnvelope("failed", items)
-		code, _ := str(e, "code")
-		if code == "" {
-			code = "upstream_error"
-		}
-		resp["error"] = map[string]any{"code": code, "message": msg}
+		resp["error"] = responseFailureFields(e, "code", project)
 		out := m.chatStart()
 		return append(out, EncodeFrame("response.failed", map[string]any{
 			"type": "response.failed", "response": resp,
 		})...)
 	}
+	msg, _ := str(e, "message")
 	out := m.chatStart()
 	out = append(out, m.closeOpenBlocks()...)
 	return append(out, EncodeFrame("error", map[string]any{

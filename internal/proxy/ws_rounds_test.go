@@ -565,7 +565,7 @@ func TestStaticWSPreviousEgress(t *testing.T) {
 		mr, store, hook := contFixture(t)
 		p := &Proxy{cont: store}
 		ctx := context.WithValue(t.Context(), ctxKeyReqMeta{}, &reqMeta{meta: projectKey(activeKey(1, 1, 10))})
-		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{})
+		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchScope{})
 		frame := []byte(admissionFollowUp)
 		mr.SetError("ERR unavailable")
 		for _, provider := range []credential.Type{credential.TypeBPS, credential.TypeSIWC, credential.TypeCodexPAT} {

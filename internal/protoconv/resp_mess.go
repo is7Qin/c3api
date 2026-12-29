@@ -386,14 +386,9 @@ func (m *StreamMapper) mapMessToResp(name string, ev map[string]any) ([]byte, bo
 }
 
 // messRespError 与 chat 源同构：Responses 客户端只认 response.failed 终态，不发裸 error。
-func (m *StreamMapper) messRespError(e map[string]any) []byte {
-	msg, _ := str(e, "message")
-	code, _ := str(e, "type")
-	if code == "" {
-		code = "upstream_error"
-	}
+func (m *StreamMapper) messRespError(e map[string]any, project func(string) string) []byte {
 	resp := m.respEnvelope("failed")
-	resp["error"] = map[string]any{"code": code, "message": msg}
+	resp["error"] = responseFailureFields(e, "type", project)
 	return EncodeFrame("response.failed", map[string]any{
 		"type": "response.failed", "response": resp,
 	})

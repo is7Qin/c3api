@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -75,6 +77,502 @@ func (w *safeWriter) WriteCalls() int {
 	return w.writeN
 }
 
+// 按真实字节位置截断，不依赖 bufio 拆成了几次 Write。
+type segmentWriter struct {
+	safeWriter
+	cut      int
+	short    bool
+	flushErr error
+}
+
+func (w *segmentWriter) Write(p []byte) (int, error) {
+	if w.cut < 0 || w.buf.Len()+len(p) <= w.cut {
+		return w.safeWriter.Write(p)
+	}
+	n, _ := w.safeWriter.Write(p[:w.cut-w.buf.Len()])
+	if w.short {
+		w.short = false
+		return n, nil
+	}
+	return n, io.ErrClosedPipe
+}
+
+func (w *segmentWriter) FlushError() error {
+	w.Flush()
+	return w.flushErr
+}
+
+func TestOutputSegmentedAcceptance(t *testing.T) {
+	for _, size := range []int{4095, 4096, 4097, 16384} {
+		pre := strings.Repeat("p", size)
+		wire := pre + "business"
+		for _, tc := range []struct {
+			name     string
+			cut      int
+			delivery Delivery
+			wantErr  error
+		}{
+			{"none", 0, DeliveryEnvelope, io.ErrClosedPipe},
+			{"one", 1, DeliveryPrelude, io.ErrClosedPipe},
+			{"partial", size - 1, DeliveryPrelude, io.ErrClosedPipe},
+			{"boundary", size, DeliveryPrelude, io.ErrClosedPipe},
+			{"first_business_byte", size + 1, DeliveryBusiness, io.ErrClosedPipe},
+			{"flush", len(wire), DeliveryBusiness, io.ErrUnexpectedEOF},
+			{"short", 1, DeliveryPrelude, io.ErrShortWrite},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", size, tc.name), func(t *testing.T) {
+				w := &segmentWriter{cut: tc.cut, short: tc.name == "short"}
+				if tc.name == "flush" {
+					w.flushErr = tc.wantErr
+				}
+				out := NewOutput(w, 0, OutputOptions{})
+				defer out.Release()
+				require.Equal(t, OutputState{}, out.State())
+				flushed, err := out.writeBatch([][]byte{[]byte(pre)}, []byte("business"), Write)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.False(t, flushed)
+				require.True(t, out.Committed())
+				require.Equal(t, tc.delivery == DeliveryBusiness, out.BusinessFrameSent())
+				require.Equal(t, OutputState{Delivery: tc.delivery, WriteFailed: true, SelfCanceled: true, IOErr: tc.wantErr}, out.State())
+				require.NoError(t, out.WriteError([]byte("late")))
+				require.Equal(t, wire[:tc.cut], w.String())
+			})
+		}
+	}
+	for _, op := range []string{"drain", "heartbeat", "error"} {
+		t.Run(op, func(t *testing.T) {
+			w := &safeWriter{}
+			out := NewOutput(w, 0, OutputOptions{})
+			defer out.Release()
+			require.NoError(t, out.Commit())
+			require.NoError(t, out.Heartbeat())
+			require.Equal(t, DeliveryEnvelope, out.State().Delivery)
+			flushed, err := out.writeBatch(nil, []byte("opened"), Publish)
+			require.NoError(t, err)
+			require.True(t, flushed)
+			for _, frame := range []string{"a", "b"} {
+				flushed, err = out.writeBatch(nil, []byte(frame), Hold)
+				require.NoError(t, err)
+				require.False(t, flushed)
+			}
+			require.Equal(t, heartbeatFrame+"opened", w.String())
+			want := heartbeatFrame + "openedab"
+			switch op {
+			case "heartbeat":
+				require.NoError(t, out.Heartbeat())
+				want += heartbeatFrame
+			case "error":
+				require.NoError(t, out.WriteError([]byte("error")))
+				want += "error"
+			default:
+				require.NoError(t, out.DrainFlush())
+			}
+			require.Equal(t, want, w.String())
+			require.Equal(t, DeliveryPrelude, out.State().Delivery)
+			require.False(t, out.BusinessFrameSent())
+		})
+	}
+	t.Run("implicit_prelude_flush", func(t *testing.T) {
+		w := &segmentWriter{cut: 1}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		flushed, err := out.writeBatch([][]byte{bytes.Repeat([]byte("p"), 4096)}, []byte("last"), Publish)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, flushed)
+		require.Equal(t, "p", w.String())
+		require.Equal(t, DeliveryPrelude, out.State().Delivery)
+		require.Zero(t, w.Flushes())
+	})
+	t.Run("progress_then_error_group", func(t *testing.T) {
+		for _, cut := range []int{1, 2, 3} {
+			w := &segmentWriter{cut: cut}
+			out := NewOutput(w, 0, OutputOptions{})
+			_, err := out.writeBatch(nil, []byte("p"), Publish)
+			require.NoError(t, err)
+			_, err = out.writeBatch(nil, []byte("m"), Hold)
+			require.NoError(t, err)
+			require.ErrorIs(t, out.WriteError(bytes.Repeat([]byte("e"), 4097)), io.ErrClosedPipe)
+			require.Equal(t, "pme"[:cut], w.String())
+			require.True(t, out.WriteFailed())
+			require.Equal(t, DeliveryPrelude, out.State().Delivery)
+			out.Release()
+		}
+	})
+	t.Run("not_a_write", func(t *testing.T) {
+		w := &safeWriter{}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		for _, action := range []FrameAction{Drop, Defer} {
+			flushed, err := out.writeBatch([][]byte{[]byte("pre")}, []byte("current"), action)
+			require.Error(t, err)
+			require.False(t, flushed)
+		}
+		flushed, err := out.writeBatch(nil, nil, WriteThrough)
+		require.NoError(t, err)
+		require.False(t, flushed)
+		require.NoError(t, out.DrainFlush())
+		require.Empty(t, w.String())
+		require.Equal(t, OutputState{}, out.State())
+	})
+	t.Run("direct_write_needs_drain", func(t *testing.T) {
+		w := &safeWriter{}
+		out := NewOutput(w, 0, OutputOptions{FlushBytes: 1 << 20})
+		defer out.Release()
+		_, err := out.WriteFrame([]byte("first"))
+		require.NoError(t, err)
+		_, err = out.WriteFrame(bytes.Repeat([]byte("z"), 8192))
+		require.NoError(t, err)
+		require.NoError(t, out.DrainFlush())
+		require.NoError(t, out.DrainFlush())
+		require.Equal(t, 2, w.WriteCalls())
+		require.Equal(t, 2, w.Flushes())
+	})
+}
+
+func TestOutputFirstBusinessAfterProgress(t *testing.T) {
+	w := &safeWriter{}
+	out := NewOutput(w, 0, OutputOptions{FlushBytes: 5})
+	defer out.Release()
+	flushed, err := out.writeBatch([][]byte{[]byte("op"), []byte("en")}, []byte("ed"), Publish)
+	require.NoError(t, err)
+	require.True(t, flushed)
+	require.True(t, out.Committed())
+	require.False(t, out.BusinessFrameSent())
+	require.Equal(t, "opened", w.String())
+	require.Equal(t, 1, w.WriteCalls())
+	require.Equal(t, 1, w.Flushes())
+	flushed, err = out.writeBatch(nil, []byte("+"), Hold)
+	require.NoError(t, err)
+	require.False(t, flushed)
+	ok, err := out.WriteFrame([]byte("abc"))
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, "opened+abc", w.String())
+	require.True(t, out.BusinessFrameSent())
+	require.Equal(t, 3, w.WriteCalls()) // 前导、业务分段排空，共用一次真实 flush。
+	require.Equal(t, 2, w.Flushes())
+	_, err = out.WriteFrame([]byte("d"))
+	require.NoError(t, err)
+	require.Equal(t, "opened+abc", w.String())
+	_, err = out.WriteFrame([]byte("e"))
+	require.NoError(t, err)
+	require.Equal(t, "opened+abcde", w.String())
+	require.Equal(t, 3, w.Flushes())
+}
+
+func TestOutputBufferedBeforeFirstBusinessCanceled(t *testing.T) {
+	for _, tc := range []struct {
+		name, wire string
+		initial    Delivery
+		writes     int
+	}{
+		{"envelope", "", DeliveryEnvelope, 0},
+		{"prelude", "pre", DeliveryPrelude, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := &safeWriter{}
+			o := NewOutput(w, 0, OutputOptions{Ctx: ctx})
+			defer o.Release()
+			require.NoError(t, o.Commit())
+			if tc.initial == DeliveryPrelude {
+				_, err := o.writeBatch(nil, []byte("pre"), Publish)
+				require.NoError(t, err)
+			}
+			cancel()
+			// The first rejected flush can leave business bytes in bufio.
+			// Without a first delivery, the next frame is not a continuation.
+			for _, frame := range []string{"a", "b"} {
+				ok, err := o.WriteFrame([]byte(frame))
+				require.Equal(t, tc.wire, w.String())
+				require.Equal(t, tc.writes, w.WriteCalls())
+				require.Equal(t, OutputState{Delivery: tc.initial}, o.State())
+				require.False(t, ok, "frame %q: err=%v", frame, err)
+				require.ErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
+}
+
+func TestOutputBufferedBusiness(t *testing.T) {
+	for _, action := range []FrameAction{Write, WriteThrough} {
+		for _, tc := range []struct {
+			name      string
+			threshold int
+			cut       int
+		}{
+			{"threshold", 4098, -1}, // first byte counts until the next flush
+			{"drain", 8192, -1},
+			{"implicit_zero", 8192, 1},
+			{"implicit_one", 8192, 2},
+		} {
+			t.Run(fmt.Sprintf("%v/%s", action, tc.name), func(t *testing.T) {
+				w := &segmentWriter{cut: tc.cut}
+				o := NewOutput(w, 0, OutputOptions{FlushBytes: tc.threshold})
+				defer o.Release()
+				flushed, err := o.writeBatch(nil, []byte("A"), action)
+				require.NoError(t, err)
+				require.True(t, flushed)
+				middle := strings.Repeat("b", 4095)
+				for _, part := range []string{middle, "c"} {
+					ok, err := o.WriteFrame([]byte(part))
+					require.NoError(t, err)
+					require.True(t, ok)
+				}
+				require.Equal(t, "A", w.String())
+				require.Equal(t, 1, w.WriteCalls())
+				require.Equal(t, 1, w.Flushes())
+				ok, err := o.WriteFrame([]byte("d")) // implicit write of the previous 4096 bytes
+				want := "A" + middle + "cd"
+				if tc.cut >= 0 {
+					require.ErrorIs(t, err, io.ErrClosedPipe)
+					require.False(t, ok)
+					require.NoError(t, o.DrainFlush())
+					require.NoError(t, o.WriteError([]byte("late")))
+					require.Equal(t, want[:tc.cut], w.String())
+					require.Equal(t, 2, w.WriteCalls())
+					require.Equal(t, 1, w.Flushes())
+					require.True(t, o.BusinessFrameSent())
+					require.ErrorIs(t, o.IOErr(), io.ErrClosedPipe)
+					return
+				}
+				require.NoError(t, err)
+				require.True(t, ok)
+				if tc.name == "drain" {
+					require.Equal(t, "A"+middle+"c", w.String())
+					require.Equal(t, 1, w.Flushes())
+				} else {
+					require.Equal(t, want, w.String())
+					require.Equal(t, 2, w.Flushes())
+				}
+				require.NoError(t, o.DrainFlush())
+				require.Equal(t, want, w.String())
+				require.Equal(t, 3, w.WriteCalls())
+				require.Equal(t, 2, w.Flushes())
+			})
+		}
+	}
+}
+
+func TestOutputThroughReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		initial           string
+		threshold, cut    int
+		flushErr, wantErr error
+		want              string
+		flushes           int
+	}{
+		{"first", "", 0, -1, nil, nil, "terminal", 1},
+		{"threshold", "delta", 13, -1, nil, nil, "deltaterminal", 2},
+		{"forced", "delta", 0, -1, nil, nil, "deltaterminal", 2},
+		{"no_terminal_byte", "delta", 0, 5, nil, io.ErrClosedPipe, "delta", 1},
+		{"partial", "delta", 0, 6, nil, io.ErrClosedPipe, "deltat", 1},
+		{"flush_error", "delta", 0, -1, io.ErrClosedPipe, io.ErrClosedPipe, "deltaterminal", 2},
+		{"not_supported", "", 0, -1, http.ErrNotSupported, nil, "terminal", 1},
+		{"wrapped_failure", "", 0, -1, fmt.Errorf("flush: %w", http.ErrNotSupported), http.ErrNotSupported, "terminal", 1},
+		{"mixed_failure", "", 0, -1, errors.Join(http.ErrNotSupported, io.ErrClosedPipe), io.ErrClosedPipe, "terminal", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &segmentWriter{cut: tc.cut}
+			out := NewOutput(w, 0, OutputOptions{FlushBytes: tc.threshold})
+			defer out.Release()
+			if tc.initial != "" {
+				_, err := out.WriteFrame([]byte(tc.initial))
+				require.NoError(t, err)
+			}
+			w.flushErr = tc.flushErr
+			flushed, err := out.writeBatch(nil, []byte("terminal"), WriteThrough)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantErr == nil, flushed)
+			require.Equal(t, tc.want, w.String())
+			require.True(t, out.BusinessFrameSent())
+			require.NoError(t, out.DrainFlush())
+			require.Equal(t, tc.flushes, w.Flushes())
+			ok, err := out.WriteFrame([]byte("tail"))
+			require.NoError(t, err)
+			require.Equal(t, tc.wantErr == nil, ok)
+		})
+	}
+	t.Run("cut_at_buffered_delta", func(t *testing.T) {
+		w := &segmentWriter{cut: len("firstsecond")}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		for _, frame := range []string{"first", "second"} {
+			_, err := out.WriteFrame([]byte(frame))
+			require.NoError(t, err)
+		}
+		require.Equal(t, "first", w.String(), "second delta must still be buffered")
+		flushed, err := out.writeBatch(nil, []byte("terminal"), WriteThrough)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.False(t, flushed)
+		require.True(t, out.BusinessFrameSent())
+		require.Equal(t, "firstsecond", w.String())
+		require.Equal(t, 1, w.Flushes())
+	})
+	t.Run("plain_writer", func(t *testing.T) {
+		w := &plainWriter{}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		flushed, err := out.writeBatch(nil, []byte("terminal"), WriteThrough)
+		require.NoError(t, err)
+		require.True(t, flushed)
+		require.Equal(t, "terminal", w.buf.String())
+	})
+	t.Run("panic_release", func(t *testing.T) {
+		w := &finalFlushWriter{ResponseRecorder: httptest.NewRecorder(), flush: func() error { panic("flush") }}
+		out := NewOutput(w, 0, OutputOptions{WriteTimeout: 10 * time.Second})
+		require.Panics(t, func() { _, _ = out.writeBatch([][]byte{[]byte("pre")}, []byte("terminal"), WriteThrough) })
+		require.Equal(t, "preterminal", w.Body.String())
+		out.Release()
+		next := NewOutput(&safeWriter{}, 0, OutputOptions{})
+		defer next.Release()
+		require.Equal(t, OutputState{}, next.State())
+		require.NoError(t, next.DrainFlush())
+		require.False(t, next.Committed())
+	})
+}
+
+type batchBudgetWriter struct {
+	finalFlushWriter
+	before func([]byte)
+}
+
+func (w *batchBudgetWriter) Write(p []byte) (int, error) {
+	w.before(p)
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestOutputBatchBudget(t *testing.T) {
+	t.Run("no_interleaved_heartbeat", func(t *testing.T) {
+		w := &batchBudgetWriter{finalFlushWriter: finalFlushWriter{ResponseRecorder: httptest.NewRecorder()}}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		requested, done := make(chan struct{}), make(chan error, 1)
+		w.before = func(p []byte) {
+			if string(p) == "pre" {
+				go func() {
+					close(requested)
+					done <- out.Heartbeat()
+				}()
+				<-requested
+			}
+		}
+		flushed, err := out.writeBatch([][]byte{[]byte("pre")}, []byte("business"), Write)
+		require.NoError(t, err)
+		require.True(t, flushed)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("heartbeat missing after batch")
+		}
+		require.Equal(t, "prebusiness"+heartbeatFrame, w.Body.String())
+	})
+	t.Run("hold_canceled_during_implicit_write", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w := &batchBudgetWriter{finalFlushWriter: finalFlushWriter{ResponseRecorder: httptest.NewRecorder()}}
+		w.before = func(p []byte) {
+			if p[0] == 'm' {
+				cancel()
+			}
+		}
+		out := NewOutput(w, 0, OutputOptions{Ctx: ctx, FlushBytes: 1 << 20})
+		defer out.Release()
+		_, err := out.writeBatch(nil, []byte("pre"), Publish)
+		require.NoError(t, err)
+		_, err = out.writeBatch(nil, bytes.Repeat([]byte("m"), 4096), Hold)
+		require.NoError(t, err)
+		flushed, err := out.writeBatch(nil, []byte("next"), Hold)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, flushed)
+		require.Equal(t, OutputState{Delivery: DeliveryPrelude}, out.State())
+		require.NoError(t, out.WriteError([]byte("late")))
+		require.Equal(t, "pre"+strings.Repeat("m", 4096), w.Body.String())
+	})
+	for _, mode := range []string{"switch", "implicit", "direct", "terminal", "flush", "cancel", "cancel_flush"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := &batchBudgetWriter{finalFlushWriter: finalFlushWriter{ResponseRecorder: httptest.NewRecorder(), expired: make(chan struct{})}}
+				out := NewOutput(w, time.Hour, OutputOptions{Ctx: ctx, WriteTimeout: 10 * time.Second})
+				defer out.Release()
+				started := time.Now()
+				waitForDeadline := func() {
+					select {
+					case <-w.expired:
+					case <-time.After(12 * time.Second):
+						t.Fatal("deadline watcher did not break the write")
+					}
+				}
+				pre := strings.Repeat("p", 4096)
+				slots := [][]byte{[]byte(pre + pre), []byte(pre)}
+				if mode == "implicit" {
+					slots = append(slots, []byte("next"))
+				} else if mode == "direct" {
+					slots = append(slots, bytes.Repeat([]byte("d"), 8192))
+				}
+				businessWrites, flushes := 0, 0
+				w.before = func(p []byte) {
+					switch {
+					case p[0] == 'b':
+						businessWrites++
+						if mode == "terminal" {
+							waitForDeadline()
+						}
+					case w.Body.Len() == 0:
+						<-time.After(6 * time.Second) // 消耗首槽预算，第二槽不可再有 10s。
+					case mode == "cancel":
+						cancel()
+					case mode == "switch" || mode == "implicit" || mode == "direct":
+						waitForDeadline()
+					}
+				}
+				w.flush = func() error {
+					flushes++
+					if mode == "flush" {
+						waitForDeadline()
+					}
+					if mode == "cancel_flush" {
+						cancel()
+					}
+					return nil
+				}
+				flushed, err := out.writeBatch(slots, []byte("business"), WriteThrough)
+				out.StopTimer()
+				want := pre + pre + pre
+				if mode == "terminal" || mode == "flush" || mode == "cancel_flush" {
+					want += "business"
+					require.Equal(t, 1, businessWrites)
+				} else {
+					require.Zero(t, businessWrites)
+				}
+				require.False(t, flushed)
+				require.True(t, out.nextHeartbeat.IsZero())
+				require.Equal(t, mode == "flush" || mode == "cancel_flush", flushes == 1)
+				if mode == "cancel" || mode == "cancel_flush" {
+					require.ErrorIs(t, err, context.Canceled)
+					require.False(t, out.WriteFailed(), "ctx cancellation is not a writer failure")
+					require.NoError(t, out.IOErr())
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.True(t, out.WriteFailed())
+					require.True(t, out.SelfCanceled())
+					require.ErrorIs(t, out.IOErr(), context.DeadlineExceeded)
+					require.GreaterOrEqual(t, time.Since(started), 10*time.Second)
+					require.LessOrEqual(t, time.Since(started), 11*time.Second)
+				}
+				require.NoError(t, out.WriteError([]byte("late")))
+				require.Equal(t, want, w.Body.String())
+				require.Equal(t, businessWrites != 0, out.BusinessFrameSent())
+			})
+		})
+	}
+}
+
 type stalledOutput struct {
 	*deadClientWriter
 	block     string
@@ -124,6 +622,159 @@ func (w *pendingDeadline) Flush() {
 	w.ResponseRecorder.Flush()
 	if w.onFlush != nil {
 		w.onFlush()
+	}
+}
+
+// The footer guard applies only while idle. The same watcher must still
+// unblock an in-flight terminal, late frame, drain or heartbeat.
+func TestRelayThroughWatch(t *testing.T) {
+	for _, budget := range []time.Duration{0, 10 * time.Second} {
+		for _, mode := range []string{"idle", "terminal", "tail_write", "tail_flush", "heartbeat"} {
+			t.Run(mode+"/"+budget.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+					out := NewOutput(w, 0, OutputOptions{Ctx: ctx, Cancel: cancel, WriteTimeout: budget})
+					defer out.Release()
+					time.AfterFunc(time.Second, cancel)
+					watchdog := time.AfterFunc(5*time.Second, func() { w.deadClientWriter.SetWriteDeadline(time.Now()) })
+					defer watchdog.Stop()
+					start := time.Now()
+					src := io.MultiReader(strings.NewReader("data: terminal\n\n"), relayReadFunc(func([]byte) (int, error) {
+						switch mode {
+						case "idle":
+							<-ctx.Done()
+							<-time.After(time.Second)
+						case "heartbeat":
+							w.block = "write"
+							return 0, out.Heartbeat()
+						case "tail_write":
+							w.block = "write"
+						case "tail_flush":
+							w.block = "flush"
+						}
+						return 0, io.EOF
+					}), strings.NewReader("data: tail\n\n"))
+					result := RelayWithResult(ctx, w, src, Config{Output: out, ProcessFrame: func(ev Event, _ FrameState) ([]byte, FrameAction, error) {
+						if string(ev.Data) == "terminal" {
+							if mode == "terminal" {
+								w.block = "flush"
+							}
+							return ev.Raw, WriteThrough, nil
+						}
+						return ev.Raw, Write, nil
+					}})
+					out.Finish()
+					require.Error(t, result.Err)
+					require.Equal(t, mode != "terminal", result.Through)
+					if mode == "idle" {
+						require.Empty(t, w.deadlines)
+					} else {
+						require.Equal(t, time.Second, time.Since(start))
+						require.Len(t, w.deadlines, 1)
+					}
+				})
+			})
+		}
+	}
+}
+
+// A deadline can unblock a Write or Flush that still reports success. Wait
+// until the relay watcher actually reaches the wire before returning from it.
+func TestRelayThroughLateSuccess(t *testing.T) {
+	const pre, end = "data: pre\n\n", "data: terminal\n\n"
+	for _, owner := range []string{"nil", "different", "same", "managed", "internal"} {
+		for _, tc := range []struct {
+			mode        string
+			deadlineErr error
+		}{
+			{"prefix", nil}, {"flush", nil}, {"writer_error", nil}, {"live", nil},
+			{"prefix", http.ErrNotSupported}, {"flush", http.ErrNotSupported},
+		} {
+			name := owner + "/" + tc.mode
+			if tc.deadlineErr != nil {
+				name += "_unsupported"
+			}
+			t.Run(name, func(t *testing.T) {
+				mode := tc.mode
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := &batchBudgetWriter{finalFlushWriter: finalFlushWriter{
+					ResponseRecorder: httptest.NewRecorder(), expired: make(chan struct{}), deadlineErr: tc.deadlineErr,
+				}}
+				expire := func() {
+					cancel()
+					select {
+					case <-w.expired:
+					case <-time.After(3 * time.Second):
+						t.Fatal("relay watcher did not revoke the write")
+					}
+				}
+				w.before = func(p []byte) {
+					if mode == "prefix" && string(p) == pre {
+						expire()
+					}
+				}
+				flushes := 0
+				w.flush = func() error {
+					flushes++
+					if mode == "flush" || mode == "writer_error" {
+						expire()
+					}
+					if mode == "writer_error" {
+						return io.ErrClosedPipe
+					}
+					return nil
+				}
+				cfg := Config{ProcessFrame: func(ev Event, _ FrameState) ([]byte, FrameAction, error) {
+					if string(ev.Data) == "pre" {
+						return ev.Raw, Hold, nil
+					}
+					return ev.Raw, WriteThrough, nil
+				}}
+				if owner != "internal" {
+					var opts OutputOptions
+					switch owner {
+					case "different":
+						opts.Ctx = t.Context()
+					case "same", "managed":
+						opts.Ctx = ctx
+						if owner == "managed" {
+							opts.WriteTimeout = 10 * time.Second
+						}
+					}
+					cfg.Output = NewOutput(w, 0, opts)
+				}
+				result := RelayWithResult(ctx, w, strings.NewReader(pre+end), cfg)
+				if out := cfg.Output; out != nil {
+					state := out.State()
+					if mode != "live" {
+						require.NoError(t, out.WriteError([]byte("late")), "a canceled relay may not supplement even on a wire without deadline support")
+					}
+					require.Equal(t, mode != "live" && tc.deadlineErr == nil, out.ReleaseAndReportDeadline())
+					require.Equal(t, mode == "writer_error", state.WriteFailed)
+					require.Equal(t, mode != "prefix", state.Delivery == DeliveryBusiness)
+				}
+				require.Nil(t, result.ReadErr)
+				switch mode {
+				case "live":
+					require.NoError(t, result.Err)
+				case "writer_error":
+					require.ErrorIs(t, result.Err, io.ErrClosedPipe)
+				default:
+					require.ErrorIs(t, result.Err, context.Canceled)
+				}
+				if mode == "prefix" {
+					require.Equal(t, pre, w.Body.String())
+					require.Zero(t, flushes)
+				} else {
+					require.Equal(t, pre+end, w.Body.String())
+					require.Equal(t, 1, flushes)
+				}
+				require.Equal(t, mode == "live", result.Through)
+			})
+		}
 	}
 }
 
@@ -183,6 +834,192 @@ func TestOutputWriteBudgetFinish(t *testing.T) {
 		require.False(t, o.ReleaseAndReportDeadline())
 		require.Empty(t, w.deadlines, "a finished output must not expire the wire during cleanup")
 	})
+}
+
+type finalFlushWriter struct {
+	*httptest.ResponseRecorder
+	expired     chan struct{}
+	deadlineErr error
+	flush       func() error
+}
+
+func (w *finalFlushWriter) SetWriteDeadline(time.Time) error {
+	close(w.expired)
+	return w.deadlineErr
+}
+
+func (w *finalFlushWriter) FlushError() error {
+	if w.flush != nil {
+		return w.flush()
+	}
+	w.Flush()
+	return nil
+}
+
+type guardedErrorWriter struct {
+	*finalFlushWriter
+	set func(time.Time) error
+}
+
+func (w *guardedErrorWriter) SetWriteDeadline(at time.Time) error { return w.set(at) }
+
+func TestOutputBoundFinalWrite(t *testing.T) {
+	group := []byte("event: error\ndata: {}\n\n")
+	for _, armed := range []time.Duration{-time.Second, time.Second, 4 * time.Second, time.Minute} {
+		t.Run(armed.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+				defer cancel()
+				o := NewOutput(w, 0, OutputOptions{Ctx: ctx})
+				defer o.Release()
+				require.NoError(t, o.Heartbeat())
+				start := time.Now()
+				prior := start.Add(armed)
+				require.NoError(t, w.SetWriteDeadline(prior))
+				err := o.WriteBoundedError(group, 10*time.Second, prior)
+				if armed < 0 {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				} else {
+					require.NoError(t, err)
+				}
+				if armed <= 4*time.Second {
+					require.Equal(t, []time.Time{prior}, w.deadlines)
+				} else {
+					require.Equal(t, []time.Time{prior, start.Add(4 * time.Second), prior}, w.deadlines)
+				}
+			})
+		})
+	}
+	for _, mode := range []string{"success", "cancel on arm", "late arm", "cancel in flush", "late flush", "no flush", "restore fails"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				w := &guardedErrorWriter{finalFlushWriter: &finalFlushWriter{ResponseRecorder: httptest.NewRecorder()}}
+				o := NewOutput(w, 0, OutputOptions{Ctx: ctx})
+				defer o.Release()
+				require.NoError(t, o.Commit())
+				var deadlines []time.Time
+				limit := time.Now().Add(2 * time.Second)
+				w.set = func(at time.Time) error {
+					deadlines = append(deadlines, at)
+					switch mode {
+					case "cancel on arm":
+						cancel() // nil WriteError no-op is not proof of a flush
+					case "late arm":
+						<-time.After(2 * time.Second)
+					}
+					if at.IsZero() && mode == "restore fails" {
+						return io.ErrClosedPipe
+					}
+					return nil
+				}
+				w.flush = func() error {
+					require.Equal(t, []time.Time{limit}, deadlines, "guard must stay through the final flush")
+					switch mode {
+					case "cancel in flush":
+						cancel()
+					case "late flush":
+						<-time.After(2 * time.Second)
+					case "no flush":
+						return http.ErrNotSupported
+					}
+					return nil
+				}
+				err := o.WriteBoundedError(group, 2*time.Second, time.Time{})
+				want := []time.Time{limit}
+				switch mode {
+				case "success", "restore fails":
+					want = append(want, time.Time{})
+					if mode == "restore fails" {
+						require.ErrorIs(t, err, io.ErrClosedPipe)
+					} else {
+						require.NoError(t, err)
+					}
+					require.NoError(t, o.WriteError(group), "the flushed group is already sealed")
+				case "late arm", "late flush":
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case "cancel in flush":
+					require.ErrorIs(t, err, context.Canceled)
+				default:
+					require.NoError(t, err)
+				}
+				require.Equal(t, want, deadlines)
+				if mode == "cancel on arm" || mode == "late arm" {
+					require.Empty(t, w.Body.String())
+				} else {
+					require.Equal(t, string(group), w.Body.String())
+				}
+			})
+		})
+	}
+}
+
+func TestOutputFinalWriteJoins(t *testing.T) {
+	group := []byte("event: error\ndata: {}\n\nevent: failed\ndata: {}\n\n")
+	boom := errors.New("flush failed")
+	for _, mode := range []string{"success", "uncommitted", "empty", "already_failed", "panic", "flush_error", "claimed"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := &finalFlushWriter{ResponseRecorder: httptest.NewRecorder(), expired: make(chan struct{})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				out := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: 10 * time.Second})
+				if mode != "uncommitted" {
+					require.NoError(t, out.Commit())
+				}
+				switch mode {
+				case "success":
+					require.NoError(t, out.WriteError(group))
+					require.NoError(t, out.WriteError(group)) // 禁写来自终写封口，不依赖后面的 cancel。
+					require.Equal(t, string(group), w.Body.String())
+				case "uncommitted", "empty":
+					frame := group
+					if mode == "empty" {
+						frame = nil
+					}
+					require.NoError(t, out.WriteError(frame))
+					ok, err := out.WriteFrame([]byte("data: still open\n\n"))
+					require.NoError(t, err)
+					require.True(t, ok)
+					require.Equal(t, "data: still open\n\n", w.Body.String())
+				case "already_failed", "flush_error":
+					w.flush = func() error { return boom }
+					if mode == "already_failed" {
+						require.ErrorIs(t, out.Heartbeat(), boom)
+						require.NoError(t, out.WriteError(group))
+						require.Equal(t, heartbeatFrame, w.Body.String())
+					} else {
+						require.ErrorIs(t, out.WriteError(group), boom)
+					}
+					require.ErrorIs(t, out.IOErr(), boom)
+				case "panic":
+					w.flush = func() error { panic(boom) }
+					require.Panics(t, func() { _ = out.WriteError(group) })
+				case "claimed":
+					w.flush = func() error {
+						select {
+						case <-w.expired:
+							return nil // The watcher won despite this late success.
+						case <-time.After(12 * time.Second):
+							return boom
+						}
+					}
+					require.ErrorIs(t, out.WriteError(group), context.DeadlineExceeded)
+					require.ErrorIs(t, out.IOErr(), context.DeadlineExceeded)
+				}
+				cancel()
+				synctest.Wait()
+				if mode == "success" {
+					require.False(t, out.BusinessFrameSent())
+					require.False(t, out.ReleaseAndReportDeadline(), "cleanup must not expire the final chunk")
+				} else {
+					require.True(t, out.ReleaseAndReportDeadline(), "no final write to retire the watcher")
+				}
+			})
+		})
+	}
 }
 
 type delayedWatchContext struct {
@@ -395,8 +1232,82 @@ func TestOutputSeal(t *testing.T) {
 	})
 }
 
+func TestOutputSealBoundaries(t *testing.T) {
+	t.Run("release_and_cancel_both_ready", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ready, done := make(chan struct{}), make(chan bool, 1)
+			w := &stalledOutput{deadClientWriter: &deadClientWriter{deadlineCh: make(chan struct{})}}
+			o := NewOutput(w, 0, OutputOptions{Ctx: delayedWatchContext{ctx, ready}, WriteTimeout: time.Minute})
+			go func() { done <- o.ReleaseAndReportDeadline() }()
+			synctest.Wait()
+			cancel()
+			close(ready)
+			require.False(t, <-done)
+			require.Empty(t, w.deadlines)
+		})
+	})
+	for _, timeout := range []time.Duration{0, 10 * time.Second} {
+		for _, tc := range []struct {
+			stage   string
+			want    string
+			flushes int
+			err     error
+		}{
+			{"write", "error", 0, context.Canceled},
+			{"drain", "firstsecond", 1, context.Canceled},
+			{"final_flush", "error", 1, nil},
+			{"flush_error", "error", 1, io.ErrClosedPipe},
+		} {
+			t.Run(tc.stage+"/"+timeout.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+					w := &batchBudgetWriter{finalFlushWriter: finalFlushWriter{ResponseRecorder: httptest.NewRecorder(), expired: make(chan struct{})}}
+					w.before = func([]byte) {}
+					o := NewOutput(w, 0, OutputOptions{Ctx: ctx, WriteTimeout: timeout})
+					require.NoError(t, o.Commit())
+					if tc.stage == "drain" {
+						for _, frame := range []string{"first", "second"} {
+							_, err := o.WriteFrame([]byte(frame))
+							require.NoError(t, err)
+						}
+						require.Equal(t, "first", w.Body.String())
+					}
+					lose := func() {
+						cancel()
+						synctest.Wait()
+					}
+					if tc.stage == "write" {
+						w.before = func([]byte) { lose() }
+					}
+					flushes := 0
+					w.flush = func() error {
+						flushes++
+						lose()
+						if tc.stage == "flush_error" {
+							return io.ErrClosedPipe
+						}
+						return nil
+					}
+					err := o.WriteError([]byte("error"))
+					require.NoError(t, o.WriteError([]byte("again")))
+					state := o.State()
+					require.Equal(t, timeout > 0, o.ReleaseAndReportDeadline())
+					require.ErrorIs(t, err, tc.err)
+					require.Equal(t, tc.stage == "flush_error", state.WriteFailed)
+					require.Equal(t, tc.stage == "drain", state.Delivery == DeliveryBusiness)
+					require.Equal(t, tc.want, w.Body.String())
+					require.Equal(t, tc.flushes, flushes)
+				})
+			})
+		}
+	}
+}
+
 func TestOutputWriteBudgetPanicRelease(t *testing.T) {
-	for _, owner := range []string{"caller", "relay"} {
+	for _, owner := range []string{"caller", "relay", "borrowed"} {
 		t.Run(owner, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				w := newPendingDeadline()
@@ -406,8 +1317,12 @@ func TestOutputWriteBudgetPanicRelease(t *testing.T) {
 				go func() {
 					defer func() { done <- recover() }()
 					var out *Output
-					if owner == "caller" {
-						out = NewOutput(w, 0, OutputOptions{Ctx: ctx})
+					if owner != "relay" {
+						var opts OutputOptions
+						if owner == "caller" {
+							opts.Ctx = ctx
+						}
+						out = NewOutput(w, 0, opts)
 						defer out.Release()
 					}
 					_ = Relay(ctx, w, strings.NewReader(""), Config{Output: out, Terminal: func() []byte {
@@ -422,6 +1337,15 @@ func TestOutputWriteBudgetPanicRelease(t *testing.T) {
 				close(w.resume)
 				require.Equal(t, "terminal", <-done)
 				require.False(t, early, "returned while the watcher still owned the writer")
+
+				// A new lease must not inherit the cancellation or the expired wire.
+				rec := httptest.NewRecorder()
+				next := NewOutput(rec, 0, OutputOptions{})
+				ok, err := next.WriteFrame([]byte("next"))
+				require.False(t, next.ReleaseAndReportDeadline())
+				require.NoError(t, err)
+				require.True(t, ok)
+				require.Equal(t, "next", rec.Body.String())
 			})
 		})
 	}
@@ -596,7 +1520,7 @@ func TestOutputEmptyHeartbeatTimer(t *testing.T) {
 		<-time.After(time.Second)
 		require.Equal(t, "\n\ndata: A\n\ndata: B\n\n\n\n", sw.String())
 		require.Equal(t, 4, sw.Flushes())
-		require.Zero(t, out.pendingBusiness)
+		require.Zero(t, out.bw.Buffered())
 	})
 }
 
@@ -855,7 +1779,7 @@ func TestOutputFlushErrorFailsAndGates(t *testing.T) {
 
 // TestOutputLargeFramePartialWriteFailure：>4KB 首帧直写底层前即置提交态；
 // 部分写出（n>0 + err）的业务字节已过底层写边界 → 计入真实下行（businessSent），
-// 不再计未下行（pendingBusiness）。
+// 不再计未下行（业务缓冲）。
 func TestOutputLargeFramePartialWriteFailure(t *testing.T) {
 	boom := errors.New("big frame write failed")
 	fw := &partialErrWriter{err: boom}
@@ -867,13 +1791,13 @@ func TestOutputLargeFramePartialWriteFailure(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	require.True(t, o.WriteFailed())
 	require.True(t, o.Committed(), "大帧直写底层前即置提交态")
-	require.Equal(t, 0, o.pendingBusiness, "部分写出的字节已过底层写边界，不再计未下行")
+	require.Equal(t, 0, o.bw.Buffered(), "部分写出的字节已过底层写边界，不再计未下行")
 	require.True(t, o.BusinessFrameSent(), "部分写失败仍保留真实下行事实")
 	require.True(t, canceled.Load())
 }
 
 // TestOutputBusinessBoundaryAccounting：小帧仅入缓冲（未下行）→ businessSent 不置位、
-// pendingBusiness 计未下行；成功 flush 后才计真实下行并清零未下行。
+// 业务缓冲 计未下行；成功 flush 后才计真实下行并清零未下行。
 func TestOutputBusinessBoundaryAccounting(t *testing.T) {
 	sw := &safeWriter{}
 	o := NewOutput(sw, 0, OutputOptions{FlushBytes: 1 << 20})
@@ -886,10 +1810,10 @@ func TestOutputBusinessBoundaryAccounting(t *testing.T) {
 	if _, err := o.WriteFrame(frame); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, len(frame), o.pendingBusiness, "小帧未下行 → 计入 pendingBusiness")
+	require.Equal(t, len(frame), o.bw.Buffered(), "小帧未下行 → 计入 业务缓冲")
 	require.True(t, o.BusinessFrameSent(), "首帧已下行")
 	require.NoError(t, o.DrainFlush())
-	require.Equal(t, 0, o.pendingBusiness, "成功 flush 后未下行清零")
+	require.Equal(t, 0, o.bw.Buffered(), "成功 flush 后未下行清零")
 	require.True(t, o.BusinessFrameSent())
 }
 
@@ -967,7 +1891,7 @@ func (w *partialWriteWriter) Write(p []byte) (int, error) {
 }
 
 // TestOutputHeartbeatDrainPartialFailureSettlesBusiness：心跳写前须先排空残余业务；
-// 该排空 flush 部分失败（隐式/排空 flush 只下行一半业务字节）→ pendingBusiness 扣除
+// 该排空 flush 部分失败（隐式/排空 flush 只下行一半业务字节）→ 业务缓冲 扣除
 // 已真实下行的字节、businessSent 反映真实下行、心跳帧不得下行。
 func TestOutputHeartbeatDrainPartialFailureSettlesBusiness(t *testing.T) {
 	boom := errors.New("partial write")
@@ -978,26 +1902,26 @@ func TestOutputHeartbeatDrainPartialFailureSettlesBusiness(t *testing.T) {
 	if _, err := o.WriteFrame([]byte("data: a\n\n")); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, 0, o.pendingBusiness)
+	require.Equal(t, 0, o.bw.Buffered())
 	require.True(t, o.BusinessFrameSent())
 	// 第二小帧仅入缓冲（阈值巨大，未下行）。
 	f2 := []byte("data: b\n\n")
 	if _, err := o.WriteFrame(f2); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, len(f2), o.pendingBusiness)
+	require.Equal(t, len(f2), o.bw.Buffered())
 	// 心跳：先排空残余业务 → 排空 flush 部分失败（第 2 次底层 Write 只写一半）。
 	err := o.Heartbeat()
 	require.ErrorIs(t, err, boom)
 	require.True(t, o.WriteFailed())
 	require.ErrorIs(t, o.IOErr(), boom)
-	require.Equal(t, len(f2)-len(f2)/2, o.pendingBusiness, "已下行的业务字节须从 pendingBusiness 扣除")
+	require.Equal(t, len(f2)-len(f2)/2, o.bw.Buffered(), "已下行的业务字节须从 业务缓冲 扣除")
 	require.True(t, o.BusinessFrameSent(), "部分下行的业务字节仍计真实下行")
 	require.NotContains(t, fw.buf.String(), "keepalive", "排空失败即终止，心跳帧不得下行")
 }
 
 // TestOutputWriteErrorDrainPartialFailureSettlesBusiness：错误帧写前须先排空残余业务；
-// 排空 flush 部分失败 → pendingBusiness 扣除已下行字节、businessSent 保留下行事实、
+// 排空 flush 部分失败 → 业务缓冲 扣除已下行字节、businessSent 保留下行事实、
 // 错误帧不得下行。
 func TestOutputWriteErrorDrainPartialFailureSettlesBusiness(t *testing.T) {
 	boom := errors.New("partial write")
@@ -1012,11 +1936,11 @@ func TestOutputWriteErrorDrainPartialFailureSettlesBusiness(t *testing.T) {
 	if _, err := o.WriteFrame(f2); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, len(f2), o.pendingBusiness)
+	require.Equal(t, len(f2), o.bw.Buffered())
 	err := o.WriteError([]byte("event: error\ndata: {\"message\":\"x\"}\n\n"))
 	require.ErrorIs(t, err, boom)
 	require.True(t, o.WriteFailed())
-	require.Equal(t, len(f2)-len(f2)/2, o.pendingBusiness, "已下行的业务字节须从 pendingBusiness 扣除")
+	require.Equal(t, len(f2)-len(f2)/2, o.bw.Buffered(), "已下行的业务字节须从 业务缓冲 扣除")
 	require.True(t, o.BusinessFrameSent())
 	require.NotContains(t, fw.buf.String(), "event: error", "排空失败即终止，错误帧不得下行")
 }
@@ -1037,13 +1961,13 @@ func TestOutputWriteFrameFullBufferZeroAcceptPartialFailure(t *testing.T) {
 	if _, err := o.WriteFrame(bytes.Repeat([]byte("b"), 4096)); err != nil {
 		t.Fatal(err)
 	}
-	require.Equal(t, 4096, o.pendingBusiness, "两帧共 4096 业务字节驻留缓冲")
+	require.Equal(t, 4096, o.bw.Buffered(), "两帧共 4096 业务字节驻留缓冲")
 	// 第三帧：缓冲满 → bufio 先隐式 flush 旧业务（第 2 次底层 Write 部分失败、n==0）。
 	_, err := o.WriteFrame([]byte("data: c\n\n"))
 	require.ErrorIs(t, err, boom)
 	require.True(t, o.WriteFailed())
 	require.True(t, o.Committed())
-	require.Equal(t, 2048, o.pendingBusiness, "隐式 flush 下行的 2048 字节须从 pendingBusiness 扣除（n==0 不得跳过结算）")
+	require.Equal(t, 2048, o.bw.Buffered(), "隐式 flush 下行的 2048 字节须从 业务缓冲 扣除（n==0 不得跳过结算）")
 	require.True(t, o.BusinessFrameSent(), "部分下行的业务字节仍计真实下行")
 	require.NotContains(t, fw.buf.String(), "data: c", "n==0 的新帧未被接受，不得下行")
 }

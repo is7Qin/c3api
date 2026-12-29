@@ -612,9 +612,7 @@ type toolWSDispatch struct {
 	ctx context.Context
 }
 
-// newToolWSDispatch 造一个带 dispatch observation 的 ctx（planBase 提供合法
-// attempt 身份；appendFlow 即 flow tap）。WS 车道自带 format——不复用
-// planBase（那只覆盖 chat 格式）。
+// newToolWSDispatch 直接从 WS 计划取合法身份，以 appendFlow 捕获本次观测。
 func newToolWSDispatch(t *testing.T, p *Proxy) *toolWSDispatch {
 	t.Helper()
 	_, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIResponsesWS, "gpt-4o",
@@ -622,7 +620,7 @@ func newToolWSDispatch(t *testing.T, p *Proxy) *toolWSDispatch {
 	require.NoError(t, err)
 	ch := make(chan AttemptOutcome, 8)
 	obs := NewAttemptObserver(nil, nil, func(o AttemptOutcome) { ch <- o }, nil)
-	d := &dispatchObservation{observer: obs, base: pipelineBase(attempt)}
+	d := &dispatchScope{observer: obs, attempt: attempt}
 	return &toolWSDispatch{ch: ch, ctx: context.WithValue(context.Background(), ctxKeyDispatch{}, d)}
 }
 

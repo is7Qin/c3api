@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -274,10 +276,130 @@ func TestBPSStreamPostOpenReplay(t *testing.T) {
 	}
 }
 
+type bpsDeadlineSocket struct {
+	io.ReadWriteCloser
+	cause error
+}
+
+func (s bpsDeadlineSocket) Read(buf []byte) (int, error) {
+	n, err := s.ReadWriteCloser.Read(buf)
+	if err != nil {
+		return n, s.cause
+	}
+	return n, nil
+}
+
+// Close the real BPS stream only after a first accepted event. The transport
+// can then supply a real deadline and a stale retry handoff in the same read.
+func TestBPSDeadlineReadReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		transport    domain.CodexResponsesTransport
+		borrow, veto bool
+	}{
+		{"ws", "ws", false, true},
+		{"ws with old handoff", "ws", true, true},
+		{"http", "http", false, false},
+		{"http with old handoff", "http", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cause := context.DeadlineExceeded
+			if tc.borrow {
+				cause = withRetryAdvice(cause, sdkbridge.RetryAdvice{Unsent: true, NotBefore: time.Now().Add(time.Hour)})
+			}
+			up := pressureUpgrade(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{"responses"}, OriginPatterns: []string{"bps.openai.com"}})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c.CloseNow()
+				_, frame, err := c.Read(ctx)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				created := fmt.Sprintf(`{"type":"response.created","basispoints_request_id":%q,"basispoints_replay_cursor":0,"response":{"id":"r"}}`, gjson.GetBytes(frame, "basispoints_request_id").String())
+				if err := c.Write(ctx, websocket.MessageText, []byte(created)); err != nil {
+					t.Error(err)
+				}
+			}))
+			var calls atomic.Int32
+			f := newRetryFixture(t, roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				if calls.Add(1) > 1 {
+					return reasoningReply(r, 200, sseData("response.completed", responsesWSCompletedFrame)), nil
+				}
+				if r.Method == http.MethodGet {
+					resp, err := up.RoundTrip(r)
+					if err == nil {
+						resp.Body = bpsDeadlineSocket{resp.Body.(io.ReadWriteCloser), cause}
+					}
+					return resp, err
+				}
+				reader := io.MultiReader(strings.NewReader(sseData("", t6RespCreated)), iotest.ErrReader(cause))
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(reader)}, nil
+			}), "http", 2, true)
+			account := "upstream-bps"
+			tpl, bps := preDeliveryBPSAccount(2, &domain.AccountExt{
+				AccountID: 2, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON),
+				CodexAccountID: &account, CodexOAuthToken: new(preDeliveryBPSJWT(account)), CodexOAuthRefreshToken: new("rt-bps"),
+			})
+			tpl.CodexResponsesTransport, f.accounts[1] = tc.transport, bps
+			f.reload(t)
+			_, rdb := newTestGateRedis(t)
+			f.bps = sdkbridge.NewBPSWithTable(rdb, f.bpsTable, nil)
+			t.Cleanup(func() { require.NoError(t, f.bps.Close()) })
+			pinWSRoute(f.Proxy, 2, 1)
+			rec, flow := wireObserverHarness(t, f.Proxy)
+			var first *dispatchScope
+			f.streamBudget = func(ctx context.Context) (context.Context, context.CancelFunc) {
+				if first == nil {
+					first = dispatchFromContext(ctx)
+				}
+				return context.WithCancel(ctx)
+			}
+			w := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+			require.NoError(t, ctx.Err())
+			require.NotNil(t, first)
+			require.NotNil(t, first.handoff)
+			require.Equal(t, routeUncommitted, first.handoff.stream.route)
+			require.NotNil(t, first.ttft, "the BPS stream opened and the first event was observed")
+			if tc.veto {
+				require.EqualValues(t, 1, calls.Load())
+				require.Equal(t, 502, w.Code)
+				f.drain(t, 1, 0)
+			} else {
+				require.EqualValues(t, 2, calls.Load())
+				require.Equal(t, 200, w.Code)
+				f.drain(t, 1, 200)
+			}
+			require.Equal(t, recoveryEvidence{veto: tc.veto}, first.handoff.stream.evidence)
+			observed, rows := flow.snapshot(), collectFlowRows(rec)
+			require.Len(t, observed, int(calls.Load()))
+			require.Len(t, rows, len(observed))
+			require.NoError(t, observed[0].Validate())
+			require.EqualValues(t, 2, observed[0].AccountID)
+			require.Equal(t, ResultFailed, observed[0].Result)
+			require.Equal(t, CommitNotSent, observed[0].Commit)
+			for _, row := range rows {
+				require.Equal(t, int(row.Ordinal) == len(rows), row.IsTerminal)
+			}
+			require.Zero(t, rec.GlobalInflight())
+		})
+	}
+}
+
 func TestBPSDeadlineDisposition(t *testing.T) {
 	// A typed pre-write failure is not an unknown deadline, even on WS.
 	transportErr := sdkbridge.BPSFailure{Kind: sdkbridge.BPSFailureTransport, Err: context.DeadlineExceeded}
 	require.Equal(t, sdkbridge.RetryAdvice{}, bpsDeadlineAdvice(transportErr))
+	// A classified aggregate deadline does not need a veto. The boundary
+	// must still discard any earlier handoff rather than exposing a grant.
+	prior := withRetryAdvice(fmt.Errorf("%w: %w", bpsTestStatusError(503), context.DeadlineExceeded), sdkbridge.RetryAdvice{Unsent: true})
+	_, evidence := unwrapRecoveryEvidence(withBPSReadVeto(prior, true))
+	require.Zero(t, evidence)
 
 	for _, tc := range []struct {
 		phase     string
@@ -286,8 +408,10 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 	}{
 		{"aggregate", sdkbridge.BPSTransportWS, 1},
 		{"aggregate", sdkbridge.BPSTransportHTTP, 2},
-		{"read", sdkbridge.BPSTransportWS, 1},
-		{"read", sdkbridge.BPSTransportHTTP, 2},
+		// Bare marked budgets exercise the call-time wrapper only; actual
+		// post-open reads are covered by TestBPSDeadlineReadReceipt.
+		{"marked budget", sdkbridge.BPSTransportWS, 1},
+		{"marked budget", sdkbridge.BPSTransportHTTP, 2},
 		{"open", sdkbridge.BPSTransportWS, 2},
 		{"refusal", sdkbridge.BPSTransportWS, 2},
 		{"canceled", sdkbridge.BPSTransportWS, 1},
@@ -315,8 +439,8 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 			wantCode, wantType, wantCommit := 0, domain.ErrTimeout, CommitNotSent
 			switch tc.phase {
 			case "open":
-				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", child.Err(), nil)
-			case "read":
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", child.Err(), responseDelivery{})
+			case "marked budget":
 				err = withBPSReadVeto(markGatewayBudget(child, child.Err()), ws)
 			default:
 				cause := fmt.Errorf("aggregate: %w", child.Err())
@@ -324,7 +448,7 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 					cause = fmt.Errorf("drain: %w: %w", bpsTestStatusError(http.StatusServiceUnavailable), cause)
 					wantCode, wantType, wantCommit = http.StatusServiceUnavailable, domain.Err5xx, CommitUpstreamResponded
 				}
-				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", cause, nil)
+				code, _, handled, err = p.bpsHTTPError(child, w, "bps-deadline", 10, time.Now(), sel, "gpt-4o", cause, responseDelivery{})
 				err = withBPSReadVeto(err, ws)
 			}
 			require.False(t, handled)
@@ -377,12 +501,11 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 	}
 }
 
-// The scheduler test supplies a precomputed error. Guard the caller's actual
-// returns too: the loop unwraps preDeliveryFailure before reading retry advice.
+// Guard the actual source and both routes: a dispatched read publishes its
+// veto with the typed receipt, whereas an aggregate returns a call-time veto.
 func TestBPSDeadlineDispositionHandoffs(t *testing.T) {
 	_, file := parseProxyFile(t, "caller_responses.go")
 	const ws = "prepared.Transport() == sdkbridge.BPSTransportWS"
-	const read = "withBPSReadVeto(markGatewayBudget(ctx, err), bpsWSRead)"
 	var got []string
 	for _, decl := range file.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
@@ -392,29 +515,36 @@ func TestBPSDeadlineDispositionHandoffs(t *testing.T) {
 		for node := range ast.Preorder(fn.Body) {
 			switch s := node.(type) {
 			case *ast.AssignStmt:
-				if len(s.Lhs) == 1 && isPkgIdent(s.Lhs[0], "bpsWSRead") {
-					got = append(got, "bpsWSRead = "+types.ExprString(s.Rhs[0]))
+				if len(s.Lhs) == 2 && countFuncCalls(s, "bpsReadDeadlineAdvice") != 0 {
+					got = append(got, types.ExprString(s.Lhs[0])+" = "+types.ExprString(s.Rhs[0]))
 				}
-			case *ast.ReturnStmt:
-				if len(s.Results) != 4 || countFuncCalls(s.Results[3], "withBPSReadVeto") == 0 {
-					continue
-				}
-				site, cause := types.ExprString(s.Results[0]), s.Results[3]
-				if wrap, ok := cause.(*ast.CompositeLit); ok && isPkgIdent(wrap.Type, "preDeliveryFailure") {
-					for _, field := range wrap.Elts {
-						if kv, ok := field.(*ast.KeyValueExpr); ok && isPkgIdent(kv.Key, "err") {
-							site, cause = "preDeliveryFailure.err", kv.Value
-						}
+				if len(s.Lhs) == 1 {
+					switch lhs := types.ExprString(s.Lhs[0]); lhs {
+					case "bpsWSRead", "bpsVeto", "ret.evidence.veto":
+						got = append(got, lhs+" = "+types.ExprString(s.Rhs[0]))
 					}
 				}
-				got = append(got, site+": "+types.ExprString(cause))
+			case *ast.CallExpr:
+				if types.ExprString(s.Fun) == "delivery.externalReadCause" {
+					got = append(got, types.ExprString(s))
+				}
+				if types.ExprString(s.Fun) == "delivery.handoff" {
+					got = append(got, "read receipt: "+types.ExprString(s.Args[0]))
+				}
+			case *ast.ReturnStmt:
+				if len(s.Results) == 4 && countFuncCalls(s.Results[3], "withBPSReadVeto") != 0 {
+					got = append(got, types.ExprString(s.Results[0])+": "+types.ExprString(s.Results[3]))
+				}
 			}
 		}
 	}
-	require.ElementsMatch(t, []string{
+	require.Equal(t, []string{
 		"bpsWSRead = " + ws,
-		"upstreamStatusOf(err): " + read,
-		"preDeliveryFailure.err: " + read,
+		"deadline = bpsReadDeadlineAdvice(facts.err, bpsWSRead)",
+		"bpsVeto = failure.noRetry || deadline.Forbidden",
+		"delivery.externalReadCause(facts)",
+		"ret.evidence.veto = bpsVeto || bpsWSRead && facts.gatewayExpired && !facts.recognized",
+		"read receipt: ret",
 		"code: withBPSReadVeto(callErr, " + ws + ")",
 	}, got)
 }
@@ -463,7 +593,7 @@ func TestBPSUpstreamBodyFlowsToPipeline(t *testing.T) {
 	p := &Proxy{}
 	w := httptest.NewRecorder()
 	code, body, handled, handledErr := p.bpsHTTPError(context.Background(), w, "req", 1, time.Now(),
-		&api.Selection{AccountID: 1}, "gpt-5.1", cause, nil)
+		&api.Selection{AccountID: 1}, "gpt-5.1", cause, responseDelivery{})
 	require.False(t, handled)
 	require.Equal(t, http.StatusBadRequest, code)
 	require.JSONEq(t, raw, string(body), "HTTP 面把上游 body 交给 pipeline")

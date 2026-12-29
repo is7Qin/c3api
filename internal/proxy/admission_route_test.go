@@ -45,7 +45,7 @@ func newAdmissionRoute(t *testing.T, formats ...domain.RequestFormat) *admission
 	}
 	f.Proxy = newPatchProxy(t, nil, map[int64][]*domain.Account{10: f.accounts}, nil, &f.logs, "", roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
 		f.mu.Lock()
-		f.calls = append(f.calls, dispatchFromContext(r.Context()).base)
+		f.calls = append(f.calls, pipelineBase(dispatchFromContext(r.Context()).attempt))
 		f.mu.Unlock()
 		body := `{"model":"gpt-4o","usage":{"input_tokens":3,"output_tokens":2,"prompt_tokens":3,"completion_tokens":2},"output":[],"content":[{"type":"text","text":"ok"}],"data":[],"totalTokens":5}`
 		if f.status != 200 {
@@ -95,7 +95,7 @@ func (f *admissionFixture) key(raw string, id int64, converts ...domain.Protocol
 	f.auth.Upsert(raw, m)
 }
 
-func (f *admissionFixture) reload(t *testing.T) {
+func (f *admissionFixture) reload(t testing.TB) {
 	t.Helper()
 	require.NoError(t, f.sched.InvalidateAllSync())
 	publishTestRoutes(t, f.sched)

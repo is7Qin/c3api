@@ -23,7 +23,7 @@ func (e *attemptRetryFailure) Unwrap() error { return e.error }
 
 // Only an uncommitted, direct rejection without conflicting advice can
 // carry a correction. The envelope itself stays safe even when vetoed.
-func withCodexCorrection(ctx context.Context, delivery *streamDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection) error {
+func withCodexCorrection(ctx context.Context, delivery responseDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection) error {
 	if _, direct := err.(*codexInputRejection); direct && c.Available() && a == (sdkbridge.RetryAdvice{}) && ctx.Err() == nil && !delivery.isCommitted() {
 		return &attemptRetryFailure{error: err, correction: c}
 	}
@@ -46,7 +46,7 @@ func withRetryAdvice(err error, a sdkbridge.RetryAdvice) error {
 	return &attemptRetryFailure{error: err, advice: a}
 }
 
-// Capture before unwrapPreDelivery: an error-chain match is not a handoff.
+// Call-time failures only. An error-chain match is not a handoff.
 func currentCorrection(err error) sdkbridge.InputCorrection {
 	if f, ok := err.(*attemptRetryFailure); ok {
 		return f.correction
@@ -54,13 +54,16 @@ func currentCorrection(err error) sdkbridge.InputCorrection {
 	return sdkbridge.InputCorrection{}
 }
 
+func retryEvidence(a sdkbridge.RetryAdvice) recoveryEvidence {
+	return recoveryEvidence{unsent: a.Unsent, veto: a.Forbidden, invalidHint: a.InvalidHint, notBefore: a.NotBefore}
+}
+
 // Only the current call's outer handoff can prove non-submission or supply a hint.
 func unwrapRecoveryEvidence(err error) (error, recoveryEvidence) {
 	var evidence recoveryEvidence
 	if f, ok := err.(*attemptRetryFailure); ok {
 		err = f.error
-		a := f.advice
-		evidence = recoveryEvidence{unsent: a.Unsent, veto: a.Forbidden, invalidHint: a.InvalidHint, notBefore: a.NotBefore}
+		evidence = retryEvidence(f.advice)
 	}
 	evidence.veto = evidence.veto || bpsRetryVeto(err)
 	return err, evidence

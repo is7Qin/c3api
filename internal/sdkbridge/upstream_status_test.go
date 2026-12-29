@@ -244,6 +244,49 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 	})
 }
 
+type fallbackRead struct {
+	err    error
+	closed int
+}
+
+func (b *fallbackRead) Read(p []byte) (int, error) { return copy(p, "x"), b.err }
+func (b *fallbackRead) Close() error               { b.closed++; return nil }
+
+func TestResponsesFallbackReadAuthority(t *testing.T) {
+	for _, prior := range []error{&codexsdk.AccountDisabledError{}, &codexsdk.AuthPermanentlyRevokedError{}, io.EOF, io.ErrUnexpectedEOF} {
+		b := &fallbackRead{err: prior}
+		resp := &http.Response{StatusCode: http.StatusOK}
+		tr := responsesWSTransport{roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			resp.Body = b
+			return resp, nil
+		})}
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		var got *http.Response
+		var err error
+		run := func() { got, err = tr.RoundTrip(req) }
+		require.Zero(t, testing.AllocsPerRun(100, run))
+		require.NoError(t, err)
+		require.Same(t, b, got.Body)
+		req.Method = http.MethodPost
+		t.Logf("fallback POST 200 body wrapper: %.0f allocs", testing.AllocsPerRun(100, run))
+		require.NoError(t, err)
+		n, err := got.Body.Read(make([]byte, 8))
+		require.Equal(t, 1, n)
+		require.ErrorIs(t, err, prior)
+		require.NoError(t, got.Body.Close())
+		require.Equal(t, 1, b.closed)
+		if IsFatal(prior) {
+			require.True(t, IsFatal(err), "preserve the diagnostic chain")
+			require.NotSame(t, prior, err, "the SDK must not deliver an external read as a direct POST rejection")
+		} else {
+			require.Same(t, prior, err)
+		}
+		resp.StatusCode = http.StatusForbidden
+		run()
+		require.Same(t, b, got.Body)
+	}
+}
+
 func TestResponsesWSReadMarker(t *testing.T) {
 	const raw = `{"type":"error","status":400,"error":{"code":"invalid_prompt"}}`
 	he := &codexsdk.HTTPError{StatusCode: 400, Raw: []byte(raw)}

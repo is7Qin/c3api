@@ -237,10 +237,10 @@ func TestObservationRejectionReleasesQualityPin(t *testing.T) {
 		sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIChat, "gpt-4o",
 			scheduler.AttemptPlanIdentity{RequestID: "req-304", UserID: 1}, scheduler.Execution{})
 		require.NoError(t, err)
-		callCtx, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil, domain.EgressPin{})
+		_, dispatch := p.beginDispatch(context.Background(), sel, attempt, nil, domain.EgressPin{})
 		require.NotNil(t, dispatch)
 		require.EqualValues(t, 1, rec.GlobalInflight(), "派发时 pin 已借出")
-		p.observeDispatchFailure(dispatch, retryOutcomeForAttempt(attempt, http.StatusNotModified, nil, callCtx), false)
+		p.observeDispatchFailure(dispatch, retryOutcomeForAttempt(attempt, http.StatusNotModified, nil, false), false)
 		require.Equal(t, int64(1), rejectedOf(NewDispatchObserverStats(p)),
 			"分类缝的 Complete 拒收恰计数一次（上游 304 可达）")
 		requireRejectionIsNotAnObservation(t, p, flow, rec)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -74,8 +75,8 @@ func classifyStreamExit(ctx context.Context, out *sserelay.Output, err error, us
 // caller、不排空 loop）时 no-op。
 func carryStreamUsage(ctx context.Context, usage AttemptUsage, ttft *int64) {
 	if d := dispatchFromContext(ctx); d != nil {
-		d.base.Usage = usage
-		d.base.Timing.TTFTMS = ttft
+		d.usage = usage
+		d.ttft = ttft
 	}
 }
 
@@ -187,11 +188,71 @@ func (s *responseErrorSource) inputError(status int, key string) clientStreamErr
 	if strings.TrimSpace(message) == "" {
 		message = ""
 	}
-	return clientStreamError{message: domain.TruncateErrMsg(redactPatchKey(message, key)), code: strings.ToLower(s.code)}
+	return clientStreamError{message: responsePublicField(message, key), code: strings.ToLower(s.code)}
+}
+
+// Only the public string fields of a real rejection are eligible. Rule and
+// diagnostic matching deliberately keep upstreamErrMsg's broader semantics.
+func responsePublicText(body []byte, key string) string {
+	if !gjson.ValidBytes(body) {
+		return ""
+	}
+	msg := gjson.GetBytes(body, "error.message").Str
+	if msg == "" {
+		msg = gjson.GetBytes(body, "message").Str
+	}
+	return responsePublicField(msg, key)
+}
+
+// Native and converted Responses errors select their own string fields.
+// Redact each selected value before truncation can leave a partial echo.
+func responsePublicField(text, key string) string {
+	return domain.TruncateErrMsg(redactPatchKey(text, key))
+}
+
+// The relay's encoding/json decoder accepts folded names and later duplicates.
+// Our public selectors use exact decoded names and first matches. Require both
+// views to identify the same fields, even when two objects carry the same code.
+func uniquePayloadFields(obj gjson.Result, names ...string) bool {
+	var seen uint8
+	unique := true
+	obj.ForEach(func(k, _ gjson.Result) bool {
+		for i, name := range names {
+			if strings.EqualFold(k.Str, name) {
+				bit := uint8(1) << i
+				unique = k.Str == name && seen&bit == 0
+				seen |= bit
+				break
+			}
+		}
+		return unique
+	})
+	return unique
+}
+
+// Relay falls back per field for classification and diagnostics. Only the
+// callback can still pair the selected code with a message from its own layer.
+func responsePayloadPublic(ev sserelay.Event, pe *sserelay.PayloadError, key string) clientStreamError {
+	source := responseErrorSource{code: pe.Code}
+	if pe.Message != "" { // the relay never extracts text above its scan limit
+		root := gjson.ParseBytes(ev.Data)
+		if uniquePayloadFields(root, "error", "code", "message") && uniquePayloadFields(root.Get("error"), "code", "message") {
+			if pe.Code == "" {
+				return clientStreamError{message: responsePublicField(pe.Message, key)}
+			}
+			if s := selectResponseEnvelope(ev.Data, true); s.code == pe.Code {
+				source = s
+			}
+		}
+	}
+	if e := source.inputError(upstreamStatusOf(pe), key); e.code != "" {
+		return e
+	}
+	return clientStreamError{message: responsePublicField(source.field("message"), key)}
 }
 
 // SDK 事件只能复用本跳已确认的投影，不能从历史 HTTPError.Code 或读标记猜来源。
-// PayloadError 按 relay 已选字段投影；普通 HTTP 400 仅在已提交时读取标准信封。
+// 普通 HTTP 400 仅在已提交时读取标准信封。PE 的公开投影来自原帧，不从错误链恢复。
 func responsesInputError(cause error, body []byte, status int, committed bool, key string) clientStreamError {
 	if status != http.StatusBadRequest || sdkbridge.IsFatal(cause) {
 		return clientStreamError{}
@@ -201,10 +262,6 @@ func responsesInputError(cause error, body []byte, status int, committed bool, k
 	}
 	if event, ok := errors.AsType[*responsesEventFailure](cause); ok {
 		return event.input
-	}
-	if pe, ok := errors.AsType[*sserelay.PayloadError](cause); ok {
-		source := responseErrorSource{code: pe.Code, message: pe.Message}
-		return source.inputError(status, "") // 静态载荷已在 relay 出口脱敏。
 	}
 	if !committed {
 		return clientStreamError{}
@@ -220,10 +277,32 @@ func responsesInputError(cause error, body []byte, status int, committed bool, k
 	return source.inputError(status, key)
 }
 
-func writeResponsesStreamError(out *sserelay.Output, err error, status int, terminalSeen bool) {
-	e := responsesInputError(err, nil, status, true, "")
-	if e.code == "" {
-		e.message = streamErrMessage(err)
+const msgUpstreamRequestFailed = "Upstream request failed"
+
+func (f *responseExitFacts) writeResponsesStreamError(out *sserelay.Output, status int, key string, terminalSeen bool) {
+	var e clientStreamError
+	switch {
+	case f.capacity:
+		e.message = msgUpstreamRequestFailed
+	case f.public != nil:
+		e = *f.public
+		if e.code == "" && e.message == "" {
+			e.message = "upstream connection error"
+		}
+	default:
+		e = responsesInputError(f.err, nil, status, true, key)
+		if e.code == "" {
+			e.message = streamErrorText(f.err, domain.FormatOpenAIResponses, key)
+		}
+	}
+	f.writeLocalResponsesFrame(out, e, terminalSeen)
+}
+
+func (f *responseExitFacts) writeLocalResponsesFrame(out *sserelay.Output, e clientStreamError, terminalSeen bool) {
+	// Independent calls retain the writer but have no final dispatch sink.
+	if !f.hasOwner && (f.capacity || f.state.Delivery == sserelay.DeliveryPrelude) {
+		_ = out.WriteBoundedError(buildErrorFrame(domain.FormatOpenAIResponses, e, !terminalSeen), managedWSWriteTimeout, time.Time{})
+		return
 	}
 	e.writeFrame(out, domain.FormatOpenAIResponses, terminalSeen)
 }
@@ -237,12 +316,12 @@ func (e clientStreamError) writeFrame(out *sserelay.Output, format domain.Reques
 // （Chat/Responses/Images = OpenAI 形态；Anthropic = type:error 信封）。
 //
 // clientTerminalSeen 表示**客户端已经收到过终态事件**（Responses 车道才有意义：
-// 透传车道观察 classifyResponsesFrame 返回的 Terminal，转换车道由 mapper.Done 判定）。已见终态
+// 直连以 RelayResult.Through 为准，转换车道由 mapper.Done 判定）。已见终态
 // 时不再追加 response.failed 第二条终态——一条流两个终态会让客户端与记账自相
 // 矛盾（spec-responses-terminal-truth §3.3/§3.4）。
 func writeClientStreamError(out *sserelay.Output, format domain.RequestFormat, err error, clientTerminalSeen bool) {
 	// gemini 客户端**不在这里**：它的错误帧必须经 `geminiFrameWriter` 编码
 	// （JSON 数组模式还要在本步闭合 `]`，编码状态在转换车道的 gw 实例里）⇒
 	// 唯一写出点是 `geminiWriteStreamError`，由 caller_converted 调用点分派。
-	clientStreamError{message: streamErrMessage(err)}.writeFrame(out, format, clientTerminalSeen)
+	clientStreamError{message: streamErrorText(err, format, "")}.writeFrame(out, format, clientTerminalSeen)
 }

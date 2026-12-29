@@ -39,7 +39,7 @@ type gemRespStreamItem struct {
 }
 
 // mapGeminiSourceFrameResp 一个 gemini 帧 → Responses 帧序列（drop=true 丢弃该帧）。
-func (m *StreamMapper) mapGeminiSourceFrameResp(data []byte) ([]byte, bool) {
+func (m *StreamMapper) mapGeminiSourceFrameResp(data []byte, project func(string) string) ([]byte, bool) {
 	if m.done {
 		// 终态已交付：其后帧一律丢弃，但**必须计数**（同包先例
 		// `frame_after_terminal`）：静默丢会让「上游多发了东西」不可见。
@@ -60,7 +60,7 @@ func (m *StreamMapper) mapGeminiSourceFrameResp(data []byte) ([]byte, bool) {
 		noteRespDrop(m.dir, geminiRespDropFrameInvalidJSON)
 		return nil, true
 	}
-	if out, ok := m.gemRespError(raw); ok {
+	if out, ok := m.gemRespError(raw, project); ok {
 		// 上游错误帧：不发明正常终态（不补 response.completed 的假成功），直接把
 		// 失败交给客户端（`gemini_to_resp` 的 `response.failed` 先例）。
 		return out, false
@@ -328,14 +328,12 @@ func (m *StreamMapper) gemRespFailure(code, msg string) []byte {
 //
 // gemini 的错误帧是 `{"error":{"code":…,"message":…,"status":…}}`（与 OpenAI 的错误
 // 信封同形）。**不把上游 message 原文透给客户端**（根 AGENTS.md 反模式 #7）：只给
-// 固定文案 + 上游 status 作为 code（status 是枚举词，不含用户数据）。
-func (m *StreamMapper) gemRespError(raw []byte) ([]byte, bool) {
-	if !gjson.GetBytes(raw, "error").Exists() {
+// 固定文案 + 上游 status 的字符串投影作为 code。
+func (m *StreamMapper) gemRespError(raw []byte, project func(string) string) ([]byte, bool) {
+	e := gjson.GetBytes(raw, "error")
+	if !e.Exists() {
 		return nil, false
 	}
-	status := gjson.GetBytes(raw, "error.status").String()
-	if status == "" {
-		status = "upstream_error"
-	}
+	status := responseFailureCode(e.Get("status").Str, project)
 	return m.gemRespFailure(status, "upstream rejected request"), true
 }

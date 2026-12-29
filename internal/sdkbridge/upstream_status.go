@@ -45,14 +45,21 @@ func ResponsesWSBodyBackpressure(body io.ReadCloser) WSBackpressure {
 	return codexsdk.ResponsesWSBodyBackpressure(body)
 }
 
-// IsWSReadRejection accepts only direct business-frame errors from the current
-// WS body. Transport errors can wrap earlier SDK errors; never search the chain.
-func IsWSReadRejection(body io.ReadCloser, err error) bool {
+func directReadFatal(err error) bool {
 	switch err.(type) {
-	case *codexsdk.HTTPError, *codexsdk.AccountDisabledError, *codexsdk.AuthPermanentlyRevokedError:
-		return ManagedWSBody(body)
+	case *codexsdk.AccountDisabledError, *codexsdk.AuthPermanentlyRevokedError, *codexsdk.RefreshOAuthError, *codexsdk.CallbackDeliveryError:
+		return true
 	}
 	return false
+}
+
+// IsWSReadRejection accepts only a consumed direct SDK rejection, including
+// a refused lazy POST. External POST body errors have already been isolated
+// by the SDK (HTTPError) or fallbackResponseBody (fatal). Never unwrap here.
+func IsWSReadRejection(body io.ReadCloser, err error) bool {
+	_, managed := codexsdk.ResponsesWSBody(body)
+	_, httpErr := err.(*codexsdk.HTTPError)
+	return managed && (httpErr || directReadFatal(err))
 }
 
 // ResponsesReadAdvice cannot grant replay. Only the SDK's WS view (including

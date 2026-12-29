@@ -1108,7 +1108,7 @@ func TestCodexResponsesStreamMidstreamUpstreamError(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	w := &frameFailWriter{header: make(http.Header)}
 
-	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
+	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, responseDelivery{})
 	require.True(t, handled, "流中止已收尾（handled）")
 	require.Equal(t, 0, code)
 	require.Nil(t, respBody)
@@ -1149,7 +1149,7 @@ func TestCodexResponsesStreamDoneWriteAbort(t *testing.T) {
 	// 写 [DONE] 帧时失败（raw relay 逐帧转发；content-based 判据不受批 flush 影响）。
 	w := &frameFailWriter{header: make(http.Header), failContains: []byte("[DONE]")}
 
-	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
+	code, respBody, handled, callErr := p.callCodexResponses(req.Context(), w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, responseDelivery{})
 	require.True(t, handled)
 	require.Equal(t, 0, code)
 	require.Nil(t, respBody)
@@ -1228,7 +1228,7 @@ func TestCodexResponsesStreamClientDisconnect(t *testing.T) {
 	var handled bool
 	go func() {
 		defer close(done)
-		code, _, handled, _ = p.callCodexResponses(ctx, w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, nil)
+		code, _, handled, _ = p.callCodexResponses(ctx, w, req, "req-1", 10, time.Now(), sel, []byte(`{"model":"gpt-4o","stream":true}`), true, responseDelivery{})
 	}()
 	<-w.first // 首帧写出中（阻塞）——模拟客户端停滞窗口
 	cancel()  // 客户端断开
@@ -1268,7 +1268,7 @@ const codexBackendResponsesURL = "https://chatgpt.com/backend-api/codex/response
 // newFirstFrameGuardTransport 把两条官方端点 URL 改写到 httptest 替身，其余一律
 // 拒绝（与 official 版本同纪律：多一条出网路径都必须显式出现在白名单里）。比
 // official 版多出的**唯一**一条是 siwc 平台面——守卫正是平台面上才有意义。
-func newFirstFrameGuardTransport(t *testing.T, target string) http.RoundTripper {
+func newFirstFrameGuardTransport(t testing.TB, target string) http.RoundTripper {
 	t.Helper()
 	u, err := url.Parse(target)
 	require.NoError(t, err)

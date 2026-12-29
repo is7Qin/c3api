@@ -193,7 +193,7 @@ func newCodexWSFatalFirstUpstream(t *testing.T, fatalFrame string) (*httptest.Se
 }
 
 // newCodexWSServer 是两种构造共用的 handler 装配（u 必须已填好 steps/frameScript）。
-func newCodexWSServer(t *testing.T, u *codexWSUpstream) *httptest.Server {
+func newCodexWSServer(t testing.TB, u *codexWSUpstream) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/responses" && r.URL.Path != "/backend-api/codex/responses" {

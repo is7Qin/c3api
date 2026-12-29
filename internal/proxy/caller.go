@@ -95,14 +95,12 @@ type UpstreamCaller interface {
 // （CI 无 -race，数据竞争不会被抓）。
 type deliveryAwareCaller interface {
 	CallWithDelivery(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64,
-		start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (code int, respBody []byte, handled bool, err error)
+		start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery responseDelivery) (code int, respBody []byte, handled bool, err error)
 }
 
-// callUpstream 派发一次上游调用（chatAttempt.call 三处统一入口）：只有
-// delivery 非 nil 且 caller 实现窄可选接口时才走 CallWithDelivery；其余格式的
-// delivery 恒 nil ⇒ 原 UpstreamCaller.Call 路径（零新增行为/分配）。
-func callUpstream(caller UpstreamCaller, ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery *streamDelivery) (int, []byte, bool, error) {
-	if delivery != nil {
+// Only direct Responses streams borrow a dispatch. Other formats keep Call.
+func callUpstream(caller UpstreamCaller, ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, cred string, body []byte, stream bool, delivery responseDelivery) (int, []byte, bool, error) {
+	if delivery.scope != nil || delivery.isCommitted() {
 		if dc, ok := caller.(deliveryAwareCaller); ok {
 			return dc.CallWithDelivery(ctx, w, r, reqID, groupID, start, sel, cred, body, stream, delivery)
 		}
@@ -312,12 +310,6 @@ prepareRoute:
 	// format（buildLog 参数不变）。差异状态按值传入 attemptState（零分配
 	// ——attempt/sink 为 New 构造单例）。
 	st := attemptState{format: format, routeFormat: route.format, caller: route.caller, stream: stream, retained: in.size, hardContinuation: d.binding != nil || len(in.files) != 0}
-	// 交付事实只在 Responses 流式请求上分配（spec sse-predelivery-failover §4）：
-	// 只有两条 Responses 流式车道（codex HTTP 直连 / 原生透传）会开前置交接，
-	// 其余格式/WS 保持 nil（既有零分配形态不变）。
-	if format == domain.FormatOpenAIResponses && stream {
-		st.delivery = &streamDelivery{}
-	}
 	p.failoverLoopWithPlan(ctx, w, r, format, reqID, groupID, start, reqModel, route.body, d.sel, d.plan, d.attempt,
 		st,
 		p.chatAttempt, p.httpSink, true)
@@ -508,31 +500,27 @@ func (a *chatAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.R
 	// 循环外取一次会把旧账号 key 发给新账号上游。codex 类型跳过单字符串
 	// credentialFor（单字符串契约表达不了复合凭据；codexImagesCaller 按
 	// sel.Ext 派生 AccountCredential 直供适配层）。
-	var (
-		code     int
-		respBody []byte
-		handled  bool
-		callErr  error
-	)
+	direct := st.format == domain.FormatOpenAIResponses && st.routeFormat == domain.FormatOpenAIResponses
+	var delivery responseDelivery
+	if direct && st.stream {
+		delivery = responseDelivery{scope: dispatchFromContext(ctx), committed: st.deliveredCommitted()}
+	}
+	var cred string
 	switch credential.ChannelOf(sel.CredentialType) {
-	case credential.ChannelCodex:
-		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)
+	case credential.ChannelCodex: // SDK prepares its own credential.
 	case credential.ChannelBPS:
-		if st.format != domain.FormatOpenAIResponses || st.routeFormat != domain.FormatOpenAIResponses {
-			a.p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, st.format, st.delivery)
+		if !direct {
+			a.p.rejectBPSHTTP(ctx, w, reqID, groupID, start, sel, reqModel, st.format, delivery)
 			return 0, nil, nil, true, nil
 		}
-		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, "", body, st.stream, st.delivery)
 	default:
-		cred, err := a.p.credentialFor(sel)
+		var err error
+		cred, err = a.p.credentialFor(sel)
 		if err != nil {
-			return 0, nil, nil, false, err // 凭据错误按网络错误处理（等价现状 try* 内 false,0,nil → 耗尽 ErrNetwork）
+			return 0, nil, nil, false, err // 凭据错误按网络错误处理。
 		}
-		// err 保留（部署故障修复：错误文本落盘）：code 承载分类（0=连接级/
-		// 凭据错、4xx、429、5xx），callErr 提供 err.Error() 文本——仅错误
-		// 分支消费（成功路径零新增分配）。
-		code, respBody, handled, callErr = callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, cred, body, st.stream, st.delivery)
 	}
+	code, respBody, handled, callErr := callUpstream(caller, ctx, w, r, reqID, groupID, start, sel, cred, body, st.stream, delivery)
 	// code==0 && callErr != nil 的网络错误分类（Warn）在循环内完成；本 attempt
 	// 只代发 Warn（文案 chat 版）。ctx.Err()==nil 判定与循环 499 分支同序
 	// （客户端断连不 Warn）。

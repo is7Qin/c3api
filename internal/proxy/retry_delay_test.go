@@ -541,7 +541,7 @@ func TestCodexRetryBoundOrHeartbeat(t *testing.T) {
 			if !hard {
 				w.WriteHeader(200)
 			}
-			st := attemptState{format: format, routeFormat: format, stream: true, caller: f.callers[format], hardContinuation: hard, delivery: &streamDelivery{committed: !hard}}
+			st := attemptState{format: format, routeFormat: format, stream: true, caller: f.callers[format], hardContinuation: hard, wireCommitted: !hard}
 			f.failoverLoopWithPlan(ctx, w, r, format, "bound", 10, start, "gpt-4o", []byte(retryRequest), sel, plan, attempt, st, f.chatAttempt, f.httpSink, true)
 			require.EqualValues(t, 1, calls.Load())
 			require.Zero(t, time.Since(start))

@@ -29,7 +29,7 @@ func TestRecoveryPolicy(t *testing.T) {
 		fatal.outcome.HTTPStatus, fatal.outcome.AccountFatal = 403, true
 		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(fatal))
 		network := ordinary503
-		network.outcome = retryOutcomeForAttempt(attemptOpt(), 0, io.EOF, t.Context())
+		network.outcome = retryOutcomeForAttempt(attemptOpt(), 0, io.EOF, false)
 		require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(network))
 	})
 	t.Run("delay only on exhaustion", func(t *testing.T) {
@@ -66,7 +66,7 @@ func TestRecoveryPolicy(t *testing.T) {
 		{"business frame", ordinary503, func(in *recoveryInput) { in.outcome.BusinessFrameSent = true }},
 		{"ambiguous", ordinary503, func(in *recoveryInput) { in.outcome = outcomeForKind("sent_ambiguous", CallerChat, false) }},
 		{"terminal", ordinary503, func(in *recoveryInput) { in.outcome.Terminal = true }},
-		{"missing error", ordinary503, func(in *recoveryInput) { in.outcome = retryOutcomeForAttempt(attemptOpt(), 0, nil, t.Context()) }},
+		{"missing error", ordinary503, func(in *recoveryInput) { in.outcome = retryOutcomeForAttempt(attemptOpt(), 0, nil, false) }},
 		{"hard continuation", ordinary503, func(in *recoveryInput) { in.outcome.HardContinuation = true }},
 		{"cancellation", ordinary503, func(in *recoveryInput) { in.canceled = true }},
 		{"spent budget", unsentFuture, func(in *recoveryInput) { in.remaining = 0 }},

@@ -151,10 +151,10 @@ func (p *Proxy) checkWSFiles(ctx context.Context, media mediaInput) *formatError
 	}
 	b := recs[0].Binding
 	d := dispatchFromContext(ctx)
-	if d == nil || d.base.TemplateID != p.cfg.FilesTemplateID || !d.matchesBinding(b) {
+	if d == nil || d.attempt.TemplateID != p.cfg.FilesTemplateID || !d.matchesBinding(b) {
 		return errFileStale
 	}
-	_, e = p.fileContinuation(ctx, rm, contProtocolWS, media.previous, string(d.base.RouteClassID), b)
+	_, e = p.fileContinuation(ctx, rm, contProtocolWS, media.previous, d.attempt.RouteClassID, b)
 	return e
 }
 

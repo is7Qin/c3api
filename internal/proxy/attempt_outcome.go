@@ -202,7 +202,7 @@ type AttemptOutcome struct {
 	Timing            AttemptTiming
 	Usage             AttemptUsage
 	PreviousAttemptID *AttemptID
-	Ordinal           uint8 // pack with flags; dispatchObservation embeds this value
+	Ordinal           uint8
 	Terminal          bool
 	HardContinuation  bool
 	BusinessFrameSent bool

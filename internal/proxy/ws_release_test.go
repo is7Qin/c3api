@@ -26,6 +26,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/scheduler"
 )
 
 const (
@@ -239,11 +240,12 @@ func TestWSRoundACKProvisionalRelease(t *testing.T) {
 			p.bill.Resolver.(*fakePriceLookup).entries = toolBillingPrices(t)
 			_, store, commands := contFixture(t)
 			p.cont = store
-			sel, err := p.sched.Select(10, domain.FormatOpenAIResponsesWS, "gpt-4o")
+			sel, _, attempt, err := p.selectWithPlan(10, domain.FormatOpenAIResponsesWS, "gpt-4o",
+				scheduler.AttemptPlanIdentity{RequestID: "ws", UserID: 1}, scheduler.Execution{})
 			require.NoError(t, err)
 			env := &roundBillingEnv{p: p, usage: logs, errs: errs, quota: quota}
 			flow := &flowCapture{}
-			tap := &dispatchObservation{observer: NewAttemptObserver(nil, nil, flow.append, nil), base: wsDispatchedBase(sel, "gpt-4o", time.Now())}
+			tap := &dispatchScope{observer: NewAttemptObserver(nil, nil, flow.append, nil), attempt: attempt}
 			const cancelled = `{"type":"response.cancelled"}`
 			first := `{"type":"response.completed","response":{}}`
 			if eof {

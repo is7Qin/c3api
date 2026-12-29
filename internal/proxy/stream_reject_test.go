@@ -287,7 +287,11 @@ func testStreamRejectDelivery(t *testing.T, code, rejection string) {
 					} else {
 						require.Contains(t, body, tc.content)
 					}
-					requireInputErrorFrames(t, body, code, message)
+					wireMessage := message
+					if tc.name == "conflict" && lane.name != "ws" {
+						wireMessage = "outer" // The PE's private diagnostic still prefers inner.message.
+					}
+					requireInputErrorFrames(t, body, code, wireMessage)
 				}
 				usageRows, errRows := drainSurface(t, p, store, errStore)
 				require.Len(t, usageRows, tc.usage)

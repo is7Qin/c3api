@@ -152,14 +152,14 @@ func TestSelectSessionParity_retryMatrixOnThreadedAttempts(t *testing.T) {
 	_ = plan
 
 	ctx := t.Context()
-	network := retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), ctx)
-	limited := retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, ctx)
+	network := retryOutcomeForAttempt(attempt, 0, errors.New("dial failed"), false)
+	limited := retryOutcomeForAttempt(attempt, http.StatusTooManyRequests, nil, false)
 	require.True(t, p.shouldRetryWithPlan(ctx, network, false))
 	require.True(t, p.shouldRetryWithPlan(ctx, limited, false))
 	// 行为变更（spec-retry-5xx）：零字节 500 可换号；非白名单 501 仍然不可。
-	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, ctx), false))
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, ctx), false))
-	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, ctx), false))
+	require.True(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusInternalServerError, nil, false), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusNotImplemented, nil, false), false))
+	require.False(t, p.shouldRetryWithPlan(ctx, retryOutcomeForAttempt(attempt, http.StatusBadRequest, nil, false), false))
 	// Hard continuation never migrates, even on 429.
 	require.False(t, p.shouldRetryWithPlan(ctx, limited, true))
 	cancelled, cancel := context.WithCancel(ctx)

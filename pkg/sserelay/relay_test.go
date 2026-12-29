@@ -44,11 +44,7 @@ func TestRelayBeforeEvent(t *testing.T) {
 					order = append(order, "map")
 					return ev.Raw, string(ev.Data) == "drop"
 				},
-				OnEvent: func(Event) { order = append(order, "observe") },
-				HoldPrelude: func(ev Event) bool {
-					order = append(order, "hold")
-					return string(ev.Data) == "first"
-				},
+				OnEvent:  func(Event) { order = append(order, "observe") },
 				Terminal: func() []byte { order = append(order, "finish"); return []byte("end") },
 			}
 			if mode != "nil" {
@@ -68,13 +64,13 @@ func TestRelayBeforeEvent(t *testing.T) {
 			err := relayStream(w, "data: first\n\ndata: drop\n\n"+last, cfg)
 			if mode == "reject" {
 				require.ErrorIs(t, err, stop)
-				require.Empty(t, w.Body.String())
-				require.Equal(t, []string{"before", "map", "observe", "hold", "before", "map", "observe", "before"}, order)
+				require.Equal(t, "data: first\n\n", w.Body.String())
+				require.Equal(t, []string{"before", "map", "observe", "before", "map", "observe", "before"}, order)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, "data: first\n\n"+last+"end", w.Body.String())
-			want := "map observe hold map observe map observe hold finish"
+			want := "map observe map observe map observe finish"
 			if mode == "observe" {
 				want = strings.ReplaceAll(want, "map", "before map")
 			}
@@ -94,16 +90,15 @@ func TestProcessFrameStopsBeforeWrite(t *testing.T) {
 			rec := httptest.NewRecorder()
 			var mapped, sampled, finished int
 			err := relayStream(rec, tc.src, Config{
-				ProcessFrame: func(e Event) ([]byte, bool, error) {
+				ProcessFrame: func(e Event, s FrameState) ([]byte, FrameAction, error) {
 					if string(e.Event) == "reject" || string(e.Data) == "reject" {
-						return e.Raw, false, rejected // 错误优先于返回的待写字节。
+						return e.Raw, WriteThrough, rejected // 错误优先于返回的待写字节。
 					}
-					return e.Raw, false, nil
+					return processPrelude(e, s)
 				},
-				Mapper:      func(e Event) ([]byte, bool) { mapped++; return e.Raw, false },
-				OnEvent:     func(Event) { sampled++ },
-				HoldPrelude: holdPrelude,
-				Terminal:    func() []byte { finished++; return []byte("data: done\n\n") },
+				Mapper:   func(e Event) ([]byte, bool) { mapped++; return e.Raw, false },
+				OnEvent:  func(Event) { sampled++ },
+				Terminal: func() []byte { finished++; return []byte("data: done\n\n") },
 			})
 			require.ErrorIs(t, err, rejected, "wire: %q", rec.Body.String())
 			require.Equal(t, tc.want, rec.Body.String())
@@ -126,9 +121,9 @@ func TestProcessFrameAfterBeforeEvent(t *testing.T) {
 			return nil
 		},
 		FailOnErrorPayload: true,
-		ProcessFrame: func(e Event) ([]byte, bool, error) {
+		ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
 			processed = append(processed, string(e.Data))
-			return []byte("data: mapped\n\n"), false, nil
+			return []byte("data: mapped\n\n"), Write, nil
 		},
 	})
 	require.ErrorIs(t, err, stop)
@@ -136,23 +131,58 @@ func TestProcessFrameAfterBeforeEvent(t *testing.T) {
 	require.Equal(t, "data: mapped\n\n", w.Body.String())
 }
 
+func TestProcessFrameErrorPrecedence(t *testing.T) {
+	stop := errors.New("before event")
+	for _, reject := range []bool{false, true} {
+		w := httptest.NewRecorder()
+		var order []string
+		err := relayStream(w, "data: held\n\nevent: error\ndata: {\"error\":{\"message\":\"private\"}}\n\n", Config{
+			BeforeEvent: func(e Event) error {
+				order = append(order, "before")
+				if reject && string(e.Event) == "error" {
+					return stop
+				}
+				return nil
+			},
+			FailOnErrorPayload: true,
+			ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				order = append(order, "process")
+				return e.Raw, Hold, nil
+			},
+			Terminal: func() []byte { order = append(order, "finish"); return nil },
+		})
+		if reject {
+			require.ErrorIs(t, err, stop)
+		} else {
+			var payload *PayloadError
+			require.ErrorAs(t, err, &payload)
+		}
+		require.Equal(t, []string{"before", "process", "before"}, order)
+		require.Empty(t, w.Body.String())
+	}
+}
+
 func TestProcessFrameHoldAndDrop(t *testing.T) {
 	var buf []byte
 	var processed, held []string
-	res := holdRun(t, "data: pre-1\n\ndata: skip\n\ndata: pre-2\n\ndata: end", Config{
-		ProcessFrame: func(e Event) ([]byte, bool, error) {
+	w := httptest.NewRecorder()
+	err := relayStream(w, "data: pre-1\n\ndata: skip\n\ndata: pre-2\n\ndata: end", Config{
+		ProcessFrame: func(e Event, s FrameState) ([]byte, FrameAction, error) {
 			processed = append(processed, string(e.Data))
+			require.Equal(t, string(e.Data) == "end", s.Residual)
 			buf = append(buf[:0], "data: mapped-"...)
 			buf = append(buf, e.Data...)
-			return append(buf, '\n', '\n'), string(e.Data) == "skip", nil
-		},
-		HoldPrelude: func(e Event) bool {
+			if string(e.Data) == "skip" {
+				return buf, Drop, nil
+			}
 			held = append(held, string(e.Data))
-			return holdPrelude(e)
+			_, action, _ := processPrelude(e, s)
+			return append(buf, '\n', '\n'), action, nil
 		},
 		Terminal: func() []byte { return []byte("data: done\n\n") },
 	})
-	require.Equal(t, "data: mapped-pre-1\n\ndata: mapped-pre-2\n\ndata: mapped-end\n\ndata: done\n\n", res.body)
+	require.NoError(t, err)
+	require.Equal(t, "data: mapped-pre-1\n\ndata: mapped-pre-2\n\ndata: mapped-end\n\ndata: done\n\n", w.Body.String())
 	require.Equal(t, []string{"pre-1", "skip", "pre-2", "end"}, processed)
 	require.Equal(t, []string{"pre-1", "pre-2", "end"}, held)
 }
@@ -460,17 +490,31 @@ func TestRelayBatchesUntilThreshold(t *testing.T) {
 type stagedReader struct {
 	chunks [][]byte
 	block  chan struct{}
-	idx    int
+	offset int
 }
 
 func (s *stagedReader) Read(p []byte) (int, error) {
-	if s.idx < len(s.chunks) {
-		n := copy(p, s.chunks[s.idx])
-		s.idx++
+	if len(s.chunks) > 0 {
+		n := copy(p, s.chunks[0][s.offset:])
+		s.offset += n
+		if s.offset == len(s.chunks[0]) {
+			s.chunks = s.chunks[1:]
+			s.offset = 0
+		}
 		return n, nil
 	}
 	<-s.block
 	return 0, io.EOF
+}
+
+// 池中复用的读缓冲可能只有 1B；固定切短 Read 以避免依赖池命中或测试顺序。
+func TestRelayStagedReaderShortBuffer(t *testing.T) {
+	src := &stagedReader{chunks: [][]byte{[]byte("data: a\n\n"), []byte("data: b\n\n")}, block: make(chan struct{})}
+	close(src.block)
+	dst := httptest.NewRecorder()
+	oneByte := relayReadFunc(func(p []byte) (int, error) { return src.Read(p[:1]) })
+	require.NoError(t, Relay(t.Context(), dst, oneByte, Config{}))
+	require.Equal(t, "data: a\n\ndata: b\n\n", dst.Body.String())
 }
 
 // TestRelayFlushedBeforeBlockingRead 钉住 flush-on-drain 语义：源在发出帧后
@@ -507,6 +551,93 @@ func TestRelayReaderErrorPropagates(t *testing.T) {
 	require.Error(t, err)
 }
 
+type relayReadFunc func([]byte) (int, error)
+
+func (f relayReadFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestRelayConsumedSource(t *testing.T) {
+	const frame = "data: x\n\n"
+	shared := errors.New("same error from source, callback or writer")
+	wire := errors.New("heartbeat failed")
+	for _, tc := range []struct {
+		name, data, action                     string
+		srcErr, wantMain, wantRead, wantMasked error
+	}{
+		{"direct", "", "", shared, shared, shared, nil},
+		{"consumed_suffix", frame, "", shared, shared, shared, nil},
+		{"callback_before_suffix", frame, "callback", shared, shared, nil, nil},
+		{"write_before_suffix", frame, "write", shared, shared, nil, nil},
+		{"cancel_before_suffix", frame, "cancel", shared, context.Canceled, nil, nil},
+		{"eof", frame, "", io.EOF, nil, nil, nil},
+		{"pre_cancel", "", "pre_cancel", shared, context.Canceled, nil, nil},
+		{"source_canceled", "", "cancel", context.Canceled, context.Canceled, context.Canceled, nil},
+		{"context_masks_source", "", "cancel", shared, context.Canceled, shared, shared},
+		{"heartbeat_masks_source", "", "heartbeat", shared, wire, shared, shared},
+		{"line_limit", "x", "", nil, ErrLineTooLong, nil, nil},
+		{"context_masks_limit", "x", "cancel", nil, context.Canceled, nil, ErrLineTooLong},
+		{"no_progress", "", "", nil, io.ErrNoProgress, nil, nil},
+		{"heartbeat_masks_no_progress", "", "heartbeat", nil, wire, nil, io.ErrNoProgress},
+		{"source_no_progress", "", "", io.ErrNoProgress, io.ErrNoProgress, io.ErrNoProgress, nil},
+		{"source_line_limit", "", "", ErrLineTooLong, ErrLineTooLong, ErrLineTooLong, nil},
+	} {
+		for _, api := range []string{"legacy", "result"} {
+			t.Run(api+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var w http.ResponseWriter = httptest.NewRecorder()
+				var cfg Config
+				switch tc.action {
+				case "pre_cancel":
+					cancel()
+				case "callback":
+					cfg.BeforeEvent = func(Event) error { return shared }
+				case "write":
+					w = &errorOnceWriter{err: shared}
+				case "heartbeat":
+					w = &errorOnceWriter{err: wire}
+					cfg.Output = NewOutput(w, 0, OutputOptions{})
+					defer cfg.Output.Release()
+					require.ErrorIs(t, cfg.Output.Heartbeat(), wire)
+				}
+				// 最后的空行和错误同一次 Read 返回，不依赖池中缓冲还有多大。
+				last := tc.data
+				calls := 0
+				var src io.Reader = relayReadFunc(func(p []byte) (int, error) {
+					calls++
+					require.LessOrEqual(t, calls, 100, "empty reader must not spin")
+					if tc.action == "cancel" {
+						cancel()
+					}
+					return copy(p, last), tc.srcErr
+				})
+				switch tc.data {
+				case frame:
+					src = io.MultiReader(strings.NewReader("data: x\n"), src)
+					last = "\n"
+				case "x":
+					// 不把池缓冲缩到单字节；填满上限的最后一字节仍由 src 与取消同步交付。
+					cfg.MaxLineBytes = readBufInit
+					src = io.MultiReader(strings.NewReader(strings.Repeat("x", cfg.MaxLineBytes-1)), src)
+				}
+				if api == "legacy" {
+					err, masked := RelayWithReadCause(ctx, w, src, cfg)
+					require.ErrorIs(t, err, tc.wantMain)
+					require.ErrorIs(t, masked, tc.wantMasked)
+				} else {
+					result := RelayWithResult(ctx, w, src, cfg)
+					require.ErrorIs(t, result.Err, tc.wantMain)
+					require.Equal(t, tc.wantRead, result.ReadErr)
+				}
+				if tc.action == "pre_cancel" {
+					require.Zero(t, calls)
+				} else if tc.data == frame && tc.action == "" {
+					require.Equal(t, frame, w.(*httptest.ResponseRecorder).Body.String())
+				}
+			})
+		}
+	}
+}
+
 func TestRelayHeartbeatMasksOnlyRead(t *testing.T) {
 	cause := errors.New("upstream rejection")
 	for _, from := range []string{"read", "processor"} {
@@ -520,7 +651,7 @@ func TestRelayHeartbeatMasksOnlyRead(t *testing.T) {
 			cfg := Config{Output: out}
 			if from == "processor" {
 				src = strings.NewReader("data: x\n\n")
-				cfg.ProcessFrame = func(Event) ([]byte, bool, error) { return nil, false, cause }
+				cfg.ProcessFrame = func(Event, FrameState) ([]byte, FrameAction, error) { return nil, Drop, cause }
 			}
 			err, masked := RelayWithReadCause(t.Context(), w, src, cfg)
 			require.ErrorIs(t, err, wireErr)
@@ -572,9 +703,9 @@ func TestRelayReadEvidence(t *testing.T) {
 			src := &errorReader{data: tc.data, err: cause}
 			w := httptest.NewRecorder()
 			var processed string
-			res := RelayWithResult(t.Context(), w, src, Config{ProcessFrame: func(e Event) ([]byte, bool, error) {
+			res := RelayWithResult(t.Context(), w, src, Config{ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
 				processed += string(e.Raw)
-				return e.Raw, false, tc.processErr
+				return e.Raw, Write, tc.processErr
 			}})
 			require.Equal(t, 1, src.reads)
 			require.Equal(t, tc.data, processed)
@@ -804,8 +935,9 @@ type blockingReader struct{ ch chan struct{} }
 
 func (r *blockingReader) Read(p []byte) (int, error) { <-r.ch; return 0, io.EOF }
 
-// ctxBlockingReader 阻塞直到 ctx 结束或 ch 关闭。fill 只在 Read 前查 ctx，
-// 无法中断已阻塞的 Read——模拟"上游停滞"必须由本层感知 ctx 取消。
+// ctxBlockingReader 阻塞直到 ctx 结束或 release 关闭（readBuf.fill 只在本层
+// Read 入口查 ctx，无法中断已阻塞的下层 Read——模拟"上游停滞"必须由本层
+// 感知 ctx 取消）。
 type ctxBlockingReader struct {
 	ctx context.Context
 	ch  chan struct{}
@@ -894,7 +1026,7 @@ func (w *deadClientWriter) SetWriteDeadline(time.Time) error {
 
 // TestRelayCancelUnblocksDeadClientWrite 回归：半开客户端（写阻塞）
 // → ctx 取消后必须写失败退出且无 goroutine 泄漏（run + watcher 全汇合——
-// Relay 返回即 stopWatcher 已 join 全部内部 goroutine）。
+// Relay 返回即已汇合普通 watcher 和全部内部 goroutine）。
 func TestRelayCancelUnblocksDeadClientWrite(t *testing.T) {
 	wr := &deadClientWriter{entered: make(chan struct{}, 1), deadlineCh: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -949,6 +1081,162 @@ type plainWriter struct{ buf bytes.Buffer }
 func (w *plainWriter) Header() http.Header         { return http.Header{} }
 func (w *plainWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
 func (w *plainWriter) WriteHeader(int)             {}
+
+func TestRelayFirstWriteAuthority(t *testing.T) {
+	for _, mode := range []string{"shared", "relay", "owner", "live"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			owner, stop := context.WithCancel(t.Context())
+			defer stop()
+			frame := "data: first\n\n"
+			if mode == "shared" {
+				owner = ctx
+			} else if mode == "owner" {
+				frame = "data: " + strings.Repeat("x", 4096) + "\n\n" // direct write
+			}
+			w := &safeWriter{}
+			out := NewOutput(w, 0, OutputOptions{Ctx: owner})
+			defer out.Release()
+			result := RelayWithResult(ctx, w, strings.NewReader(frame), Config{Output: out, ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				switch mode {
+				case "shared", "relay":
+					cancel()
+				case "owner":
+					stop()
+				}
+				return e.Raw, Write, nil
+			}})
+			if mode == "live" {
+				require.NoError(t, result.Err)
+				require.Equal(t, frame, w.String())
+				require.Equal(t, DeliveryBusiness, out.State().Delivery)
+				return
+			}
+			require.ErrorIs(t, result.Err, context.Canceled)
+			require.Zero(t, w.WriteCalls())
+			err := out.DrainFlush()
+			require.Zero(t, w.WriteCalls(), "removing the watcher must not revive buffered bytes")
+			if err != nil {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Empty(t, w.String())
+			require.Equal(t, OutputState{}, out.State())
+		})
+	}
+}
+
+// A read suffix is consumed only after all complete frames in that read. A
+// callback error instead rejects its own frame, not the preceding accepted tail.
+func TestRelayThroughBufferedTail(t *testing.T) {
+	const end, tail, bad = "data: end\n\n", "data: tail\n\n", "data: bad\n\n"
+	refused := errors.New("refused")
+	for _, tc := range []struct {
+		name, suffix, want string
+		primary, read      error
+	}{
+		{"read", "", end + tail, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{"callback", bad, end + tail, refused, nil},
+		{"write", "", end, io.ErrClosedPipe, io.ErrUnexpectedEOF},
+		{"cancel", bad, end, context.Canceled, nil},
+		{"before_through", "", end, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := &segmentWriter{cut: -1}
+			if tc.name == "write" {
+				w.cut = len(end)
+			}
+			src := relayReadFunc(func(p []byte) (int, error) {
+				return copy(p, end+tail+tc.suffix), io.ErrUnexpectedEOF
+			})
+			cfg := Config{ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				switch string(e.Data) {
+				case "end":
+					if tc.name != "before_through" {
+						return e.Raw, WriteThrough, nil
+					}
+				case "bad":
+					if tc.name == "cancel" {
+						cancel()
+					}
+					return e.Raw, Write, refused
+				}
+				return e.Raw, Write, nil
+			}, Terminal: func() []byte { t.Fatal("no synthetic terminal on error"); return nil }}
+			result := RelayWithResult(ctx, w, src, cfg)
+			require.Equal(t, tc.name != "before_through", result.Through)
+			require.ErrorIs(t, result.ReadErr, tc.read)
+			require.ErrorIs(t, result.Err, tc.primary)
+			require.Equal(t, tc.want, w.String())
+			if tc.name == "cancel" {
+				require.Equal(t, 1, w.WriteCalls())
+			}
+			if tc.name == "write" {
+				err, masked := RelayWithReadCause(ctx, &segmentWriter{cut: len(end)}, src, cfg)
+				require.ErrorIs(t, err, io.ErrClosedPipe)
+				require.ErrorIs(t, masked, io.ErrUnexpectedEOF)
+			}
+		})
+	}
+}
+
+func TestRelayThroughExternalLifetime(t *testing.T) {
+	const pre, end = "data: pre\n\n", "data: end\n\n"
+	for _, mode := range []string{"output_cancel", "relay_cancel", "cancel_after_return", "owner_after_return", "plain"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			owner, stop := context.WithCancel(t.Context())
+			defer stop()
+			w := httptest.NewRecorder() // No SetWriteDeadline: cancellation still revokes the batch.
+			out := NewOutput(w, time.Hour, OutputOptions{Ctx: owner})
+			defer out.Release()
+			canceled := mode == "output_cancel" || mode == "relay_cancel"
+			if canceled {
+				require.NoError(t, out.Commit()) // a supplemental error would be eligible absent cancellation
+			}
+			cfg := Config{Output: out}
+			if mode != "plain" {
+				cfg.ProcessFrame = func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+					if string(e.Data) == "pre" {
+						return e.Raw, Hold, nil
+					}
+					switch mode {
+					case "output_cancel":
+						stop()
+					case "relay_cancel":
+						cancel()
+					}
+					return e.Raw, WriteThrough, nil
+				}
+			}
+			result := RelayWithResult(ctx, w, strings.NewReader(pre+end), cfg)
+			if canceled {
+				require.ErrorIs(t, result.Err, context.Canceled)
+				require.Empty(t, w.Body.String(), "neither canceled context may start the batch")
+				require.NoError(t, out.WriteError([]byte("late")))
+				require.Empty(t, w.Body.String(), "a canceled batch must not allow a supplemental write")
+				require.False(t, result.Through)
+				require.False(t, out.WriteFailed())
+				return
+			}
+			require.NoError(t, result.Err)
+			require.Equal(t, mode != "plain", result.Through)
+			// The relay signal is retired; only the caller's signal still applies.
+			want := pre + end
+			if mode == "owner_after_return" {
+				stop()
+			} else {
+				cancel()
+				want += "trailer"
+			}
+			require.NoError(t, out.WriteError([]byte("trailer")))
+			require.Equal(t, want, w.Body.String())
+		})
+	}
+}
 
 func TestRelayNoFlusherStillWrites(t *testing.T) {
 	wr := &plainWriter{} // 无 Flusher：flush 路径跳过 fl.Flush，但字节仍完整写出

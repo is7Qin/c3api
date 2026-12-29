@@ -225,7 +225,7 @@ func TestIngressProjectionDirectModel(t *testing.T) {
 		req, _, body, _, ok := p.readAndParseFormatBody(r.Context(), rm.format, formatParams{}, httptest.NewRecorder(), r, rm, "req", 1, time.Time{})
 		require.True(t, ok)
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, rm)
-		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{base: AttemptOutcome{RequestedModel: req, MappedModel: "upstream"}})
+		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchScope{attempt: scheduler.Attempt{RequestedModel: req, MappedModel: "upstream"}})
 		wires := [][]byte{body, forceServiceTier(body, "priority")}
 		if req == "gpt-4o" {
 			stripped, err := stripServiceTier(stripImageTools(body))
@@ -295,7 +295,7 @@ func TestIngressProjectionStreamingChat(t *testing.T) {
 		body, err := stripServiceTier([]byte(`{"service_tier":"flex",` + prefix + model + `"}`))
 		require.NoError(t, err)
 		ctx := context.WithValue(r.Context(), ctxKeyReqMeta{}, &reqMeta{plainModel: true})
-		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{base: AttemptOutcome{RequestedModel: model}})
+		ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchScope{attempt: scheduler.Attempt{RequestedModel: model}})
 		n := testing.AllocsPerRun(200, func() { send(ctx, body) })
 		require.Equal(t, `{`+prefix+`upstream-model"}`, string(wire))
 		return n
@@ -316,7 +316,7 @@ func BenchmarkIngressProjection(b *testing.B) {
 				}
 				body := []byte(raw + `}`)
 				ctx := context.WithValue(b.Context(), ctxKeyReqMeta{}, &reqMeta{plainModel: true})
-				ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchObservation{base: AttemptOutcome{RequestedModel: "gpt-4o"}})
+				ctx = context.WithValue(ctx, ctxKeyDispatch{}, &dispatchScope{attempt: scheduler.Attempt{RequestedModel: "gpt-4o"}})
 				b.ReportAllocs()
 				b.SetBytes(int64(len(body)))
 				for b.Loop() {

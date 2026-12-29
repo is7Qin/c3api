@@ -130,7 +130,7 @@ func TestContEnqueueCountsUnattributed(t *testing.T) {
 	require.Equal(t, int64(1), w.Unattributed(), "missing dispatch must be counted")
 
 	// (b) missing reqMeta (dispatch present, reqMeta absent).
-	ctxDisp := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchObservation{})
+	ctxDisp := context.WithValue(context.Background(), ctxKeyDispatch{}, &dispatchScope{})
 	p.contEnqueue(ctxDisp, contProtocolREST, "resp_nod2", 10)
 	require.Equal(t, int64(2), w.Unattributed(), "missing reqMeta must be counted")
 

@@ -55,8 +55,8 @@ var errGatewayUpstreamTimeout = errors.New("proxy: gateway upstream stream budge
 // 为什么是类型不是一个哨兵：旧实现只有一句英文文案，于是「有没有交付过内容」这个
 // 布尔被塞进「文案种类」里（两个哨兵），归因点再按文案反推。现在事实是字段。
 type streamTruncated struct {
-	content, immediateClose bool
-	code                    int
+	content bool
+	code    int
 }
 
 // closeWord 是**唯一**的码词构造函数（只产码词：不含外壳、不含括号）。
@@ -84,7 +84,7 @@ func contentWord(content bool) string {
 //
 //	上游在终态前结束（ws close 1011；未交付内容）
 //
-// reason 不在这里：上游可控文本只进进程日志（debug 面），见 truncationOf。
+// reason 不在这里：上游可控文本只进进程日志（debug 面），见 truncationDiagnostic。
 func (e *streamTruncated) Error() string {
 	return "上游在终态前结束（" + closeWord(e.code) + "；" + contentWord(e.content) + "）"
 }
@@ -109,37 +109,34 @@ func classifyTruncation(content bool) streamFailure {
 	return streamFailure{ET: domain.Err5xx, Kind: rule.Kind5xx, Message: msgTruncatedNoContent}
 }
 
-// truncationCause 是「上游终态前关闭」事实的**唯一**取码点：取关闭码 + 落 debug
-// 日志 + 收成 *streamTruncated（唯一形态）。返回 nil ⇒ cause 不含该事实。
-//
-// log 可为 nil（`logx.Logger` 的 nil 安全契约）：归因入口
-// （classifyStreamFailure / zeroStatusFailureClass）是包级函数、手里没有 Proxy，
-// 只取码不写日志——debug 痕迹照旧只由车道侧的 truncationOf 产生。
-//
-// reason 只落进程日志（debug 面）：它是上游可控文本，进 error/health message 会
-// 误触发 `error_message_contains: "overload"`，使 seed-5xx-503-overload 或
-// seed-network-overload 跳过原有的 10m 或 5s 冷却。关闭原因不是可公开的拒绝正文。
-func truncationCause(cause error, content bool, log *logx.Logger) *streamTruncated {
-	code, reason, ok, immediate := sdkbridge.WSCloseBeforeTerminalSource(cause)
-	if !ok {
-		return nil
-	}
-	log.Debug("upstream ws closed before terminal",
-		logx.Int("ws_close_code", code), logx.String("ws_close_reason", reason))
-	return &streamTruncated{content: content, code: code, immediateClose: immediate}
+// Keep the peer's free text off the error and health path (a reason such as
+// "overload" must not change the cooldown). Only a direct stream emits this,
+// after closing the body and freezing attribution, never during normalization.
+type truncationDiagnostic struct {
+	closed    *streamTruncated
+	reason    string
+	immediate bool // source evidence, never propagated on the error chain
 }
 
-// truncationOf 把一个「终态前结束」的 cause 收成一条 *streamTruncated
-// （两个已提交出口的唯一构造点）：content 是车道事实（门前源 kind），code 是
-// 上游事实（SDK 的 close frame；纯 HTTP 车道 / 无 close frame ⇒ 0）。
-//
-// 返回 nil 表示 cause 既不是干净 EOF（nil）也不是终态前关闭——其它失败保持原样，
-// 交给归因函数按既有序列分类。
-func (p *Proxy) truncationOf(cause error, content bool) *streamTruncated {
-	if cause == nil {
-		return &streamTruncated{content: content}
+func (d truncationDiagnostic) debug(log *logx.Logger) {
+	if d.closed != nil && log.DebugEnabled() {
+		log.Debug("upstream ws closed before terminal",
+			logx.Int("ws_close_code", d.closed.code), logx.String("ws_close_reason", d.reason))
 	}
-	return truncationCause(cause, content, p.log)
+}
+
+// The sole close-code extraction point. A clean EOF before a terminal is a
+// truncation without a close frame; other transport errors are not truncations.
+func truncationCause(cause error, content bool) (*streamTruncated, truncationDiagnostic) {
+	if cause == nil {
+		return &streamTruncated{content: content}, truncationDiagnostic{}
+	}
+	code, reason, ok, immediate := sdkbridge.WSCloseBeforeTerminalSource(cause)
+	if !ok {
+		return nil, truncationDiagnostic{}
+	}
+	t := &streamTruncated{content: content, code: code}
+	return t, truncationDiagnostic{t, reason, immediate}
 }
 
 // normalizeTruncation 在**进入截断归因前**把 SDK 的原始事实归一化成唯一形态
@@ -160,7 +157,7 @@ func normalizeTruncation(cause error) error {
 	if _, ok := errors.AsType[*streamTruncated](cause); ok {
 		return cause
 	}
-	if t := truncationCause(cause, true, nil); t != nil {
+	if t, _ := truncationCause(cause, true); t != nil {
 		return t
 	}
 	return cause
@@ -399,20 +396,25 @@ func timeoutHealth(f streamFailure, businessFramesSent bool) *AttemptHealthEvent
 // 序 0a（客户端先取消、非 Output 自取消）不经过本函数：调用方直接记 abort 且不
 // 投递健康（I3/I8）。
 func streamFailureOf(ctx context.Context, kind streamExitKind, cause error, key string) streamFailure {
+	return streamFailureAt(kind, kind == streamExitWriteFailed && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout), cause, key)
+}
+
+// Callers with a frozen budget verdict must not sample it again after callbacks.
+func streamFailureAt(kind streamExitKind, gatewayExpired bool, cause error, key string) streamFailure {
 	switch kind {
 	case streamExitClientCancel:
 		// 序 0a：客户端侧结束。调用方一般不走到这里（0a 直接记 abort），此处给出
 		// 同一结论，保证任何入口都不会把它误判成上游失败。
 		return streamFailure{ET: domain.ErrAbort, Message: msgClientAbortedBeforeDone}
 	case streamExitWriteFailed:
-		// 下面按 context.Cause 分 0b / 0c。
+		// 下面按已冻结的预算来源分 0b / 0c。
 	default:
 		// 读错（如损坏的 HTTP trailer）也能回显本跳 key，并不一定是 PayloadError。
 		f := classifyStreamFailure(cause)
 		f.Message = diagnosticText(f.Message, key)
 		return f
 	}
-	if errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout) {
+	if gatewayExpired {
 		// 序 0b：网关自己的流预算到期（上游不产出），不是客户端结束。
 		return streamFailure{ET: domain.ErrTimeout, Kind: rule.KindTimeout, Message: msgUpstreamTimeoutNoOutput}
 	}

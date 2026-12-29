@@ -28,7 +28,16 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 	const sessionKey, cacheKey = "test-session", "test-cache"
 	const body = `{"model":"gpt-4o","stream":true,"input":"hi","prompt_cache_key":"` + cacheKey + `"}`
 	formats := []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS}
-	for _, tr := range []domain.CodexResponsesTransport{domain.CodexResponsesTransportHTTP, domain.CodexResponsesTransportWS} {
+	for _, lane := range []struct {
+		name         string
+		transport    domain.CodexResponsesTransport
+		pair, public bool
+	}{
+		{"http", domain.CodexResponsesTransportHTTP, true, false},
+		{"ws/before", domain.CodexResponsesTransportWS, false, false},
+		{"ws/published", domain.CodexResponsesTransportWS, true, true},
+	} {
+		tr := lane.transport
 		for _, tc := range []struct {
 			name    string
 			headers map[string]string
@@ -37,12 +46,12 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 			{"Session-Id", map[string]string{"Session-Id": sessionKey}, 10, 20},
 			{"prompt_cache_key", nil, 20, 10},
 		} {
-			t.Run(string(tr)+"/"+tc.name, func(t *testing.T) {
+			t.Run(lane.name+"/"+tc.name, func(t *testing.T) {
 				a, b := tc.a, tc.b
 				testHealthSink.reset()
 				t.Cleanup(testHealthSink.reset)
 				h := newHealthReadback(t).h // real rule sink and RuntimeHealth, no poller
-				up, takeCalls := newAffinityHealthUpstream(t, tr, a)
+				up, takeCalls := newAffinityHealthUpstream(t, tr, a, lane.pair)
 				prev := testEgressRoundTripper
 				testEgressRoundTripper = newFirstFrameGuardTransport(t, up.URL)
 				t.Cleanup(func() { testEgressRoundTripper = prev })
@@ -68,7 +77,7 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 
 				srv := httptest.NewServer(AIRouter(p))
 				t.Cleanup(srv.Close)
-				post := func() []int64 {
+				post := func(publicFailure bool) []int64 {
 					t.Helper()
 					resp := postResponsesWithHeaders(t, srv, body, tc.headers)
 					defer resp.Body.Close()
@@ -76,17 +85,28 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, http.StatusOK, resp.StatusCode)
 					require.Equal(t, string(tr), resp.Header.Get(headerUpstreamTransport))
+					if publicFailure {
+						requireBoundaryError(t, string(data), domain.ResponsesQuotaMessage)
+						require.Equal(t, []string{"response.created", "response.in_progress", "response.metadata", "error", "response.failed"}, sseTopLevelTypes(string(data)))
+						require.Contains(t, string(data), "resp_cc")
+						require.NotContains(t, string(data), "resp_ok")
+						return takeCalls()
+					}
 					require.Equal(t, "response.completed", lastTypedEvent(sseTopLevelTypes(string(data))))
 					require.True(t, strings.Contains(string(data), "resp_ok"))
 					require.False(t, strings.Contains(string(data), "resp_cc"), "exhausted account prelude leaked")
 					return takeCalls()
 				}
 				earliest := time.Now().Add(10 * time.Minute).UnixMilli()
-				businessCalls := post()
+				businessCalls := post(lane.public)
 				latest := time.Now().Add(10 * time.Minute).UnixMilli()
-				require.Equal(t, []int64{a, b}, businessCalls, "first POST")
+				want := []int64{a, b}
+				if lane.public {
+					want = []int64{a}
+				}
+				require.Equal(t, want, businessCalls, "first POST")
 				p.sched.FlushRules() // the only barrier: no health refresh between requests
-				secondCalls := post()
+				secondCalls := post(false)
 				require.Equal(t, []int64{b}, secondCalls, "same affinity after first POST %v", businessCalls)
 
 				require.Empty(t, testHealthSink.eventsFor(a), "quota refusals bypass ordinary rules")
@@ -116,7 +136,7 @@ func TestRuntimeHealthAffinityVisibility(t *testing.T) {
 
 // The error follows the account, not the attempt number. Record only business
 // traffic after the WS prewarm, never request bodies or authorization values.
-func newAffinityHealthUpstream(t *testing.T, tr domain.CodexResponsesTransport, exhausted int64) (*httptest.Server, func() []int64) {
+func newAffinityHealthUpstream(t *testing.T, tr domain.CodexResponsesTransport, exhausted int64, pair bool) (*httptest.Server, func() []int64) {
 	t.Helper()
 	var mu sync.Mutex
 	var calls []int64
@@ -126,6 +146,9 @@ func newAffinityHealthUpstream(t *testing.T, tr domain.CodexResponsesTransport, 
 		calls = append(calls, id)
 		mu.Unlock()
 		if id == exhausted {
+			if !pair {
+				return []string{convCodexRespCreated, codexWSQuotaNoStatusFrame}
+			}
 			return []string{convCodexRespCreated, convCodexRespInProgress,
 				`{"type":"response.metadata","response_id":"resp_cc","headers":{}}`, codexWSQuotaNoStatusFrame}
 		}
@@ -141,7 +164,7 @@ func newAffinityHealthUpstream(t *testing.T, tr domain.CodexResponsesTransport, 
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.Header().Set("Content-Type", "text/event-stream")
 			for _, ev := range events(r) {
-				_, _ = io.WriteString(w, "data: "+ev+"\n\n")
+				_, _ = io.WriteString(w, progressWire(ev))
 				w.(http.Flusher).Flush()
 			}
 			return

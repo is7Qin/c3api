@@ -683,7 +683,7 @@ func TestResponsesCommitted4xx(t *testing.T) {
 		// 客户端面契约本身（不 WriteHeader、不写 JSON、只写一组错误帧）在 sink 层
 		// 也钉一次：端到端用例依赖定价与候选顺序，sink 面是同一事实的最小单元。
 		rec := httptest.NewRecorder()
-		st := attemptState{format: domain.FormatOpenAIResponses, delivery: &streamDelivery{committed: true}}
+		st := attemptState{format: domain.FormatOpenAIResponses, wireCommitted: true}
 		(&httpSink{}).writePrecheckRejected(rec, st)
 
 		require.Equal(t, http.StatusOK, rec.Code, "已提交面不得 WriteHeader（零值记录器即未显式写状态）")
@@ -858,52 +858,50 @@ func TestResponsesUnknownMetadataDisarmsHold(t *testing.T) {
 	})
 }
 
-// --- A15：超限降级后 BusinessFrameSent 守卫（B 裁 B2；P-5 变异钉住） ---
-//
-// 假上游先发 holdMaxFrames+2 个**非注释**前导帧（response.metadata；holdMaxFrames=64
-// 未导出，故写死 66 并在计数处注明），再发未知码 in-band 错误载荷：
-//   - 第 65 帧到达时 hold.stage 超限 ⇒ 按序写出已暂存的 64 帧 + 第 65/66 帧（永久
-//     停用暂存）⇒ BusinessFrameSent()==true，而 sawContent/terminalSeen 仍为 false；
-//   - 随后的未知码错误载荷走 `exit == streamExitCommitted`，新分支必须被
-//     `!out.BusinessFrameSent()` 挡下（已交付前导帧、不能再换号）⇒ 单跳 + 恰一组
-//     错误帧；删掉该守卫的变异会让 2 候选下的第 2 跳被尝试（attempts()==2）且
-//     客户端出现第二跳帧 ⇒ 本用例变红。
+// A15/A17: the 65th safe event binds the response but cannot authorize
+// billing, recovery, or disclosing the subsequent overload diagnostic.
 func TestResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
+	testResponsesPreludeOverflow(t, preDeliveryLanes()[0])
+}
+
+func testResponsesPreludeOverflow(t *testing.T, lane preDeliveryLane) {
+	t.Helper()
 	testHealthSink.reset()
-	const preludeFrames = 66 // = holdMaxFrames(64) + 2（pkg/sserelay 常量未导出）
-	var script strings.Builder
-	for i := range preludeFrames {
-		script.WriteString(`data: {"type":"response.metadata","metadata":{"tag":"limit-prelude","seq":`)
-		script.WriteString(strconv.Itoa(i))
-		script.WriteString(`}}` + "\n\n")
+	var prefix strings.Builder
+	for i := range 66 {
+		prefix.WriteString(`data: {"type":"response.metadata","metadata":{"tag":"limit-prelude","seq":`)
+		prefix.WriteString(strconv.Itoa(i))
+		prefix.WriteString(`}}` + "\n\n")
 	}
-	script.WriteString(preDeliveryOverloadFrame)
-	up, u := newPreDeliveryUpstream(t, "/backend-api/codex/responses",
-		preDeliveryReply{status: 200, body: script.String()},
-		preDeliveryReply{status: 200, body: preDeliveryOKScript})
+	up, u := newPreDeliveryUpstream(t, lane.path,
+		preDeliveryReply{200, prefix.String() + preDeliveryOverloadFrame}, preDeliveryReply{200, preDeliveryOKScript})
 	store := &captureLogStore{}
-	p, _ := preDeliveryCodexProxy(t, up.URL, store)
-	resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
+	p, sink := lane.newProxy(t, up.URL, store)
+	pinPreDeliveryRoute(p, 10, 20)
+	resp, body := postPreDelivery(t, p, retryRequest)
+	require.Equal(t, 1, u.attempts())
+	require.Equal(t, []string{lane.authKey(10)}, u.authList())
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.True(t, strings.HasPrefix(body, prefix.String()+"event: error\n"), "all 66 progress events in order")
+	require.NotContains(t, body, "second-attempt-ok")
+	require.NotContains(t, body, inbandOverloadMsg)
+	requireBoundaryError(t, body, "Upstream request failed")
+	requireBoundOverload(t, p, sink, lane.rows(t, p, store, 1), 10)
+}
 
-	require.Equal(t, 1, u.attempts(),
-		"超限降级已写出前导帧（BusinessFrameSent）⇒ 不得换号；2 候选下仍须恰一次尝试")
-	require.Len(t, u.authSet(), 1, "只有首跳被尝试；auths=%v", u.authList())
-	require.Equal(t, http.StatusOK, resp.StatusCode, "body=%q", body)
-	require.Contains(t, body, `"tag":"limit-prelude"`, "已释放的第 1 跳前导帧必须已下行；body=%q", body)
-	require.Contains(t, body, `"seq":0`, "前导帧按到达顺序释放（首帧）；body=%q", body)
-	require.Contains(t, body, `"seq":65`, "超限后第 66 帧直接写出；body=%q", body)
-	require.NotContains(t, body, "second-attempt-ok", "不得出现第 2 跳帧；body=%q", body)
-	require.Equal(t, 1, strings.Count(body, "event: error"), "已交付失败补恰一组错误帧；body=%q", body)
-	require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"), "body=%q", body)
-	require.Contains(t, body, inbandOverloadMsg,
-		"已交付分支错误帧文案 = 上游 message（与 A13 同口径）；body=%q", body)
-
-	rows := preDeliveryCodexRows(t, p, store, 2)
-	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 0}, inbandTracks(rows),
-		"已交付失败 = 双轨；rows=%+v", rows)
+func requireBoundOverload(t *testing.T, p *Proxy, sink *captureAttemptSink, rows []*domain.UsageLog, account int64) {
+	t.Helper()
+	requireAttemptRow(t, sink.snapshot(), domain.ErrNetwork, account)
+	require.Equal(t, logTracks{errs: 1}, inbandTracks(rows))
 	row := inbandErrRowDedup(t, rows)
-	require.Equal(t, domain.Err5xx, row.ErrorType, "未知码载荷 ⇒ 5xx")
-	requireCommitState(t, row, CommitSentAmbiguous)
+	require.Equal(t, domain.ErrNetwork, row.ErrorType)
+	require.Zero(t, row.StatusCode)
+	require.Equal(t, account, row.AccountID)
+	require.EqualValues(t, 1, *row.AttemptOrdinal)
+	require.Contains(t, *row.ErrorMessage, inbandOverloadMsg)
+	requireCommitState(t, row, CommitUpstreamResponded)
+	p.sched.FlushRules()
+	require.Empty(t, testHealthSink.throttles(), "network overload remains exempt")
 }
 
 // --- A16：已知码 in-band 载荷 + 仅前导帧（spec §14 F1/F2 用户裁决） ---
@@ -1037,13 +1035,13 @@ func TestResponsesProtocolPreludeDelivery(t *testing.T) {
 			{"400", prefix + inbandCtxLenFrame, 400, logTracks{errs: 1}},
 			{"success", prefix + preDeliveryOKScript, 200, logTracks{usage: 1}},
 			{"heartbeat", prefix + preDeliveryPingFrame + preDeliveryRateLimitFrame, 200, logTracks{errs: 1}},
-			{"overflow", strings.Repeat(metadata, 65) + preDeliveryOverloadFrame, 200, logTracks{errs: 1, usage: 1}},
+			{"overflow", strings.Repeat(metadata, 65) + preDeliveryOverloadFrame, 200, logTracks{errs: 1}},
 		} {
 			t.Run(lane.name+"/"+tc.name, func(t *testing.T) {
 				testHealthSink.reset()
 				up, u := newPreDeliveryUpstream(t, lane.path, preDeliveryReply{200, tc.script})
 				store := &captureLogStore{}
-				p, _ := lane.newProxy(t, up.URL, store)
+				p, sink := lane.newProxy(t, up.URL, store)
 				resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
 				require.Equal(t, 1, u.attempts())
 				require.Equal(t, tc.status, resp.StatusCode)
@@ -1054,7 +1052,8 @@ func TestResponsesProtocolPreludeDelivery(t *testing.T) {
 					require.Equal(t, tc.script, body)
 				case "overflow":
 					require.Equal(t, 65, strings.Count(body, metadata))
-					require.Equal(t, 1, strings.Count(body, "event: error"))
+					requireBoundaryError(t, body, "Upstream request failed")
+					requireBoundOverload(t, p, sink, rows, requirePreDeliveryTriedAccount(t, u, lane.authKey))
 				case "heartbeat":
 					require.Contains(t, body, ": keepalive")
 					require.Equal(t, 1, strings.Count(body, "event: error"))
@@ -1231,56 +1230,6 @@ func TestResponsesKnownCodePreludeUncommitted(t *testing.T) {
 	}
 }
 
-// --- A17：原生车道超限降级后的 BusinessFrameSent 守卫（spec §14 M1/R1） ---
-//
-// 与 codex 侧 A15（TestResponsesPreludeHoldLimitStopsFailover）同形：假上游先发
-// holdMaxFrames+2 个**非注释**前导帧（response.metadata；holdMaxFrames=64 未导出，
-// 故写死 66 并在计数处注明），再发未知码 in-band 错误载荷；2 候选、AccountID 小者先
-// （pinPreDeliveryRoute 钉死候选序）。
-//   - 第 65 帧到达时 hold.stage 超限 ⇒ 按序写出已暂存的 64 帧 + 第 65/66 帧（永久
-//     停用暂存）⇒ BusinessFrameSent()==true，而 sawContent/terminalSeen 仍为 false；
-//   - 随后的未知码错误载荷走 exit==streamExitCommitted，原生车道交接条件必须被
-//     `!out.BusinessFrameSent()` 挡下（caller_responses.go）⇒ 单跳 + 恰一组错误帧；
-//     删掉该守卫的变异 ⇒ attempts()==2 且客户端出现第二跳帧 ⇒ 本用例变红。
 func TestNativeResponsesPreludeHoldLimitStopsFailover(t *testing.T) {
-	testHealthSink.reset()
-	const preludeFrames = 66 // = holdMaxFrames(64) + 2（pkg/sserelay 常量未导出）
-	var script strings.Builder
-	for i := range preludeFrames {
-		script.WriteString(`data: {"type":"response.metadata","metadata":{"tag":"limit-prelude","seq":`)
-		script.WriteString(strconv.Itoa(i))
-		script.WriteString(`}}` + "\n\n")
-	}
-	script.WriteString(preDeliveryOverloadFrame)
-	up, u := newPreDeliveryUpstream(t, "/v1/responses",
-		preDeliveryReply{status: 200, body: script.String()},
-		preDeliveryReply{status: 200, body: preDeliveryOKScript})
-	store := &captureLogStore{}
-	p, _ := preDeliveryNativeProxy(t, up.URL, store, func(id int64) *domain.Template {
-		return preDeliveryNativeTemplate(up.URL, id)
-	})
-	pinPreDeliveryRoute(p, 10, 20)
-	resp, body := postPreDelivery(t, p, `{"model":"gpt-4o","input":"hi","stream":true}`)
-
-	require.Equal(t, 1, u.attempts(),
-		"超限降级已写出前导帧（BusinessFrameSent）⇒ 原生车道不得换号；2 候选下仍须恰一次尝试")
-	require.Equal(t, []string{"Bearer sk-10"}, u.authList(),
-		"AccountID 小者先（pin 钉死候选序）：只有账号 10 出网")
-	require.Equal(t, http.StatusOK, resp.StatusCode, "body=%q", body)
-	require.Contains(t, body, `"tag":"limit-prelude"`, "已释放的第 1 跳前导帧必须已下行；body=%q", body)
-	require.Contains(t, body, `"seq":0`, "前导帧按到达顺序释放（首帧）；body=%q", body)
-	require.Contains(t, body, `"seq":65`, "超限后第 66 帧直接写出；body=%q", body)
-	require.NotContains(t, body, "second-attempt-ok", "不得出现第 2 跳帧；body=%q", body)
-	require.Equal(t, 1, strings.Count(body, "event: error"), "已交付失败补恰一组错误帧；body=%q", body)
-	require.Equal(t, 1, countType(sseTopLevelTypes(body), "response.failed"), "body=%q", body)
-	require.Contains(t, body, inbandOverloadMsg,
-		"已交付分支错误帧文案 = 上游 message；body=%q", body)
-
-	rows := preDeliveryNativeRows(t, p, store)
-	require.Equal(t, logTracks{usage: 1, errs: 1, abort: 0}, inbandTracks(rows),
-		"已交付失败 = 双轨；rows=%+v", rows)
-	row := inbandErrRowDedup(t, rows)
-	require.Equal(t, domain.Err5xx, row.ErrorType, "未知码载荷 ⇒ 5xx")
-	require.Zero(t, row.StatusCode)
-	requireCommitState(t, row, CommitSentAmbiguous)
+	testResponsesPreludeOverflow(t, preDeliveryLanes()[1])
 }

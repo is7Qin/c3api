@@ -58,11 +58,7 @@ func (p *Proxy) recordFailedDispatch(ctx context.Context, outcome AttemptOutcome
 		return
 	}
 	code := int(outcome.HTTPStatus)
-	// 沿用分类之后的取消采样点，避免把这期间断开的请求记成 network。
-	clientCancel := dispatchClientCancel(ctx, code)
-	if clientCancel {
-		outcome.Result = ResultClientCancel
-	}
+	clientCancel := outcome.Result == ResultClientCancel
 	row := &domain.AttemptLog{
 		RequestID: reqID,
 		Ordinal:   int16(outcome.Ordinal),
@@ -112,13 +108,8 @@ func attemptErrorType(code int, callErr error, clientCancel bool) domain.ErrorTy
 	}
 }
 
-// dispatchClientCancel 首字节前客户端断连的**唯一**判据（观察面
-// observeDispatchFailure 与 attempt 明细共用）：零状态 + 请求 ctx 已取消。
-//
-// 抽出来是为了让两处不可能写成近似条件——一旦分叉，同一次取消会在 flow 边上记
-// client_cancel、在本表记 network。nil ctx 按「未取消」处理：重试矩阵
-// （retryOutcomeForAttempt）的既有判据就是这样写的，重构不得顺手收紧或放松它
-// ——nil interface 上取 Err() 是 panic，而这里只是判一次取消。
+// The loop samples ingress cancellation once, before classifying a recoverable
+// failure. Observation and the attempt log only read the resulting outcome.
 func dispatchClientCancel(ctx context.Context, code int) bool {
 	return code == 0 && ctx != nil && ctx.Err() != nil
 }

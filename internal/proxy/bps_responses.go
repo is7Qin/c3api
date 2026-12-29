@@ -56,10 +56,18 @@ func bpsRetryVeto(err error) bool {
 // Responses 聚合和已开流的读取都可能在 WS 写出后只返回 deadline。
 // 仅否决重放，不推断上游是否收到；开流失败不算读体。
 func withBPSReadVeto(err error, wsRead bool) error {
-	if !wsRead || !errors.Is(err, context.DeadlineExceeded) {
+	advice, deadline := bpsReadDeadlineAdvice(err, wsRead)
+	if !deadline {
 		return err
 	}
-	return withRetryAdvice(err, bpsDeadlineAdvice(sdkbridge.ClassifyBPSFailure(err)))
+	return withRetryAdvice(err, advice)
+}
+
+func bpsReadDeadlineAdvice(err error, wsRead bool) (sdkbridge.RetryAdvice, bool) {
+	if !wsRead || !errors.Is(err, context.DeadlineExceeded) {
+		return sdkbridge.RetryAdvice{}, false
+	}
+	return bpsDeadlineAdvice(sdkbridge.ClassifyBPSFailure(err)), true
 }
 
 func bpsDeadlineAdvice(failure sdkbridge.BPSFailure) sdkbridge.RetryAdvice {
@@ -107,7 +115,7 @@ func writeBPSInvalidBodyFrame(ctx context.Context, client *websocket.Conn, err e
 	return writeCodexInvalidBodyFrameMessage(ctx, client, sdkbridge.BPSLocalRejectMessage(err))
 }
 
-func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, err error, delivery *streamDelivery) (int, []byte, bool, error) {
+func (p *Proxy) bpsHTTPError(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, err error, delivery responseDelivery) (int, []byte, bool, error) {
 	if isBPSLocalReject(err) {
 		p.finishBPSLocalReject(ctx, reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponses)
 		if delivery.isCommitted() {
@@ -129,7 +137,7 @@ func (p *Proxy) finishBPSLocalReject(ctx context.Context, reqID string, groupID 
 	p.finish(ctx, start, sel, withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, http.StatusBadRequest, domain.Err4xx, usageTuple{}, start)), CommitNotSent))
 }
 
-func (p *Proxy) rejectBPSHTTP(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery *streamDelivery) {
+func (p *Proxy) rejectBPSHTTP(ctx context.Context, w http.ResponseWriter, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, format domain.RequestFormat, delivery responseDelivery) {
 	if sel == nil {
 		if delivery.isCommitted() {
 			writeCommittedStreamError(w, domain.FormatOpenAIResponses, errBPSResponsesNotIntegrated.msg)
