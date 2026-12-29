@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 25 的二进制同时需要 2..25。
-	require.Equal(t, int64(25), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 26 的二进制同时需要 2..26。
+	require.Equal(t, int64(26), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -150,6 +150,7 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"DBContract 前进到 24，**旧**二进制（BinaryContract 停在 0013 = 13）在 24 库上重启才 readonly"+
 			"（db_contract(24) > binary_contract(13)，非对称只朝一个方向）。"+
 			"0025 = accounts.additional_proxy_ids 与 bps_auth_epoch（ent 读取账号即依赖两列；旧实例不识别多出口与独立凭据代际）。"+
+			"0026 = err_logs 三列流式观测（ent 错误明细查询即读三列，缺列报 42703）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }

@@ -13,7 +13,7 @@ import (
 // 的排障列）由本表承载——瘦表，无 token/价格列。写入来源：recordRejected（本地
 // 预用量拒绝 + 401 鉴权失败）+ record/finish 的错误行（abort/failover/4xx/5xx/
 // network 半异常双轨，request_id 关联 usage_logs 同请求）。
-// 分区表 DDL 由 bootstrap 独占管理（migrate 钩子排除，与 usage_logs 同路线），
+// 分区表 DDL 由版本迁移管理（ent 钩子排除，测试自举另补增量列），
 // 保留期独立（usage.err_log_retention_days，默认 7 天短保留）。
 type ErrLog struct{ ent.Schema }
 
@@ -66,6 +66,10 @@ func (ErrLog) Fields() []ent.Field {
 		// ——tier reject 的 tier 维度审计保留；NULL = 未计费路径。
 		field.String("billing_tier").Optional().Nillable(),
 		field.Time("created_at").Default(time.Now),
+		// 0026：signals 为 NULL 表示未采集，字节零值和终态 false 都是实测值。
+		field.Int16("stream_signals").Optional().Nillable(),
+		field.Int64("stream_business_bytes").Optional().Nillable(),
+		field.Bool("stream_source_terminal_seen").Optional().Nillable(),
 	}
 }
 

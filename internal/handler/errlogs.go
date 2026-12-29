@@ -17,18 +17,19 @@ import (
 // ——limit 归一/探测走 httpface.LogLimit + ClipLogPage，C2 消重）。
 func (h *AdminAPI) GetErrLogs(w http.ResponseWriter, r *http.Request, params GetErrLogsParams) {
 	lq := inputmodel.ErrLogQuery{
-		Limit:      httpface.LogLimit(httpface.Deref(params.Limit)),
-		Cursor:     httpface.Deref(params.Cursor),
-		From:       &params.From,
-		To:         &params.To,
-		GroupID:    httpface.Deref(params.GroupId),
-		AccountID:  httpface.Deref(params.AccountId),
-		UserID:     httpface.Deref(params.UserId),
-		KeyID:      httpface.Deref(params.KeyId),
-		Model:      httpface.Deref(params.Model),
-		Format:     string(httpface.Deref(params.Format)),
-		StatusCode: httpface.Deref(params.StatusCode),
-		ErrorType:  httpface.Deref(params.ErrorType),
+		Limit:         httpface.LogLimit(httpface.Deref(params.Limit)),
+		Cursor:        httpface.Deref(params.Cursor),
+		From:          &params.From,
+		To:            &params.To,
+		GroupID:       httpface.Deref(params.GroupId),
+		AccountID:     httpface.Deref(params.AccountId),
+		UserID:        httpface.Deref(params.UserId),
+		KeyID:         httpface.Deref(params.KeyId),
+		Model:         httpface.Deref(params.Model),
+		Format:        string(httpface.Deref(params.Format)),
+		StatusCode:    httpface.Deref(params.StatusCode),
+		ErrorType:     httpface.Deref(params.ErrorType),
+		ExcludeAborts: httpface.Deref(params.ExcludeAborts),
 	}
 	rows, err := h.svc.QueryErrLogs(r.Context(), lq)
 	if err != nil {
@@ -41,5 +42,5 @@ func (h *AdminAPI) GetErrLogs(w http.ResponseWriter, r *http.Request, params Get
 	}
 	// limit+1 探测（与 GetUsageLogs 同语义）：next_cursor = 本页最后一条 id。
 	out, next := httpface.ClipLogPage(out, lq.Limit, func(l ErrLog) *int64 { return l.ID })
-	httpface.WriteJSON(w, http.StatusOK, ErrLogsResponse{Rows: out, NextCursor: next})
+	httpface.WriteJSON(w, http.StatusOK, ErrLogsResponse{Rows: out, NextCursor: next, AbortsExcluded: lq.ExcludeAborts})
 }

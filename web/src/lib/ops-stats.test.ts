@@ -19,7 +19,10 @@ it('admission counters have distinct localized labels, not raw fallback keys', (
     'user_wait_total', 'key_wait_total', 'account_wait_total',
     'no_account_empty_total', 'no_account_stale_total', 'no_account_health_total',
     'no_account_supplier_total', 'no_account_busy_total', 'no_account_mixed_total',
+    'ws_first_message_timeout_total', 'ws_first_message_context_done_total', 'ws_first_message_read_error_total',
   ] as const
+  assert.match(en.ops.workers.admission, /WS.*since this instance start/i)
+  assert.match(zh.ops.workers.admission, /WS.*本实例.*自启动累计/)
   for (const { ops } of [en, zh]) {
     assert.ok(ops.workers.admission?.trim())
     const labels = keys.map(k => ops.stats[k])

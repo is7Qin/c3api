@@ -309,6 +309,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		d             recoveryDecision
 		lastSel       *api.Selection
 		lastOrdinal   uint8
+		lastStream    *domain.StreamObservation
 		lastErr       error
 		lastHdr       http.Header
 		lastBody      []byte
@@ -449,6 +450,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		var correction sdkbridge.InputCorrection
 		var pressure wsPressure
 		var stream streamReturn
+		var observation *domain.StreamObservation
 		if handled {
 			fallbacks = dispatch.sampleWSFallback(fallbacks, format, sel.CredentialType)
 			if callErr == nil {
@@ -465,6 +467,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			if dispatch != nil {
 				if h := dispatch.handoff; h != nil {
 					stream, pressure, recognized = h.stream, h.pressure, h.recognized
+					observation = h.observation
 					st.writeExpired = st.writeExpired || h.writeExpired
 				}
 				if review != nil && code == 0 && dispatch.write.out == nil && !reviewDeadline.IsZero() {
@@ -522,6 +525,16 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		failure := retryOutcomeForAttempt(attempt, code, callErr, clientCancel)
 		failure.localPressure = (stream.capacity || pressure.reason != "") && code == 0 && failure.IsFailed()
 		last = p.classifyFailoverAttempt(sel, failure, respBody, callErr)
+		if last.face == clientDisconnected && st.stream && st.client == nil {
+			// Only this existing 499 verdict can add ingress evidence after
+			// handoff. A disconnect before Output has no byte or terminal sample.
+			var detail domain.StreamObservation
+			if observation != nil {
+				detail = *observation
+			}
+			detail.Signals |= requestSignal(r.Context())
+			observation = &detail
+		}
 		// A joined watcher actually expired the wire. Only the unused deadline
 		// of an idle review may be cleared for a real, eligible successor.
 		deadWire := st.writeExpired && (st.deliveredCommitted() || reviewDeadline.IsZero())
@@ -570,9 +583,10 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		if last.face == accountFatalAudit {
 			l := p.failoverAttemptLog(ctx, reqID, groupID, sel.AccountID, reqModel, mapped, format, start, attempt.Ordinal, last)
+			l.Stream = observation
 			p.recordAttemptLog(ctx, start, sel, l) // Separate audit; the loop still owns the lease.
 		}
-		lastSel, lastOrdinal = sel, attempt.Ordinal
+		lastSel, lastOrdinal, lastStream = sel, attempt.Ordinal, observation
 		lastErr, lastHdr, lastBody, lastNotBefore = callErr, hdr, respBody, advice.notBefore
 		if code == 0 || failure.AccountFatal {
 			lastBody = nil // private diagnostics never become public exhaustion bodies
@@ -633,6 +647,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// No successor: settle the real rejection, not the failed reservation.
 		// The lease has already been returned. Never reclassify for rendering.
 		l := p.failoverAttemptLog(ctx, reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, start, lastOrdinal, last)
+		l.Stream = lastStream
 		p.recordAttemptLog(ctx, start, lastSel, l)
 		final.boundResponseWrite(ctx, reviewDeadline)
 		last.writeRejection(w, final, sink, lastHdr, lastBody, lastErr, upstreamKeyOf(lastSel))
@@ -646,7 +661,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	if reviewOpenExpired && !last.localPressure && !st.writeExpired && !st.deliveredCommitted() && ctx.Err() == nil {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
-	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, last, lastErr, lastHdr, lastBody, final, sink, lastNotBefore, reviewDeadline)
+	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastStream, last, lastErr, lastHdr, lastBody, final, sink, lastNotBefore, reviewDeadline)
 	if last403 != nil && last.quota != nil {
 		last403.observe(p.codex, reqID)
 	}
@@ -805,7 +820,7 @@ func (d attemptDisposition) writeRejection(w http.ResponseWriter, st attemptStat
 
 // writeFailoverExhausted renders only the last real dispatch. A fresh lookup
 // here is response-only: it cannot change health or the recovery action.
-func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, last attemptDisposition, lastErr error, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, notBefore, reviewDeadline time.Time) {
+func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWriter, format domain.RequestFormat, reqID string, groupID int64, start time.Time, reqModel string, lastSel *api.Selection, lastOrdinal uint8, lastStream *domain.StreamObservation, last attemptDisposition, lastErr error, lastHdr http.Header, lastBody []byte, st attemptState, sink pipelineSink, notBefore, reviewDeadline time.Time) {
 	lastCode, lastErrMsg := last.status, last.message
 	et := attemptErrorType(lastCode, lastErr, false)
 	then := last.then
@@ -836,6 +851,7 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 	}
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, lastCode, et, usageTuple{}, start)), commit)
 	l.AttemptOrdinal = attemptOrdinalPtr(lastOrdinal)
+	l.Stream = lastStream
 	// 超时用固定结论；其余复用分类时已脱敏的诊断，保留完整的出口注解。
 	if et == domain.ErrTimeout {
 		l.ErrorMessage = userFacingFailureMessage(et, lastErr)

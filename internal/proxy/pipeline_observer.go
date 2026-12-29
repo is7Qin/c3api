@@ -32,6 +32,7 @@ type dispatchScope struct {
 type dispatchHandoff struct {
 	stream       streamReturn
 	pressure     wsPressure
+	observation  *domain.StreamObservation // error detail only, never a recovery input
 	writeExpired bool
 	recognized   bool            // confirmed before a later gateway deadline
 	reviewSIWC   bool            // independent eligibility check; never authorizes replay

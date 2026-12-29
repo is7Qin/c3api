@@ -316,7 +316,7 @@ var usageLogIndexDDLs = []string{
 	`CREATE INDEX usagelog_supplier_created_at ON usage_logs (supplier_user_id, created_at) WHERE supplier_user_id IS NOT NULL AND supplier_earn_millis > 0`,
 }
 
-// errLogColumnDefs err_logs 分区表列定义（单一事实源，与 ent schema 完全一致，
+// errLogColumnDefs err_logs 分区表 0001 列定义（增量列由自举 ALTER 补齐，
 // 锚测试 TestErrLogColumnDefsMatchCreateDDL 断言列集合一致）：错误审计瘦表——
 // 无 token/价格列；status_code/error_message（usage_logs 瘦身去掉的排障列）+
 // 审计归属（group/account/template/api/user/key）+ billing_tier（tier
@@ -350,8 +350,8 @@ var errLogCreateDDL = partitionedCreateDDL("err_logs", "created_at", errLogColum
 
 // errLogAttemptOrdinalDDL err_logs 的 0003 增量列（**test/bootstrap-only**）。
 //
-// 它是「当前形状 = 0001 + 0003」这条事实的运行时一半：建表输入 errLogColumnDefs
-// 冻结在 0001，多余的那一列由本语句补。文本与 0003_attempt_logs.up.sql 的同一条
+// 建表输入 errLogColumnDefs 冻结在 0001，序号列由本语句补。
+// 文本与 0003_attempt_logs.up.sql 的同一条
 // 语句逐字同源（唯一差异是这里的 IF NOT EXISTS 幂等修饰），锚在
 // migrations_ddl_internal_test.go 的 TestErrLogAttemptOrdinalDDLMatchesMigration。
 //
@@ -368,6 +368,15 @@ const errLogAttemptOrdinalDDL = "ALTER TABLE err_logs ADD COLUMN IF NOT EXISTS a
 // （internal/db/migrate/migrations_ddl_internal_test.go）读取。生产路径不得调用
 // ——列的存在性只由 0003 与 EnsureErrLogPartitioned 决定。
 func ErrLogAttemptOrdinalAlter() string { return errLogAttemptOrdinalDDL }
+
+// ErrLogStreamAlters 只用于测试自举及与 0026 的逐字互锁；生产只走版本迁移。
+func ErrLogStreamAlters() [3]string {
+	return [...]string{
+		"ALTER TABLE err_logs ADD COLUMN IF NOT EXISTS stream_signals smallint NULL",
+		"ALTER TABLE err_logs ADD COLUMN IF NOT EXISTS stream_business_bytes bigint NULL",
+		"ALTER TABLE err_logs ADD COLUMN IF NOT EXISTS stream_source_terminal_seen boolean NULL",
+	}
+}
 
 // errLogIndexDDLs 对齐 ent schema Indexes（同名同列；分区表父表索引为分区
 // 索引，子分区自动继承）：created_at 时间窗口查询/清理 + (group_id/user_id,
@@ -859,11 +868,8 @@ func (r *PartitionRepo) EnsureUsageLogPartitioned(ctx context.Context, now time.
 // TestCmdServerOwnsNoBootstrapSchema（cmd/server/schema_channel_gate_test.go）判红。
 //
 // **bootstrap 必须产出当前形状，不是 0001 的形状**：建表输入 errLogColumnDefs 被
-// 冻结成 0001 的生成器输入（改它 = 已发布库的 checksum 漂移），而 0003 之后
-// err_logs 的当前形状 = 0001 + attempt_ordinal。所以这里在建表后补一条幂等
-// ALTER（与 0003 的迁移语句逐字同源）。少了它，写入面（errlog_repo 的
-// buildErrLogCreate 会 Set attempt_ordinal）在自举库上直接 42703——这是
-// TestPGInternalBillablePredicateG0eCoalesce 抓到的真实缺陷。
+// 冻结成 0001 的生成器输入（改它 = 已发布库的 checksum 漂移），因此建表后需补
+// 0003 的 attempt_ordinal 和 0026 的三列流式观测，否则 ent 查询会报 42703。
 func (r *PartitionRepo) EnsureErrLogPartitioned(ctx context.Context, now time.Time) error {
 	if err := r.ensureTablePartitioned(ctx, "err_logs", "created_at", errLogColumnDefs, errLogIndexDDLs, now); err != nil {
 		return err
@@ -872,6 +878,11 @@ func (r *PartitionRepo) EnsureErrLogPartitioned(ctx context.Context, now time.Ti
 	// 收敛（与其余 bootstrap 步骤同一语义）。
 	if err := r.execDDLTolerateRace(ctx, errLogAttemptOrdinalDDL); err != nil {
 		return fmt.Errorf("add err_logs.attempt_ordinal: %w", err)
+	}
+	for _, ddl := range ErrLogStreamAlters() {
+		if err := r.execDDLTolerateRace(ctx, ddl); err != nil {
+			return fmt.Errorf("add err_logs stream observation: %w", err)
+		}
 	}
 	return nil
 }

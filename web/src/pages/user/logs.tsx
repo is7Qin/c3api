@@ -11,7 +11,11 @@ import { Card } from '@/components/ui/card'
 import { DateRangePicker } from '@/components/date-range-picker'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { ERROR_TYPES, FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, CopyLogValue, LatencyMetricsLine, PayerOrgBadge, isStreamBroken, fmtDuration } from '@/components/log-display'
+import { Checkbox } from '@/components/ui/checkbox'
+import {
+  FORMAT_LABELS, ErrorTypeBadge, CommitStateBadge, CopyLogValue, LatencyMetricsLine, PayerOrgBadge,
+  LogDetails, LogLoadError, LogTypeSelect, LogViews, type LogView, logView, isStreamBroken, fmtDuration,
+} from '@/components/log-display'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { LogPagination } from '@/components/log-pagination'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -63,25 +67,24 @@ const hasTokenUsage = (l: {
 }): boolean => !!(l.InputTokens || l.OutputTokens || l.CacheReadTokens || l.CacheCreationTokens)
 
 // base-ui Select 不接受空串值，用哨兵表示「全部」。
-const ERROR_ALL = '__all__'
 const FORMAT_ALL = '__all__'
-const STREAM_ALL = '__all__'
-const STREAM_ONLY = 'stream_failures'
 
 interface LogFilters {
   key_id: string
   group_id: string
   model: string
   format: string
-  error_type: string
+  usage: LogView
+  errors: LogView
   status_code: string
-  stream_broken: string
+  stream_broken: boolean
   from: string
   to: string
 }
 
 const emptyFilters = (): LogFilters => ({
-  key_id: '', group_id: '', model: '', format: '', error_type: '', status_code: '', stream_broken: '', ...defaultLogRange(),
+  key_id: '', group_id: '', model: '', format: '', status_code: '',
+  usage: logView('usage'), errors: logView(), stream_broken: false, ...defaultLogRange(),
 })
 
 export default function UserLogs() {
@@ -99,12 +102,8 @@ export default function UserLogs() {
   const debouncedGroup = useDebounced(filters.group_id, 300)
   const debouncedModel = useDebounced(filters.model, 300)
   const debouncedStatus = useDebounced(filters.status_code, 300)
-  // Tab 切换：各自独立游标链（hook 按参数变化重置）。error_type 的 usage 面与
-  // 错误面**同值域**（P0-A 之后 usage_logs 承载所有可计费错误行）⇒ 切 tab 不需要
-  // 再收窄/重置筛选（旧的 none/abort 子集收窄已随语义变更删除）。
-  const switchTab = (v: string) => {
-    setTab(v as 'usage' | 'errors')
-  }
+  const view = filters[tab]
+  const setView = (next: LogView) => set({ [tab]: next })
 
   // 参数对象随 filter/limit/tab 派生（游标由 hook 注入）。
   // 服务端强制 user_id=当前用户，客户端不传；status_code 仅错误面契约支持。
@@ -115,15 +114,15 @@ export default function UserLogs() {
       group_id: debouncedGroup ? Number(debouncedGroup) : undefined,
       model: debouncedModel || undefined,
       format: filters.format || undefined,
-      error_type: filters.error_type || undefined,
       from: toRFC3339(filters.from) ?? '',
       to: toRFC3339(filters.to) ?? '',
       limit,
     }
     return {
-      usageParams: base,
+      usageParams: { ...base, error_type: filters.usage.params.error_type },
       errParams: {
         ...base,
+        ...filters.errors.params,
         // Number('e')=NaN 会以 'NaN' 字符串发送 → 服务端 400；isFinite 过滤为 undefined。
         status_code: debouncedStatus && Number.isFinite(Number(debouncedStatus)) ? Number(debouncedStatus) : undefined,
       } satisfies MyErrLogParams,
@@ -132,16 +131,14 @@ export default function UserLogs() {
 
   // 游标链分页：替代 useQuery + 自计页号；fetchPage 注入（hook 不感知 API 层）。
   const { page, rows, loadedPages, hasNext, isLoading, isFetching, isError, error, goNext, goPrev, goLatest, goToPage } = useCursorLogs<UsageLog | ErrLog>(
-    [tab, usageParams, errParams],
+    [view.kind, tab === 'errors' ? errParams : usageParams],
     (cursor: number | null) =>
       tab === 'errors'
         ? userApi.getMyErrLogs({ ...errParams, cursor: cursor ?? undefined })
         : userApi.getMyUsageLogs({ ...usageParams, cursor: cursor ?? undefined }),
   )
 
-  // 「流中断」筛选（客户端派生，spec §5.2）：commit_state ∈ 已交付失败 ∧
-  // error_type ≠ none；commit_state = null（未知）不算流中断。
-  const visibleRows = filters.stream_broken ? rows.filter(r => isStreamBroken(r as UsageLog | ErrLog)) : rows
+  const visibleRows = filters.stream_broken ? rows.filter(isStreamBroken) : rows
 
   return (
     <div className="space-y-6">
@@ -150,8 +147,7 @@ export default function UserLogs() {
         <p className="text-sm text-muted-foreground">{t('user.logs.subtitle')}</p>
       </div>
 
-      {/* Tab 切换：用量日志 / 错误日志（两表独立游标） */}
-      <Tabs value={tab} onValueChange={v => v && switchTab(v)}>
+      <Tabs value={tab} onValueChange={v => { if (v === 'usage' || v === 'errors') setTab(v) }}>
         <TabsList>
           <TabsTrigger value="usage">{t('user.logs.tab.usage')}</TabsTrigger>
           <TabsTrigger value="errors">{t('user.logs.tab.errors')}</TabsTrigger>
@@ -159,7 +155,8 @@ export default function UserLogs() {
       </Tabs>
 
       {/* 过滤栏：分组/模型/错误类型（+错误面状态码）+ 时间范围（参数与管理端同构，无 user_id/account_id——用户级契约删该两参数） */}
-      <Card className="p-4">
+      <Card className="gap-3 p-4">
+        <LogViews view={view} onChange={setView} />
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
           <div className="space-y-1.5">
             <Label htmlFor="user-log-key">{t('user.logs.filter.keyId')}</Label>
@@ -187,40 +184,13 @@ export default function UserLogs() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-1.5">
-            <Label>{t('user.logs.filter.errorType')}</Label>
-            <Select
-              items={Object.fromEntries([[ERROR_ALL, t('user.logs.filter.all')], ...ERROR_TYPES.map(et => [et, t(`errorType.${et}`)])])}
-              value={filters.error_type || ERROR_ALL}
-              onValueChange={v => set({ error_type: v === ERROR_ALL ? '' : v })}
-            >
-              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={ERROR_ALL} label={t('user.logs.filter.all')}>{t('user.logs.filter.all')}</SelectItem>
-                {ERROR_TYPES.map(et => <SelectItem key={et} value={et} label={t(`errorType.${et}`)}>{t(`errorType.${et}`)}</SelectItem>)}
-              </SelectContent>
-            </Select>
-          </div>
+          <LogTypeSelect view={view} onChange={setView} />
           {tab === 'errors' && (
             <div className="space-y-1.5">
               <Label htmlFor="user-log-status">{t('user.logs.filter.statusCode')}</Label>
               <Input id="user-log-status" type="number" min={0} placeholder="429" value={filters.status_code} onChange={e => set({ status_code: e.target.value })} />
             </div>
           )}
-          <div className="space-y-1.5">
-            <Label>{t('user.logs.filter.streamBroken')}</Label>
-            <Select
-              items={{ [STREAM_ALL]: t('user.logs.filter.all'), [STREAM_ONLY]: t('user.logs.filter.streamBroken') }}
-              value={filters.stream_broken || STREAM_ALL}
-              onValueChange={v => set({ stream_broken: v === STREAM_ALL ? '' : String(v) })}
-            >
-              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value={STREAM_ALL} label={t('user.logs.filter.all')}>{t('user.logs.filter.all')}</SelectItem>
-                <SelectItem value={STREAM_ONLY} label={t('user.logs.filter.streamBroken')}>{t('user.logs.filter.streamBroken')}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
           <div className="space-y-1.5">
             <Label>{t('dateRange.label')}</Label>
             <DateRangePicker value={{ from: filters.from, to: filters.to }} onChange={v => set(v)} />
@@ -231,10 +201,14 @@ export default function UserLogs() {
             </Button>
           </div>
         </div>
+        <label className="flex w-fit cursor-pointer items-center gap-2 py-1 text-sm">
+          <Checkbox checked={filters.stream_broken} onCheckedChange={v => set({ stream_broken: v })} />
+          {t('user.logs.filter.streamBroken')}
+        </label>
       </Card>
 
       {isError ? (
-        <p className="text-sm text-destructive">{t('common.loadFailed', { message: (error as Error).message })}</p>
+        <LogLoadError error={error} view={view} onChange={setView} />
       ) : isLoading ? (
         <Card>
           <div className="space-y-2 p-4">
@@ -245,10 +219,9 @@ export default function UserLogs() {
         <Card className="flex flex-col items-center gap-2 py-12 text-muted-foreground">
           <FileText className="size-10" />
           <p className="font-medium">{t('user.logs.emptyTitle')}</p>
-          <p className="text-sm">{t('user.logs.emptyDesc')}</p>
+          <p className="text-sm">{t(rows.length ? 'logs.view.emptyPage' : 'user.logs.emptyDesc')}</p>
         </Card>
       ) : (
-        <>
         <Card className="bg-transparent border-0 shadow-none backdrop-blur-none p-0 gap-0">
           {/* 玻璃与滚动分离：Card 透明化，玻璃与圆角由包裹表格的 ScrollArea 承载（单层边框）；
               横竖滚动均由 ScrollArea 自绘滚动条承接，Table 去自身玻璃与横向滚动依赖，
@@ -480,9 +453,8 @@ export default function UserLogs() {
                   </TableCell>
                   <TableCell><ErrorTypeBadge type={l.ErrorType} /></TableCell>
                   <TableCell><CommitStateBadge state={l.commit_state} /></TableCell>
-                  {/* 错误信息：max-w truncate + title 悬停全文（域内已截断 500 字符） */}
-                  <TableCell className="max-w-72">
-                    <CopyLogValue value={l.ErrorMessage} />
+                  <TableCell className="max-w-96">
+                    <LogDetails audience="user" row={l} />
                   </TableCell>
                   {/* 延迟：错误面无 TTFT，仅总耗时（管理端同款：健康色点 + fmtDuration ≥1000ms 用 s） */}
                   <TableCell className="text-right tabular-nums">
@@ -509,8 +481,8 @@ export default function UserLogs() {
           </Table>
           </ScrollArea>
         </Card>
-        {/* 分页底栏：游标链（无 total/offset）——条数 Select + 页码按钮组 + 跳转 + 翻页/回最新；
-            isFetching（翻页/补链中）禁用全部控件，防连点重复请求 */}
+      )}
+      {!isError && !isLoading && rows.length > 0 && (
         <LogPagination
           ns="user.logs.pagination"
           page={page}
@@ -524,7 +496,6 @@ export default function UserLogs() {
           onGoNext={goNext}
           onGoLatest={goLatest}
         />
-        </>
       )}
     </div>
   )

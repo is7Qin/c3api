@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -804,32 +803,53 @@ func TestRequestPatchForcedEscapeOneAlloc(t *testing.T) {
 	require.Nil(t, forcedEscapeDecorator)
 }
 
-// TestRequestPatchStreamAbortWarnRedacted 上游在流内错误载荷里回显账号 key 时，
-// 进程 WARN 行（recordStreamAbort）同样在落日志前精确替换（spec §8「打日志前」；
-// err_logs 面由 TestRequestPatchErrLogsRedactKey 覆盖）。
+type interruptWriter struct{ frameFailWriter }
+
+func (*interruptWriter) Write([]byte) (int, error) {
+	return 0, &sserelay.PayloadError{Type: "server_error", Message: "invalid key sk-upstream"}
+}
+
 func TestRequestPatchStreamAbortWarnRedacted(t *testing.T) {
-	dir, err := os.MkdirTemp("", "c3api-patch-warn-*")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	logOut := filepath.Join(dir, "warn.log")
-
-	up, _ := newPatchUpstream(t, http.StatusOK, `{}`)
-	tpl := customPatchTpl(t, 1, up.URL, []domain.RequestFormat{domain.FormatOpenAIChat}, "")
-	p := newPatchProxy(t, tpl, nil, nil, &captureLogStore{}, logOut, nil)
-
-	sel := &api.Selection{
-		TemplateID: 1, AccountID: 1, UpstreamKey: "sk-upstream",
-		Format: domain.FormatOpenAIChat, Model: "gpt-4o",
+	for _, mode := range []string{"write", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			delta := sseData("", retryDelta)
+			f, sends := boundaryHTTP(t, "codex", delta)
+			warn := newRejectWarnFixture(t)
+			warn.attach(f.Proxy)
+			r := contResponsesReq(retryRequest)
+			var w http.ResponseWriter = &interruptWriter{frameFailWriter{header: http.Header{}}}
+			if mode == "cancel" {
+				ctx, cancel := context.WithCancel(r.Context())
+				defer cancel()
+				r = r.WithContext(ctx)
+				w = &deliveryCutWriter{frameFailWriter: frameFailWriter{header: http.Header{}}, cut: -1, cancel: cancel}
+			}
+			AIRouter(f.Proxy).ServeHTTP(w, r)
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			f.requireReleased(t)
+			require.Equal(t, 1, sends.attempts())
+			require.Len(t, es, 1)
+			require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+			records := warn.records(t)
+			if mode == "cancel" {
+				require.Empty(t, records)
+				require.Len(t, us, 1)
+				requireStreamObservation(t, es[0], 1, len(delta), new(false))
+				return
+			}
+			require.Empty(t, us)
+			require.Len(t, records, 1)
+			rec := records[0]
+			require.Equal(t, "stream interrupted", rec["msg"])
+			require.Equal(t, "warn", rec["level"])
+			require.Len(t, rec, 6, "logger metadata, request ID and signals only")
+			require.Equal(t, es[0].RequestID, rec["request_id"])
+			require.Equal(t, []any{"downstream_io_error"}, rec["signals"])
+			require.NotContains(t, fmt.Sprint(rec), "sk-upstream")
+			require.NotContains(t, fmt.Sprint(rec), "invalid key")
+			requireStreamObservation(t, es[0], 4, 0, new(false))
+		})
 	}
-	p.recordStreamAbort(context.Background(), "req-warn-1", 10, time.Now(), sel, "gpt-4o", sel.Format, usageTuple{}, nil, CommitNotSent,
-		&sserelay.PayloadError{Type: "server_error", Message: "invalid key sk-upstream"})
-
-	data, err := os.ReadFile(logOut)
-	require.NoError(t, err)
-	logText := string(data)
-	require.Contains(t, logText, "upstream stream aborted")
-	require.NotContains(t, logText, "sk-upstream", "进程 WARN 行不得出现账号 key")
-	require.Contains(t, logText, "[redacted]")
 }
 
 // TestRequestPatchAcceptEncodingRuntimeSkipOwnGate 运行期跳过 Accept-Encoding 的

@@ -1058,7 +1058,7 @@ export default {
         "time": "Time",
         "cost": "U billed cost",
         "requests": "Requests",
-        "errors": "Errors",
+        "errors": "Unsuccessful (including aborts)",
         "input": "Input",
         "output": "Output",
         "cacheRead": "Cache read",
@@ -1450,10 +1450,39 @@ export default {
   },
   "logs": {
     "title": "Logs",
-    "subtitle": "Query usage logs with filters",
+    "subtitle": "Filter usage logs, errors and aborted requests",
     "tab": {
       "usage": "Usage logs",
-      "errors": "Error logs"
+      "errors": "Exceptions"
+    },
+    "view": {
+      "errors": "Errors (excluding aborts)",
+      "aborts": "Aborts",
+      "all": "All exceptions",
+      "unsupported": "This node cannot exclude aborts. This page was not loaded.",
+      "rejected": "Query rejected. Check your filters. This node may not support excluding aborts.",
+      "showAll": "Show all exceptions",
+      "emptyPage": "No matching delivery markers on this page. Change pages or clear the page filter."
+    },
+    "signals": {
+      "request_canceled": "Incoming request canceled",
+      "request_deadline": "Incoming request deadline reached",
+      "downstream_io_error": "Downstream write failed",
+      "write_budget_claimed": "Downstream write budget triggered",
+      "sdk_read_canceled": "SDK read returned cancellation",
+      "source_read_canceled": "Source read returned cancellation",
+      "gateway_budget_expired": "Gateway stream time budget expired",
+      "write_interrupted": "Write interrupted",
+      "read_canceled": "Read returned cancellation",
+      "time_budget_expired": "Time budget expired"
+    },
+    "stream": {
+      "unconfirmed": "Request aborted, cause unconfirmed",
+      "written": "Business data written at decision time: {{bytes}} B",
+      "unmeasured": "Business data written: not measured",
+      "seen": "Source terminal marker seen",
+      "unseen": "Source terminal marker not seen",
+      "unknown": "Source terminal marker unknown"
     },
     "filter": {
       "userId": "User ID",
@@ -1464,7 +1493,7 @@ export default {
       "format": "Format",
       "errorType": "Error type",
       "statusCode": "Status code",
-      "streamBroken": "Stream failures only",
+      "streamBroken": "This page: unsuccessful requests with delivery markers",
       "all": "All",
       "reset": "Reset",
       "searching": "Searching…",
@@ -1481,7 +1510,7 @@ export default {
       "format": "Format",
       "errorType": "Error type",
       "statusCode": "Status code",
-      "errorMessage": "Error message",
+      "errorMessage": "Exception details",
       "commitState": "Delivery state",
       "cost": "Cost",
       "billingTier": "Billing tier",
@@ -1605,7 +1634,7 @@ export default {
     "table": {
       "time": "Time",
       "requests": "Requests",
-      "errors": "Errors",
+      "errors": "Unsuccessful (including aborts)",
       "promptTokens": "Input",
       "completionTokens": "Output",
       "cacheReadTokens": "Cache read",
@@ -2477,7 +2506,7 @@ export default {
       "supplier-view": "Supplier finance view",
       "quota-deadline": "429 quota top-up",
       "dispatch-observer": "Dispatch observer",
-      "admission": "Concurrency admission",
+      "admission": "Concurrency admission (WS totals since this instance started)",
       "sdk-failure-retry": "Failure retry",
       "temp-reclaim": "Expired temp-grant reclaim",
       "subscription-sweep": "Subscription sweep",
@@ -2567,6 +2596,9 @@ export default {
       "no_account_supplier_total": "No account: supplier admission denied",
       "no_account_busy_total": "No account: busy or wait failed",
       "no_account_mixed_total": "No account: mixed or unknown",
+      "ws_first_message_timeout_total": "WS: no full first message (timeout)",
+      "ws_first_message_context_done_total": "WS: no full first message (context ended)",
+      "ws_first_message_read_error_total": "WS: no full first message (read error)",
       "shape_anonymous": "Anonymous requests",
       "shape_partial_identity": "Partial identities",
       "shape_duplicate_keys": "Duplicate keys dropped",
@@ -3134,10 +3166,10 @@ export default {
     },
     "logs": {
       "title": "Logs",
-      "subtitle": "My usage logs",
+      "subtitle": "My usage logs, errors and aborted requests",
       "tab": {
         "usage": "Usage logs",
-        "errors": "Error logs"
+        "errors": "Exceptions"
       },
       "filter": {
         "keyId": "Key ID",
@@ -3146,7 +3178,7 @@ export default {
         "format": "Format",
         "errorType": "Error type",
         "statusCode": "Status code",
-        "streamBroken": "Stream failures only",
+        "streamBroken": "This page: unsuccessful requests with delivery markers",
         "all": "All",
         "reset": "Reset"
       },
@@ -3155,7 +3187,7 @@ export default {
         "model": "Model",
         "errorType": "Error type",
         "statusCode": "Status code",
-        "errorMessage": "Error message",
+        "errorMessage": "Exception details",
         "commitState": "Delivery state",
         "billingTier": "Billing tier",
         "latency": "Latency",
@@ -3196,7 +3228,7 @@ export default {
       "table": {
         "time": "Time",
         "requests": "Requests",
-        "errors": "Errors",
+        "errors": "Unsuccessful (including aborts)",
         "promptTokens": "Input",
         "completionTokens": "Output",
         "cacheReadTokens": "Cache read",

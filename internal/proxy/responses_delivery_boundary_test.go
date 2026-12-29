@@ -108,6 +108,7 @@ func TestResponsesDeliveryBoundary(t *testing.T) {
 					require.Len(t, es, 1)
 					require.EqualValues(t, 5, us[0].OutputTokens)
 					require.Equal(t, domain.ErrNetwork, es[0].ErrorType)
+					requireStreamObservation(t, es[0], 0, len(delta), new(false))
 					return
 				}
 				require.Equal(t, tc.visible, wire)

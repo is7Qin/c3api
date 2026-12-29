@@ -31,6 +31,20 @@ type admissionCounters struct {
 
 	noAccountEmpty, noAccountStale, noAccountHealth  atomic.Int64
 	noAccountSupplier, noAccountBusy, noAccountMixed atomic.Int64
+
+	wsFirstTimeout, wsFirstContextDone, wsFirstReadError atomic.Int64
+}
+
+// Count one connection by the context state observed when the first Read failed.
+func (c *admissionCounters) noteWSFirstMessageFailure(cause error) {
+	switch cause {
+	case errWSFirstMessageTimeout:
+		c.wsFirstTimeout.Add(1)
+	case nil:
+		c.wsFirstReadError.Add(1)
+	default:
+		c.wsFirstContextDone.Add(1)
+	}
 }
 
 // One counter per terminal no-account response, never per candidate or wait.
@@ -89,6 +103,10 @@ func (s *AdmissionStats) Stats() any {
 		"no_account_supplier_total":        c.noAccountSupplier.Load(),
 		"no_account_busy_total":            c.noAccountBusy.Load(),
 		"no_account_mixed_total":           c.noAccountMixed.Load(),
+
+		"ws_first_message_timeout_total":      c.wsFirstTimeout.Load(),
+		"ws_first_message_context_done_total": c.wsFirstContextDone.Load(),
+		"ws_first_message_read_error_total":   c.wsFirstReadError.Load(),
 	}
 }
 

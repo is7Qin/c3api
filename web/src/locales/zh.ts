@@ -417,7 +417,7 @@ export default {
     "network": "网络错误",
     "auth": "鉴权失败",
     "no_account": "无账号",
-    "abort": "已中止",
+    "abort": "中止",
     "timeout": "上游超时",
     "billing": "计费失败"
   },
@@ -1058,7 +1058,7 @@ export default {
         "time": "时间",
         "cost": "U 计费成本",
         "requests": "请求",
-        "errors": "错误",
+        "errors": "非成功（含中止）",
         "input": "输入",
         "output": "输出",
         "cacheRead": "缓存读",
@@ -1450,10 +1450,39 @@ export default {
   },
   "logs": {
     "title": "日志",
-    "subtitle": "按条件查询用量日志",
+    "subtitle": "按条件查询用量日志与异常明细",
     "tab": {
       "usage": "用量日志",
-      "errors": "错误日志"
+      "errors": "异常明细"
+    },
+    "view": {
+      "errors": "错误（不含中止）",
+      "aborts": "中止",
+      "all": "全部异常",
+      "unsupported": "当前节点不支持排除中止，未加载此页。",
+      "rejected": "查询被拒绝。请检查筛选条件，当前节点也可能不支持排除中止。",
+      "showAll": "切换到全部异常",
+      "emptyPage": "本页没有符合交付条件的记录，可翻页或取消本页筛选。"
+    },
+    "signals": {
+      "request_canceled": "入口请求已取消",
+      "request_deadline": "入口请求已到期",
+      "downstream_io_error": "下游写入失败",
+      "write_budget_claimed": "下游写预算已触发",
+      "sdk_read_canceled": "SDK 读取返回取消",
+      "source_read_canceled": "源读取返回取消",
+      "gateway_budget_expired": "网关流式时间预算已耗尽",
+      "write_interrupted": "写入中断",
+      "read_canceled": "读取返回取消",
+      "time_budget_expired": "时间预算已耗尽"
+    },
+    "stream": {
+      "unconfirmed": "请求中止，原因未确认",
+      "written": "业务内容：判定时已写出 {{bytes}} B",
+      "unmeasured": "业务内容：未测量",
+      "seen": "源终态已见",
+      "unseen": "源终态未见",
+      "unknown": "源终态未知"
     },
     "filter": {
       "userId": "用户 ID",
@@ -1464,7 +1493,7 @@ export default {
       "format": "格式",
       "errorType": "错误类型",
       "statusCode": "状态码",
-      "streamBroken": "仅流中断",
+      "streamBroken": "本页：有交付标记的非成功记录",
       "all": "全部",
       "reset": "重置",
       "searching": "搜索中…",
@@ -1481,7 +1510,7 @@ export default {
       "format": "格式",
       "errorType": "错误类型",
       "statusCode": "状态码",
-      "errorMessage": "错误信息",
+      "errorMessage": "异常信息",
       "commitState": "交付状态",
       "cost": "费用",
       "billingTier": "计费档",
@@ -1605,7 +1634,7 @@ export default {
     "table": {
       "time": "时间",
       "requests": "请求数",
-      "errors": "错误数",
+      "errors": "非成功（含中止）",
       "promptTokens": "Input",
       "completionTokens": "Output",
       "cacheReadTokens": "缓存读",
@@ -2477,7 +2506,7 @@ export default {
       "supplier-view": "供应商财务视图",
       "quota-deadline": "429 额度补拉",
       "dispatch-observer": "分发观测",
-      "admission": "并发准入",
+      "admission": "并发准入（WS 计数：本实例自启动累计）",
       "sdk-failure-retry": "失败重试",
       "temp-reclaim": "过期授信回收",
       "subscription-sweep": "订阅 sweep",
@@ -2567,6 +2596,9 @@ export default {
       "no_account_supplier_total": "无可用账号：供应商未通过准入",
       "no_account_busy_total": "无可用账号：繁忙或排队失败",
       "no_account_mixed_total": "无可用账号：混合或未知原因",
+      "ws_first_message_timeout_total": "WS 未收到完整首条消息：等待超时",
+      "ws_first_message_context_done_total": "WS 未收到完整首条消息：父上下文结束",
+      "ws_first_message_read_error_total": "WS 未收到完整首条消息：其他读取错误",
       "shape_anonymous": "匿名请求",
       "shape_partial_identity": "身份残缺",
       "shape_duplicate_keys": "重复键丢弃",
@@ -3134,10 +3166,10 @@ export default {
     },
     "logs": {
       "title": "日志",
-      "subtitle": "我的用量日志",
+      "subtitle": "我的用量日志与异常明细",
       "tab": {
         "usage": "用量日志",
-        "errors": "错误日志"
+        "errors": "异常明细"
       },
       "filter": {
         "keyId": "密钥 ID",
@@ -3146,7 +3178,7 @@ export default {
         "format": "格式",
         "errorType": "错误类型",
         "statusCode": "状态码",
-        "streamBroken": "仅流中断",
+        "streamBroken": "本页：有交付标记的非成功记录",
         "all": "全部",
         "reset": "重置"
       },
@@ -3155,7 +3187,7 @@ export default {
         "model": "模型",
         "errorType": "错误类型",
         "statusCode": "状态码",
-        "errorMessage": "错误信息",
+        "errorMessage": "异常信息",
         "commitState": "交付状态",
         "billingTier": "计费档",
         "latency": "延迟",
@@ -3196,7 +3228,7 @@ export default {
       "table": {
         "time": "时间",
         "requests": "请求数",
-        "errors": "错误数",
+        "errors": "非成功（含中止）",
         "promptTokens": "Input",
         "completionTokens": "Output",
         "cacheReadTokens": "缓存读",

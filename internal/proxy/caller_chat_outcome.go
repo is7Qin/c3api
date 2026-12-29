@@ -72,8 +72,8 @@ func chatOutcomeForAbort(base AttemptOutcome, sent bool, u usageTuple, ttft *int
 
 // reportChatOutcome chat 车道的唯一记录点（薄包装：共用体在 reportFormatOutcome，
 // 与 gemini 原生直通车道同源）。
-func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) error {
-	return p.reportFormatOutcome(ctx, domain.FormatOpenAIChat, outcome, sel, reqID, groupID, reqModel, start, f, commit)
+func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState, observation *domain.StreamObservation) error {
+	return p.reportFormatOutcome(ctx, domain.FormatOpenAIChat, outcome, sel, reqID, groupID, reqModel, start, f, commit, observation)
 }
 
 // reportFormatOutcome 客户端协议面的**唯一**尝试记录体（chat 与 gemini 两条原生
@@ -86,7 +86,7 @@ func (p *Proxy) reportChatOutcome(ctx context.Context, outcome AttemptOutcome, s
 // 归因（error_type / status_code / error_message / 健康事件）全部来自 f——出口不再
 // 自拼类别（旧实现把「上游流内声明失败」和「客户端断开」都写成 abort）；commit 是
 // 交付事实（计费资格），由调用方按写出事实给出。
-func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFormat, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState) error {
+func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFormat, outcome AttemptOutcome, sel *api.Selection, reqID string, groupID int64, reqModel string, start time.Time, f streamFailure, commit CommitState, observation *domain.StreamObservation) error {
 	if err := outcome.Validate(); err != nil {
 		return err
 	}
@@ -115,6 +115,7 @@ func (p *Proxy) reportFormatOutcome(ctx context.Context, format domain.RequestFo
 	}
 	l := withCommit(logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), format, status, et, u, start)), commit)
 	l.TTFTMS = outcome.Timing.TTFTMS
+	l.Stream = observation
 	// 中止/失败行必须留因：取归因文本（上游信封原文优先）。成功行 f 为零值 ⇒ NULL。
 	l.ErrorMessage = f.message()
 	// Single owner observation (quality + bounded flow) + health marking; the

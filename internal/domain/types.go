@@ -1021,6 +1021,7 @@ type UsageLog struct {
 	// 客户端取消 / SDK fatal / 循环可见 4xx / 耗尽）。
 	// **err_logs 专属**：usage_logs 没有这一列，字段只在 errlog_repo 的投影里被读。
 	AttemptOrdinal           *int16
+	Stream                   *StreamObservation `json:"-"` // err_logs only; immutable after dispatch
 	LatencyMS                int64
 	TTFTMS                   *int64 // 首 token 时间毫秒；非流式/失败/无首 token 路径 = nil
 	InputTokens              int64  // 输入 token（图片生成含 image input tokens——已并入）

@@ -57,5 +57,8 @@ func (s *Service) QueryErrLogs(ctx context.Context, q inputmodel.ErrLogQuery) ([
 	if err := s.admitLogsWindow(domain.KindErrlogList, q.From, q.To); err != nil {
 		return nil, err
 	}
+	if q.ExcludeAborts && q.ErrorType == string(domain.ErrAbort) {
+		return nil, ErrInvalidInput
+	}
 	return s.store.QueryErrLogs(ctx, q)
 }

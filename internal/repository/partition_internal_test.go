@@ -431,38 +431,30 @@ func TestAttemptLogInsertColumnsMatchColumnDefs(t *testing.T) {
 	}, got, "写点字段投影的落库顺序")
 }
 
-// TestErrLogColumnDefsStopAtBaseline err_logs 的列事实源**冻在 0001**：
-// attempt_ordinal 由 0003 的 ALTER 加（见 migrations_ddl_internal_test.go 的
-// 逐字锚）。往这里追加列会让 0001 重新生成、checksum 漂移 ⇒ 已发布库启动门
-// NotReady；而且「err_logs 的当前形状」会变成两个真相。
+// 0003 的序号、0026 的诊断只由 ALTER 加；不得回流到 0001 生成器输入。
+var errLogAddedColumns = []string{"attempt_ordinal", "stream_signals", "stream_business_bytes", "stream_source_terminal_seen"}
+
 func TestErrLogColumnDefsStopAtBaseline(t *testing.T) {
-	require.NotContains(t, strings.Join(errLogColumnDefs, "\n"), "attempt_ordinal",
-		"0003 加的列不得回流到 0001 的生成器输入（errLogColumnDefs）")
+	for _, col := range errLogAddedColumns {
+		require.NotContains(t, strings.Join(errLogColumnDefs, "\n"), col)
+	}
 }
 
-// TestErrLogEntColumnsCoveredByBaselineAnd0003 方向**反**过来的那条锚：
-// errlog.Columns（ent 真正写得出的列）里除 0003 新增列之外，每一列都必须在
-// 0001 baseline 的 DDL 事实源里。
-//
-// 为什么需要它：上面几条都把 errLogColumnDefs 当成唯一真相，可「ent 能写、DDL
-// 没有」这种漂移只有反方向断言能抓——写入时会静默 42703（列不存在），而所有正向
-// 断言都绿。差集被钉成字面量 {attempt_ordinal}：再给 err_logs 加列必须同时改这里
-// （并说明它属于哪个迁移号），不会「加了字段忘了 ALTER」。
-func TestErrLogEntColumnsCoveredByBaselineAnd0003(t *testing.T) {
+// 反向锚：ent 可能写出的列 = 冻结的 0001 + 各增量迁移的列。
+func TestErrLogEntColumnsCoveredByMigrations(t *testing.T) {
+	require.LessOrEqual(t, len(errlog.Columns)*errLogBatchRows, 65535, "即使全列写入也不能超过 PG 参数上限")
 	baseline := ddlColumnNames(strings.Join(errLogColumnDefs, "\n"))
 	require.NotEmpty(t, baseline)
 	require.Subset(t, errlog.Columns, baseline,
 		"0001 baseline 的每一列 ent 必须都还写得出来（列被删/改名 ⇒ 这里先红）")
 
-	added := make([]string, 0, 2)
+	var added []string
 	for _, col := range errlog.Columns {
 		if !slices.Contains(baseline, col) {
 			added = append(added, col)
 		}
 	}
-	// 0003_attempt_logs.up.sql 的 ALTER 是本清单的唯一合法来源（列的定义与迁移
-	// 文本的逐字锚在 internal/db/migrate/migrations_ddl_internal_test.go）。
-	require.Equal(t, []string{"attempt_ordinal"}, added,
+	require.Equal(t, errLogAddedColumns, added,
 		"ent 比 0001 baseline 多出的列必须逐条登记（每一条都要有对应的迁移）")
 }
 

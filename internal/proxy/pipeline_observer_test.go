@@ -105,10 +105,13 @@ func TestDispatchScopeSize(t *testing.T) {
 	defer d.abandon()
 	ownerBytes := reflect.TypeOf(d).Elem().Size()
 	stateBytes, metaBytes := reflect.TypeFor[attemptState]().Size(), reflect.TypeFor[reqMeta]().Size()
-	t.Logf("owner=%d, attemptState=%d, reqMeta=%d", ownerBytes, stateBytes, metaBytes)
+	sampleBytes := reflect.TypeFor[codexStreamSample]().Size()
+	t.Logf("owner=%d, attemptState=%d, reqMeta=%d, codexStreamSample=%d", ownerBytes, stateBytes, metaBytes, sampleBytes)
 	require.LessOrEqual(t, ownerBytes, uintptr(352))
 	require.LessOrEqual(t, stateBytes, uintptr(136))
 	require.LessOrEqual(t, metaBytes, uintptr(320))
+	// The frame callback captures one heap sample per stream, even on success.
+	require.LessOrEqual(t, sampleBytes, uintptr(160))
 }
 
 type handledPipelineAttempt struct{}

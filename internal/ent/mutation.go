@@ -4522,38 +4522,43 @@ func (m *EmailTemplateMutation) ResetEdge(name string) error {
 // ErrLogMutation represents an operation that mutates the ErrLog nodes in the graph.
 type ErrLogMutation struct {
 	config
-	op                 Op
-	typ                string
-	id                 *int64
-	request_id         *string
-	attempt_ordinal    *int16
-	addattempt_ordinal *int16
-	client_ip          *string
-	group_id           *int64
-	addgroup_id        *int64
-	account_id         *int64
-	addaccount_id      *int64
-	template_id        *int64
-	addtemplate_id     *int64
-	user_id            *int64
-	adduser_id         *int64
-	key_id             *int64
-	addkey_id          *int64
-	model              *string
-	format             *errlog.Format
-	status_code        *int
-	addstatus_code     *int
-	error_type         *string
-	commit_state       *string
-	error_message      *string
-	latency_ms         *int64
-	addlatency_ms      *int64
-	billing_tier       *string
-	created_at         *time.Time
-	clearedFields      map[string]struct{}
-	done               bool
-	oldValue           func(context.Context) (*ErrLog, error)
-	predicates         []predicate.ErrLog
+	op                          Op
+	typ                         string
+	id                          *int64
+	request_id                  *string
+	attempt_ordinal             *int16
+	addattempt_ordinal          *int16
+	client_ip                   *string
+	group_id                    *int64
+	addgroup_id                 *int64
+	account_id                  *int64
+	addaccount_id               *int64
+	template_id                 *int64
+	addtemplate_id              *int64
+	user_id                     *int64
+	adduser_id                  *int64
+	key_id                      *int64
+	addkey_id                   *int64
+	model                       *string
+	format                      *errlog.Format
+	status_code                 *int
+	addstatus_code              *int
+	error_type                  *string
+	commit_state                *string
+	error_message               *string
+	latency_ms                  *int64
+	addlatency_ms               *int64
+	billing_tier                *string
+	created_at                  *time.Time
+	stream_signals              *int16
+	addstream_signals           *int16
+	stream_business_bytes       *int64
+	addstream_business_bytes    *int64
+	stream_source_terminal_seen *bool
+	clearedFields               map[string]struct{}
+	done                        bool
+	oldValue                    func(context.Context) (*ErrLog, error)
+	predicates                  []predicate.ErrLog
 }
 
 var _ ent.Mutation = (*ErrLogMutation)(nil)
@@ -5568,6 +5573,195 @@ func (m *ErrLogMutation) ResetCreatedAt() {
 	m.created_at = nil
 }
 
+// SetStreamSignals sets the "stream_signals" field.
+func (m *ErrLogMutation) SetStreamSignals(i int16) {
+	m.stream_signals = &i
+	m.addstream_signals = nil
+}
+
+// StreamSignals returns the value of the "stream_signals" field in the mutation.
+func (m *ErrLogMutation) StreamSignals() (r int16, exists bool) {
+	v := m.stream_signals
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldStreamSignals returns the old "stream_signals" field's value of the ErrLog entity.
+// If the ErrLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ErrLogMutation) OldStreamSignals(ctx context.Context) (v *int16, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldStreamSignals is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldStreamSignals requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldStreamSignals: %w", err)
+	}
+	return oldValue.StreamSignals, nil
+}
+
+// AddStreamSignals adds i to the "stream_signals" field.
+func (m *ErrLogMutation) AddStreamSignals(i int16) {
+	if m.addstream_signals != nil {
+		*m.addstream_signals += i
+	} else {
+		m.addstream_signals = &i
+	}
+}
+
+// AddedStreamSignals returns the value that was added to the "stream_signals" field in this mutation.
+func (m *ErrLogMutation) AddedStreamSignals() (r int16, exists bool) {
+	v := m.addstream_signals
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearStreamSignals clears the value of the "stream_signals" field.
+func (m *ErrLogMutation) ClearStreamSignals() {
+	m.stream_signals = nil
+	m.addstream_signals = nil
+	m.clearedFields[errlog.FieldStreamSignals] = struct{}{}
+}
+
+// StreamSignalsCleared returns if the "stream_signals" field was cleared in this mutation.
+func (m *ErrLogMutation) StreamSignalsCleared() bool {
+	_, ok := m.clearedFields[errlog.FieldStreamSignals]
+	return ok
+}
+
+// ResetStreamSignals resets all changes to the "stream_signals" field.
+func (m *ErrLogMutation) ResetStreamSignals() {
+	m.stream_signals = nil
+	m.addstream_signals = nil
+	delete(m.clearedFields, errlog.FieldStreamSignals)
+}
+
+// SetStreamBusinessBytes sets the "stream_business_bytes" field.
+func (m *ErrLogMutation) SetStreamBusinessBytes(i int64) {
+	m.stream_business_bytes = &i
+	m.addstream_business_bytes = nil
+}
+
+// StreamBusinessBytes returns the value of the "stream_business_bytes" field in the mutation.
+func (m *ErrLogMutation) StreamBusinessBytes() (r int64, exists bool) {
+	v := m.stream_business_bytes
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldStreamBusinessBytes returns the old "stream_business_bytes" field's value of the ErrLog entity.
+// If the ErrLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ErrLogMutation) OldStreamBusinessBytes(ctx context.Context) (v *int64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldStreamBusinessBytes is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldStreamBusinessBytes requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldStreamBusinessBytes: %w", err)
+	}
+	return oldValue.StreamBusinessBytes, nil
+}
+
+// AddStreamBusinessBytes adds i to the "stream_business_bytes" field.
+func (m *ErrLogMutation) AddStreamBusinessBytes(i int64) {
+	if m.addstream_business_bytes != nil {
+		*m.addstream_business_bytes += i
+	} else {
+		m.addstream_business_bytes = &i
+	}
+}
+
+// AddedStreamBusinessBytes returns the value that was added to the "stream_business_bytes" field in this mutation.
+func (m *ErrLogMutation) AddedStreamBusinessBytes() (r int64, exists bool) {
+	v := m.addstream_business_bytes
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ClearStreamBusinessBytes clears the value of the "stream_business_bytes" field.
+func (m *ErrLogMutation) ClearStreamBusinessBytes() {
+	m.stream_business_bytes = nil
+	m.addstream_business_bytes = nil
+	m.clearedFields[errlog.FieldStreamBusinessBytes] = struct{}{}
+}
+
+// StreamBusinessBytesCleared returns if the "stream_business_bytes" field was cleared in this mutation.
+func (m *ErrLogMutation) StreamBusinessBytesCleared() bool {
+	_, ok := m.clearedFields[errlog.FieldStreamBusinessBytes]
+	return ok
+}
+
+// ResetStreamBusinessBytes resets all changes to the "stream_business_bytes" field.
+func (m *ErrLogMutation) ResetStreamBusinessBytes() {
+	m.stream_business_bytes = nil
+	m.addstream_business_bytes = nil
+	delete(m.clearedFields, errlog.FieldStreamBusinessBytes)
+}
+
+// SetStreamSourceTerminalSeen sets the "stream_source_terminal_seen" field.
+func (m *ErrLogMutation) SetStreamSourceTerminalSeen(b bool) {
+	m.stream_source_terminal_seen = &b
+}
+
+// StreamSourceTerminalSeen returns the value of the "stream_source_terminal_seen" field in the mutation.
+func (m *ErrLogMutation) StreamSourceTerminalSeen() (r bool, exists bool) {
+	v := m.stream_source_terminal_seen
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldStreamSourceTerminalSeen returns the old "stream_source_terminal_seen" field's value of the ErrLog entity.
+// If the ErrLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ErrLogMutation) OldStreamSourceTerminalSeen(ctx context.Context) (v *bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldStreamSourceTerminalSeen is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldStreamSourceTerminalSeen requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldStreamSourceTerminalSeen: %w", err)
+	}
+	return oldValue.StreamSourceTerminalSeen, nil
+}
+
+// ClearStreamSourceTerminalSeen clears the value of the "stream_source_terminal_seen" field.
+func (m *ErrLogMutation) ClearStreamSourceTerminalSeen() {
+	m.stream_source_terminal_seen = nil
+	m.clearedFields[errlog.FieldStreamSourceTerminalSeen] = struct{}{}
+}
+
+// StreamSourceTerminalSeenCleared returns if the "stream_source_terminal_seen" field was cleared in this mutation.
+func (m *ErrLogMutation) StreamSourceTerminalSeenCleared() bool {
+	_, ok := m.clearedFields[errlog.FieldStreamSourceTerminalSeen]
+	return ok
+}
+
+// ResetStreamSourceTerminalSeen resets all changes to the "stream_source_terminal_seen" field.
+func (m *ErrLogMutation) ResetStreamSourceTerminalSeen() {
+	m.stream_source_terminal_seen = nil
+	delete(m.clearedFields, errlog.FieldStreamSourceTerminalSeen)
+}
+
 // Where appends a list predicates to the ErrLogMutation builder.
 func (m *ErrLogMutation) Where(ps ...predicate.ErrLog) {
 	m.predicates = append(m.predicates, ps...)
@@ -5602,7 +5796,7 @@ func (m *ErrLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ErrLogMutation) Fields() []string {
-	fields := make([]string, 0, 17)
+	fields := make([]string, 0, 20)
 	if m.request_id != nil {
 		fields = append(fields, errlog.FieldRequestID)
 	}
@@ -5654,6 +5848,15 @@ func (m *ErrLogMutation) Fields() []string {
 	if m.created_at != nil {
 		fields = append(fields, errlog.FieldCreatedAt)
 	}
+	if m.stream_signals != nil {
+		fields = append(fields, errlog.FieldStreamSignals)
+	}
+	if m.stream_business_bytes != nil {
+		fields = append(fields, errlog.FieldStreamBusinessBytes)
+	}
+	if m.stream_source_terminal_seen != nil {
+		fields = append(fields, errlog.FieldStreamSourceTerminalSeen)
+	}
 	return fields
 }
 
@@ -5696,6 +5899,12 @@ func (m *ErrLogMutation) Field(name string) (ent.Value, bool) {
 		return m.BillingTier()
 	case errlog.FieldCreatedAt:
 		return m.CreatedAt()
+	case errlog.FieldStreamSignals:
+		return m.StreamSignals()
+	case errlog.FieldStreamBusinessBytes:
+		return m.StreamBusinessBytes()
+	case errlog.FieldStreamSourceTerminalSeen:
+		return m.StreamSourceTerminalSeen()
 	}
 	return nil, false
 }
@@ -5739,6 +5948,12 @@ func (m *ErrLogMutation) OldField(ctx context.Context, name string) (ent.Value, 
 		return m.OldBillingTier(ctx)
 	case errlog.FieldCreatedAt:
 		return m.OldCreatedAt(ctx)
+	case errlog.FieldStreamSignals:
+		return m.OldStreamSignals(ctx)
+	case errlog.FieldStreamBusinessBytes:
+		return m.OldStreamBusinessBytes(ctx)
+	case errlog.FieldStreamSourceTerminalSeen:
+		return m.OldStreamSourceTerminalSeen(ctx)
 	}
 	return nil, fmt.Errorf("unknown ErrLog field %s", name)
 }
@@ -5867,6 +6082,27 @@ func (m *ErrLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetCreatedAt(v)
 		return nil
+	case errlog.FieldStreamSignals:
+		v, ok := value.(int16)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetStreamSignals(v)
+		return nil
+	case errlog.FieldStreamBusinessBytes:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetStreamBusinessBytes(v)
+		return nil
+	case errlog.FieldStreamSourceTerminalSeen:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetStreamSourceTerminalSeen(v)
+		return nil
 	}
 	return fmt.Errorf("unknown ErrLog field %s", name)
 }
@@ -5899,6 +6135,12 @@ func (m *ErrLogMutation) AddedFields() []string {
 	if m.addlatency_ms != nil {
 		fields = append(fields, errlog.FieldLatencyMs)
 	}
+	if m.addstream_signals != nil {
+		fields = append(fields, errlog.FieldStreamSignals)
+	}
+	if m.addstream_business_bytes != nil {
+		fields = append(fields, errlog.FieldStreamBusinessBytes)
+	}
 	return fields
 }
 
@@ -5923,6 +6165,10 @@ func (m *ErrLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedStatusCode()
 	case errlog.FieldLatencyMs:
 		return m.AddedLatencyMs()
+	case errlog.FieldStreamSignals:
+		return m.AddedStreamSignals()
+	case errlog.FieldStreamBusinessBytes:
+		return m.AddedStreamBusinessBytes()
 	}
 	return nil, false
 }
@@ -5988,6 +6234,20 @@ func (m *ErrLogMutation) AddField(name string, value ent.Value) error {
 		}
 		m.AddLatencyMs(v)
 		return nil
+	case errlog.FieldStreamSignals:
+		v, ok := value.(int16)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddStreamSignals(v)
+		return nil
+	case errlog.FieldStreamBusinessBytes:
+		v, ok := value.(int64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddStreamBusinessBytes(v)
+		return nil
 	}
 	return fmt.Errorf("unknown ErrLog numeric field %s", name)
 }
@@ -6025,6 +6285,15 @@ func (m *ErrLogMutation) ClearedFields() []string {
 	}
 	if m.FieldCleared(errlog.FieldBillingTier) {
 		fields = append(fields, errlog.FieldBillingTier)
+	}
+	if m.FieldCleared(errlog.FieldStreamSignals) {
+		fields = append(fields, errlog.FieldStreamSignals)
+	}
+	if m.FieldCleared(errlog.FieldStreamBusinessBytes) {
+		fields = append(fields, errlog.FieldStreamBusinessBytes)
+	}
+	if m.FieldCleared(errlog.FieldStreamSourceTerminalSeen) {
+		fields = append(fields, errlog.FieldStreamSourceTerminalSeen)
 	}
 	return fields
 }
@@ -6069,6 +6338,15 @@ func (m *ErrLogMutation) ClearField(name string) error {
 		return nil
 	case errlog.FieldBillingTier:
 		m.ClearBillingTier()
+		return nil
+	case errlog.FieldStreamSignals:
+		m.ClearStreamSignals()
+		return nil
+	case errlog.FieldStreamBusinessBytes:
+		m.ClearStreamBusinessBytes()
+		return nil
+	case errlog.FieldStreamSourceTerminalSeen:
+		m.ClearStreamSourceTerminalSeen()
 		return nil
 	}
 	return fmt.Errorf("unknown ErrLog nullable field %s", name)
@@ -6128,6 +6406,15 @@ func (m *ErrLogMutation) ResetField(name string) error {
 		return nil
 	case errlog.FieldCreatedAt:
 		m.ResetCreatedAt()
+		return nil
+	case errlog.FieldStreamSignals:
+		m.ResetStreamSignals()
+		return nil
+	case errlog.FieldStreamBusinessBytes:
+		m.ResetStreamBusinessBytes()
+		return nil
+	case errlog.FieldStreamSourceTerminalSeen:
+		m.ResetStreamSourceTerminalSeen()
 		return nil
 	}
 	return fmt.Errorf("unknown ErrLog field %s", name)

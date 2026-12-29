@@ -101,6 +101,14 @@ func TestResponsesExitTable(t *testing.T) {
 			require.True(t, handled, "no owner to take a committed heartbeat")
 			require.Equal(t, 1, strings.Count(w.Body.String(), "event: response.failed"))
 			require.Empty(t, f.attempts.snapshot())
+			used, errs := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			require.Empty(t, used)
+			require.Len(t, errs, 1)
+			var terminal *bool // static intercepted the payload before classification
+			if lane == "codex" {
+				terminal = new(false)
+			}
+			requireStreamObservation(t, errs[0], 0, 0, terminal)
 			f.requireReleased(t)
 		})
 	}
@@ -298,8 +306,12 @@ func TestResponsesExitPublishedRefusal(t *testing.T) {
 				if quota {
 					require.Len(t, es, 1)
 					require.Equal(t, 429, es[0].StatusCode)
+					requireStreamObservation(t, es[0], 0, 0, new(false)) // only the loop saw cancellation
 				} else {
 					require.Len(t, es, 2) // fatal audit and exhaustion
+					for _, row := range es {
+						requireStreamObservation(t, row, 64, 0, new(false))
+					}
 					require.True(t, flow.snapshot()[0].AccountFatal)
 					require.False(t, attached, "an already expired bound refusal must not lend a writer to the loop")
 				}
@@ -312,9 +324,11 @@ func TestResponsesExitPublishedRefusal(t *testing.T) {
 			require.Equal(t, 200, es[0].StatusCode)
 			if business {
 				require.Len(t, us, 1)
+				requireStreamObservation(t, es[0], 1|64, len(progressWire(retryDelta)), new(false))
 				requireCommitState(t, es[0], CommitResponseStarted)
 			} else {
 				require.Empty(t, us)
+				requireStreamObservation(t, es[0], 1|64, 0, new(false))
 				requireCommitState(t, es[0], CommitNotSent)
 			}
 		})
@@ -433,6 +447,9 @@ func TestResponsesExitFreeze(t *testing.T) {
 			if status == 503 {
 				require.Nil(t, row.AttemptOrdinal)
 				require.Zero(t, row.AccountID)
+				require.Nil(t, row.Stream)
+			} else {
+				requireStreamObservation(t, row, 0, 0, new(false)) // cancel after classification
 			}
 		})
 	}

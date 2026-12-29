@@ -303,6 +303,10 @@
   队列名额，拿到的提示由 `admissionWait` 持有：同一资源已重试（含仍满）立即结清，不依赖再次
   入队；未消费则转交，不另加位。混合版本的远端归零可能仍需等字段过期；视图变旧本身不发信号，故同步故障时即使
   新请求可以放行，老请求仍可能超时。
+- WS 升级后首个 `client.Read` 返回错误，表示未收到完整首条消息，不代表对端没发过字节。只记本实例自启动累计的
+  `admission` 计数，不受 `UsageCapture` 影响，不造请求、用量、错误或尝试记录。主动取消前采样一次 `Cause`：
+  首读专属 60 秒期限已到 → `ws_first_message_timeout_total`，父上下文结束 → `ws_first_message_context_done_total`，
+  否则 → `ws_first_message_read_error_total`（含读限、关闭）。读成功永不计，空消息和坏 JSON 仍按原校验拒绝。
 - WS 升级后拒绝写错误事件帧，不再写 HTTP。只有真正排队才由 `admission_ws.go` 启动**一个**受监督的
   `client.Reader(ctx)`（入口 ctx，不带等待期限）：空闲断连唤醒取消；遇下一条数据只取消息头，载荷留到 `relayWS` 的
   client-loop 按原类型和 `responsesWSClientReadLimit`（`MaxBodySize` 限于 16–64 MiB）消费，再走原有帧 hook。背压期间不探测排在数据之后的关闭。
@@ -622,6 +626,11 @@
   错误通知、心跳和关闭帧不算业务帧。`commitStateFor` 按实际下行写入判定，不读观察器的类型层占位；
   `null` 和已退役历史值按未知处理，不回填。入口取消在开流前或原生 WS 拨号/首帧的零状态分支记
   499/abort；REST 已开流后走 `streamExitClientCancel` 仍记 200/abort，即使零交付。均不罚号、不重发。
+- **HTTP 流失败诊断不是裁决输入**。`stream_observation.go` 仅取本跳事实：关闭前按已消费的 `ReadErr`
+  确认读来源，终态看原始源完整帧，补写前按原判定点冻结入口、流预算及 `OutputState`（前导不计业务字节）。
+  `handled=false` 走冷 `dispatchHandoff.observation`，随最后真实派发覆盖，不随已提交的 wire 跨跳；仅原判定
+  `clientDisconnected` 可补入口信号，开流前字节和终态未知。`rejectRetry`、成功和入站 WS 不挂 HTTP 诊断。
+  `recordStreamAbort` 的 `stream interrupted` WARN 只带请求 ID 和白名单信号；直接取消不打此 WARN。
 - **私有诊断与公开错误分开**。保留 `callErr` 因果链，不能把它的错误文本或 `lastErrMsg` 当公开兜底。
   规则出口优先用自定义文案；否则按协议使用原状态非零、非账号级终止的真实拒绝或明确的公开协议拒绝。
   无可公开内容时零状态用 `Upstream request failed`，非零用 `upstream rejected request`。

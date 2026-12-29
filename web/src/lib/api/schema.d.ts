@@ -6312,6 +6312,30 @@ export interface components {
              */
             next_cursor: number | null;
         };
+        /** @description 本跳流式失败判定时的观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。 */
+        ErrLogStream: {
+            /** @description 按下列顺序返回；空数组表示没有已确认的已知信号。 */
+            signals: ("request_canceled" | "request_deadline" | "downstream_io_error" | "write_budget_claimed" | "sdk_read_canceled" | "source_read_canceled" | "gateway_budget_expired")[];
+            /**
+             * Format: int64
+             * @description 已写出业务字节（不含前导、心跳及补错），不保证收到；null = 未测量
+             */
+            business_bytes: number | null;
+            /** @description 是否已见完整源终态标记，不表示成功或送达；null = 未知或不适用 */
+            source_terminal_seen: boolean | null;
+        };
+        /** @description 本次流式失败的公开观测。信号可并列，不表示因果或责任；未采集时整个对象缺席。 */
+        UserErrLogStream: {
+            /** @description 按下列顺序返回；空数组表示没有已确认的已知信号。 */
+            signals: ("request_canceled" | "request_deadline" | "downstream_io_error" | "write_interrupted" | "read_canceled" | "time_budget_expired")[];
+            /**
+             * Format: int64
+             * @description 已写出业务字节（不含前导、心跳及补错），不保证收到；null = 未测量
+             */
+            business_bytes: number | null;
+            /** @description 是否已见完整源终态标记，不表示成功或送达；null = 未知或不适用 */
+            source_terminal_seen: boolean | null;
+        };
         /** @description 错误明细审计（err_logs 瘦表：拒绝 + 异常双轨；无 token/价格列） */
         ErrLog: {
             /** Format: int64 */
@@ -6342,6 +6366,7 @@ export interface components {
             ErrorType?: components["schemas"]["ErrorType"];
             /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
+            stream?: components["schemas"]["ErrLogStream"];
             /** @description 管理员诊断（可含上游拒绝详情或出口摘要，写入时脱敏并截断至 500 字符），不是客户端响应；null = 无错误文本 */
             ErrorMessage?: string | null;
             /** Format: int64 */
@@ -6377,6 +6402,7 @@ export interface components {
             ErrorType?: components["schemas"]["ErrorType"];
             /** @description 下游业务交付状态。失败时 not_sent = 未交付业务内容，upstream_responded = 已有响应，未交付业务内容（含仅写出心跳）；两者均不计费，不代表请求未发往上游或未向客户端写出错误。sent_ambiguous / response_started 表示网关已写出业务内容，不保证客户端收到。null 和已退役的历史值均为未知，不回填、不重判 */
             commit_state?: string | null;
+            stream?: components["schemas"]["UserErrLogStream"];
             /** @description 个人可见的错误信息。上游失败按读取时的规则显示公开文案或安全默认值，不回显历史诊断，也不还原当时透传的拒绝原文；本地准入说明保留。null = 无错误文本 */
             ErrorMessage?: string | null;
             /** Format: int64 */
@@ -6388,6 +6414,8 @@ export interface components {
         };
         ErrLogsResponse: {
             rows: components["schemas"]["ErrLog"][];
+            /** @description 仅实际排除中止时返回 true */
+            aborts_excluded?: boolean;
             /**
              * Format: int64
              * @description 下一页游标（本页最后一条 id）；null = 无更多行
@@ -6396,6 +6424,8 @@ export interface components {
         };
         UserErrLogsResponse: {
             rows: components["schemas"]["UserErrLog"][];
+            /** @description 仅实际排除中止时返回 true */
+            aborts_excluded?: boolean;
             /**
              * Format: int64
              * @description 下一页游标（本页最后一条 id）；null = 无更多行
@@ -9247,6 +9277,8 @@ export interface components {
         StatsFrom: string;
         /** @description 绝对窗口上界（不含，RFC3339）。与 from 同生共死：只给一端 → 400 `reason=window_ambiguous`；from 不早于 to → 400 `reason=window_invalid` */
         StatsTo: string;
+        /** @description 排除中止后再分页。与 error_type=abort 同传 true 返回 400；缺省或 false 不排除。 */
+        ExcludeAborts: boolean;
         /**
          * @description 相对窗口（时长串，Go `time.ParseDuration` 形态，如 `24h`/`168h`/`2160h`）。
          *     给出它时**必须**省略 `from`/`to`（同时给出 → 400 `reason=window_ambiguous`）。
@@ -12922,6 +12954,8 @@ export interface operations {
                 format?: components["schemas"]["RequestFormat"];
                 status_code?: number;
                 error_type?: string;
+                /** @description 排除中止后再分页。与 error_type=abort 同传 true 返回 400；缺省或 false 不排除。 */
+                exclude_aborts?: components["parameters"]["ExcludeAborts"];
                 from: string;
                 to: string;
             };
@@ -14389,6 +14423,8 @@ export interface operations {
                 format?: components["schemas"]["RequestFormat"];
                 status_code?: number;
                 error_type?: string;
+                /** @description 排除中止后再分页。与 error_type=abort 同传 true 返回 400；缺省或 false 不排除。 */
+                exclude_aborts?: components["parameters"]["ExcludeAborts"];
                 from: string;
                 to: string;
             };

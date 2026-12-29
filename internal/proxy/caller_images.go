@@ -108,7 +108,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 		// 首帧到达即记录 TTFT（写出前 seam）；每帧按 image 事件提取张数与 image tokens。
 		var ttft *int64
 		var imgCount, imgII, imgIO int64
-		err = sserelay.Relay(ctx, w, resp.Body, sserelay.Config{
+		result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 			Output: out,
 			OnEvent: func(ev sserelay.Event) {
 				if ttft == nil {
@@ -121,6 +121,8 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 				}
 			},
 		})
+		source := sampleStreamSource(result, domain.StreamTerminalUnknown, nil)
+		err = result.Err
 		resp.Body.Close()
 		u := usageTuple{ii: imgII, io: imgIO, calls: imgCount}
 		usage := AttemptUsage{InputTokens: imgII, OutputTokens: imgIO, CallCount: imgCount}
@@ -129,6 +131,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, usage, ttft)
 			if exit == streamExitUncommitted {
+				source.handoff(r.Context(), ctx, out)
 				// 未提交 → pipeline（handled=false，可 failover/写 JSON）；缓冲残余丢弃。
 				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
 				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
@@ -137,14 +140,16 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
 			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			framesSent, writeFailed := out.BusinessFrameSent(), out.WriteFailed()
+			state := out.State()
+			framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
+			observation := source.freeze(r.Context(), ctx, state)
 			if exit == streamExitClientCancel {
 				// 图像流客户端断开不触发健康惩罚；保留已采 usage。
 				outcome := mergeDispatchBase(ctx, imagesOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultClientCancel, 0, CommitResponseStarted, ttft != nil, true, false))
 				p.observeDispatchOutcome(ctx, outcome, nil)
 				l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, logStatusForFailure(f), f.ET, u, start))
 				l.TTFTMS = ttft
-				l.ErrorMessage = f.message()
+				l.ErrorMessage, l.Stream = f.message(), observation
 				// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 				// clientCancel 由出口归因派生（0a）。
 				p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
@@ -167,7 +172,7 @@ func (c *imagesCaller) Call(ctx context.Context, w http.ResponseWriter, r *http.
 			p.observeDispatchOutcome(ctx, outcome, timeoutHealth(f, framesSent))
 			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIImages, logStatusForFailure(f), f.ET, u, start))
 			l.TTFTMS = ttft
-			l.ErrorMessage = f.message()
+			l.ErrorMessage, l.Stream = f.message(), observation
 			// 交付事实（唯一折算入口）：framesSent/writeFailed 取补写前快照，
 			// clientCancel 由出口归因派生（0b/0c）。
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))

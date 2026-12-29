@@ -406,9 +406,10 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 // RelayResult 的 Err 与 Relay 返回值相同。ReadErr 只记录实际消费的 src.Read
 // 非 EOF 错误，即便被遮蔽；处理同批数据时提早退出，不认领尚未消费的后缀错误。
 type RelayResult struct {
-	Err, ReadErr error
-	Through      bool // a WriteThrough actually flushed, even if a later event failed
-	PreludeLimit bool // only the local pending queue, not a reader or callback error
+	Err, ReadErr       error
+	Through            bool // a WriteThrough actually flushed, even if a later event failed
+	PreludeLimit       bool // only the local pending queue, not a reader or callback error
+	PayloadIntercepted bool // FailOnErrorPayload actually stopped a frame
 }
 
 // RelayWithResult 与 Relay 共用同一次中继，另返回直接读因。
@@ -530,6 +531,7 @@ func (r *relay) run(borrow context.Context) error {
 		// 错误路径的残余字节由 Relay 归还池时统一丢弃（既有语义）。
 		if r.cfg.FailOnErrorPayload {
 			if pe := AsPayloadError(raw); pe != nil {
+				r.result.PayloadIntercepted = true
 				if len(raw.Data) > payloadParseMax && r.cfg.OnLargeErrorPayload != nil {
 					r.cfg.OnLargeErrorPayload(raw.Data)
 				}

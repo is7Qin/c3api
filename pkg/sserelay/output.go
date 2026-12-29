@@ -85,7 +85,10 @@ const (
 type OutputState struct {
 	Delivery                  Delivery
 	WriteFailed, SelfCanceled bool
+	DownstreamIOError         bool // 实际写或刷新失败，不含合成的写超时
+	WriteBudgetClaimed        bool // watcher 赢得本次连续写；可与真实写错并存
 	IOErr                     error
+	BusinessBytes             int64 // 底层 writer 实际接受的业务段字节，不含前导和信封
 }
 
 // Output 是统一下行 owner：持真实 wire、唯一串行锁与自有写缓冲，负责完整帧
@@ -101,8 +104,8 @@ type Output struct {
 
 	mu               sync.Mutex
 	state            OutputState
-	segment          Delivery    // 待 wire flush 的唯一类别（含绕过 bufio 的大帧）
 	pending          int         // 同类阈值累计；首业务即时 flush 不清零
+	segment          Delivery    // 待 wire flush 的唯一类别（含绕过 bufio 的大帧）
 	finished         bool        // 禁一切写
 	released         bool        // 已归还池（Release 幂等）
 	emptyHeartbeat   bool        // 心跳只写空分隔符
@@ -294,10 +297,11 @@ func (o *Output) endWriteLocked(err *error) {
 		}
 	} else {
 		// 即便 Write/Flush 晚到成功或已看到 watcher 发出的取消，也是写超时。
-		// 但不能覆盖 writer 自己返回的真实错误。
+		// 但不能覆盖 writer 自己返回的真实错误；两种证据可并存。
+		o.state.WriteBudgetClaimed = true
 		if !o.state.WriteFailed {
 			*err = context.DeadlineExceeded
-			o.failLocked(*err)
+			o.failLocked(*err, false)
 		}
 		o.inFlight.Store(0)
 	}
@@ -347,7 +351,7 @@ func (o *Output) WriteFrame(frame []byte) (ok bool, err error) {
 	if !mayWrite && o.segment == DeliveryBusiness {
 		_, err = o.bufferLocked(frame)
 		if err != nil {
-			o.failLocked(err)
+			o.failLocked(err, true)
 		}
 		return err == nil, err
 	}
@@ -449,7 +453,7 @@ func (o *Output) writeHeartbeatLocked() (err error) {
 	}
 	o.segment = DeliveryEnvelope
 	if _, err := o.bw.WriteString(frame); err != nil {
-		o.failLocked(err)
+		o.failLocked(err, true)
 		return err
 	}
 	return o.flushLocked(false)
@@ -713,18 +717,19 @@ func (o *Output) WriteFailed() bool { return o.State().WriteFailed }
 // SelfCanceled 区分写失败引发的取消与客户端先取消。
 func (o *Output) SelfCanceled() bool { return o.State().SelfCanceled }
 
-// IOErr 返回首个真实 I/O 错误（若有）。
+// IOErr 返回首个写失败（含写预算认领时合成的超期错误）。
 func (o *Output) IOErr() error { return o.State().IOErr }
 
-// failLocked 记录首个 I/O 错误、置 writeFailed 并取消上游 ctx。selfCanceled
+// failLocked 记录首个写失败、置 writeFailed 并取消上游 ctx。selfCanceled
 // 语义不依赖 cancel 是否非 nil：只要写失败发生在 ctx 仍存活（或 ctx 未知）时，
 // 即视为「Output 自身引发的写失败」（区别于客户端先取消），据此 Relay 可安全
 // 优先返回保存的 I/O 错而无需等待 cancel 回灌。须持 mu。
-func (o *Output) failLocked(err error) {
+func (o *Output) failLocked(err error, downstreamIO bool) {
 	if o.state.WriteFailed {
 		return
 	}
 	o.state.WriteFailed = true
+	o.state.DownstreamIOError = downstreamIO
 	o.state.IOErr = err
 	if o.inFlight.Load() == writeClaimed {
 		o.state.SelfCanceled = true // watcher owns cancellation at the claim, not on write return
@@ -789,7 +794,11 @@ func (o *Output) appendLocked(frame []byte, kind Delivery) error {
 // 单一类别下，真正接受量 = 操作前缓冲 + 当次接受 − 操作后缓冲。
 // 隐式 flush 即使未接受新帧（n == 0）也可能已送出旧字节；先结算再处理错误。
 func (o *Output) settleWireLocked(total int, err error) error {
-	if total > o.bw.Buffered() {
+	buffered := o.bw.Buffered()
+	if total > buffered {
+		if o.segment == DeliveryBusiness {
+			o.state.BusinessBytes += int64(total - buffered)
+		}
 		if o.through {
 			o.tailIdle.Store(true)
 		}
@@ -799,7 +808,7 @@ func (o *Output) settleWireLocked(total int, err error) error {
 		}
 	}
 	if err != nil {
-		o.failLocked(err)
+		o.failLocked(err, true)
 	}
 	return err
 }
@@ -862,7 +871,7 @@ func (o *Output) flushWireLocked(finalError bool) (bool, error) {
 		o.tailIdle.Store(true)
 	}
 	if err != nil && err != http.ErrNotSupported {
-		o.failLocked(err)
+		o.failLocked(err, true)
 		return false, err
 	}
 	if finalError && err == nil {

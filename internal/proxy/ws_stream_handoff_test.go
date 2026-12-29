@@ -359,7 +359,15 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	require.Equal(t, ResultFailed, obs[0].Result)
 	require.Len(t, us, wantSecond)
 	require.Len(t, es, audit+1-wantSecond)
+	var mask domain.StreamSignals
+	if expire && !heartbeat {
+		mask = 64 // fired before handoff, independent of the wire setter
+	}
+	for _, row := range us {
+		require.Nil(t, row.Stream, "success must not inherit an earlier attempt")
+	}
 	for _, row := range es {
+		requireStreamObservation(t, row, mask, 0, new(false))
 		require.Equal(t, attempts[0].RequestID, row.RequestID)
 		require.Equal(t, probe.firstID, row.AccountID)
 		require.Equal(t, new(int16(1)), row.AttemptOrdinal)

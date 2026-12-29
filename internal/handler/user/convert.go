@@ -172,6 +172,16 @@ func (h *UserAPI) toAPIErrLog(l *domain.UsageLog) UserErrLog {
 	if l.BillingTier != "" {
 		e.BillingTier = &l.BillingTier
 	}
+	if s := l.Stream; s != nil {
+		names := s.Signals.PublicNames()
+		e.Stream = &UserErrLogStream{Signals: make([]UserErrLogStreamSignals, len(names)), SourceTerminalSeen: s.SourceTerminal.Bool()}
+		for i, name := range names {
+			e.Stream.Signals[i] = UserErrLogStreamSignals(name)
+		}
+		if s.BytesKnown {
+			e.Stream.BusinessBytes = &s.BusinessBytes
+		}
+	}
 	return e
 }
 
