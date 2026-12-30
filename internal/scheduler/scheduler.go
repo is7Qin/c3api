@@ -1272,8 +1272,9 @@ func RuleKindOf(httpStatus int) rule.Kind {
 // （true = 命中规则有惩罚动作——Throttle 或 FailAccount，应投递
 // MarkResult 让 worker 精确应用——含窗口条件规则的"可能命中"保守判定）。
 // 头透传与 kind 解耦：ResponseCode==nil 且上游带 Retry-After/X-Retry-After 才透，否则不透不伪造。
+// default429 仅标记首中规则与 seed-429 完全等价，不改变 punish。
 // 在途账号可能已被移除；缺视图或缺账号沿用规则未命中的安全默认。
-func (s *Scheduler) Classify(ev rule.Event) (then domain.RuleThen, punish bool) {
+func (s *Scheduler) Classify(ev rule.Event) (then domain.RuleThen, punish bool, default429 bool) {
 	v := s.view.Load()
 	if v == nil || v.StaticView() == nil {
 		return rule.Unmatched(ev.Kind)
@@ -1285,7 +1286,7 @@ func (s *Scheduler) Classify(ev rule.Event) (then domain.RuleThen, punish bool) 
 	av := a.static.Load() // 静态字段视图一次取用（评审 Critical 修复）
 	ev.TemplateID = av.acc.TemplateID
 	ev.GroupID = groupIDPtr(av.eventGID())
-	return s.rule.Classify(ev)
+	return s.rule.ClassifyWithDefault429(ev)
 }
 
 func groupIDPtr(gid int64) *int64 {

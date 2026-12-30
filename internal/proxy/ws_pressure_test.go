@@ -1099,7 +1099,7 @@ func TestWSPressureHandoffOwner(t *testing.T) {
 			old := withRetryAdvice(domain.ErrUpstreamBackpressure, sdkbridge.RetryAdvice{Forbidden: true})
 			var raw error = old
 			if lane != "static" { // nested historical proofs cannot authorize the new reader
-				raw = &attemptRetryFailure{error: old, advice: sdkbridge.RetryAdvice{Unsent: true}}
+				raw = &attemptRetryFailure{error: old, evidence: recoveryEvidence{unsent: true}}
 			}
 			var calls int
 			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {

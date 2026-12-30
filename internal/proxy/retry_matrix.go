@@ -15,28 +15,30 @@ const (
 	recoveryRevised // Previous with a changed input, never a replay
 )
 
-// Only an explicit unsent refusal can allow the same input on Previous.
-// A missing upstream status is not such evidence.
+// A direct capacity rejection is independent of the SDK's unsent proof.
 type recoveryEvidence struct {
 	notBefore                 time.Time
 	unsent, veto, invalidHint bool
+	capacityRefusal           bool
 }
 
 type recoveryInput struct {
-	outcome                   AttemptOutcome
-	evidence                  recoveryEvidence
-	now                       time.Time
-	remaining                 int
-	classified, punish        bool // original rejection rule verdict
-	restrictedUsed            bool
-	canRevise, correctionUsed bool
-	canceled, committed       bool
-	bound                     bool // response bytes disclosed; distinct from an HTTP heartbeat
+	outcome                        AttemptOutcome
+	evidence                       recoveryEvidence
+	now                            time.Time
+	remaining                      int
+	classified, punish, default429 bool           // original rejection rule verdict
+	capacityHop                    recoveryTarget // actual successor of a capacity decision
+	restrictedUsed                 bool
+	canRevise, correctionUsed      bool
+	canceled, committed            bool
+	bound                          bool // response bytes disclosed; distinct from an HTTP heartbeat
 }
 
 type recoveryDecision struct {
 	first, onExhausted, waitBefore recoveryTarget
 	consumeRestricted              bool
+	capacity                       bool
 	earliest                       time.Time // zero with a wait target selects the default delay
 }
 
@@ -56,6 +58,32 @@ func decideRecovery(in recoveryInput) recoveryDecision {
 	}
 	if !CanRetry(in.outcome.CallerCategory, in.outcome) {
 		return recoveryDecision{}
+	}
+	// Only consecutive refusals of the original, untouched input get A→A→B.
+	// A new rule can punish a successor but cannot extend or cancel this bound.
+	o := &in.outcome
+	if in.evidence.capacityRefusal && o.HTTPStatus == http.StatusTooManyRequests && in.classified &&
+		!in.committed && !in.correctionUsed && !o.AccountFatal && !o.localPressure && o.Usage == (AttemptUsage{}) && o.Timing.TTFTMS == nil {
+		future := in.evidence.notBefore.After(in.now)
+		switch {
+		case in.capacityHop == recoveryNext:
+			return recoveryDecision{}
+		case in.capacityHop == recoveryPrevious:
+			if in.evidence.invalidHint || future {
+				return recoveryDecision{}
+			}
+			return recoveryDecision{first: recoveryNext, capacity: true}
+		case o.Ordinal == 1 && !in.restrictedUsed && (!in.punish || in.default429):
+			if in.evidence.invalidHint {
+				return recoveryDecision{}
+			}
+			d := recoveryDecision{first: recoveryPrevious, waitBefore: recoveryPrevious, onExhausted: recoveryNext,
+				consumeRestricted: true, capacity: true}
+			if future {
+				d.earliest = in.evidence.notBefore
+			}
+			return d
+		}
 	}
 	d := recoveryDecision{first: recoveryNext}
 	if !in.evidence.unsent {

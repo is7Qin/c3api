@@ -35,9 +35,9 @@ func TestRecoveryWaitKeepsEarlierDeadline(t *testing.T) {
 		sel.Handle.Release()
 		prior := start.Add(4 * time.Second)
 		st := attemptState{retryDeadline: &prior}
-		ok, local := f.waitRetry(ctx, r, &st, "gpt-4o", scheduler.PreviousTarget(&plan), start, start.Add(2*time.Second))
+		wait, local := f.waitRetry(ctx, r, &st, "gpt-4o", scheduler.PreviousTarget(&plan), start, recoveryDecision{earliest: start.Add(2 * time.Second)})
 		require.Nil(t, local)
-		require.True(t, ok)
+		require.Equal(t, retryWaitReady, wait)
 		require.Equal(t, prior, *st.retryDeadline)
 		requireGateDepth(t, f.Proxy, 0, 0)
 	})

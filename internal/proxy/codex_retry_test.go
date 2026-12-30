@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
@@ -80,8 +81,19 @@ func newRetryFixture(t testing.TB, rt http.RoundTripper, transport domain.CodexR
 
 func newRetryFixtureWithProxy(t testing.TB, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, proxy *domain.Proxy, rules ...domain.Rule) *retryFixture {
 	t.Helper()
-	require.NotNil(t, rt)
+	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
+	for _, r := range rules {
+		_, err := store.CreateRule(t.Context(), r)
+		require.NoError(t, err)
+	}
 	f := &retryFixture{}
+	f.setupRetry(t, rt, transport, n, proxy, rule.New(rule.Config{}, store, nil, &f.health, nil))
+	return f
+}
+
+func (f *retryFixture) setupRetry(t testing.TB, rt http.RoundTripper, transport domain.CodexResponsesTransport, n int, proxy *domain.Proxy, re *rule.RuleEngine) {
+	t.Helper()
+	require.NotNil(t, rt)
 	tpl := &domain.Template{ID: 1, Name: "codex", CredentialType: credential.TypeCodexOAuth, CodexResponsesTransport: transport,
 		SupportedFormats: []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS}, Models: []string{"gpt-4o"}}
 	var ids []int64
@@ -91,12 +103,6 @@ func newRetryFixtureWithProxy(t testing.TB, rt http.RoundTripper, transport doma
 		f.accounts = append(f.accounts, &domain.Account{ID: id, TemplateID: 1, Template: tpl, Enabled: true, LifecycleRevision: 1, IdentityRevision: 1, FailureEpoch: 1, MaxConcurrency: 1,
 			Ext: codexWSExt(id, fmt.Sprintf("test-%d", id), fmt.Sprintf("fixture-%d", id))})
 	}
-	store := &fakeRuleStore{rules: map[int64]domain.Rule{}, next: 1}
-	for _, r := range rules {
-		_, err := store.CreateRule(t.Context(), r)
-		require.NoError(t, err)
-	}
-	re := rule.New(rule.Config{}, store, nil, &f.health, nil)
 	require.NoError(t, re.Reload(t.Context()))
 	pool := testEgressPool(rt)
 	f.bpsTable = sdkbridge.NewBPSClientTable(pool)
@@ -137,7 +143,6 @@ func newRetryFixtureWithProxy(t testing.TB, rt http.RoundTripper, transport doma
 	pinWSRoute(f.Proxy, ids...)
 	f.key("ck-1", 1)
 	f.SetAttemptLogs(&f.attempts)
-	return f
 }
 
 func (f *retryFixture) serve(r *http.Request) *httptest.ResponseRecorder {
@@ -1513,6 +1518,14 @@ func TestCodexRetryWSDialBudget(t *testing.T) {
 // Admission's single Reader may finish during the first dial. A failed read
 // stops migration, while an already queued message belongs to the relay.
 func TestCodexRetryImmediateWSReader(t *testing.T) {
+	testImmediateWSReader(t, false)
+}
+
+func TestCapacityImmediateWSReader(t *testing.T) {
+	testImmediateWSReader(t, true)
+}
+
+func testImmediateWSReader(t *testing.T, full bool) {
 	for _, successor := range []bool{false, true} {
 		t.Run(fmt.Sprintf("successor=%t", successor), func(t *testing.T) {
 			up, ws := newCodexWSUpstream(t, nil, 2)
@@ -1529,6 +1542,9 @@ func TestCodexRetryImmediateWSReader(t *testing.T) {
 						case <-r.Context().Done():
 							return nil, r.Context().Err()
 						}
+					}
+					if full {
+						return capacityReply(r, capacityBody, ""), nil
 					}
 					return retryRefusal(r, ""), nil
 				}
@@ -1548,11 +1564,19 @@ func TestCodexRetryImmediateWSReader(t *testing.T) {
 				t.Fatal("first dial did not start")
 			}
 			second.Handle.Release()
+			var ticket *admission.Ticket
+			if full {
+				ticket = f.waiting.Begin(1, 1, 1, 1, 17)
+				require.NotNil(t, ticket)
+			}
 			if !successor {
 				_ = client.CloseNow()
 				waitAdmissionWSDone(t, pending.done)
 				require.Error(t, pending.err)
 				waitAdmissionWSDone(t, done)
+				if full {
+					ticket.Close()
+				}
 				require.EqualValues(t, 1, calls.Load())
 				require.Empty(t, ws.framesSnapshot())
 				f.drain(t, 1, 499)
@@ -1566,6 +1590,11 @@ func TestCodexRetryImmediateWSReader(t *testing.T) {
 			require.Contains(t, frames[5], "response.completed")
 			_ = client.Close(websocket.StatusNormalClosure, "")
 			waitAdmissionWSDone(t, done)
+			if full {
+				ticket.Close()
+				f.requireReleased(t)
+				requireCapacityHealth(t, f)
+			}
 			require.EqualValues(t, 2, calls.Load())
 			sent := ws.framesSnapshot()
 			require.Len(t, sent, 2)

@@ -866,6 +866,36 @@ func TestRuleKindOf(t *testing.T) {
 	}
 }
 
+func TestCapacitySeed429(t *testing.T) {
+	s := newTestSchedulerStatic(t, []*domain.Account{acc(1, tpl(1, domain.FormatOpenAIResponses, []string{"m"}), 1)})
+	_, punish, default429 := s.Classify(rule.Event{AccountID: 1, Kind: rule.Kind5xx})
+	require.True(t, punish)
+	require.False(t, default429)
+	for _, tc := range []struct {
+		name string
+		s    *Scheduler
+		id   int64
+		seed bool
+	}{
+		{"seeded", s, 1, true},
+		{"missing view", &Scheduler{}, 1, false},
+		{"missing account", s, 999, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			then, punish, default429 := tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.Kind429, HTTPStatus: new(429)})
+			require.Equal(t, tc.seed, default429)
+			require.Equal(t, tc.seed, punish)
+			if tc.seed {
+				require.NotNil(t, then.Throttle)
+				require.Nil(t, then.ResponseCode)
+				require.Equal(t, new("rate limited"), then.CustomMessage)
+			} else {
+				require.Equal(t, domain.RuleThen{ResponseCode: new(502), CustomMessage: new("upstream rejected request")}, then)
+			}
+		})
+	}
+}
+
 // TestSchedulerClassify scheduler.Classify 包装：快照取 TemplateID/GroupID 后
 // 委托引擎；快照缺席或账号已移除不能授权透传，也不能惩罚。
 func TestSchedulerClassify(t *testing.T) {
@@ -894,12 +924,12 @@ func TestSchedulerClassify(t *testing.T) {
 	require.NoError(t, s.reload(context.Background()))
 
 	// 400 → 全透
-	then, pu := s.Classify(rule.Event{AccountID: 1, Kind: rule.Kind4xx, HTTPStatus: &http400})
+	then, pu, _ := s.Classify(rule.Event{AccountID: 1, Kind: rule.Kind4xx, HTTPStatus: &http400})
 	require.Nil(t, then.ResponseCode)
 	require.Nil(t, then.CustomMessage)
 	require.False(t, pu)
 	// 401 → punish（throttle），ResponseCode 502 覆写
-	then, pu = s.Classify(rule.Event{AccountID: 1, Kind: rule.Kind4xx, HTTPStatus: &http401})
+	then, pu, _ = s.Classify(rule.Event{AccountID: 1, Kind: rule.Kind4xx, HTTPStatus: &http401})
 	require.NotNil(t, then.ResponseCode)
 	require.Equal(t, 502, *then.ResponseCode)
 	require.True(t, pu)
@@ -912,13 +942,13 @@ func TestSchedulerClassify(t *testing.T) {
 		{"missing account", s, 999},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			then, punish := tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.Kind4xx, HTTPStatus: &http401})
+			then, punish, _ := tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.Kind4xx, HTTPStatus: &http401})
 			require.NotNil(t, then.ResponseCode)
 			require.Equal(t, 502, *then.ResponseCode)
 			require.NotNil(t, then.CustomMessage)
 			require.Equal(t, "upstream rejected request", *then.CustomMessage)
 			require.False(t, punish)
-			then, punish = tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.KindOK})
+			then, punish, _ = tc.s.Classify(rule.Event{AccountID: tc.id, Kind: rule.KindOK})
 			require.Empty(t, then)
 			require.False(t, punish)
 		})

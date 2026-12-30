@@ -121,8 +121,9 @@ const (
 	// responses_exit.go: shared direct stream exit and dispatch receipt.
 	// responses_prelude.go: frame-local disclosure and opening checks, no lease.
 	// stream_observation.go: scalar HTTP error details, no lease.
+	// codexCapacityRefusal 只读本跳 *api.Selection 的凭据面与传输方式，不涉及句柄或租约释放。
 	datapathScanFiles     = 79
-	datapathContractSites = 109
+	datapathContractSites = 110
 	// Release and abandon the successor if an idle review wire cannot be reclaimed.
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47

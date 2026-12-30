@@ -274,6 +274,28 @@ func (s wsPressure) diagnostic(msg string) string {
 	return domain.TruncateErrMsg(fmt.Sprintf("%s (%s wait_ms=%d)", msg, s.reason, s.wait.Milliseconds()))
 }
 
+// Only a live call can attest this refusal. A selected WS transport can also
+// issue a POST: use this dispatch's synchronous event, not the sampled WARN.
+func codexCapacityRefusal(ctx context.Context, sel *api.Selection, err error, entry sdkbridge.ResponsesEntrypoint) bool {
+	if sel.CredentialType.UpstreamFace() != credential.FaceCodexBackend {
+		return false
+	}
+	var fallback sdkbridge.WSFallbackEvent
+	transport := sel.CodexResponsesTransport
+	if entry == sdkbridge.WSDial {
+		transport = domain.CodexResponsesTransportWS
+	} else if transport == domain.CodexResponsesTransportWS {
+		if d := dispatchFromContext(ctx); d != nil {
+			fallback = d.wsFallback
+		}
+	}
+	if !sdkbridge.ResponsesCapacityRefusal(err, entry, transport, fallback) || ctx.Err() != nil {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Now().Before(deadline)
+}
+
 // Read advice and any correction from the direct bridge handoff before
 // narrowing an event to its selected diagnostic or exposing an HTTP body.
 func codexCallFailure(ctx context.Context, err error) (error, sdkbridge.RetryAdvice, sdkbridge.InputCorrection, sdkbridge.QuotaRejection) {
@@ -406,6 +428,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		// 网关预算到期（UpstreamTimeout 哨兵）⇒ 错误带标记，pipeline 零状态归类
 		// 判成 timeout；客户端自己的 deadline/取消不带此标记（§3.1）。
+		capacity := codexCapacityRefusal(ctx, sel, err, sdkbridge.RESTNonstream)
 		err, advice, correction, quota := codexCallFailure(ctx, err)
 		code := statusOf(err)
 		err = markGatewayBudget(ctx, err)
@@ -415,7 +438,7 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		}
 		rb, err := codexAttemptFailure(err, advice, quota)
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
-		return code, rb, false, withCodexCorrection(ctx, responseDelivery{}, err, advice, correction)
+		return code, rb, false, withCodexRecovery(ctx, responseDelivery{}, err, advice, correction, capacity)
 	}
 	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
 	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
@@ -614,7 +637,7 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 			d.ensureHandoff().recognized = true
 		}
 		rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
-		return e.status, rb, false, withCodexCorrection(ctx, delivery, err, e.advice, e.correction)
+		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, false)
 	}
 	ret := e.receipt(route)
 	ret.writeBlocked = ret.activeWrite() && (e.gatewayExpired || ctx.Err() != nil)
@@ -713,6 +736,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
+		capacity := codexCapacityRefusal(ctx, sel, err, sdkbridge.RESTStream)
 		err, advice, correction, quota := codexCallFailure(ctx, err)
 		code := streamUpstreamStatus(statusOf(err))
 		err = markGatewayBudget(ctx, err)
@@ -722,7 +746,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		}
 		rb, err := codexAttemptFailure(err, advice, quota)
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
-		return code, rb, false, withCodexCorrection(ctx, delivery, err, advice, correction)
+		return code, rb, false, withCodexRecovery(ctx, delivery, err, advice, correction, capacity)
 	}
 	upstream := streamBodyOwner{resp.Body}
 	defer upstream.close()

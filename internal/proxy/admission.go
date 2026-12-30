@@ -112,6 +112,7 @@ func (s *AdmissionStats) Stats() any {
 
 // StopAdmission 在 HTTP 排空前停止接收等待者并唤醒所有已停泊的请求。
 func (p *Proxy) StopAdmission() {
+	p.admissionStopped.Store(true)
 	if p.waiting != nil {
 		p.waiting.Stop()
 	}
