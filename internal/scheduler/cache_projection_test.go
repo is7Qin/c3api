@@ -6,6 +6,8 @@ import (
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/is7qin/c3api/internal/domain"
 )
 
 func TestCacheProjectionRing(t *testing.T) {
@@ -60,12 +62,12 @@ func TestCacheProjectionRing(t *testing.T) {
 func projectionFacts(names []string) []compilerCandidateFacts {
 	facts := make([]compilerCandidateFacts, len(names))
 	for i, name := range names {
-		facts[i].accountID = int64(i + 1)
-		facts[i].static = &snapshotStatic{}
-		facts[i].static.acc.ID = facts[i].accountID
+		acc := domain.Account{ID: int64(i + 1)}
 		if name != "" {
-			facts[i].static.acc.CacheDomain = &name
+			acc.CacheDomain = &name
 		}
+		facts[i].accountID = acc.ID
+		facts[i].static = newSnapshotStatic(acc, nil, nil, directEgress(), nil)
 	}
 	return facts
 }
