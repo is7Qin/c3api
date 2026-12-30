@@ -355,8 +355,13 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 			out.Finish()
 		}
 		upstream.close()
-		// A flushed target survives gateway timeout, not ingress loss or write failure.
-		if err != nil && canSettleConvertedTail(result.Through, err) {
+		// A clean Responses tail can first lose ingress during Close. The
+		// sealed Output is still leased; snapshot only that new failure.
+		if err == nil && target == domain.FormatOpenAIResponses && result.Through && r.Context().Err() != nil {
+			facts = directResponseExit(out, result, nil)
+		}
+		if canSettleConvertedTail(facts.through, err) {
+			facts.otherSource = target != domain.FormatOpenAIResponses
 			facts.finishRead(ctx, r.Context())
 			err = facts.err
 		}

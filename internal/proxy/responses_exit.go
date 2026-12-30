@@ -35,6 +35,7 @@ type responseExitFacts struct {
 	wsRefusal, ingressDeadline, verifiedReject bool
 	stopped                                    deliveryStop // observed before Close; never inferred from a later cancellation
 	denied, generated, stream                  bool         // admission facts, independent of source diagnostics
+	otherSource                                bool         // non-Responses conversions also settle trailing read errors
 }
 
 type deliveryStop uint8
@@ -177,7 +178,13 @@ func (f *responseExitFacts) sampleEnd(ctx, ingress context.Context) {
 	}
 	ended := ctx.Err() != nil
 	f.gatewayExpired = ended && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
-	f.clientEnded = !f.gatewayExpired && (ingress.Err() != nil || ended && !f.state.SelfCanceled)
+	if f.gatewayExpired {
+		// Neither a late budget nor a rejection discarded after a flushed
+		// Responses terminal can hide ingress loss during Close.
+		f.clientEnded = f.through && !f.otherSource && !f.state.WriteFailed && ingress.Err() != nil
+		return
+	}
+	f.clientEnded = ingress.Err() != nil || ended && !f.state.SelfCanceled
 }
 
 func (f responseExitFacts) localExit() streamExitKind {

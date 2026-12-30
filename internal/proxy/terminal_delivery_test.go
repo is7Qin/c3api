@@ -32,12 +32,23 @@ func terminalReadError(raw string) io.Reader {
 // ownership boundary even when the client never saw the last frame.
 func terminalFixture(t *testing.T, provider string, src io.Reader) (*retryFixture, *healthReadback, *int) {
 	t.Helper()
+	return terminalCloseFixture(t, provider, src, nil)
+}
+
+func terminalCloseFixture(t *testing.T, provider string, src io.Reader, onClose func(context.Context)) (*retryFixture, *healthReadback, *int) {
+	t.Helper()
 	calls, closes := 0, 0
 	rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
 		_ = r.Body.Close()
 		calls++
-		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
-			Body: quotaCloseBody{src, func() { closes++ }}}, nil
+		body := quotaCloseBody{src, func() {
+			closes++
+			if onClose != nil {
+				require.Equal(t, http.MethodPost, r.Method)
+				onClose(r.Context())
+			}
+		}}
+		return &http.Response{Request: r, StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}, nil
 	})
 	t.Cleanup(func() { require.Equal(t, 1, calls); require.Equal(t, 1, closes) })
 	if provider == "review" {
@@ -247,6 +258,154 @@ func TestResponsesTerminalDeadlineOwner(t *testing.T) {
 						require.Equal(t, owner == "reader", stage == 0)
 					}
 				})
+			}
+		}
+	}
+}
+
+// A successful terminal flush proves delivery, not that ingress survives Close.
+// Expiring the gateway child first must not hide the later request signal.
+func TestResponsesTerminalCloseOwner(t *testing.T) {
+	raw := sseData("", t6RespDelta) + sseData("", t6RespDone)
+	terminal := map[domain.ProtocolConvert]string{
+		"":                                 `"type":"response.completed"`,
+		domain.ProtocolConvertChatToResp:   "data: [DONE]",
+		domain.ProtocolConvertMessToResp:   "event: message_stop",
+		domain.ProtocolConvertGeminiToResp: `"finishReason":"STOP"`,
+	}
+	type closeCase struct {
+		name          string
+		read, ingress error
+		gateway       bool
+		wantAbort     domain.StreamSignals
+	}
+	run := func(t *testing.T, provider string, lane rejectionLane, tc closeCase, suffix string) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		caller, h := &reviewCaller{}, &terminalHandle{}
+		w := &reviewReceiptWriter{ResponseRecorder: httptest.NewRecorder()}
+		var wire string
+		// Install the Step spy after the real review lookup, before a rejection
+		// can stop the reader. It must arrive in the read after the terminal.
+		tail := strings.NewReader(suffix)
+		src := io.MultiReader(strings.NewReader(raw), terminalTail(func() error {
+			require.Equal(t, 2, w.flushes)
+			h.SelectionHandle, caller.sel.Handle = caller.sel.Handle, h
+			return tc.read
+		}), tail)
+		if suffix != "" && (provider != "static" || lane.dir == "") {
+			// The direct payload gate and SDK reject here; a mapper alone can drop it.
+			src = io.MultiReader(src, terminalTail(func() error {
+				t.Fatal("read past the rejection")
+				return io.EOF
+			}))
+		}
+		f, hr, closes := terminalCloseFixture(t, provider, src, func(budget context.Context) {
+			require.Zero(t, tail.Len(), "suffix was not read")
+			require.NoError(t, budget.Err())
+			require.Equal(t, 2, w.flushes)
+			wire = w.Body.String()
+			require.Contains(t, wire, "Hello")
+			require.Equal(t, 1, strings.Count(wire, terminal[lane.dir]), wire)
+			require.NotContains(t, wire, `"error"`)
+			if tc.gateway {
+				waitReviewDeadline(t, budget)
+				require.ErrorIs(t, context.Cause(budget), errGatewayUpstreamTimeout)
+			}
+			require.NoError(t, ctx.Err())
+			switch tc.ingress {
+			case context.Canceled:
+				cancel()
+			case context.DeadlineExceeded:
+				<-ctx.Done()
+			}
+			require.Equal(t, tc.ingress, ctx.Err())
+		})
+		if tc.gateway {
+			f.cfg.UpstreamStreamTimeout = 100 * time.Millisecond
+		}
+		h.closes = closes
+		caller.wrap(f, lane.dir)
+		q, flow := wireObserverHarness(t, f.Proxy)
+		reviewPrices(t, f)
+		quota := reviewKey(f, lane.dir)
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, lane.path, strings.NewReader(lane.body))
+		r.Header.Set("Authorization", "Bearer ck-1")
+		AIRouter(f.Proxy).ServeHTTP(w, r)
+		require.NotNil(t, h.SelectionHandle)
+		require.Equal(t, 200, w.Code)
+		require.Equal(t, wire, w.Body.String())
+		require.Equal(t, 2, w.flushes)
+		f.requireReleased(t)
+		require.Empty(t, f.attempts.snapshot())
+		us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+		require.Len(t, us, 1)
+		requireCommitState(t, us[0], CommitResponseStarted)
+		require.EqualValues(t, 30, us[0].TotalTokens)
+		require.EqualValues(t, 440, us[0].Cost) // 4 net input × 10, 20 output × 20
+		require.Equal(t, us[0].Cost, quota.consumed.Load())
+		obs := flow.snapshot()
+		require.Len(t, obs, 1)
+		require.NoError(t, obs[0].Validate())
+		require.Equal(t, CommitResponseStarted, obs[0].Commit)
+		require.EqualValues(t, 20, obs[0].Usage.OutputTokens)
+		require.Zero(t, q.GlobalInflight())
+		if hr != nil {
+			stage, until, _ := reviewRecord(t, hr)
+			require.Zero(t, until)
+			require.Equal(t, tc.wantAbort == 0, stage == 0)
+		}
+		if tc.wantAbort == 0 {
+			require.Empty(t, es)
+			require.Nil(t, us[0].Stream)
+			require.Equal(t, domain.ErrNone, us[0].ErrorType)
+			require.Equal(t, ResultSuccess, obs[0].Result)
+			require.EqualValues(t, 1, snapshotQualityAttempts(q))
+			if provider != "static" {
+				require.Equal(t, []int{1}, h.stepped)
+			}
+			return
+		}
+		require.Len(t, es, 1, "result=%v steps=%v quality=%d", obs[0].Result, h.stepped, snapshotQualityAttempts(q))
+		require.Equal(t, us[0].RequestID, es[0].RequestID)
+		require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+		require.Equal(t, 200, es[0].StatusCode)
+		requireCommitState(t, es[0], CommitResponseStarted)
+		requireStreamObservation(t, es[0], tc.wantAbort, len(wire), new(true))
+		require.Equal(t, ResultClientCancel, obs[0].Result)
+		require.Empty(t, h.stepped)
+		require.Zero(t, snapshotQualityAttempts(q))
+		require.Zero(t, f.sched.RuleEventsSubmitted())
+	}
+	for _, lane := range rejectionLanes(true) {
+		for _, tc := range []closeCase{
+			{"live", io.EOF, nil, false, 0},
+			{"gateway", io.EOF, nil, true, 0},
+			{"cancel", io.EOF, context.Canceled, false, 1},
+			{"deadline", io.EOF, context.DeadlineExceeded, false, 2},
+			{"gateway then cancel", io.EOF, context.Canceled, true, 64 | 1},
+			{"gateway then deadline", io.EOF, context.DeadlineExceeded, true, 64 | 2},
+			{"read error then cancel", io.ErrUnexpectedEOF, context.Canceled, false, 1},
+			{"reader cancel then gateway", context.Canceled, nil, true, 32 | 64},
+			{"reader timeout then gateway then cancel", context.DeadlineExceeded, context.Canceled, true, 64 | 1},
+		} {
+			for _, suffix := range []string{"", sseData("", rejectionErr)} {
+				name := lane.path + "/" + tc.name
+				if suffix != "" {
+					if tc.read != io.EOF {
+						continue // a read failure ends the stream before the suffix
+					}
+					name = "/suffix" + name
+				}
+				for _, provider := range []string{"static", "codex"} {
+					t.Run(provider+name, func(t *testing.T) {
+						synctest.Test(t, func(t *testing.T) { run(t, provider, lane, tc, suffix) })
+					})
+				}
+				// Exercise a real half-open lease outside the clock bubble.
+				if tc.name == "live" || tc.name == "cancel" {
+					t.Run("review"+name, func(t *testing.T) { run(t, "review", lane, tc, suffix) })
+				}
 			}
 		}
 	}
