@@ -63,4 +63,31 @@ func BenchmarkWindowedQualityProvider5000(b *testing.B) {
 	})
 }
 
+// Both cases include the provider's normal Current map. Warm all 12 grids;
+// three samples per grid require the newest ten for each of the 5000 keys.
+func BenchmarkQualitySupport5000(b *testing.B) {
+	rows := supportRows(5000, 3)
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{{"Grid", 5 * time.Minute}, {"Cached", 0}} {
+		b.Run(tc.name, func(b *testing.B) {
+			fire := NewWindowedQualitySource(&fakeSettledSource{cur: rows}, nil)
+			m := benchMinute
+			for range 12 {
+				m = m.Add(5 * time.Minute)
+				fire(m)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				m = m.Add(tc.step)
+				if n := len(fire(m).Support); n != len(rows) {
+					b.Fatalf("support rows = %d, want %d", n, len(rows))
+				}
+			}
+		})
+	}
+}
+
 var benchMinute = time.Date(2026, time.August, 29, 12, 0, 0, 0, time.UTC)

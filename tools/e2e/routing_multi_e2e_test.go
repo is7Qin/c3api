@@ -31,6 +31,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,8 +47,8 @@ import (
 const (
 	rmModel = "rm-model"
 
-	rmKeyA     = "rm-key-a"     // 健康账号 A（gMain，dx 域，成本 ×1.0）
-	rmKeyB     = "rm-key-b"     // 健康账号 B（gMain，dy 域，成本 ×1.0）
+	rmKeyA     = "rm-key-a"     // 健康账号 A（gMain/gAff，dx 域，成本 ×1.0）
+	rmKeyB     = "rm-key-b"     // 健康账号 B（gMain/gAff，dy 域，成本 ×1.0）
 	rmKeyStorm = "rm-key-storm" // 恒 429（gStorm，无规则——风暴只产 unmatched 事件）
 	rmKeyFail  = "rm-key-fail"  // 恒 500（gFail，fail_account 规则）
 	rmKeyIA    = "rm-key-ia"    // incident 好域账号（gI，上游 up1）
@@ -389,6 +390,7 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 		"models":            []string{rmModel},
 	})
 	gMain := envA.create("/groups", map[string]any{"name": "rm-g-main"})
+	gAff := envA.create("/groups", map[string]any{"name": "rm-g-aff"})
 	gStorm := envA.create("/groups", map[string]any{"name": "rm-g-storm"})
 	gFail := envA.create("/groups", map[string]any{"name": "rm-g-fail"})
 	gI := envA.create("/groups", map[string]any{"name": "rm-g-incident"})
@@ -402,11 +404,11 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 	t.Log("就绪门通过：canary 候选已发布")
 	accA := envA.create("/accounts", map[string]any{
 		"name": "rm-a", "template_id": tpl1, "upstream_key": rmKeyA,
-		"group_ids": []int64{gMain}, "cache_domain": "dx.example",
+		"group_ids": []int64{gMain, gAff}, "cache_domain": "dx.example",
 	})
 	accB := envA.create("/accounts", map[string]any{
 		"name": "rm-b", "template_id": tpl1, "upstream_key": rmKeyB,
-		"group_ids": []int64{gMain}, "cache_domain": "dy.example",
+		"group_ids": []int64{gMain, gAff}, "cache_domain": "dy.example",
 	})
 	_ = envA.create("/accounts", map[string]any{
 		"name": "rm-storm", "template_id": tpl1, "upstream_key": rmKeyStorm,
@@ -430,6 +432,7 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 	})
 	uMain := createUser(t, envA, "rm-u-main@example.com", 100.0)
 	_, kMain := userKey(t, envA, uMain, gMain)
+	_, kAff := userKey(t, envA, uMain, gAff)
 	uStorm := createUser(t, envA, "rm-u-storm@example.com", 50.0)
 	_, kStorm := userKey(t, envA, uStorm, gStorm)
 	uFail := createUser(t, envA, "rm-u-fail@example.com", 20.0)
@@ -555,13 +558,27 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 	t.Log("rendezvous OK：双边 members=2 + 恰一 owner + 探针链路活")
 
 	// ============ 3. soft affinity 跨实例稳定域 ============
-	// 自校准：A 上找命中 A/B 键的 pck，再到 B 上复现——同 plan 同 ring 须同账号。
+	// gMain 暖启动后试探由请求身份抽签；用未预热的 gAff 保证两域都在服务车道。
 	t.Log("阶段 3：soft affinity 跨实例确定性")
+	rtPollLong(t, "双实例亲和路由均为冷启动（仅 A/B 探索）", 90*time.Second, func() (bool, string) {
+		for _, env := range []*e2eEnv{envA, envB} {
+			_, plan := rtPlan(t, env)
+			r := rtFindRoute(plan, gAff, "openai-chat", rmModel)
+			primary, ok := r["primary"].([]any)
+			ex, _ := r["explore"].(map[string]any)
+			ids := rtIDsOf(ex["ids"])
+			if !ok || len(primary) != 0 || len(ids) != 2 || !slices.Contains(ids, accA) || !slices.Contains(ids, accB) {
+				return false, fmt.Sprintf("%s primary=%v explore=%v", env.addr, r["primary"], ids)
+			}
+		}
+		return true, "双实例均已就绪"
+	})
+	// 自校准：A 上找命中 A/B 键的 pck，再到 B 上复现——同环须同账号。
 	calib := map[string]string{} // wantKey -> pck
 	mark := rmAuditMaxSeq(t, c.up1.Addr)
 	for i := 0; i < 40 && len(calib) < 2; i++ {
-		pck := fmt.Sprintf("rm-aff-%d", i)
-		code, rb := rmChat(t, envA, kMain, rmModel, map[string]any{"prompt_cache_key": pck})
+		pck := fmt.Sprintf("rm-%d-aff", i)
+		code, rb := rmChat(t, envA, kAff, rmModel, map[string]any{"prompt_cache_key": pck})
 		require.Equal(t, 200, code, "calib req: %s", rb)
 		for _, k := range []string{rmKeyA, rmKeyB} {
 			if _, done := calib[k]; !done && rmAuditHits(t, c.up1.Addr, mark, k, 200) > 0 {
@@ -573,7 +590,7 @@ func TestIntelligentRoutingMultiInstanceE2E(t *testing.T) {
 	require.Len(t, calib, 2, "40 个候选 pck 须覆盖 A/B 双键（各至少命中一次）")
 	for wantKey, pck := range calib {
 		after := rmAuditMaxSeq(t, c.up1.Addr)
-		code, rb := rmChat(t, envB, kMain, rmModel, map[string]any{"prompt_cache_key": pck})
+		code, rb := rmChat(t, envB, kAff, rmModel, map[string]any{"prompt_cache_key": pck})
 		require.Equal(t, 200, code, "B 复现 pck=%s: %s", pck, rb)
 		got := ""
 		for _, e := range rmAudit(t, c.up1.Addr) {

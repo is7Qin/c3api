@@ -11,6 +11,24 @@ import { formatAverage, formatRate, formatStatValue, statTooltip } from './ops-s
 import en from '../locales/en.ts'
 import zh from '../locales/zh.ts'
 
+it('first-dispatch reasons have distinct labels in both languages', () => {
+  const keys = [
+    'route_first_pinned_total', 'route_first_primary_affinity_total', 'route_first_primary_rank_total',
+    'route_first_primary_spill_total', 'route_first_explore_trial_total', 'route_first_explore_cold_affinity_total',
+    'route_first_explore_cold_prefix_total', 'route_first_explore_cold_total', 'route_first_explore_spill_total',
+    'route_first_degraded_total',
+  ] as const
+  for (const { ops } of [en, zh]) {
+    for (const k of keys) {
+      assert.ok(ops.stats[k]?.trim(), k)
+      assert.notEqual(ops.stats[k], k)
+    }
+    assert.equal(new Set(keys.map(k => ops.stats[k])).size, keys.length)
+  }
+  assert.match(en.ops.workers['dispatch-observer'], /first dispatch.*since this instance start/i)
+  assert.match(zh.ops.workers['dispatch-observer'], /首派.*本实例自启动累计/)
+})
+
 it('admission counters have distinct localized labels, not raw fallback keys', () => {
   const keys = [
     'admission_waiting', 'admission_wait_bytes', 'admission_wait_admitted_total',

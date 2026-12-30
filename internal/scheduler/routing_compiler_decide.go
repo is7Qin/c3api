@@ -3,7 +3,6 @@ package scheduler
 
 import (
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 
@@ -11,91 +10,56 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-func compileRouteDecision(filtered []compilerCandidateFacts, rk routeKey, routeRC domain.RouteClassIDVal, quality map[CandidateQualityKey]CandidateQualityInput, prices map[string]domain.ResolvedPrices, rr RouteRef, sess *ringInterner) (*RouteDecision, error) {
-	qcs, costKnown := compileRouteQualityCandidates(filtered, routeRC, quality, prices, rk)
-	cl := classifyRouteCandidates(qcs, costKnown)
+func compileRouteDecision(filtered []compilerCandidateFacts, rk routeKey, routeRC domain.RouteClassIDVal, in CompilerInputs, rr RouteRef, sess *ringInterner) (*RouteDecision, error) {
+	cl := classifyRouteCandidates(filtered, routeRC, in, rk.model)
 	exploreBP, weights, cumulative, total, exploreIDs := compileExplorePlan(len(filtered), cl)
 	fallbackIDs := compileFallbackIDs(cl.Explore, exploreIDs)
 	primaryIDs, degradedIDs := compileLaneIDs(cl.Primary, cl.Degraded)
 	return assembleRouteDecision(filtered, rk, rr, primaryIDs, degradedIDs, exploreIDs, fallbackIDs, weights, cumulative, total, exploreBP, sess)
 }
 
-// compileRouteQualityCandidates maps every filtered candidate fact to a
-// QualityCandidate, resolving quality window counts and purchase cost (with the
-// upstream multiplier clamp and MaxInt64/zero fallbacks). costKnown[id] records
-// whether the cost came from a real priced sample.
-func compileRouteQualityCandidates(filtered []compilerCandidateFacts, routeRC domain.RouteClassIDVal, quality map[CandidateQualityKey]CandidateQualityInput, prices map[string]domain.ResolvedPrices, rk routeKey) ([]QualityCandidate, map[int64]bool) {
-	qcs := make([]QualityCandidate, 0, len(filtered))
-	costKnown := make(map[int64]bool, len(filtered))
-	for _, facts := range filtered {
-		id := facts.accountID
+// Current and support may overlap. Pick one sample before pricing; an
+// unpriced or invalid sample cannot influence either comparison anchor.
+func classifyRouteCandidates(filtered []compilerCandidateFacts, routeRC domain.RouteClassIDVal, in CompilerInputs, model string) QualityClassification {
+	ws := NewQualityWorkspace(len(filtered))
+	cl := NewQualityClassification(len(filtered))
+	price, priced := in.Prices[model]
+	for i := range filtered {
+		facts := &filtered[i]
 		key := CandidateQualityKey{RouteClassID: routeRC, Fingerprint: facts.identityFingerprint}
-		qin, hasQ := quality[key]
-		var cnt Counts
-		var inTok, crTok int64
-		if hasQ {
-			cnt = qin.Counts
-			inTok = qin.InputTokens
-			crTok = qin.CacheReadTokens
+		sample := in.Quality[key]
+		current := sample.Counts
+		useSupport := !supportComplete(current) && current.Attempts == current.Successes && validCounts(current)
+		if useSupport {
+			sample = in.Support[key]
 		}
-		price, hasPrice := prices[rk.model]
-		known := hasPrice && cnt.Successes > 0
-		var cost int64
-		if known {
-			billable := max(inTok, 0)
-			cached := max(crTok, 0)
-			denom := billable + cached
-			if denom == 0 {
-				cost = math.MaxInt64
-				known = false
-			} else {
-				mult := min(max(facts.upstreamCostMultiplierBp, 0), 100000)
-				cost = max(InputUnitPurchaseCost(uint64(mult), uint64(billable), uint64(cached), NonNegPrice(price.InputPerM), NonNegPrice(price.CacheReadPerM), uint64(denom)), 0)
-			}
-		} else {
-			cost = math.MaxInt64
-			known = false
+		if priced && ws.addPriced(facts, sample, price, useSupport) {
+			continue
 		}
-		costKnown[id] = known
-		qcs = append(qcs, QualityCandidate{AccountID: id, Successes: cnt.Successes, Attempts: cnt.Attempts, SumLog: cnt.SumLog, SumSq: cnt.SumSq, TTFTCount: cnt.TTFTCount, Cost: cost})
+		// Exploration weight and fallback order always use current counts.
+		cl.Explore = append(cl.Explore, QualityCandidate{AccountID: facts.accountID, Successes: current.Successes, Attempts: current.Attempts})
 	}
-	return qcs, costKnown
+	ws.classify(&cl)
+	return cl
 }
 
-// classifyRouteCandidates runs the deterministic quality classification and
-// demotes any cost-unknown primary/degraded candidate into the explore set,
-// preserving the accountID ordering at each sort boundary.
-func classifyRouteCandidates(qcs []QualityCandidate, costKnown map[int64]bool) QualityClassification {
-	sort.Slice(qcs, func(i, j int) bool { return qcs[i].AccountID < qcs[j].AccountID })
-	ws := NewQualityWorkspace(len(qcs))
-	cl := NewQualityClassification(len(qcs))
-	if err := ClassifyQuality(qcs, &ws, &cl); err != nil {
-		cl = QualityClassification{}
-		for _, qc := range qcs {
-			cl.Explore = append(cl.Explore, qc)
-		}
-		sort.Slice(cl.Explore, func(i, j int) bool { return cl.Explore[i].AccountID < cl.Explore[j].AccountID })
+func (w *QualityWorkspace) addPriced(facts *compilerCandidateFacts, sample CandidateQualityInput, price domain.ResolvedPrices, support bool) bool {
+	c := sample.Counts
+	if !supportComplete(c) || !validCounts(c) || c.Successes == 0 {
+		return false
 	}
-	var newPrimary []QualityCandidate
-	var newDegraded []QualityCandidate
-	for _, qc := range cl.Primary {
-		if !costKnown[qc.AccountID] {
-			cl.Explore = append(cl.Explore, qc)
-		} else {
-			newPrimary = append(newPrimary, qc)
-		}
+	if support && (c.TTFTCount > c.Successes || sample.InputTokens < 0 || !fitsSupportTokens(sample.InputTokens, sample.CacheReadTokens) ||
+		sample.OutputTokens < 0 || sample.CacheCreateTokens < 0) {
+		return false
 	}
-	for _, qc := range cl.Degraded {
-		if !costKnown[qc.AccountID] {
-			cl.Explore = append(cl.Explore, qc)
-		} else {
-			newDegraded = append(newDegraded, qc)
-		}
+	billable, cached := uint64(max(sample.InputTokens, 0)), uint64(max(sample.CacheReadTokens, 0))
+	if billable+cached == 0 {
+		return false
 	}
-	cl.Primary = newPrimary
-	cl.Degraded = newDegraded
-	sort.Slice(cl.Explore, func(i, j int) bool { return cl.Explore[i].AccountID < cl.Explore[j].AccountID })
-	return cl
+	mult := min(max(facts.upstreamCostMultiplierBp, 0), 100000)
+	cost := InputUnitPurchaseCost(uint64(mult), billable, cached, NonNegPrice(price.InputPerM), NonNegPrice(price.CacheReadPerM), billable+cached)
+	return w.add(QualityCandidate{AccountID: facts.accountID, Successes: c.Successes, Attempts: c.Attempts,
+		SumLog: c.SumLog, SumSq: c.SumSq, TTFTCount: c.TTFTCount, Cost: cost}, support)
 }
 
 // compileExplorePlan computes the steady-state exploration share and the explore
@@ -257,6 +221,10 @@ func assembleRouteDecision(filtered []compilerCandidateFacts, rk routeKey, rr Ro
 		ContinuationNativeOnly: planAllCandidatesNativeContinuation(primary, ordered, degraded, credential.Type.SupportsContinuation),
 	}
 	if err := validateRouteDecision(decision); err != nil {
+		return nil, err
+	}
+	decision.affinity, err = compileAffinityProjection(decision)
+	if err != nil {
 		return nil, err
 	}
 	decision.validated = true

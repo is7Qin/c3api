@@ -85,15 +85,11 @@ func (s *StaticView) Account(id int64) (*accountSnapshot, bool) {
 type DecisionView struct {
 	generation uint64
 	routes     map[RouteRef]*RouteDecision
-	// whole marks view-WHOLENESS (v5 scope-loss fix, §5.2): true ONLY when
-	// every route was recomputed by a full-compile/full-fallback fire; a
-	// scoped-carry publish marks false (partial) by conservative default —
-	// even a scoped fire that recomputed everything stays partial unless it
-	// proves full coverage (proof rule: affected ⊇ the target index's full
-	// route set; the lane does not attempt the proof). Orthogonal to
-	// atomicity: publish stays one-generation matched-pair atomic either
-	// way. Owner: compile lane (publisher pair). Lifecycle: born at publish,
-	// immutable afterwards (read lock-free by the backstop tick).
+	// whole records route coverage for the backstop, not publication atomicity.
+	// A full compile establishes coverage. A support-only refresh that would
+	// otherwise skip may inherit it from a complete view of the same static
+	// root if the route set stays intact. Ordinary scoped merges and holes
+	// remain partial. The compile lane sets this before immutable publication.
 	whole bool
 }
 
@@ -142,12 +138,13 @@ type RouteDecision struct {
 	// prefixEligible is derived from the format and fingerprinted candidates
 	// in all three lanes. Only a compiler-validated route may promote a pick.
 	prefixEligible bool
+	// Defensive clones drop both the validation flag and the derived index:
+	// callers can change the canonical slices and invalidate both.
+	validated bool
+	affinity  *affinityProjection
 	// Incident is the expose-only mark (detect + surface: never reorders
 	// lanes, never throttles, never probes). Zero = no incident.
 	Incident RouteIncident
-	// validated is set only by the compiler. Defensive clones intentionally
-	// clear it so callers cannot mutate a clone past the plan boundary.
-	validated bool
 }
 
 // ExploreDecision holds deterministic explore ordering over compiled candidates.

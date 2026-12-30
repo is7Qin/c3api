@@ -215,7 +215,7 @@ type attemptState struct {
 	stripTier      bool
 	wsQueued       bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
 	writeExpired   bool // any previous or current watcher expired this HTTP wire
-	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
+	// hardContinuation（Responses REST/WS）：已解析的续接绑定或受管文件引用——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool
 	wireCommitted    bool // monotonic across attempts; never retain an earlier stream writer
@@ -436,6 +436,9 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow, scheduler.SelectedPin(&plan))
 		openDispatch = dispatch
+		if dispatch != nil && attempt.Ordinal == 1 {
+			p.noteFirstRoute(plan.FirstRouteReason(), st.hardContinuation)
+		}
 		// 上游耗时（attempt_logs.latency_ms）：只量真实 dispatch 的两端。成功路径
 		// 只多一次 clock gettime（time.Since 留在 handled 判定之后——成功那跳连
 		// 这行都不执行），零分配零写入（配对基准见 attempt_log_test.go）。

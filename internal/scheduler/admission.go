@@ -32,7 +32,8 @@ func (r RejectionSet) Unwrap() error {
 	return ErrAttemptsExhausted
 }
 
-// AdmissionPin constrains the first lease to one resolved identity.
+// AdmissionPin constrains the first lease to one resolved identity and closes
+// the ordinary failover tail on success.
 type AdmissionPin struct {
 	AccountID        int64
 	Fingerprint      string
@@ -81,7 +82,7 @@ func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*S
 			}
 		}
 		first.Busy, first.PreferredBusy = false, false
-		first.Preferred = plan.affinitySet && plan.affinPhase == 0
+		first.Preferred = plan.FirstRouteReason().Preferred()
 	}
 	return sel, attempt, err
 }
@@ -136,7 +137,7 @@ func (f *FirstReservation) noteMiss(plan *AttemptPlan, rt *sharedRuntime, id int
 		f.Grant = nil
 	}
 	f.Busy = true
-	if f.Prefer && f.Pin == nil && plan.affinitySet && plan.affinPhase == 0 {
+	if f.Prefer && f.Pin == nil && plan.scanReason.Preferred() {
 		f.PreferredBusy = true
 	}
 	if f.Watch != nil {

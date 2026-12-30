@@ -317,6 +317,16 @@
   分别记录超时、拒排（含放弃宽限）与取消；`affinity_wait_hit_total`、`affinity_spill_total` 只计实际延迟过
   且最终交接的亲和选择，以最后选中的账号和车道为准，不计被丢弃的临时租约。
 
+## 逻辑首派归因
+
+- `dispatch-observer` 的 `route_first_*_total` 是本实例自启动累计。`failoverLoopWithPlan` 在适用的价格预检后、
+  `beginDispatch` 成功且有计划、序号为 1 时只加一个计数；不依赖质量记录器，也不代表上游收到、成功或计费。
+  含 search、`:countTokens`，不含临时预留、派发前拒绝、重试、WS 后续轮、无计划调用和 Files 资源操作。
+- `hardContinuation` 优先（已匹配的续接或受管文件也算 `pinned`）；混合供给只按实际解析的绑定定责，
+  SIWC/BPS 跳过解析本身不构成绑定。其余只读 `AttemptPlan.FirstRouteReason()`，不重算样本、域或即时门。
+  冷启动探索、主动试选、主档耗尽后溢出分计；跨域首派不要求发生过等待。半开复核拒绝后只认改选赢家，
+  不回写终态或逐帧计数。键名同步 `WorkerStatus.stats` 注释和两种语言的 `ops.stats`，见 `TestRouteFirst*`。
+
 ## 共享失败收尾与 Codex Responses 退避
 
 - `failoverLoopWithPlan` 是换号与失败收尾的唯一执行者。`handled=true` 由 caller 收尾；否则先量耗时、解包本跳证据、观测真实拒绝，再由 `classifyFailoverAttempt` 只读规则给出 `attemptDisposition`（不写响应、日志、健康或释放租约）。`decideRecovery` 只用本跳事实、原规则处置和剩余预算决定下一步；本地折算的 400 不能授权重派。
@@ -453,13 +463,13 @@
   不走会话簿，也不改变出站头策略。软亲和不保证同域或同账号；混合部署时旧实例仍忽略这些路由提示。
 - **匿名 Chat → Responses 补差**：每次首派或唤醒仍先试直连。仅当补差计划构建成功，且无显式亲和、
   对话标识、钉选或续接时，从原始 `messages` 开头最多 64 KiB 取前缀提示。按请求只算一次，放弃也不重算。
-  `firstRoute` 只借用原体到首次计算或 `admitFirst` 返回，排队按 `cap(body)` 计一次。提示仅供当前计划
-  尝试一个合格的 Explore 账号和一个槽位，忙时立即走原样本及轮转，全部满载才按原规则排队。
+  `firstRoute` 只借用原体到首次计算或 `admitFirst` 返回，排队按 `cap(body)` 计一次。提示可用于槽位；
+  只有无主档的合格冷启动计划才前置一个与原样本不同的 Explore 账号，忙时立即走原样本及轮转，全部满载才按原规则排队。
   媒体拒绝时用于确认模型存在的计划不消费提示。补差始终排除 Files 模板并要求 `TransportConvertedResponses`。
   不触发显式亲和宽限，不开启会话簿或硬绑定，不把提示发给上游或写入日志、Redis。相同开场可能集中到
   同一账号，前缀相同不保证缓存命中或会话隔离。
 - **粘性哈希 basis 是跨版本契约**：参与键集合 + `scheduler.CacheAffinityHash` 实现，同一个
-  hash 同时喂两处——缓存域（`Execution.AffinityHash` → `CacheDomainRing.Lookup`）与亲和槽位
+  hash 同时喂两处——缓存域（`Execution.AffinityHash` → 首选档的环投影）与亲和槽位
   （`scheduler` 的 `Pool.ClaimAffine`）。任何参与键集合/实现的变更都是**破坏性变更**（滚动
   升级期同一对话可能落在两个缓存域/两个槽位 session，首次部署冷启动一次）。
 - **会话路径 vs 槽位路径**：`scheduler.Execution.Conversation = rm.hasConv && p.conversations != nil`

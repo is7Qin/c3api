@@ -11,20 +11,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 )
 
-func planCandidates(p AttemptPlan) []int64 {
-	cp := p
-	// Mirror session-construction walk init (explore-first sessions start
-	// at the sample segment): a bare walkSeg=0 reset would skip the sample
-	// for explore-first plans and mis-walk them.
-	cp.walkSeg, cp.walkPos = 0, 0
-	cp.primaryServed = false
-	if cp.exploreFirst && cp.sampleValid {
-		cp.walkSeg = 1
-	}
-	cp.affinPhase = 0
-	if cp.sampleValid {
-		// sampleIdx already set; keep
-	}
+func planCandidates(cp AttemptPlan) []int64 {
 	out := []int64{}
 	for {
 		c, _, _, ok := cp.next(false)
@@ -42,15 +29,7 @@ func planCandidates(p AttemptPlan) []int64 {
 	return out
 }
 
-func planLanes(p AttemptPlan) []AttemptLane {
-	cp := p
-	// Same walk-init mirror as planCandidates (see above).
-	cp.walkSeg, cp.walkPos = 0, 0
-	cp.primaryServed = false
-	if cp.exploreFirst && cp.sampleValid {
-		cp.walkSeg = 1
-	}
-	cp.affinPhase = 0
+func planLanes(cp AttemptPlan) []AttemptLane {
 	out := []AttemptLane{}
 	for {
 		c, _, _, ok := cp.next(false)

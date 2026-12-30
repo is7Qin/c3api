@@ -8,6 +8,7 @@ import (
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/quality"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 )
@@ -154,20 +155,42 @@ func (p *Proxy) noteObservationRejected(outcome AttemptOutcome, err error) {
 		logx.Error(err))
 }
 
+// A logical dispatch, not proof of upstream receipt. An already-matched
+// continuation or managed file need not have forced a scheduler repin.
+func (p *Proxy) noteFirstRoute(reason scheduler.FirstRouteReason, hard bool) {
+	if reason == scheduler.FirstRouteNone {
+		return // no plan-backed reservation
+	}
+	if hard {
+		reason = scheduler.FirstRoutePinned
+	}
+	p.routeFirst[reason].Add(1)
+}
+
 // dispatchObserverStats /ops/workers 观测快照（handler.StatsProvider 形态）。
 // json 键清单同步义务：openapi.yaml WorkerStatus.stats description + web locales
 // ops.stats.*（前端缺 key 兜底显示原始字段名）。
 type dispatchObserverStats struct {
-	Rejected int64 `json:"rejected"` // 观测面拒收的终态 attempt 累计（自启动）
+	Rejected            int64 `json:"rejected"` // 观测面拒收的终态 attempt 累计（自启动）
+	Pinned              int64 `json:"route_first_pinned_total"`
+	PrimaryAffinity     int64 `json:"route_first_primary_affinity_total"`
+	PrimaryRank         int64 `json:"route_first_primary_rank_total"`
+	PrimarySpill        int64 `json:"route_first_primary_spill_total"`
+	ExploreTrial        int64 `json:"route_first_explore_trial_total"`
+	ExploreColdAffinity int64 `json:"route_first_explore_cold_affinity_total"`
+	ExploreColdPrefix   int64 `json:"route_first_explore_cold_prefix_total"`
+	ExploreCold         int64 `json:"route_first_explore_cold_total"`
+	ExploreSpill        int64 `json:"route_first_explore_spill_total"`
+	Degraded            int64 `json:"route_first_degraded_total"`
 }
 
-// DispatchObserverStats 把派发观测面的内部不变量计数挂到运维面。
+// DispatchObserverStats 把首派原因和终态观测拒收计数挂到运维面。
 //
 // 为什么需要它：观测面拒收一次终态 attempt 意味着该 attempt 在 quality/flow
 // 记账里被丢弃——只可能是编程错误（非法 outcome，日志同时有一条 Warn）。正常
 // 流量恒 0；非零即"数字对不上"的唯一可查痕迹。
 //
-// 为什么在这里：计数属于 proxy 的内部不变量，归属 proxy 自己；对外只经
+// 为什么在这里：首派与拒收的计数边界都归属 proxy；对外只经
 // handler.StatsProvider 暴露（/api/admin/ops/workers），不掺入 /healthz
 // （那是进程/传输运行时探针，见 internal/server 的 inflight/goroutines/heap）。
 type DispatchObserverStats struct{ p *Proxy }
@@ -177,7 +200,20 @@ func NewDispatchObserverStats(p *Proxy) *DispatchObserverStats { return &Dispatc
 func (s *DispatchObserverStats) Name() string { return "dispatch-observer" }
 
 func (s *DispatchObserverStats) Stats() any {
-	return dispatchObserverStats{Rejected: s.p.observationRejected.Load()}
+	c := &s.p.routeFirst
+	return dispatchObserverStats{
+		Rejected:            s.p.observationRejected.Load(),
+		Pinned:              c[scheduler.FirstRoutePinned].Load(),
+		PrimaryAffinity:     c[scheduler.FirstRoutePrimaryAffinity].Load(),
+		PrimaryRank:         c[scheduler.FirstRoutePrimaryRank].Load(),
+		PrimarySpill:        c[scheduler.FirstRoutePrimarySpill].Load(),
+		ExploreTrial:        c[scheduler.FirstRouteExploreTrial].Load(),
+		ExploreColdAffinity: c[scheduler.FirstRouteExploreColdAffinity].Load(),
+		ExploreColdPrefix:   c[scheduler.FirstRouteExploreColdPrefix].Load(),
+		ExploreCold:         c[scheduler.FirstRouteExploreCold].Load(),
+		ExploreSpill:        c[scheduler.FirstRouteExploreSpill].Load(),
+		Degraded:            c[scheduler.FirstRouteDegraded].Load(),
+	}
 }
 
 func (p *Proxy) pipelineObserver(sel *api.Selection, attempt api.Attempt, appendFlow AttemptFlowAppend) (*AttemptObserver, bool) {

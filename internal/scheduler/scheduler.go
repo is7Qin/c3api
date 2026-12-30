@@ -211,6 +211,7 @@ type Scheduler struct {
 	scopeCh       chan scopedCompileReq                         // compile-lane-owned, fire-owned payloads
 	scopeOverflow atomic.Bool                                   // set on scopeCh drop, consumed per fire
 	lastQuality   map[CandidateQualityKey]CandidateQualityInput // compile-lane-owned dynamic baselines
+	lastSupport   map[CandidateQualityKey]CandidateQualityInput // immutable projection last applied by the compile lane
 	lastBaseline  map[CandidateQualityKey]Counts                // compile-lane-owned incident baseline
 	lastPrices    map[string]domain.ResolvedPrices
 	lastProbe     atomic.Pointer[compileProbeCounts] // tick-lane staleness baseline (refresh-first)

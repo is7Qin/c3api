@@ -17,10 +17,10 @@ type QualityCandidate struct {
 }
 
 type classifiedCandidate struct {
-	candidate         QualityCandidate
-	success           Interval
-	ttft              Interval
-	successEquivalent bool
+	candidate QualityCandidate
+	success   Interval
+	ttft      Interval
+	support   bool
 }
 
 type QualityWorkspace struct {
@@ -63,37 +63,46 @@ func ClassifyQuality(candidates []QualityCandidate, workspace *QualityWorkspace,
 			out.Explore = append(out.Explore, candidate)
 			continue
 		}
-		ttft, ok := LogTTFTInterval(candidate.SumLog, candidate.SumSq, candidate.TTFTCount)
-		if !ok {
+		if !workspace.add(candidate, false) {
 			return ErrInvalidQualityStats
 		}
-		workspace.candidates = append(workspace.candidates, classifiedCandidate{
-			candidate: candidate,
-			success:   Wilson95(candidate.Successes, candidate.Attempts),
-			ttft:      ttft,
-		})
 	}
-	if len(workspace.candidates) == 0 {
-		sortQualityByAccountID(out.Explore)
-		return nil
-	}
+	workspace.classify(out)
+	return nil
+}
 
-	bestLCB := workspace.candidates[0].success.LCB
-	for _, candidate := range workspace.candidates[1:] {
-		if candidate.success.LCB > bestLCB {
-			bestLCB = candidate.success.LCB
+func (w *QualityWorkspace) add(candidate QualityCandidate, support bool) bool {
+	ttft, ok := LogTTFTInterval(candidate.SumLog, candidate.SumSq, candidate.TTFTCount)
+	if !ok {
+		return false
+	}
+	w.candidates = append(w.candidates, classifiedCandidate{
+		candidate: candidate,
+		success:   Wilson95(candidate.Successes, candidate.Attempts),
+		ttft:      ttft,
+		support:   support,
+	})
+	return true
+}
+
+// Both anchors come from qualified current samples if any exist. Support
+// competes against the same thresholds, but cannot shift either one.
+func (w *QualityWorkspace) classify(out *QualityClassification) {
+	hasCurrent := slices.ContainsFunc(w.candidates, func(c classifiedCandidate) bool { return !c.support })
+	var bestLCB float64
+	for _, c := range w.candidates {
+		if !hasCurrent || !c.support {
+			bestLCB = max(bestLCB, c.success.LCB)
 		}
 	}
 	fastestUCB := math.Inf(1)
-	for index := range workspace.candidates {
-		candidate := &workspace.candidates[index]
-		candidate.successEquivalent = candidate.success.UCB >= bestLCB
-		if candidate.successEquivalent && candidate.ttft.UCB < fastestUCB {
-			fastestUCB = candidate.ttft.UCB
+	for _, c := range w.candidates {
+		if (!hasCurrent || !c.support) && c.success.UCB >= bestLCB {
+			fastestUCB = min(fastestUCB, c.ttft.UCB)
 		}
 	}
-	for _, candidate := range workspace.candidates {
-		if candidate.successEquivalent && candidate.ttft.LCB <= fastestUCB {
+	for _, candidate := range w.candidates {
+		if candidate.success.UCB >= bestLCB && candidate.ttft.LCB <= fastestUCB {
 			out.Primary = append(out.Primary, candidate.candidate)
 		} else {
 			out.Degraded = append(out.Degraded, candidate.candidate)
@@ -105,7 +114,6 @@ func ClassifyQuality(candidates []QualityCandidate, workspace *QualityWorkspace,
 		return compareDegraded(left, right, bestLCB, fastestUCB)
 	})
 	sortQualityByAccountID(out.Explore)
-	return nil
 }
 
 func validQualityCandidate(candidate QualityCandidate) bool {

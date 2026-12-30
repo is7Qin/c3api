@@ -2845,7 +2845,7 @@ func TestWSPressureHealth(t *testing.T) {
 	}, up.URL, nil, nil, logs, withCodexResponsesTransport(domain.CodexResponsesTransportWS))
 	p.errlog = usage.NewErrLogWorker(usage.ErrLogConfig{QueueSize: 64, FlushInterval: time.Hour}, errs, nil)
 	q, flow := wireObserverHarness(t, p)
-	const session = "test-session"
+	const session = "quality-session" // private:10 on the two-domain ring, as in TestRuntimeHealthAffinityVisibility
 	format := domain.FormatOpenAIResponses
 	decisions, err := scheduler.NewRoutingCompiler().Compile(scheduler.CompilerInputs{Static: p.sched.View().StaticView()})
 	require.NoError(t, err)

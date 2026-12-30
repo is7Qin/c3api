@@ -128,7 +128,6 @@ type admissionWait struct {
 	parked      bool
 	finalSpill  bool // one ordinary winner at total expiry, including its binding lookup
 	delayed     bool // actually parked for affinity, not just a busy scan
-	preferred   bool // refreshed on every winner, including an exact re-pin
 	delayedLane domain.ProtocolConvert
 	ws          wsAdmissionRead
 	peer        <-chan struct{}

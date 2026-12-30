@@ -22,12 +22,10 @@ import (
 // The interned RouteRef hex is ROUTE-OWNED (borrowed via route.RouteClassID);
 // derived settle strings are CALLER-OWNED (born at settle/arm, die at return).
 //
-// Retained load-bearing split: tried[] is the never-rewound scan-dedup (the
-// old emitted[] role — rejects stay marked, AbandonLastAttempt never rewinds
-// it) while attempted[]/attemptIDs[] is the rewindable reservation history
-// (abandon rewinds the attempted side only). PreviousAttemptID linkage derives
-// from the rewindable history with FRESH backing per derived pointer, never
-// aliasing session slots.
+// The walk never rewinds. tried[] records its bounded prefix, not a visited
+// set: even a full rejection scan deduplicates by immutable lane positions.
+// Only attempted[]/attemptIDs[] rewind on abandonment. PreviousAttemptID
+// derives from that history with fresh backing, never aliasing session slots.
 type selectSession struct {
 	identity    AttemptPlanIdentity
 	route       *RouteDecision
@@ -37,24 +35,19 @@ type selectSession struct {
 	// 即使计划按值交接，重复定型也不重新取号。
 	reserved             *selection
 	egressSet            *egressSet
-	egressSlot           int16 // -1 无持久槽位；identitypool.MaxSlots = 1024
+	egressSlot           int16  // -1 无持久槽位；identitypool.MaxSlots = 1024
+	preferred            uint16 // physical domain index; the ring caps domains at 32768
+	prefixPick           uint16 // promoted Explore.Ordered index + 1; also skip it in fallback
 	egressCodex          bool
 	excludeUnboundStatic bool // an SDK handled the predecessor without a hard binding
+	sampleIdx            int
+	walkPos              int
+	walkSeg              uint8
 	sampleValid          bool
-	// exploreFirst is the per-request lane decision (charter):
-	// true serves the explore sample before Primary, false Primary first.
-	// primaryServed tracks the primary lane inside the walk so the
-	// explore-first chain runs sample → primary → fallback → degraded
-	// exactly once per affinity phase. Stack scalars, zero heap.
-	exploreFirst  bool
-	primaryServed bool
-	walkSeg       uint8
-	sampleIdx     int
-	walkPos       int
-	affinitySet   bool // usable ring preference only; execution.HasAffinity controls explicit slots
-	affinPhase    uint8
-	prefixSet     bool
-	prefixPick    uint16 // pending Explore.Ordered index + 1 (compiler caps the table at 65535)
+	exploreFirst         bool // sample before serving ranks: elected trial or cold sample in the leading domain
+	affinitySet          bool // usable serving domain only; execution.HasAffinity controls explicit slots
+	prefixSet            bool
+	scanReason           FirstRouteReason // position currently at the gate, never a successful locator
 	// hasStaticChange verdict cache — the full-lane scan runs at most
 	// once per view generation per session (single fence-site entry via
 	// cachedStaticVerdict; steady state never scans).
@@ -74,7 +67,7 @@ type selectSession struct {
 	triedCnt     uint8
 	attemptedCnt uint8
 	ordinal      uint8
-	lastSeg      uint8
+	lastSeg      FirstRouteReason
 	lastValid    bool
 	// reservationStarted is monotonic execution state: set once after the
 	// first successful reservation, never cleared (AbandonLastAttempt must
@@ -93,6 +86,38 @@ type selectSession struct {
 	// 方向（详见 RouteDecision.ContinuationNativeOnly 的注释）；计划位保持调用方
 	// 读得懂的否定式（"有人可能不支持 ⇒ 要解析"）。两者只在这一处换向。
 	continuationIncompatible bool
+	firstReason              FirstRouteReason
+}
+
+// FirstRouteReason identifies the winning fragment of the first reservation.
+// It describes the walk, not why another candidate was rejected.
+type FirstRouteReason uint8
+
+const (
+	FirstRouteNone FirstRouteReason = iota
+	FirstRoutePinned
+	FirstRoutePrimaryAffinity
+	FirstRoutePrimaryRank
+	FirstRoutePrimarySpill
+	FirstRouteExploreTrial
+	FirstRouteExploreColdAffinity
+	FirstRouteExploreColdPrefix
+	FirstRouteExploreCold
+	FirstRouteExploreSpill
+	FirstRouteDegraded
+)
+
+// Preferred reports an actual soft-domain hit, never a trial or hard pin.
+func (r FirstRouteReason) Preferred() bool {
+	return r == FirstRoutePrimaryAffinity || r == FirstRouteExploreColdAffinity
+}
+
+// FirstRouteReason survives retries but not abandonment of ordinal one.
+func (p *selectSession) FirstRouteReason() FirstRouteReason {
+	if p == nil {
+		return FirstRouteNone
+	}
+	return p.firstReason
 }
 
 // ContinuationIncompatible 报告续接解析是否必须执行。nil / 未绑定路由的计划按
@@ -111,13 +136,9 @@ func normalizeMaxAttempts(n uint8) uint8 {
 	return n
 }
 
-// newSelectSession binds an identity to one compiled route: primary order,
-// then the deterministic explore sample followed by the complete fallback
-// tail, then degraded — unless the compiled exploration share elects
-// explore-first for this request (laneHashForPlan % 10000 < ExploreBP), in
-// which case the sample leads and Primary follows. Stack value, zero heap;
-// no per-request slices/maps; the overflow tail is walked lazily and never
-// truncated.
+// newSelectSession fixes the weighted sample and serving-domain preference
+// once. Only an elected trial can lead Primary. With no Primary, Explore
+// serves instead. Degraded never participates in the soft preference.
 func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, execution Execution, eligibility Eligibility) (selectSession, error) {
 	if decision == nil {
 		return selectSession{}, &InvalidRouteDecisionError{Field: "decision", Index: -1}
@@ -134,7 +155,9 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, exe
 		continuationIncompatible: !decision.ContinuationNativeOnly,
 	}
 	if execution.HasAffinity {
-		_, p.affinitySet = decision.CacheDomainRing.Lookup(execution.AffinityHash)
+		if domain, ok := decision.preferredDomain(execution.AffinityHash); ok {
+			p.preferred, p.affinitySet = uint16(domain), true
+		}
 	}
 	if len(decision.Explore.Ordered) > 0 && decision.Explore.Total > 0 && len(decision.Explore.Cumulative) == len(decision.Explore.Ordered) {
 		ticket := exploreHashForPlan(identity, 0) % decision.Explore.Total
@@ -143,21 +166,23 @@ func newSelectSession(identity AttemptPlanIdentity, decision *RouteDecision, exe
 			p.sampleIdx, p.sampleValid = idx, true
 		}
 	}
-	// Steady-state exploration share: one lane draw per request at session
-	// construction (re-rolling per attempt would break the deterministic
-	// failover walk order and the tried[] dedup). No Primary → explore-first
-	// (cold start unchanged — the primary lane is empty either way); no
-	// sample or unset share → primary-first.
+	// Elect a single trial without changing the request's weighted sample.
+	// In a cold plan Explore is the serving lane, not an active trial.
 	if p.sampleValid {
 		switch {
-		case len(decision.Primary) == 0 || decision.Explore.ExploreBP >= 10000:
-			p.exploreFirst = true
+		case len(decision.Primary) == 0:
+			p.exploreFirst = !p.affinitySet || decision.exploreDomain(p.sampleIdx) == int(p.preferred)
 		case decision.Explore.ExploreBP > 0:
 			p.exploreFirst = laneHashForPlan(identity)%10000 < uint64(decision.Explore.ExploreBP)
 		}
 	}
+	p.walkSeg = walkPrimary
+	if p.affinitySet {
+		p.walkSeg = walkPreferred
+		p.walkPos = decision.firstInDomain(int(p.preferred))
+	}
 	if p.exploreFirst {
-		p.walkSeg = 1
+		p.walkSeg = walkSample
 	}
 	p.total = len(decision.Primary) + len(decision.Explore.Fallback) + len(decision.Degraded)
 	if p.sampleValid {
@@ -187,6 +212,7 @@ func PreferPrefix(p *AttemptPlan, hash uint64) {
 	ticket, _ := bits.Mul64(hash, d.Explore.Total)
 	if idx := exploreIndex(d.Explore.Cumulative, ticket); idx != p.sampleIdx {
 		p.prefixPick = uint16(idx + 1)
+		p.walkSeg = walkPrefix
 	}
 }
 
@@ -208,186 +234,132 @@ func (p *selectSession) slotChoice() (uint64, slotPreference) {
 	return 0, slotRotate
 }
 
-func (p *selectSession) domainOf(id int64) string {
-	d, _ := cacheDomainAccountDomain(p.route.CacheDomainAccounts, id)
-	return d
-}
-
-// resetWalk re-arms the lane walk for an affinity phase: the explore-first
-// lane decision applies per phase, so both the preferred-domain sweep and
-// the spill sweep lead with the same lane.
-func (p *selectSession) resetWalk() {
-	p.walkSeg, p.walkPos = 0, 0
-	p.primaryServed = false
-	if p.exploreFirst {
-		p.walkSeg = 1
-	}
-}
-
-// candidateAt fetches the candidate at one walk position without advancing
-// any cursor: the single fetch site shared by next() and the CurrentAttempt
-// locator derivation, so the two can never diverge.
-func (p *selectSession) candidateAt(seg uint8, pos int) (CompiledCandidate, bool) {
+// A locator always indexes the original lane, including Explore.Ordered
+// (not its fallback permutation). A hard pin only overrides the public reason.
+func (p *selectSession) candidateAt(seg FirstRouteReason, pos int) (CompiledCandidate, bool) {
+	var lane []CompiledCandidate
 	switch seg {
-	case 0:
-		if pos < 0 || pos >= len(p.route.Primary) {
-			return CompiledCandidate{}, false
-		}
-		return p.route.Primary[pos], true
-	case 1:
-		if !p.sampleValid || pos < 0 || pos >= len(p.route.Explore.Ordered) {
-			return CompiledCandidate{}, false
-		}
-		return p.route.Explore.Ordered[pos], true
-	case 2:
-		if pos < 0 || pos >= len(p.route.Explore.Fallback) {
-			return CompiledCandidate{}, false
-		}
-		idx := p.route.Explore.Fallback[pos]
-		if int(idx) >= len(p.route.Explore.Ordered) {
-			return CompiledCandidate{}, false
-		}
-		c := p.route.Explore.Ordered[idx]
-		if p.sampleValid && c.AccountID == p.route.Explore.Ordered[p.sampleIdx].AccountID {
-			return CompiledCandidate{}, false
-		}
-		return c, true
-	case 3:
-		if pos < 0 || pos >= len(p.route.Degraded) {
-			return CompiledCandidate{}, false
-		}
-		return p.route.Degraded[pos], true
+	case FirstRoutePrimaryAffinity, FirstRoutePrimaryRank, FirstRoutePrimarySpill:
+		lane = p.route.Primary
+	case FirstRouteExploreTrial, FirstRouteExploreColdAffinity, FirstRouteExploreColdPrefix, FirstRouteExploreCold, FirstRouteExploreSpill:
+		lane = p.route.Explore.Ordered
+	case FirstRouteDegraded:
+		lane = p.route.Degraded
 	}
-	return CompiledCandidate{}, false
+	if pos < 0 || pos >= len(lane) {
+		return CompiledCandidate{}, false
+	}
+	return lane[pos], true
 }
 
-// next returns the next compiled candidate in virtual order, honouring the
-// affinity phases without allocation. Skips the sampled ID inside fallback.
-// Return the locator with the candidate; scanning alone must not change
-// CurrentAttempt, even when every remaining candidate is rejected. A stop
-// applies only at the phase boundary, never before an untried preferred sibling.
-func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, uint8, int, bool) {
-	if p == nil || p.route == nil {
-		return CompiledCandidate{}, 0, 0, false
-	}
-	// borrow the preferred domain per next() call from the route-owned
-	// ring (string header only, zero heap) instead of a stored heap string.
-	preferredDom := ""
-	if p.affinitySet {
-		dom, ok := p.route.CacheDomainRing.Lookup(p.execution.AffinityHash)
-		if !ok {
-			return CompiledCandidate{}, 0, 0, false
-		}
-		preferredDom = dom
-	}
+const (
+	walkDone uint8 = iota
+	walkPrefix
+	walkSample
+	walkPreferred
+	walkPrimary
+	walkFallback
+	walkDegraded
+)
+
+// nextPosition walks a single, non-rewinding order. The preferred chain
+// contains only the serving lane. Its members, the original sample and an
+// optional prefix promotion are excluded structurally from the linear tail.
+func (p *selectSession) nextPosition(stopBeforeSpill bool) (FirstRouteReason, int) {
+	d := p.route
+	cold := len(d.Primary) == 0
 	for {
-		if p.affinitySet && p.affinPhase > 1 {
-			return CompiledCandidate{}, 0, 0, false
-		}
-		if !p.affinitySet && p.walkSeg > 3 {
-			return CompiledCandidate{}, 0, 0, false
-		}
-		if p.affinitySet && p.walkSeg > 3 {
-			if stopBeforeSpill && p.affinPhase == 0 {
-				return CompiledCandidate{}, 0, 0, false
-			}
-			p.affinPhase++
-			if p.affinPhase > 1 {
-				return CompiledCandidate{}, 0, 0, false
-			}
-			p.resetWalk()
-			continue
-		}
-		var c CompiledCandidate
-		var ok bool
-		var seg uint8
-		var pos int
+		pos := p.walkPos
 		switch p.walkSeg {
-		case 0:
-			if p.walkPos < len(p.route.Primary) {
-				if c, ok = p.candidateAt(0, p.walkPos); !ok {
-					p.primaryServed = true
-					if p.exploreFirst {
-						p.walkSeg, p.walkPos = 2, 0
-					} else {
-						p.walkSeg, p.walkPos = 1, 0
-					}
-					continue
+		case walkPrefix:
+			p.walkSeg = walkSample
+			return FirstRouteExploreColdPrefix, int(p.prefixPick) - 1
+		case walkSample:
+			p.walkSeg = walkPrimary
+			if p.affinitySet {
+				p.walkSeg = walkPreferred
+			}
+			if !cold {
+				return FirstRouteExploreTrial, p.sampleIdx
+			}
+			if p.affinitySet {
+				return FirstRouteExploreColdAffinity, p.sampleIdx
+			}
+			p.walkSeg = walkFallback
+			return FirstRouteExploreCold, p.sampleIdx
+		case walkPreferred:
+			if pos < 0 {
+				if stopBeforeSpill {
+					return FirstRouteNone, 0
 				}
-				seg, pos = 0, p.walkPos
+				p.walkSeg, p.walkPos = walkPrimary, 0
+				continue
+			}
+			p.walkPos = d.nextInDomain(pos)
+			if !cold {
+				return FirstRoutePrimaryAffinity, pos
+			}
+			idx := int(d.Explore.Fallback[pos])
+			if idx != p.sampleIdx {
+				return FirstRouteExploreColdAffinity, idx
+			}
+		case walkPrimary:
+			if pos < len(d.Primary) {
 				p.walkPos++
-			} else {
-				p.primaryServed = true
-				if p.exploreFirst {
-					p.walkSeg, p.walkPos = 2, 0
-				} else {
-					p.walkSeg, p.walkPos = 1, 0
+				if !p.affinitySet {
+					return FirstRoutePrimaryRank, pos
+				}
+				if d.servingDomain(pos) != int(p.preferred) {
+					return FirstRoutePrimarySpill, pos
 				}
 				continue
 			}
-		case 1:
-			seg, pos = 1, p.sampleIdx
-			if p.prefixPick != 0 {
-				// Leave segment 1 armed for the sample. The promoted account
-				// enters tried[0], so its later fallback entry is always skipped.
-				pos = int(p.prefixPick) - 1
-				p.prefixPick = 0
-			} else if p.exploreFirst && !p.primaryServed {
-				p.walkSeg, p.walkPos = 0, 0
-			} else {
-				p.walkSeg, p.walkPos = 2, 0
-			}
-			c, ok = p.candidateAt(seg, pos)
-		case 2:
-			if p.walkPos < len(p.route.Explore.Fallback) {
-				if c, ok = p.candidateAt(2, p.walkPos); !ok {
-					p.walkPos++
-					continue
+			p.walkSeg, p.walkPos = walkFallback, 0
+			if p.sampleValid && !p.exploreFirst {
+				if cold {
+					return FirstRouteExploreCold, p.sampleIdx
 				}
-				seg, pos = 2, p.walkPos
-				p.walkPos++
-			} else {
-				p.walkSeg, p.walkPos = 3, 0
+				return FirstRouteExploreSpill, p.sampleIdx
+			}
+		case walkFallback:
+			if pos >= len(d.Explore.Fallback) {
+				p.walkSeg, p.walkPos = walkDegraded, 0
 				continue
 			}
-		case 3:
-			if p.walkPos < len(p.route.Degraded) {
-				if c, ok = p.candidateAt(3, p.walkPos); !ok {
-					p.walkSeg = 4
-					continue
-				}
-				seg, pos = 3, p.walkPos
-				p.walkPos++
-			} else {
-				p.walkSeg = 4
+			p.walkPos++
+			idx := int(d.Explore.Fallback[pos])
+			if idx == p.sampleIdx || idx+1 == int(p.prefixPick) {
 				continue
 			}
-		}
-		if !ok {
-			continue
-		}
-		if p.affinitySet {
-			want := p.domainOf(c.AccountID) == preferredDom
-			if (p.affinPhase == 0) != want {
-				continue
+			if !cold {
+				return FirstRouteExploreSpill, idx
 			}
-		}
-		duplicate := false
-		for i := uint8(0); i < p.triedCnt; i++ {
-			if p.tried[i] == c.AccountID {
-				duplicate = true
-				break
+			if !p.affinitySet || d.servingDomain(pos) != int(p.preferred) {
+				return FirstRouteExploreCold, idx
 			}
+		case walkDegraded:
+			if pos >= len(d.Degraded) {
+				return FirstRouteNone, 0
+			}
+			p.walkPos++
+			return FirstRouteDegraded, pos
+		default:
+			return FirstRouteNone, 0
 		}
-		if duplicate {
-			continue
-		}
-		if p.triedCnt < MaxAttemptPlanAccounts {
-			p.tried[p.triedCnt] = c.AccountID
-			p.triedCnt++
-		}
-		return c, seg, pos, true
 	}
+}
+
+func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, FirstRouteReason, int, bool) {
+	if p == nil || p.route == nil {
+		return CompiledCandidate{}, FirstRouteNone, 0, false
+	}
+	seg, pos := p.nextPosition(stopBeforeSpill)
+	c, ok := p.candidateAt(seg, pos)
+	if ok && p.triedCnt < MaxAttemptPlanAccounts {
+		p.tried[p.triedCnt] = c.AccountID
+		p.triedCnt++
+	}
+	return c, seg, pos, ok
 }
 
 func (p *selectSession) projectCandidate(c CompiledCandidate) CompiledCandidate {
@@ -483,14 +455,16 @@ func (p selectSession) CurrentAttempt() (Attempt, bool) {
 }
 
 // AbandonLastAttempt refunds the most recent reservation that was never
-// dispatched. The scan is not rewound: tried dedup and the walk cursor stand,
-// only the attempted side (history, ordinal, current locator) rewinds.
+// dispatched. History and ordinal rewind, but the cursor stays advanced.
 func (p *selectSession) AbandonLastAttempt() {
 	if p == nil || p.attemptedCnt == 0 {
 		return
 	}
 	p.attemptedCnt--
 	p.ordinal--
+	if p.ordinal == 0 {
+		p.firstReason = FirstRouteNone
+	}
 	p.attempted[p.attemptedCnt] = 0
 	p.attemptIDs[p.attemptedCnt] = ""
 	p.lastValid = false
@@ -583,6 +557,7 @@ func (p *selectSession) reserve(scan *reservationScan, reserve func(CompiledCand
 		if !ok {
 			return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 		}
+		p.scanReason = seg
 		c, ok = reserve(c)
 		if !ok {
 			if previous {
@@ -603,6 +578,13 @@ func (p *selectSession) reserve(scan *reservationScan, reserve func(CompiledCand
 		p.ordinal = ordinal
 		p.attemptedCnt++
 		p.lastSeg, p.lastPos, p.lastValid = seg, pos, true
+		if ordinal == 1 {
+			p.firstReason = seg
+			if scan != nil && scan.first != nil && scan.first.Pin != nil {
+				p.firstReason = FirstRoutePinned
+				p.walkSeg = walkDone // no alternate identity; the successful locator stays valid
+			}
+		}
 		p.reservationStarted = true
 		return p.buildAttempt(c, ordinal, attemptID, prevID, prevAcc, hasPrev), c, nil
 	}

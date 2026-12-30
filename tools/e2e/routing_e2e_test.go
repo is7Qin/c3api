@@ -926,10 +926,8 @@ func TestIntelligentRoutingE2E(t *testing.T) {
 	require.Equal(t, 1, stuck, "同 prompt_cache_key 必须全粘同一账号：%v", perAcc)
 
 	mark = rtAuditMaxSeq(t, h.up.Addr)
-	// FNV 前缀聚集：同前缀 key 落同域（离线测得 alpha/bravo/foxtrot/india→dx，
-	// charlie→dy；见 evidence fnvprobe）。dx key 必须全落 {A,B} 且零 E；
-	// dy key 落 E——逐 key 域路由的确定性证明（零概率成分）。
-	for _, pck := range []string{"alpha-00", "bravo-00", "foxtrot-00", "india-00"} {
+	// 冷路由双域环的固定样本：前四个 key 只落 dx（A/B），后两个只落 dy（E）。
+	for _, pck := range []string{"alpha-00", "echo-00", "golf-00", "hotel-00"} {
 		c, rb := chatKey(k1, pck)
 		require.Equal(t, 200, c, "dx req %s: %s", pck, rb)
 	}

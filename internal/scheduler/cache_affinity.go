@@ -2,8 +2,10 @@
 package scheduler
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 )
@@ -83,11 +85,11 @@ func buildCacheDomainRingOrdered(ordered []string) (CacheDomainRing, error) {
 			nodes = append(nodes, CacheDomainNode{Hash: cacheDomainNodeHash(domain, vnode), Domain: domain})
 		}
 	}
-	sort.Slice(nodes, func(i, j int) bool {
-		if nodes[i].Hash != nodes[j].Hash {
-			return nodes[i].Hash < nodes[j].Hash
+	slices.SortFunc(nodes, func(a, b CacheDomainNode) int {
+		if a.Hash != b.Hash {
+			return cmp.Compare(a.Hash, b.Hash)
 		}
-		return nodes[i].Domain < nodes[j].Domain
+		return cmp.Compare(a.Domain, b.Domain)
 	})
 	return CacheDomainRing{Nodes: nodes, Domains: ordered}, nil
 }
@@ -188,7 +190,11 @@ func cacheDomainNodeHash(domain string, vnode int) uint64 {
 			break
 		}
 	}
-	return h
+	// Adjacent vnode suffixes cluster under FNV. Apply only the SplitMix64
+	// finalizer to node positions, never to request or slot hashes.
+	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+	return h ^ (h >> 31)
 }
 
 func privateCacheDomain(accountID int64) string {
@@ -199,11 +205,15 @@ func (r CacheDomainRing) Lookup(hash uint64) (string, bool) {
 	if len(r.Nodes) == 0 {
 		return "", false
 	}
+	return r.Nodes[r.lookupIndex(hash)].Domain, true
+}
+
+func (r CacheDomainRing) lookupIndex(hash uint64) int {
 	index := sort.Search(len(r.Nodes), func(i int) bool { return r.Nodes[i].Hash >= hash })
 	if index == len(r.Nodes) {
-		index = 0
+		return 0
 	}
-	return r.Nodes[index].Domain, true
+	return index
 }
 
 func cacheDomainForAccount(accountID int64, domain *string) string {
