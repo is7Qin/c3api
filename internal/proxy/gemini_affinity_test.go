@@ -87,7 +87,7 @@ func TestGeminiHeaderAffinityAllocs(t *testing.T) {
 }
 
 func TestGeminiResponsesAffinity(t *testing.T) {
-	const resp, session = domain.FormatOpenAIResponses, "session-1"
+	const resp, session = domain.FormatOpenAIResponses, "session-10"
 	for _, how := range []string{"preferred BPS free", "preferred BPS held", "no header BPS first", "zero grace", "capable wakes", "eligible preference"} {
 		t.Run(how, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

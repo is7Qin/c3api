@@ -40,8 +40,10 @@ func TestAttemptPlanIdentityNoFeatureGetters(t *testing.T) {
 	for i := range plan.NumMethod() {
 		methods = append(methods, plan.Method(i).Name)
 	}
-	require.Equal(t, []string{"AbandonLastAttempt", "BindingOnly", "CanonicalClass", "ContinuationIncompatible", "CurrentAttempt", "Identity"}, methods,
-		"the proxy consumes scan errors, not protocol-specific plan state or a second reservation API")
+	require.Equal(t, []string{"AbandonLastAttempt", "BindingOnly", "CanonicalClass", "ContinuationIncompatible", "CurrentAttempt", "FirstRouteReason", "Identity"}, methods,
+		"the proxy consumes scan errors and the winning reason, not protocol-specific plan state or a second reservation API")
+	// FirstRouteReason exposes only the finite, protocol-independent winning result.
+	var _ func(*scheduler.AttemptPlan) scheduler.FirstRouteReason = (*scheduler.AttemptPlan).FirstRouteReason
 }
 
 func TestNormalizedFailoverAttempts(t *testing.T) {

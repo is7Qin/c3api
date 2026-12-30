@@ -258,8 +258,9 @@ func TestRoutingCompiler_candidateFactsStayConsistentAcrossFilterAndCompile(t *t
 	quality := map[CandidateQualityKey]CandidateQualityInput{
 		{RouteClassID: routeClass, Fingerprint: facts[0].identityFingerprint}: qualityInput(30, 29, 2900, 2900),
 	}
-	decision, err := compileRouteDecision(filtered, route, domain.RouteClassIDVal(routeClass), quality, map[string]domain.ResolvedPrices{
-		"requested": {InputPerM: new(int64(1000))},
+	decision, err := compileRouteDecision(filtered, route, domain.RouteClassIDVal(routeClass), CompilerInputs{
+		Quality: quality,
+		Prices:  map[string]domain.ResolvedPrices{"requested": {InputPerM: new(int64(1000))}},
 	}, rr, newRingInterner())
 
 	// Then

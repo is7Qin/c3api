@@ -251,9 +251,6 @@ func (p *Proxy) scanFirst(in *firstRoute, d *firstDispatch, prefer bool, watch *
 		}
 		if d.err == nil {
 			d.rejected = 0 // A later handoff timeout is not a failure of the losing lane.
-			if d.wait != nil {
-				d.wait.preferred = first.Preferred
-			}
 			return first
 		}
 		rejected, _ := errors.AsType[scheduler.RejectionSet](d.err)
@@ -489,7 +486,8 @@ func (p *Proxy) promoteFirst(in *firstRoute, d *firstDispatch) bool {
 	if a := d.wait; a != nil && a.parked {
 		p.admission.admitted.Add(1)
 		if a.delayed {
-			if a.preferred && d.conversion == a.delayedLane {
+			// A declined quota review can replace the lease on the same plan.
+			if d.plan.FirstRouteReason().Preferred() && d.conversion == a.delayedLane {
 				p.admission.affinityHit.Add(1)
 			} else {
 				p.admission.affinitySpill.Add(1)

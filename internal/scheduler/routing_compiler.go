@@ -32,14 +32,14 @@ type CandidateQualityKey struct {
 // static + price + quality ONLY.
 type CompilerInputs struct {
 	Static  *StaticView
-	Quality map[CandidateQualityKey]CandidateQualityInput
-	// Baseline is the per-candidate PG-settled baseline (incidents only;
-	// lanes read Quality). Nil = no baseline (all incident candidates abstain).
+	Quality map[CandidateQualityKey]CandidateQualityInput // current; the only live evidence for incidents
+	Support map[CandidateQualityKey]CandidateQualityInput // immutable alternative for sparse lanes only
+	// Baseline is the per-candidate PG-settled baseline (incidents only).
+	// Nil = no baseline (all incident candidates abstain).
 	Baseline map[CandidateQualityKey]Counts
 	Prices   map[string]domain.ResolvedPrices
-	// IncidentEval stamps one route's expose-only incident (nil = zero
-	// incident; direct-compile tests). The compile lane always installs the
-	// tracker closure so full and scoped fires share one transition function.
+	// IncidentEval stamps one route's expose-only incident (nil = no vote).
+	// Ordinary fires use the tracker; support-only routes inherit the carry.
 	IncidentEval IncidentEvalFunc
 	// EvaluatedMinute is the provider's settled-boundary minute (unix) the
 	// incident evidence cites. Zero when unwired.
@@ -139,7 +139,7 @@ func (c *RoutingCompiler) compileSingleRouteIn(in CompilerInputs, gid int64, rk 
 		}
 		return decision, nil
 	}
-	dec, err := compileRouteDecision(filtered, rk, rcVal, in.Quality, in.Prices, rr, sess)
+	dec, err := compileRouteDecision(filtered, rk, rcVal, in, rr, sess)
 	if err != nil {
 		return nil, err
 	}

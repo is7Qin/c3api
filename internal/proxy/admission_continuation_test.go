@@ -265,7 +265,7 @@ func TestAdmissionContinuationFinalSpillLookup(t *testing.T) {
 				f.cfg.ConcurrencyWaitTimeout = f.cfg.AffinityWaitTimeout
 				f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(direct), "gpt-4o"), &scheduler.RouteDecision{
 					Primary: []scheduler.CompiledCandidate{{AccountID: 1}}, ContinuationNativeOnly: true,
-					CacheDomainRing:     scheduler.CacheDomainRing{Nodes: []scheduler.CacheDomainNode{{Domain: "preferred"}}},
+					CacheDomainRing:     scheduler.CacheDomainRing{Nodes: []scheduler.CacheDomainNode{{Domain: "preferred"}}, Domains: []string{"preferred"}},
 					CacheDomainAccounts: []scheduler.CacheDomainAccount{{AccountID: 1, Domain: "preferred"}},
 				})
 				f.hold(t, direct)
@@ -335,7 +335,7 @@ func TestAdmissionContinuationAffinityRepin(t *testing.T) {
 	// provisional preferred win must yield to the exact bound account.
 	f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(format), "gpt-4o"), &scheduler.RouteDecision{
 		Primary: []scheduler.CompiledCandidate{{AccountID: 1}}, ContinuationNativeOnly: true,
-		CacheDomainRing:     scheduler.CacheDomainRing{Nodes: []scheduler.CacheDomainNode{{Domain: "same"}}},
+		CacheDomainRing:     scheduler.CacheDomainRing{Nodes: []scheduler.CacheDomainNode{{Domain: "same"}}, Domains: []string{"same"}},
 		CacheDomainAccounts: []scheduler.CacheDomainAccount{{AccountID: 1, Domain: "same"}},
 	})
 	f.cfg.AffinityWaitTimeout = f.cfg.ConcurrencyWaitTimeout
@@ -458,14 +458,17 @@ func TestMixedPreviousNoStaticRetry(t *testing.T) {
 			name, body  string
 			first, tail *domain.AccountExt
 			lookups     int
+			degraded    bool
 		}{
-			{"bps", admissionFollowUp, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, siwcGuardExt(3, "at", "rt"), 0},
-			{"siwc", admissionFollowUp, siwcGuardExt(1, "at", "rt"), &domain.AccountExt{AccountID: 3, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, 0},
-			{"codex miss", admissionFollowUp, codexPATExt(1, "pat"), nil, 1},
-			{"ordinary", `{"model":"gpt-4o","input":"hi"}`, codexPATExt(1, "pat"), nil, 0},
-			{"bps duplicate", duplicatePrevious, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, nil, 0},
-			{"siwc duplicate", escapedDuplicatePrevious, siwcGuardExt(1, "at", "rt"), nil, 0},
-			{"codex duplicate", duplicatePrevious, codexPATExt(1, "pat"), nil, 0},
+			{"bps", admissionFollowUp, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, siwcGuardExt(3, "at", "rt"), 0, false},
+			{"siwc", admissionFollowUp, siwcGuardExt(1, "at", "rt"), &domain.AccountExt{AccountID: 3, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, 0, false},
+			{"bps degraded tail", admissionFollowUp, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, siwcGuardExt(3, "at", "rt"), 0, true},
+			{"siwc degraded tail", admissionFollowUp, siwcGuardExt(1, "at", "rt"), &domain.AccountExt{AccountID: 3, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, 0, true},
+			{"codex miss", admissionFollowUp, codexPATExt(1, "pat"), nil, 1, false},
+			{"ordinary", `{"model":"gpt-4o","input":"hi"}`, codexPATExt(1, "pat"), nil, 0, false},
+			{"bps duplicate", duplicatePrevious, &domain.AccountExt{AccountID: 1, CredentialType: credential.TypeBPS, BPSProfile: []byte(preDeliveryBPSProfileJSON)}, nil, 0, false},
+			{"siwc duplicate", escapedDuplicatePrevious, siwcGuardExt(1, "at", "rt"), nil, 0, false},
+			{"codex duplicate", duplicatePrevious, codexPATExt(1, "pat"), nil, 0, false},
 		} {
 			t.Run(string(format)+"/"+tc.name, func(t *testing.T) {
 				formats := []domain.RequestFormat{format, format}
@@ -480,6 +483,13 @@ func TestMixedPreviousNoStaticRetry(t *testing.T) {
 					}
 				}
 				f.reload(t)
+				if tc.degraded {
+					// Both SDKs can bypass lookup. A retry must skip the unbound
+					// static account even when it shares its lane with the fallback.
+					f.sched.PublishDecisionForTest(scheduler.RouteRefFor(10, string(format), "gpt-4o"), &scheduler.RouteDecision{
+						Primary: compiledCandidates([]int64{1}), Degraded: compiledCandidates([]int64{2, 3}),
+					})
+				}
 				_, store, hook := contFixture(t)
 				f.cont, f.cfg.FailoverAttempts = store, 2
 				f.chatAttempt, f.wsAttempt = rejectedPipelineAttempt{code: 500}, rejectedPipelineAttempt{code: 500}
@@ -497,6 +507,12 @@ func TestMixedPreviousNoStaticRetry(t *testing.T) {
 				require.NotNil(t, first.LastUsedAt)
 				static, _ := f.sched.Runtime(2)
 				require.Equal(t, tc.name == "ordinary", static.LastUsedAt != nil, "unverified previous must not reserve a static account")
+				if tc.degraded {
+					rows := f.attempts.snapshot()
+					require.Len(t, rows, 2)
+					require.EqualValues(t, 3, rows[1].AccountID)
+					require.Equal(t, "degraded", rows[1].Lane)
+				}
 				if tc.tail != nil {
 					tail, _ := f.sched.Runtime(3)
 					require.NotNil(t, tail.LastUsedAt, "bypass remains eligible after a skipped static account")

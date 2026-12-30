@@ -8318,9 +8318,18 @@ components:
         #     （装载尝试累计）, success int64（成功装载累计）, snapshot object
         #     （三态：loaded bool / revision int64 / last_success_unix_ms int64
         #     （0 = 从未）/ stale_age_ms int64（-1 = 从未成功））
-        #   dispatch-observer（派发观测面内部不变量）: rejected int64（观测面拒收
+        #   dispatch-observer（均为 int64，本实例自启动累计）: rejected（观测面拒收
         #     的终态 attempt 累计；正常 0，非零 = 有 attempt 从 quality/flow 记账中
-        #     丢弃，需查 Warn 日志）
+        #     丢弃，需查 Warn 日志）。以下十项互斥，每个带计划且通过预检的逻辑首派只记一项，
+        #     不证明上游收到或成功。含 search、:countTokens；不含临时预留、派发前拒绝、
+        #     重试、WS 后续轮和 Files 资源操作。按实际赢家分类，不推测拒选原因：
+        #     route_first_pinned_total（硬钉，含续接与文件归属），
+        #     route_first_primary_affinity_total（主档首选域），route_first_primary_rank_total（主档常规排序），
+        #     route_first_primary_spill_total（主档跨域），route_first_explore_trial_total（主档前主动探索），
+        #     route_first_explore_cold_affinity_total（无主档，探索首选域），
+        #     route_first_explore_cold_prefix_total（无主档，匿名前缀前置成功），
+        #     route_first_explore_cold_total（无主档，其余探索），route_first_explore_spill_total（主档耗尽后探索），
+        #     route_first_degraded_total（非硬钉降级兜底）。
         #   admission（首次派发前的准入观测；无独立 worker，均为 int64，_total 为本实例自启动累计）:
         #     WS 升级后未收到完整首条消息的连接，首读报错时只计一项，不计为请求：
         #     ws_first_message_timeout_total（首读期限已到）, ws_first_message_context_done_total（父上下文结束）,

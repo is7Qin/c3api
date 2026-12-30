@@ -25,7 +25,7 @@ import (
 // The same body prefers 20 alone, but 10 when Session-Id wins. A missing
 // write-through would send the next POST back to that same exhausted account.
 func TestRuntimeHealthAffinityVisibility(t *testing.T) {
-	const sessionKey, cacheKey = "test-session", "test-cache"
+	const sessionKey, cacheKey = "quality-session", "test-cache"
 	const body = `{"model":"gpt-4o","stream":true,"input":"hi","prompt_cache_key":"` + cacheKey + `"}`
 	formats := []domain.RequestFormat{domain.FormatOpenAIResponses, domain.FormatOpenAIResponsesWS}
 	for _, lane := range []struct {

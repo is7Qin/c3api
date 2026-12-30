@@ -124,7 +124,9 @@ func TestRoutingCompilerWireGoldenSHA(t *testing.T) {
 	// Identity decoupling: CandidateFingerprint no longer mixes the runtime
 	// session/thread/window identity trio, so every candidate fingerprint
 	// changed — golden regenerated for the slot-identity form.
-	require.Equal(t, "8cec15ec2c091d91b10a2d044bac804aa24405ec4ee15e93a59d2c2cf12c8f21", hexOf(sum[:]), "golden serialized DecisionView")
+	// Vnode mixing changes the serialized node hashes and their order only;
+	// the derived serving projection is not part of the wire format.
+	require.Equal(t, "219c6558e49d28ad85dcd93852b6a0e9c6a76fb4527f9861b22aebe412eda65f", hexOf(sum[:]), "golden serialized DecisionView")
 }
 
 func hexOf(b []byte) string {

@@ -54,7 +54,7 @@ const (
 	// recorded via recordCompileFallback.
 	fireFull
 	// fireSkip is a no-work fire: the fire's entire input (static root +
-	// quality/baseline/price maps) is identical to the last successful
+	// quality/support/baseline/price maps) is equivalent to the last successful
 	// compile's, so recompiling provably reproduces the published bytes (the
 	// byte-guard at the publish seam proves this on every fire already).
 	// Canonical source: the M-advance recheck (scheduler.fireOnMinuteAdvance)
@@ -81,7 +81,7 @@ func (s *Scheduler) enqueueCompileScope(groups []int64, accounts []int64, cause 
 	}
 }
 
-// requeueCompileScopes returns a superseded fire's drained scopes to scopeCh:
+// requeueCompileScopes returns a failed or superseded fire's scopes to scopeCh:
 // scopes are fire-owned work units that cannot evaporate with the dropped
 // result. Same non-blocking select/default + overflow-flag discipline as
 // enqueueCompileScope (no new channels); a preserved overflow flag is
@@ -139,33 +139,22 @@ func diffRouteInputs[K comparable, V any](fresh, last map[K]V, equal func(a, b V
 	return out
 }
 
-// refsForQualityKey maps a (route, fingerprint) quality key to its affected
-// route via the target index (hex→single route). Shared by the current and
-// baseline diffs.
-func refsForQualityKey(k CandidateQualityKey, idx *compileRouteIndex) []RouteRef {
-	if ref, ok := idx.rcRoutes[domain.RouteClassIDHex(k.RouteClassID)]; ok {
-		return []RouteRef{ref}
-	}
-	return nil
-}
-
-// diffCompilerQuality maps fresh-vs-last quality keys to affected routes via
-// the target index. The lane pulls the full maps each fire (as before) and
-// diffs against the snapshot it already holds; quality-sync/pricing producers
-// expose no hooks and stay read-only.
-func diffCompilerQuality(fresh, last map[CandidateQualityKey]CandidateQualityInput, idx *compileRouteIndex) map[RouteRef]struct{} {
-	return diffRouteInputs(fresh, last,
-		func(a, b CandidateQualityInput) bool { return a == b },
-		refsForQualityKey, idx)
-}
-
-// diffCompilerBaseline maps fresh-vs-last incident baseline keys to affected
-// routes. Counts hold floats but never NaN (provider conversions are finite
-// and fail-closed), so == is an exact change detector like the quality diff.
-func diffCompilerBaseline(fresh, last map[CandidateQualityKey]Counts, idx *compileRouteIndex) map[RouteRef]struct{} {
-	return diffRouteInputs(fresh, last,
-		func(a, b Counts) bool { return a == b },
-		refsForQualityKey, idx)
+// Current, baseline and support share the same (route, fingerprint) key.
+// A grid can change thousands of candidates on one route at once; pay for
+// the hex lookup once per changed route, not once per changed fingerprint.
+func diffCompilerQuality[V comparable](fresh, last map[CandidateQualityKey]V, idx *compileRouteIndex) map[RouteRef]struct{} {
+	seen := make(map[domain.RouteClassIDVal]struct{})
+	return diffRouteInputs(fresh, last, func(a, b V) bool { return a == b },
+		func(k CandidateQualityKey, idx *compileRouteIndex) []RouteRef {
+			if _, ok := seen[k.RouteClassID]; ok {
+				return nil
+			}
+			seen[k.RouteClassID] = struct{}{}
+			if ref, ok := idx.rcRoutes[domain.RouteClassIDHex(k.RouteClassID)]; ok {
+				return []RouteRef{ref}
+			}
+			return nil
+		}, idx)
 }
 
 // diffCompilerPrices maps fresh-vs-last per-model prices to affected routes.
@@ -227,11 +216,16 @@ func EqualResolvedPrices(a, b domain.ResolvedPrices) bool {
 // inputs, and the resolved affected set. Owner: compile lane. Lifecycle:
 // single-fire (born in compileOnce, dies at return).
 type compileFire struct {
-	input    CompilerInputs // Static is the target root
-	carry    *DecisionView
-	scopes   []scopedCompileReq
-	overflow bool
-	affected map[RouteRef]struct{}
+	input       CompilerInputs // Static is the target root
+	carry       *DecisionView
+	scopes      []scopedCompileReq
+	overflow    bool
+	affected    map[RouteRef]struct{}
+	supportOnly map[RouteRef]struct{} // affected solely by support; freeze the published incident
+}
+
+func (f *compileFire) onlySupportChanged() bool {
+	return len(f.supportOnly) != 0 && len(f.supportOnly) == len(f.affected)
 }
 
 // indexRoutesForAccount unions the routes of every group a leaf belongs to
@@ -278,6 +272,16 @@ func (s *Scheduler) recordCompileFallback(cause string, scopeEntries, affectedRo
 	}
 }
 
+// The serial lane advances all diffs together after publication or fenced
+// equality, never on pull. Snapshot reusable source maps outside publisher.mu;
+// the provider already owns an immutable support projection.
+func (s *Scheduler) acknowledgeCompileInputs(in CompilerInputs) {
+	s.lastQuality = maps.Clone(in.Quality)
+	s.lastBaseline = maps.Clone(in.Baseline)
+	s.lastPrices = maps.Clone(in.Prices)
+	s.lastSupport = in.Support
+}
+
 // resolveCompileScope unites channel scopes with lane-local quality/price
 // diffs into the fire's affected route set. Returns the fire mode
 // (scoped/full/skip) plus the recorded fallback cause when full.
@@ -294,16 +298,9 @@ func (s *Scheduler) recordCompileFallback(cause string, scopeEntries, affectedRo
 func (s *Scheduler) resolveCompileScope(f *compileFire) (compileFireMode, string) {
 	target := f.input.Static
 	idx := target.routeIndex
-	// Lane-local diffs first: baselines track the last PULLED inputs (shallow
-	// copies — producers hand fresh maps per pull), so a fire that wakes for
-	// any reason also picks up dynamic drift in the same pass. They advance on
-	// every fire — including a skip — so the next diff stays exact.
 	qRefs := diffCompilerQuality(f.input.Quality, s.lastQuality, idx)
-	bRefs := diffCompilerBaseline(f.input.Baseline, s.lastBaseline, idx)
+	bRefs := diffCompilerQuality(f.input.Baseline, s.lastBaseline, idx)
 	pRefs := diffCompilerPrices(f.input.Prices, s.lastPrices, idx)
-	s.lastQuality = maps.Clone(f.input.Quality)
-	s.lastBaseline = maps.Clone(f.input.Baseline)
-	s.lastPrices = maps.Clone(f.input.Prices)
 
 	affected := make(map[RouteRef]struct{}, len(qRefs)+len(bRefs)+len(pRefs)+len(f.scopes))
 	for ref := range qRefs {
@@ -345,17 +342,28 @@ func (s *Scheduler) resolveCompileScope(f *compileFire) (compileFireMode, string
 	if f.carry == nil {
 		return fireFull, fallbackNoCarry
 	}
-	if len(affected) == 0 {
-		// Pure recheck: same static root as the last successful compile and
-		// zero dynamic drift — no route can change, so the compile (13MB alloc
-		// measured) is pure waste. Every OTHER unscoped wake carries work the
-		// diffs cannot see (a newly staged root — target != lastCompiledStatic
-		// via reload/InvalidateGroup staging — or a bare re-arm) and keeps the
-		// exact full-fidelity fallback.
-		if target == s.lastCompiledStatic {
-			return fireSkip, ""
-		}
+	// Resolve the ordinary fire first: an unscoped new static root must
+	// still recompile in full even if support happens to name some routes.
+	if len(affected) == 0 && target != s.lastCompiledStatic {
 		return fireFull, fallbackUnscoped
+	}
+	// Only additional refs from support inherit their incident.
+	if len(f.input.Support) != 0 || len(s.lastSupport) != 0 {
+		f.supportOnly = diffCompilerQuality(f.input.Support, s.lastSupport, idx)
+		if len(affected) == 0 {
+			f.affected = f.supportOnly
+		} else {
+			for ref := range f.supportOnly {
+				if _, ordinary := affected[ref]; ordinary {
+					delete(f.supportOnly, ref)
+				} else {
+					affected[ref] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(f.affected) == 0 {
+		return fireSkip, ""
 	}
 	return fireScoped, ""
 }
@@ -407,17 +415,25 @@ func (s *Scheduler) compileScopedRoutes(f *compileFire) (*DecisionView, error) {
 		sess = newRingInterner()
 		sess.seedFromView(f.carry)
 	}
+	// Only an otherwise-skipped fire can inherit wholeness. A structural
+	// change or hole still requires the ordinary backstop healing path.
+	whole := f.onlySupportChanged() && f.carry.whole && len(f.carry.routes) == f.input.Static.routeIndex.totalRoutes
 	merged := make(map[RouteRef]*RouteDecision, len(f.carry.routes)+len(f.affected))
 	maps.Copy(merged, f.carry.routes)
 	for ref := range f.affected {
 		rk := routeKey{format: domain.RequestFormat(ref.Format), model: ref.Model}
 		op := domain.OperationTag(ref.OperationTag)
+		in := f.input
+		_, freeze := f.supportOnly[ref]
+		if freeze {
+			in.IncidentEval = nil
+		}
 		var dec *RouteDecision
 		var err error
 		if hasSession {
-			dec, err = sessioned.compileSingleRouteIn(f.input, ref.GroupID, rk, op, sess)
+			dec, err = sessioned.compileSingleRouteIn(in, ref.GroupID, rk, op, sess)
 		} else {
-			dec, err = src.compileSingleRoute(f.input, ref.GroupID, rk, op)
+			dec, err = src.compileSingleRoute(in, ref.GroupID, rk, op)
 		}
 		if err != nil {
 			return nil, err
@@ -426,12 +442,17 @@ func (s *Scheduler) compileScopedRoutes(f *compileFire) (*DecisionView, error) {
 			// Route gone from the target root: drop it so scoped output
 			// cannot diverge from the full-recompile oracle.
 			delete(merged, ref)
+			whole = false
 			continue
+		}
+		if freeze {
+			if prev := f.carry.routes[ref]; prev != nil {
+				dec.Incident = prev.Incident
+			} else {
+				whole = false
+			}
 		}
 		merged[ref] = dec
 	}
-	// Conservative default: a scoped-carry publish marks partial (whole=false)
-	// even when the fire recomputed every route — only the full path marks
-	// whole (v5 §5.2 wholeness bit).
-	return &DecisionView{routes: merged, whole: false}, nil
+	return &DecisionView{routes: merged, whole: whole}, nil
 }

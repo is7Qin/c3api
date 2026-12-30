@@ -129,14 +129,14 @@ func TestChatCachePrefixEligibility(t *testing.T) {
 			if tc.missingFP {
 				facts[0].fingerprint = ""
 			}
-			d, err := compileRouteDecision(facts, rk, domain.RouteClassIDVal{}, nil, nil, ref, nil)
+			d, err := compileRouteDecision(facts, rk, domain.RouteClassIDVal{}, CompilerInputs{}, ref, nil)
 			require.NoError(t, err)
 			require.Len(t, d.Explore.Ordered, 2)
 			require.False(t, d.prefixEligible)
 			requirePrefixUnchanged(t, mustNewAttemptPlan(t, AttemptPlanIdentity{}, d))
 		})
 	}
-	d, err := compileRouteDecision(nil, rk, domain.RouteClassIDVal{}, nil, nil, ref, nil)
+	d, err := compileRouteDecision(nil, rk, domain.RouteClassIDVal{}, CompilerInputs{}, ref, nil)
 	require.NoError(t, err)
 	require.False(t, d.prefixEligible)
 	chat := newTestScheduler(t, []*domain.Account{acc(1, tpl(1, domain.FormatOpenAIChat, []string{"m"}), 1)})
@@ -300,15 +300,17 @@ func TestChatCachePrefixFallback(t *testing.T) {
 		s := newTestScheduler(t, accounts)
 		for _, degraded := range []bool{false, true} {
 			if degraded {
-				// The best candidate has no priced tokens and moves to Explore.
-				prefixQuality(s, accounts, map[int64]CandidateQualityInput{1: qualityInput(30, 30, 0, 0), 3: qualityInput(300, 30, 100, 100)})
+				// A priced anchor is required to place the BPS candidate in D.
+				prefixQuality(s, accounts, map[int64]CandidateQualityInput{1: qualityInput(30, 30, 100, 0), 3: qualityInput(300, 30, 100, 100)})
 			}
 			d := s.View().decision.routes[ref]
-			require.Empty(t, d.Primary)
 			require.Len(t, allLaneIDs(d), 3)
 			if degraded {
+				require.Equal(t, []int64{1}, compiledAccountIDs(d.Primary))
 				require.Equal(t, []int64{3}, compiledAccountIDs(d.Degraded))
 				require.NotEmpty(t, d.Degraded[0].Fingerprint)
+			} else {
+				require.Len(t, d.Explore.Ordered, 3)
 			}
 			require.False(t, d.prefixEligible)
 			for i := range 16 {

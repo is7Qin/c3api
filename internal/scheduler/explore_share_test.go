@@ -280,57 +280,35 @@ func planSampleIdx(t *testing.T, id AttemptPlanIdentity, dec *RouteDecision) int
 	return plan.sampleIdx
 }
 
-// Affinity overlay under explore-first: each phase (preferred, spill) keeps
-// single-domain order with lane order inside; every candidate served once.
+// The original trial leads, then affinity reorders Primary only. A degraded
+// sibling of the preferred domain must still wait for the complete healthy tail.
 func TestExploreShare_affinityPreservesLanes(t *testing.T) {
-	ring, err := buildCacheDomainRing([]string{"dx.example", "dy.example"})
-	require.NoError(t, err)
-	accounts := []CacheDomainAccount{
-		{AccountID: 1, Domain: "dx.example"},
-		{AccountID: 2, Domain: "dx.example"},
-		{AccountID: 3, Domain: "dy.example"},
-	}
+	ring := mustCacheDomainRing(t, []string{"dx.example", "dy.example"})
 	dec := &RouteDecision{
-		Primary:             ccPrimary(1, 2),
-		Explore:             ExploreDecision{Ordered: ccExplore(3), Weights: map[int64]int{3: 100}, Cumulative: []uint64{100}, Total: 100, Fallback: fallbackIndexes(0), ExploreBP: 10000},
-		Degraded:            ccDegraded(4),
-		CacheDomainRing:     ring,
-		CacheDomainAccounts: accounts,
+		Primary:         ccPrimary(1, 2, 5),
+		Explore:         ExploreDecision{Ordered: ccExplore(3), Weights: map[int64]int{3: 100}, Cumulative: []uint64{100}, Total: 100, Fallback: fallbackIndexes(0), ExploreBP: 10000},
+		Degraded:        ccDegraded(4),
+		CacheDomainRing: ring,
+		CacheDomainAccounts: []CacheDomainAccount{
+			{AccountID: 1, Domain: "dy.example"},
+			{AccountID: 2, Domain: "dx.example"},
+			{AccountID: 3, Domain: "dy.example"},
+			{AccountID: 4, Domain: "dx.example"},
+			{AccountID: 5, Domain: "dx.example"},
+		},
 	}
-	domOf := map[int64]string{1: "dx.example", 2: "dx.example", 3: "dy.example", 4: "private:4"}
-	const hash uint64 = 12345
-	preferred, ok := ring.Lookup(hash)
-	require.True(t, ok)
+	hash := CacheAffinityHashForDomain(t, ring, "dx.example")
 	plan, err := newSelectSession(AttemptPlanIdentity{RequestID: "aff-1"}, dec, Execution{HasAffinity: true, AffinityHash: hash}, Eligibility{})
 	require.NoError(t, err)
 	require.True(t, plan.affinitySet)
-	var seq []int64
-	for {
+	for i, id := range []int64{3, 2, 5, 1, 4} {
 		a, err := plan.Reserve(func(int64) bool { return true })
-		if err != nil {
-			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-			break
-		}
-		seq = append(seq, a.AccountID)
+		require.NoError(t, err)
+		require.Equal(t, id, a.AccountID)
+		require.Equal(t, uint8(i+1), a.Ordinal)
 	}
-	require.Len(t, seq, 4, "affinity must still consult every candidate exactly once")
-	seen := map[int64]bool{}
-	for _, v := range seq {
-		require.False(t, seen[v], "duplicate %d", v)
-		seen[v] = true
-	}
-	// Affinity invariant under explore-first: preferred-domain members form
-	// a prefix (preferred sweep completes before the spill sweep); the spill
-	// itself keeps lane order across its mixed domains.
-	require.Equal(t, preferred, domOf[seq[0]], "first pick must be in the preferred domain")
-	seenNonPreferred := false
-	for _, v := range seq {
-		if domOf[v] != preferred {
-			seenNonPreferred = true
-		} else {
-			require.False(t, seenNonPreferred, "preferred-domain pick %d after spill started: %v", v, seq)
-		}
-	}
+	_, err = plan.Reserve(func(int64) bool { return true })
+	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
 }
 
 // Out-of-range shares are rejected alongside the existing decision invariants.

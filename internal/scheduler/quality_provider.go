@@ -24,7 +24,7 @@ import (
 // (newly-hot candidates evaluate non-comparable until next M). PG errors
 // degrade to live-only (never stale settled: a stale baseline against fresh
 // current could false-fire incidents); the failed M still backoffs PG until
-// the next minute. Bounded memory: two maps ≤ the active candidate count.
+// the next minute. Support retains only bounded, disjoint settled windows.
 //
 // Lane ownership: the returned closure is compile-lane-confined (no mutex),
 // like lastQuality/lastDigest.
@@ -75,6 +75,16 @@ type WindowSettledCurrent struct {
 	CacheCreateTokens int64
 }
 
+func (s WindowSettledCurrent) counts() Counts {
+	return Counts{
+		Attempts:  int(s.Attempts),
+		Successes: int(s.Successes),
+		TTFTCount: int(s.TTFTN),
+		SumLog:    float64(s.SumLogQ32) / windowQ32Scale,
+		SumSq:     float64(s.SumSqQ32) / windowQ32Scale,
+	}
+}
+
 // WindowSettledHotKey marks a baseline-eligible candidate (current ≥ 30).
 type WindowSettledHotKey struct {
 	RouteClassID domain.RouteClassIDVal
@@ -101,6 +111,7 @@ type WindowSettledSource interface {
 type WindowedQuality struct {
 	Current         map[CandidateQualityKey]CandidateQualityInput
 	Baseline        map[CandidateQualityKey]Counts
+	Support         map[CandidateQualityKey]CandidateQualityInput // immutable settled evidence for lanes only; never add to Current
 	SettledBoundary time.Time
 }
 
@@ -119,7 +130,8 @@ type windowedQualityCache struct {
 	lastMinute int64
 	haveCache  bool
 	cur        []WindowSettledCurrent
-	base       map[CandidateQualityKey]Counts
+	base       map[CandidateQualityKey]Counts // non-nil iff both settled reads succeeded this M
+	support    qualitySupport
 }
 
 func (c *windowedQualityCache) get(now time.Time) WindowedQuality {
@@ -132,19 +144,19 @@ func (c *windowedQualityCache) get(now time.Time) WindowedQuality {
 		liveRows = c.live.UnflushedMinutes(now)
 	}
 	if !c.haveCache || mUnix != c.lastMinute {
+		if c.haveCache && mUnix < c.lastMinute {
+			c.support = qualitySupport{}
+		}
 		c.refresh(m, version, liveRows)
+		c.support.update(m, c.cur) // even a failed M (nil cur) advances expiry
 	}
 	out := WindowedQuality{SettledBoundary: m}
+	if c.base != nil {
+		out.Support = c.support.ready
+	}
 	cur := make(map[CandidateQualityKey]CandidateQualityInput, len(c.cur)+len(liveRows))
 	for _, s := range c.cur {
-		cnt := Counts{
-			Attempts:  int(s.Attempts),
-			Successes: int(s.Successes),
-			TTFTCount: int(s.TTFTN),
-			SumLog:    float64(s.SumLogQ32) / windowQ32Scale,
-			SumSq:     float64(s.SumSqQ32) / windowQ32Scale,
-		}
-		base, err := Counts{}.Add(cnt)
+		base, err := Counts{}.Add(s.counts())
 		if err != nil {
 			continue // fail-closed: illegal settled contribution skipped
 		}
@@ -221,11 +233,9 @@ func (c *windowedQualityCache) refresh(m time.Time, version int16, liveRows []Wi
 	if err != nil {
 		return
 	}
-	c.cur = pgCur
 	hot := hotKeysFrom(m, version, pgCur, liveRows)
 	pgBase, err := c.settled.QueryBaselineTruncated(ctx, m, hot)
 	if err != nil {
-		c.cur = nil
 		return
 	}
 	base := make(map[CandidateQualityKey]Counts, len(pgBase))
@@ -237,7 +247,7 @@ func (c *windowedQualityCache) refresh(m time.Time, version int16, liveRows []Wi
 		}
 		base[b.Key] = valid
 	}
-	c.base = base
+	c.cur, c.base = pgCur, base
 }
 
 // hotKeysFrom derives baseline eligibility from the merged current (settled
