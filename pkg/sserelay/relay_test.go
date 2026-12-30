@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -638,6 +639,197 @@ func TestRelayConsumedSource(t *testing.T) {
 	}
 }
 
+func TestRelayTerminalDelivery(t *testing.T) {
+	const first, end, next = "data: a\n\n", "data: end\n\n", "data: next\n\n"
+	large := strings.Repeat("x", 8192)
+	for _, tc := range []struct {
+		name, raw, want string
+		flushes         int32
+		delivered       bool
+	}{
+		{"first", end, end, 1, true},
+		{"fifo", first + end + next + "data: half", first + end + next, 3, true},
+		{"threshold", first + end, first + end, 2, true},
+		{"implicit", first + end, first + large, 2, true},
+		{"heartbeat", first + end + next, first + end + heartbeatFrame, 3, true},
+		{"held", end, "", 0, false},
+		{"released unrelated", end + next, end + next, 1, false},
+		{"drop", end + first + next, first, 1, false},
+		{"nil", end + first + next, first, 1, false},
+		{"empty", first + end, first, 1, false},
+		{"finished", end, "", 0, false},
+		{"cancel", first + end, first, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			w := &flusherRecorder{ResponseRecorder: httptest.NewRecorder()}
+			threshold := 1 << 20
+			if tc.name == "threshold" {
+				threshold = len(first + end)
+			}
+			out := NewOutput(w, 0, OutputOptions{Ctx: ctx, FlushBytes: threshold})
+			defer out.Release()
+			cfg := Config{Output: out, Terminal: func() []byte { t.Fatal("must not synthesize on error"); return nil }}
+			cfg.ProcessFrame = func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				if string(e.Data) == "next" && tc.name == "heartbeat" {
+					require.NoError(t, out.Heartbeat())
+					return nil, Drop, nil
+				}
+				if string(e.Data) != "end" {
+					return e.Raw, Write, nil
+				}
+				switch tc.name {
+				case "implicit":
+					return []byte(large), WriteThrough, nil
+				case "held", "released unrelated":
+					return e.Raw, Hold, nil
+				case "drop":
+					return e.Raw, Drop, nil
+				case "nil":
+					return nil, WriteThrough, nil
+				case "empty":
+					return e.Raw[:0], WriteThrough, nil
+				case "cancel":
+					cancel()
+				case "finished":
+					out.Finish()
+				}
+				return e.Raw, WriteThrough, nil
+			}
+			res := RelayWithResult(ctx, w, &errorReader{data: tc.raw, err: io.ErrUnexpectedEOF}, cfg)
+			if tc.name == "cancel" {
+				require.ErrorIs(t, res.Err, context.Canceled)
+				require.NoError(t, res.ReadErr)
+			} else {
+				require.ErrorIs(t, res.Err, io.ErrUnexpectedEOF)
+				require.ErrorIs(t, res.ReadErr, io.ErrUnexpectedEOF)
+			}
+			out.Finish()
+			require.Equal(t, tc.delivered, res.Through)
+			require.Equal(t, tc.want, w.Body.String())
+			require.Equal(t, tc.flushes, w.flushed.Load())
+		})
+	}
+	for _, from := range []string{"read", "callback"} {
+		t.Run("drain failure masks only "+from, func(t *testing.T) {
+			w := &partialWriteWriter{failAt: 2, err: io.ErrClosedPipe}
+			out := NewOutput(w, 0, OutputOptions{})
+			defer out.Release()
+			cfg := Config{Output: out, ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+				switch string(e.Data) {
+				case "end":
+					return e.Raw, WriteThrough, nil
+				case "next":
+					if from == "callback" {
+						return nil, Drop, errors.New("rejected")
+					}
+				}
+				return e.Raw, Write, nil
+			}}
+			// Through itself has flushed. Drain failure now belongs to the accepted tail.
+			src := &errorReader{data: end + first + next, err: io.ErrUnexpectedEOF}
+			err, masked := RelayWithReadCause(t.Context(), w, src, cfg)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			require.True(t, out.WriteFailed())
+			require.Equal(t, 2, w.calls)
+			if from == "read" {
+				require.ErrorIs(t, masked, io.ErrUnexpectedEOF)
+			} else {
+				require.NoError(t, masked)
+			}
+		})
+	}
+	for _, mode := range []string{"borrower", "owner", "elapsed", "live"} {
+		t.Run("after_final_drain/"+mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner, stop := context.WithCancel(t.Context())
+				defer stop()
+				borrower, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				d := time.Now().Add(time.Second)
+				w := &scopedDeadlineWriter{}
+				w.onClear = func() {
+					if w.Flushes() == 2 {
+						switch mode {
+						case "borrower":
+							cancel()
+						case "owner":
+							stop()
+						case "elapsed":
+							<-time.After(time.Until(d))
+						}
+					}
+				}
+				o := NewOutput(w, 0, OutputOptions{Ctx: owner, WriteDeadline: d})
+				src := &errorReader{data: end + next, err: io.EOF}
+				calls := 0
+				result := RelayWithResult(borrower, w, src, Config{Output: o, ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+					if string(e.Data) == "end" {
+						return e.Raw, WriteThrough, nil
+					}
+					return e.Raw, Write, nil
+				}, Terminal: func() []byte { calls++; return nil }})
+				state := o.State()
+				require.False(t, o.ReleaseAndReportDeadline())
+				require.Equal(t, 1, src.reads)
+				require.Equal(t, end+next, w.String())
+				require.Equal(t, []time.Time{d, {}, d, {}}, w.deadlines)
+				require.True(t, result.Through)
+				require.NoError(t, result.ReadErr)
+				require.False(t, state.WriteFailed)
+				if mode == "live" {
+					require.Equal(t, 1, calls)
+					require.NoError(t, result.Err)
+				} else {
+					require.Zero(t, calls, "a nil-returning Terminal can still mutate mapper state")
+					if mode == "elapsed" {
+						require.ErrorIs(t, result.Err, context.DeadlineExceeded)
+					} else {
+						require.ErrorIs(t, result.Err, context.Canceled)
+					}
+				}
+			})
+		})
+	}
+	for _, mode := range []string{"canceled", "owner_canceled", "failed_heartbeat"} {
+		t.Run("no_synthesis/"+mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			owner, stop := context.WithCancel(t.Context())
+			defer stop()
+			w := &errorOnceWriter{err: io.ErrClosedPipe}
+			out := NewOutput(w, 0, OutputOptions{Ctx: owner})
+			defer out.Release()
+			src := &errorReader{data: "data: partial", err: io.EOF, onRead: func() {
+				switch mode {
+				case "canceled":
+					cancel()
+				case "owner_canceled":
+					stop()
+				case "failed_heartbeat":
+					require.ErrorIs(t, out.Heartbeat(), io.ErrClosedPipe)
+				}
+			}}
+			var residual, terminal bool
+			res := RelayWithResult(ctx, w, src, Config{Output: out, ProcessFrame: func(e Event, state FrameState) ([]byte, FrameAction, error) {
+				residual = state.Residual
+				return nil, Drop, nil
+			}, Terminal: func() []byte { terminal = true; return []byte("end") }})
+			require.False(t, residual)
+			require.False(t, terminal)
+			require.NoError(t, res.ReadErr)
+			if mode == "failed_heartbeat" {
+				require.ErrorIs(t, res.Err, io.ErrClosedPipe)
+				require.Equal(t, 1, w.calls)
+			} else {
+				require.ErrorIs(t, res.Err, context.Canceled)
+				require.Zero(t, w.calls)
+			}
+		})
+	}
+}
+
 func TestRelayHeartbeatMasksOnlyRead(t *testing.T) {
 	cause := errors.New("upstream rejection")
 	for _, from := range []string{"read", "processor"} {
@@ -710,6 +902,7 @@ func TestRelayReadEvidence(t *testing.T) {
 			require.Equal(t, 1, src.reads)
 			require.Equal(t, tc.data, processed)
 			require.ErrorIs(t, res.Err, cause)
+			require.False(t, res.ReadMasked)
 			if tc.consumed {
 				require.Equal(t, tc.data, w.Body.String())
 				require.ErrorIs(t, res.ReadErr, cause)
@@ -725,6 +918,24 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.ErrorIs(t, primary, cause)
 		require.NoError(t, legacyDirectMasked)
 	})
+	t.Run("terminal drain masks read", func(t *testing.T) {
+		writeErr := errors.New("drain failed")
+		w := &failAfterFirstWriteWriter{err: writeErr}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		src := &errorReader{data: "data: end\n\n" + frame + "data: partial", err: cause}
+		result := RelayWithResult(t.Context(), w, src, Config{Output: out, ProcessFrame: func(e Event, _ FrameState) ([]byte, FrameAction, error) {
+			if string(e.Data) == "end" {
+				return e.Raw, WriteThrough, nil
+			}
+			return e.Raw, Write, nil
+		}})
+		require.Same(t, cause, result.ReadErr)
+		require.True(t, result.ReadMasked)
+		require.ErrorIs(t, result.Err, writeErr)
+		require.True(t, result.Through)
+		require.Equal(t, 2, w.calls)
+	})
 	t.Run("writer stops before error", func(t *testing.T) {
 		w := &errorOnceWriter{err: cause}
 		src := &errorReader{data: frame, err: cause}
@@ -733,6 +944,7 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Equal(t, 1, w.calls)
 		require.ErrorIs(t, res.Err, cause)
 		require.Nil(t, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 	t.Run("cancel stops before error", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -744,6 +956,7 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Empty(t, w.Body.String())
 		require.ErrorIs(t, res.Err, context.Canceled)
 		require.Nil(t, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 
 	wireErr := errors.New("heartbeat failed")
@@ -752,14 +965,16 @@ func TestRelayReadEvidence(t *testing.T) {
 		source            error
 		heartbeat, cancel bool
 		want, masked      error
+		readMasked        bool
 	}{
-		{"cancel", cause, false, true, context.Canceled, cause},
-		{"heartbeat", cause, true, false, wireErr, cause},
-		{"heartbeat and cancel", cause, true, true, wireErr, cause},
-		{"source canceled", context.Canceled, false, true, context.Canceled, nil},
-		{"source canceled and heartbeat", context.Canceled, true, true, wireErr, nil},
-		{"source no progress", io.ErrNoProgress, false, false, io.ErrNoProgress, nil},
-		{"source line limit", ErrLineTooLong, false, false, ErrLineTooLong, nil},
+		{"cancel", cause, false, true, context.Canceled, cause, true},
+		{"heartbeat", cause, true, false, wireErr, cause, true},
+		{"heartbeat same error", wireErr, true, false, wireErr, wireErr, true},
+		{"heartbeat and cancel", cause, true, true, wireErr, cause, true},
+		{"source canceled", context.Canceled, false, true, context.Canceled, nil, false},
+		{"source canceled and heartbeat", context.Canceled, true, true, wireErr, nil, true},
+		{"source no progress", io.ErrNoProgress, false, false, io.ErrNoProgress, nil, false},
+		{"source line limit", ErrLineTooLong, false, false, ErrLineTooLong, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, legacy := range []bool{true, false} {
@@ -785,6 +1000,7 @@ func TestRelayReadEvidence(t *testing.T) {
 					require.ErrorIs(t, res.Err, tc.want)
 					require.ErrorIs(t, res.ReadErr, tc.source)
 					require.Same(t, tc.source, res.ReadErr)
+					require.Equal(t, tc.readMasked, res.ReadMasked)
 				}
 				require.Equal(t, 1, src.reads)
 			}
@@ -798,6 +1014,7 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Zero(t, src.reads)
 		require.ErrorIs(t, res.Err, context.Canceled)
 		require.Nil(t, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 	t.Run("line limit", func(t *testing.T) {
 		src := strings.NewReader(strings.Repeat("x", readBufInit+1))
@@ -805,6 +1022,7 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Equal(t, 1, src.Len())
 		require.ErrorIs(t, res.Err, ErrLineTooLong)
 		require.Nil(t, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 	t.Run("empty read limit", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -814,6 +1032,7 @@ func TestRelayReadEvidence(t *testing.T) {
 		require.Equal(t, 100, src.reads)
 		require.ErrorIs(t, res.Err, io.ErrNoProgress)
 		require.Nil(t, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 	t.Run("heartbeat masks local guard only for legacy", func(t *testing.T) {
 		for _, legacy := range []bool{true, false} {
@@ -831,15 +1050,28 @@ func TestRelayReadEvidence(t *testing.T) {
 				res := RelayWithResult(t.Context(), w, src, cfg)
 				require.ErrorIs(t, res.Err, wireErr)
 				require.Nil(t, res.ReadErr)
+				require.False(t, res.ReadMasked)
 			}
 			require.Equal(t, 1, src.Len())
 		}
+	})
+	t.Run("non comparable displaced by equal heartbeat", func(t *testing.T) {
+		original := readErrorBytes("same")
+		w := &errorOnceWriter{err: readErrorBytes("same")}
+		out := NewOutput(w, 0, OutputOptions{})
+		defer out.Release()
+		src := &errorReader{err: original, onRead: func() { require.Equal(t, w.err, out.Heartbeat()) }}
+		res := RelayWithResult(t.Context(), w, src, Config{Output: out})
+		require.Equal(t, w.err, res.Err)
+		require.Equal(t, original, res.ReadErr)
+		require.True(t, res.ReadMasked)
 	})
 	t.Run("non comparable source error", func(t *testing.T) {
 		original := readErrorBytes("upstream rejection")
 		res := RelayWithResult(t.Context(), httptest.NewRecorder(), &errorReader{err: original}, Config{})
 		require.Equal(t, original, res.Err)
 		require.Equal(t, original, res.ReadErr)
+		require.False(t, res.ReadMasked)
 	})
 	for _, tc := range []struct {
 		name string
@@ -859,6 +1091,7 @@ func TestRelayReadEvidence(t *testing.T) {
 			}})
 			require.Equal(t, 1, tail.reads)
 			require.Equal(t, tc.want, got)
+			require.False(t, res.ReadMasked)
 			if tc.end == io.EOF {
 				require.NoError(t, res.Err)
 				require.Nil(t, res.ReadErr)
@@ -1121,7 +1354,7 @@ func TestRelayFirstWriteAuthority(t *testing.T) {
 				require.ErrorIs(t, err, context.Canceled)
 			}
 			require.Empty(t, w.String())
-			require.Equal(t, OutputState{}, out.State())
+			require.Equal(t, OutputState{FrameRefused: true}, out.State())
 		})
 	}
 }
@@ -1168,6 +1401,7 @@ func TestRelayThroughBufferedTail(t *testing.T) {
 			result := RelayWithResult(ctx, w, src, cfg)
 			require.Equal(t, tc.name != "before_through", result.Through)
 			require.ErrorIs(t, result.ReadErr, tc.read)
+			require.Equal(t, tc.name == "write", result.ReadMasked)
 			require.ErrorIs(t, result.Err, tc.primary)
 			require.Equal(t, tc.want, w.String())
 			if tc.name == "cancel" {

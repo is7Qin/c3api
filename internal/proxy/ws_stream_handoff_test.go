@@ -20,13 +20,11 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// Sample liveness when Relay consumes the rejection, then let the watcher
-// finish its setter before returning the sample. The veto control instead
-// returns the new error: that host interruption already forbids replay.
+// Sample liveness when Relay consumes the rejection. Canceling this idle
+// budget masks the read only for the explicit veto control.
 type handoffBudget struct {
 	*h7BudgetCtx
 	retired, fired atomic.Bool
-	setterDone     chan struct{}
 	veto           bool
 }
 
@@ -34,11 +32,6 @@ func (b *handoffBudget) Err() error {
 	err := b.h7BudgetCtx.Err()
 	if err == nil && b.retired.Load() && b.fired.CompareAndSwap(false, true) {
 		b.trigger()
-		select {
-		case <-b.setterDone:
-		case <-time.After(3 * time.Second):
-			panic("write watcher never called the setter")
-		}
 		if b.veto {
 			return b.h7BudgetCtx.Err()
 		}
@@ -52,7 +45,6 @@ type handoffWire struct {
 	http.ResponseWriter
 	fixture         *retryFixture
 	refuse          string
-	setterDone      chan struct{}
 	setters         []string
 	reservedAtClear bool
 	expired         atomic.Bool
@@ -77,10 +69,6 @@ func (w *handoffWire) SetWriteDeadline(at time.Time) error {
 		w.reservedAtClear = ri.Concurrency == 1
 	case !at.After(time.Now()):
 		op = "expire"
-		if w.setterDone != nil {
-			defer close(w.setterDone)
-			w.setterDone = nil
-		}
 	}
 	if op == w.refuse {
 		w.setters = append(w.setters, op+"!")
@@ -126,24 +114,26 @@ func (w *handoffWire) post(t *testing.T, heartbeat chan struct{}) (*http.Respons
 	return resp, string(data), readErr
 }
 
-// Keep the real dispatch receipt. For a selected heartbeat only, supply the
-// setter result here rather than racing watcher shutdown. Uncommitted returns
-// are joined by the loop, so inspect the setter and next reservation there.
+// Preserve the actual dispatch receipt. Exercise the dead-wire veto separately
+// from idle budget expiry: only a successful setter on this very connection
+// can supply the expiry fact, for both uncommitted and heartbeat returns.
 type handoffAttempt struct {
 	upstreamAttempt
-	firstID         int64
-	expireHeartbeat bool
-	handoff         dispatchHandoff
+	firstID    int64
+	expireWire bool
+	handoff    dispatchHandoff
 }
 
 func (a *handoffAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Request, id string, group int64, start time.Time, sel *api.Selection, model string, body []byte, st attemptState) (int, []byte, http.Header, bool, error) {
 	code, resp, hdr, handled, err := a.upstreamAttempt.call(ctx, w, r, id, group, start, sel, model, body, st)
 	if sel.AccountID == a.firstID && !handled {
-		if d := dispatchFromContext(ctx); d != nil && d.handoff != nil {
-			if d.handoff.stream.route == routeHeartbeat && a.expireHeartbeat {
-				d.handoff.writeExpired = http.NewResponseController(w).SetWriteDeadline(time.Now()) == nil
+		if d := dispatchFromContext(ctx); d != nil {
+			if a.expireWire && http.NewResponseController(w).SetWriteDeadline(time.Now()) == nil {
+				d.ensureHandoff().writeExpired = true
 			}
-			a.handoff = *d.handoff
+			if d.handoff != nil {
+				a.handoff = *d.handoff
+			}
 		}
 	}
 	return code, resp, hdr, handled, err
@@ -168,6 +158,7 @@ func testFinalWire(t *testing.T, frame string, heartbeat bool) {
 		{"live", 1, nil},
 		{"decline_expire", 1, []string{"expire!"}},
 		{"applied", 0, []string{"expire"}},
+		{"no_successor", 0, nil},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			runFinalHandoff(t, frame, tc.mode, heartbeat, false, tc.wantSecond, tc.setters)
@@ -176,28 +167,97 @@ func testFinalWire(t *testing.T, frame string, heartbeat bool) {
 }
 
 func TestWSFinalReviewReclaim(t *testing.T) {
-	for _, tc := range []struct {
-		mode       string
-		wantSecond int
-		setters    []string
-	}{
-		{"live", 1, []string{"arm", "clear"}},
-		{"live_decline_clear", 0, []string{"arm", "clear!"}},
-		{"applied", 1, []string{"arm", "expire", "clear"}},
-		{"decline_clear", 0, []string{"arm", "expire", "clear!"}},
-		{"decline_arm", 0, []string{"arm!", "expire"}},
-		{"no_successor", 0, []string{"arm", "expire"}},
-		{"heartbeat", 0, []string{"arm", "expire"}},
-		{"veto", 0, []string{"arm", "expire"}},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
+	for _, mode := range []string{"live", "live_decline_clear", "applied", "decline_clear", "decline_arm", "no_successor", "heartbeat", "heartbeat_decline_arm", "heartbeat_no_successor", "veto"} {
+		t.Run(mode, func(t *testing.T) {
+			heartbeat := strings.HasPrefix(mode, "heartbeat")
 			frame := wsRoundLimit
-			if tc.mode == "heartbeat" {
+			if heartbeat {
 				frame = codexWSIneligibleFrame // known statuses never hand off a committed wire
 			}
-			runFinalHandoff(t, frame, tc.mode, tc.mode == "heartbeat", true, tc.wantSecond, tc.setters)
+			want := 1
+			if strings.HasSuffix(mode, "no_successor") || mode == "veto" {
+				want = 0
+			}
+			var setters []string
+			if want == 0 {
+				setters = []string{"arm", "clear"}
+			}
+			runFinalHandoff(t, frame, mode, heartbeat, true, want, setters)
 		})
 	}
+	t.Run("reserved_disconnect", func(t *testing.T) {
+		// Lose ingress while a successor is actually held but not yet dispatched.
+		rt, ws := finalRefusal(t, wsRoundLimit, "empty", nil)
+		f, hr := reviewDeliveryFixture(t, rt, "ws", true)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		prices := reviewPrices(t, f)
+		f.bill.Resolver = retryPriceInterrupt{prices, func() {
+			ri, ok := f.sched.Runtime(11)
+			require.True(t, ok)
+			require.EqualValues(t, 1, ri.Concurrency)
+			cancel()
+		}}
+		q, flow := wireObserverHarness(t, f.Proxy)
+		w := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Empty(t, w.Body.String())
+		require.Len(t, ws.framesSnapshot(), 1)
+		row := f.drain(t, 1, 499)
+		require.Nil(t, row.AttemptOrdinal)
+		require.Equal(t, domain.ErrAbort, row.ErrorType)
+		require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+		require.Equal(t, 429, f.attempts.snapshot()[0].StatusCode)
+		require.Len(t, flow.snapshot(), 1)
+		edges := collectFlowRows(q)
+		require.Len(t, edges, 1)
+		require.True(t, edges[0].IsTerminal)
+		require.EqualValues(t, 1, edges[0].Ordinal)
+		require.EqualValues(t, 1, snapshotQualityAttempts(q))
+		require.Zero(t, q.GlobalInflight())
+		stage, until, _ := reviewRecord(t, hr)
+		require.EqualValues(t, 1, stage)
+		require.Zero(t, until)
+	})
+	t.Run("interrupted", func(t *testing.T) {
+		rt, run := finalBlockedHeartbeat(t, wsRoundLimit)
+		f, hr := reviewDeliveryFixture(t, rt, "ws", true)
+		f.cfg.UpstreamStreamTimeout = 15 * time.Second
+		run(f)
+		require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+		stage, until, _ := reviewRecord(t, hr)
+		require.EqualValues(t, 1, stage)
+		require.Zero(t, until)
+	})
+	t.Run("heartbeat_decline_clear", func(t *testing.T) {
+		ws := &codexWSUpstream{last: 200, onCreate: func(c *websocket.Conn) { _, _, _ = c.Read(t.Context()) }}
+		rt := newFirstFrameGuardTransport(t, newCodexWSServer(t, ws).URL)
+		f, hr := reviewDeliveryFixture(t, rt, "ws", true)
+		f.cfg.StreamKeepaliveInterval, f.cfg.UpstreamStreamTimeout = 100*time.Millisecond, 15*time.Second
+		q, flow := wireObserverHarness(t, f.Proxy)
+		w := &handoffWire{fixture: f, refuse: "clear"}
+		resp, body, err := w.post(t, nil)
+		require.NoError(t, err)
+		require.Equal(t, 200, resp.StatusCode)
+		require.Equal(t, ": keepalive\n", body)
+		require.Equal(t, []string{"arm", "clear!"}, w.setters)
+		require.False(t, w.reservedAtClear)
+		require.Len(t, ws.framesSnapshot(), 1)
+		us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+		f.requireReleased(t)
+		f.requireOneReservation(t, 10)
+		require.Empty(t, us)
+		require.Len(t, es, 1)
+		require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+		requireCommitState(t, es[0], CommitNotSent)
+		require.Empty(t, f.attempts.snapshot())
+		require.Zero(t, f.sched.RuleEventsSubmitted())
+		require.Empty(t, flow.snapshot())
+		require.Zero(t, q.GlobalInflight())
+		stage, until, _ := reviewRecord(t, hr)
+		require.EqualValues(t, 1, stage)
+		require.Zero(t, until)
+	})
 }
 
 func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, wantSecond int, setters []string) {
@@ -223,7 +283,9 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	next, second := newCodexWSScriptUpstream(t, responsesWSCompletedFrame)
 	one, two := newFirstFrameGuardTransport(t, up.URL), newFirstFrameGuardTransport(t, next.URL)
 	expire := !strings.HasPrefix(mode, "live")
-	budget := &handoffBudget{setterDone: make(chan struct{}), veto: mode == "veto"}
+	noSuccessor := strings.HasSuffix(mode, "no_successor")
+	breakWire := !review && (mode == "decline_expire" || mode == "applied")
+	budget := &handoffBudget{veto: mode == "veto"}
 	if !heartbeat {
 		one = gateReplayWrite(one, true, nil)
 	}
@@ -263,18 +325,32 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 		f, hr, _ = quotaReplica(t, halfOpenHealth(t, mr), rt, "ws", codexPATExt(10, "test-1"), []*domain.Account{other})
 		pinWSRoute(f.Proxy, 10)
 		now = suspendForReview(t, mr, f)
-		if mode != "no_successor" {
+		if !noSuccessor {
 			pinWSRoute(f.Proxy, 10, 11)
 		}
 	} else {
 		f = newRetryFixture(t, rt, "ws", 2, true)
+		if noSuccessor {
+			pinWSRoute(f.Proxy, 1)
+		}
 	}
 	q, flow := wireObserverHarness(t, f.Proxy)
-	probe := &handoffAttempt{upstreamAttempt: f.chatAttempt, firstID: f.accounts[0].ID, expireHeartbeat: heartbeat && expire}
+	probe := &handoffAttempt{upstreamAttempt: f.chatAttempt, firstID: f.accounts[0].ID, expireWire: breakWire}
 	f.chatAttempt = probe
+	var checkFatal func()
 	if heartbeat {
 		f.cfg.StreamKeepaliveInterval = 100 * time.Millisecond
-	} else if expire {
+		if expire {
+			// Expire during the verdict, after Relay has joined the visible heartbeat.
+			checkFatal = finalFatalAction(t, f, rt, func() {
+				if budget.Err() == nil {
+					budget.trigger()
+					budget.fired.Store(true)
+				}
+			})
+		}
+	}
+	if expire {
 		f.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
 			b := newH7BudgetCtx(parent)
 			if dispatchFromContext(parent).attempt.AccountID == probe.firstID {
@@ -285,21 +361,28 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 		}
 	}
 	_, refuse, _ := strings.Cut(mode, "decline_")
-	w := &handoffWire{fixture: f, refuse: refuse, setterDone: budget.setterDone}
+	w := &handoffWire{fixture: f, refuse: refuse}
 	resp, body, readErr := w.post(t, readHeartbeat)
 	us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
 	f.requireReleased(t)
+	if checkFatal != nil {
+		checkFatal()
+	}
 	require.Zero(t, f.observationRejected.Load())
 	require.Zero(t, q.GlobalInflight())
 	require.Equal(t, 1, first.upgradesN())
 	require.Len(t, first.prewarmsSnapshot(), 1)
 	require.Len(t, first.framesSnapshot(), 1)
 	require.Equal(t, !heartbeat, budget.retired.Load())
-	require.Equal(t, !heartbeat && expire, budget.fired.Load())
+	require.Equal(t, expire, budget.fired.Load())
+	if expire {
+		require.ErrorIs(t, context.Cause(budget), errGatewayUpstreamTimeout)
+	}
+	require.Equal(t, mode == "veto", probe.handoff.stream.evidence.veto)
 	require.True(t, probe.handoff.recognized)
+	require.Equal(t, breakWire && mode != "decline_expire", probe.handoff.writeExpired)
 	if heartbeat {
 		require.Equal(t, routeHeartbeat, probe.handoff.stream.route)
-		require.Equal(t, expire && mode != "decline_expire", probe.handoff.writeExpired)
 	} else {
 		require.Equal(t, routeUncommitted, probe.handoff.stream.route)
 	}
@@ -339,15 +422,23 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	nextCreates := len(second.framesSnapshot())
 	t.Logf("setters=%v heldAtClear=%t reserved=%t creates=1+%d first=%s usage=%d errors=%d flow=%d readErr=%v", w.setters, w.reservedAtClear, ri.LastUsedAt != nil, nextCreates, et, len(us), len(es), len(obs), readErr)
 	require.Equal(t, wantSecond, nextCreates)
-	require.Equal(t, setters, w.setters)
-	// Even a live guard can only be cleared for an eligible reservation.
-	// A failed clear abandons that reservation without starting an attempt.
-	reserved := wantSecond == 1 || mode == "decline_clear" || mode == "live_decline_clear"
-	require.Equal(t, review && reserved, w.reservedAtClear)
+	if review && heartbeat {
+		pair := []string{"arm", "clear"}
+		if refuse == "arm" {
+			pair = []string{"arm!"}
+		}
+		require.NotEmpty(t, w.setters)
+		for i := 0; i < len(w.setters); i += len(pair) {
+			require.Equal(t, pair, w.setters[i:min(i+len(pair), len(w.setters))])
+		}
+	} else {
+		require.Equal(t, setters, w.setters)
+	}
+	require.False(t, w.reservedAtClear, "guard release must precede any reservation")
 	require.Equal(t, wantSecond, second.upgradesN())
 	require.Len(t, second.prewarmsSnapshot(), wantSecond)
-	require.Equal(t, reserved, ri.LastUsedAt != nil)
-	require.Equal(t, expire && mode != "decline_expire" && wantSecond == 0, w.expired.Load())
+	require.Equal(t, wantSecond == 1, ri.LastUsedAt != nil)
+	require.Equal(t, breakWire && mode != "decline_expire", w.expired.Load())
 	require.Len(t, obs, 1+wantSecond)
 	edges := collectFlowRows(q)
 	require.Len(t, edges, 1+wantSecond)
@@ -360,7 +451,7 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	require.Len(t, us, wantSecond)
 	require.Len(t, es, audit+1-wantSecond)
 	var mask domain.StreamSignals
-	if expire && !heartbeat {
+	if expire {
 		mask = 64 // fired before handoff, independent of the wire setter
 	}
 	for _, row := range us {
@@ -381,9 +472,20 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 		require.Contains(t, body, ": keepalive")
 		commit = CommitUpstreamResponded // only exhaustion reflects the heartbeat
 	}
+	if w.expired.Load() {
+		require.Error(t, readErr)
+		require.Zero(t, w.afterExpiry, "no bare sink after expiry")
+		require.NotContains(t, w.writes.String(), "event: error\n")
+		require.NotContains(t, w.writes.String(), "event: response.failed\n")
+		require.Equal(t, body, w.writes.String())
+		requireCommitState(t, es[audit], commit)
+		return
+	}
+	require.NoError(t, readErr, "client received the complete H1 response")
+	require.Equal(t, "HTTP/1.1", resp.Proto)
+	require.Equal(t, w.writes.String(), body)
+	require.NotContains(t, body, "subscription_sharing_user_not_eligible")
 	if wantSecond == 1 {
-		require.NoError(t, readErr)
-		require.Equal(t, "HTTP/1.1", resp.Proto)
 		require.Equal(t, 200, resp.StatusCode)
 		require.Equal(t, []string{"response.completed", ""}, sseTopLevelTypes(body))
 		require.True(t, strings.HasSuffix(body, "data: [DONE]\n\n"))
@@ -394,17 +496,17 @@ func runFinalHandoff(t *testing.T, frame, mode string, heartbeat, review bool, w
 	}
 	requireCommitState(t, es[audit], commit)
 	if heartbeat {
-		require.Error(t, readErr)
-		require.Zero(t, w.afterExpiry, "no bare sink after expiry of a committed wire")
-		require.NotContains(t, w.writes.String(), "event: error\n")
-		require.NotContains(t, w.writes.String(), "event: response.failed\n")
-		require.Equal(t, body, w.writes.String())
+		require.Equal(t, 200, resp.StatusCode)
+		require.Equal(t, 1, strings.Count(body, "event: error\n"))
+		require.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+		require.NotContains(t, body, "[DONE]")
+		require.True(t, strings.HasSuffix(body, "\n\n"))
 	} else {
-		require.True(t, json.Valid([]byte(w.writes.String())), "one final response attempted")
-		if mode == "live_decline_clear" {
-			require.NoError(t, readErr)
+		if fatal {
+			require.Equal(t, 502, resp.StatusCode)
+		} else {
 			require.Equal(t, 429, resp.StatusCode)
-			require.Equal(t, body, w.writes.String())
 		}
+		require.True(t, json.Valid([]byte(body)), "one final response delivered")
 	}
 }

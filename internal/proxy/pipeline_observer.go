@@ -31,13 +31,14 @@ type dispatchScope struct {
 
 // One writer and one loop on this dispatch, independent of the quality recorder.
 type dispatchHandoff struct {
-	stream       streamReturn
-	pressure     wsPressure
-	observation  *domain.StreamObservation // error detail only, never a recovery input
-	writeExpired bool
-	recognized   bool            // confirmed before a later gateway deadline
-	reviewSIWC   bool            // independent eligibility check; never authorizes replay
-	reviewDone   <-chan struct{} // only the still-active bound writer's budget
+	stream          streamReturn
+	pressure        wsPressure
+	observation     *domain.StreamObservation // error detail only, never a recovery input
+	writeExpired    bool
+	guardUnreturned bool            // veto lending; not proof of a watcher interruption
+	recognized      bool            // confirmed before a later gateway deadline
+	reviewSIWC      bool            // independent eligibility check; never authorizes replay
+	reviewDone      <-chan struct{} // only the still-active bound writer's budget
 }
 
 func (d *dispatchScope) wantsSIWCReview() bool {

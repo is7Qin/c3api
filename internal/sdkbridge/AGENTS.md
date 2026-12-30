@@ -263,6 +263,11 @@
   宿主读失败（网关预算中断或中继行超限）才补否决。`MarkWSReadError` 区分 WS 事件与惰性 HTTP
   拒绝。非流式转换在聚合成功、输出失败时用 `ConvertedWSResponse` 核实来源：复用本跳
   `ResponsesWSAttempt`，实际 POST（含回退）不算 WS；不按模板或线程的回退状态猜测。
+- `IsWSReadRejection` 只接受当次已消费的直接 SDK 拒绝（包括惰性 POST 开启失败）。回退 POST 200
+  的 `fallbackResponseBody` 给外部读者返回的裸判死或旧隔离标记各加一层。`ResponsesExternalRead`
+  只在即时回退体或 SDK `ResponsesBusinessStream` 确认已开流的惰性回退上去掉本跳这一层；普通
+  HTTP 读错上的旧标记原样保留，不能透过旧包装取内层状态。
+  `IsAttemptAccountFatal` 是账号重试分类与外来读错否决共享的判据，绝不授予判死回调、耗尽或更正能力。
 - 原生 WS 的 `translateDialError` 为 `DialError` 保留状态和错误链，`EnvelopeError.Body` 为空，
   不把诊断当拒绝体。REST 的真实 HTTP 拒绝与 `ConvertedWSFrame` 识别的事件仍按各自协议处理；
   账号级终止走失效链，不向网关合成的错误通知提供原文或输入码。

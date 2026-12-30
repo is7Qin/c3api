@@ -144,23 +144,43 @@ func checkReviewOrder(t *testing.T, p *Proxy, attempts *captureAttemptSink) {
 }
 
 func TestSIWCReviewHandoff(t *testing.T) {
-	t.Run("cancel_during_recording", func(t *testing.T) {
-		up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, protocolMetadataFrame)
-		rt, post := reviewLoopback(t, up.URL, 200)
-		post.release()
-		f := newReplayFixture(t, rt)
-		f.useSIWC(t)
-		worker := attachReview(t, f)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		f.SetAttemptLogs(retryInterrupt{&f.attempts, cancel})
-		out := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
-		require.ErrorIs(t, ctx.Err(), context.Canceled)
-		require.Equal(t, 502, out.Code)
-		require.Equal(t, domain.Err5xx, f.replayFailure(t, ws, 0, CommitNotSent).ErrorType)
-		require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
-		requireNoReview(t, worker)
-	})
+	for _, tc := range []struct {
+		name     string
+		deadline bool
+	}{
+		{"cancel_during_recording", false},
+		{"cancel_during_recording_live_deadline", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, ws := newCodexWSCloseUpstream(t, websocket.StatusInternalError, protocolMetadataFrame)
+			rt, post := reviewLoopback(t, up.URL, 200)
+			post.release()
+			f := newReplayFixture(t, rt)
+			f.useSIWC(t)
+			worker := attachReview(t, f)
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.deadline {
+				ctx, cancel = context.WithTimeout(t.Context(), time.Hour)
+			} else {
+				ctx, cancel = context.WithCancel(t.Context())
+			}
+			defer cancel()
+			f.SetAttemptLogs(retryInterrupt{&f.attempts, cancel})
+			out := f.serve(contResponsesReq(retryRequest).WithContext(ctx))
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+			if tc.deadline {
+				d, ok := ctx.Deadline()
+				require.True(t, ok && time.Now().Before(d))
+			}
+			require.Equal(t, 502, out.Code)
+			require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream request failed"}}`, out.Body.String())
+			require.Equal(t, domain.Err5xx, f.replayFailure(t, ws, 0, CommitNotSent).ErrorType)
+			require.EqualValues(t, 1, f.sched.RuleEventsSubmitted())
+			requireNoReview(t, worker)
+			require.Zero(t, post.calls.Load())
+		})
+	}
 
 	for _, phase := range []string{"cancel", "budget"} {
 		t.Run("bound_"+phase+"_during_recording", func(t *testing.T) {

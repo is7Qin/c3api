@@ -108,12 +108,12 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		// The callback escapes as a unit. Keep its mutable sample together,
 		// including the first terminal nomination (not a delivery receipt).
 		var sample struct {
-			it, ot, cr, cc             int64
-			ttft                       *int64
-			counts                     respStreamCounts
-			opening                    responsesOpening
-			contEnqueued, terminalSeen bool
-			sourceTerminal             domain.StreamTerminal
+			it, ot, cr, cc                        int64
+			ttft                                  *int64
+			counts                                respStreamCounts
+			opening                               responsesOpening
+			contEnqueued, terminalSeen, generated bool
+			sourceTerminal                        domain.StreamTerminal
 		}
 		sample.sourceTerminal = domain.StreamTerminalUnseen
 		sample.counts.imgOn = respImageDetectOn(sel)
@@ -136,6 +136,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				info := classifyResponsesFrame(ev)
 				if info.Terminal {
 					sample.sourceTerminal = domain.StreamTerminalSeen
+					sample.generated = sample.generated || info.usageTerminal()
 				}
 				// 宿主工具/图片计数先于一切（行为与 usage 嗅探无关）。
 				sample.counts.onFrame(info.Kind, ev.Data)
@@ -171,7 +172,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		})
 		facts := directResponseExit(out, result, delivery.scope)
 		framesSent := facts.state.Delivery == sserelay.DeliveryBusiness
-		var bpsVeto, bpsWSRead bool
+		var bpsVeto, bpsWSRead, borrowedFatal bool
 		if facts.err != nil && !facts.state.WriteFailed && !facts.capacity {
 			var failure *bpsAttemptError
 			if prepared != nil && !framesSent {
@@ -182,8 +183,8 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				deadline, _ := bpsReadDeadlineAdvice(facts.err, bpsWSRead)
 				bpsVeto = failure.noRetry || deadline.Forbidden
 			}
-			if result.ReadErr != nil {
-				facts.err = delivery.externalReadCause(facts)
+			if result.ReadErr != nil && !result.ReadMasked {
+				facts.err, borrowedFatal = delivery.externalReadCause(facts)
 			}
 			facts.err = redactStreamPayload(facts.err, upstreamKeyOf(sel))
 			if failure != nil && failure.noRetry {
@@ -194,6 +195,10 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		}
 		closeLog := facts.normalizeResponseRead()
 		source := sampleStreamSource(result, sample.sourceTerminal, nil)
+		denied := sample.generated && facts.err != nil && facts.stopBeforeClose(ctx, r.Context(), time.Time{}, true)
+		if facts.through || denied {
+			out.Finish() // no eligible error tail; join before Close, retain the receipt
+		}
 		upstream.close()
 		route := facts.finishRead(ctx, r.Context())
 		err = facts.err
@@ -208,7 +213,11 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		if route != routeLocal {
 			delivery.scope.carryStreamObservation(observation)
 			ret := facts.receipt(route)
-			ret.evidence.veto = bpsVeto || bpsWSRead && facts.gatewayExpired && !facts.recognized
+			if borrowedFatal {
+				ret.evidence = recoveryEvidence{veto: true}
+			} else if !ret.evidence.veto {
+				ret.evidence.veto = bpsVeto || bpsWSRead && facts.gatewayExpired && !facts.recognized
+			}
 			delivery.handoff(ret, facts.recognized, wsPressure{}, AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: img}, ttft)
 			if route == routeHeartbeat {
 				return 0, nil, false, err
@@ -225,17 +234,23 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			}
 			return facts.status, upstreamBody(bodyErr), false, err
 		}
-		base := mergeDispatchBase(ctx, responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img))
+		base := responsesBaseOutcome(reqID, groupID, sel, reqModel, start, ttft, it, ot, cr, cc, img)
 		if err != nil {
+			u := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}
+			if denied {
+				return p.finishDeliveryStop(ctx, w, r.Context(), groupID, start, sel, domain.FormatOpenAIResponses, base, u, facts, delivery.isCommitted(), observation)
+			}
 			exit := facts.localExit()
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
 			writeFailed := facts.state.WriteFailed
 			if exit == streamExitCommitted && !facts.gatewayExpired {
 				facts.writeResponsesStreamError(out, f.Status, upstreamKeyOf(sel), facts.through)
 			}
-			out.Finish()
+			if !facts.through {
+				out.Finish()
+			}
 			// 中止/失败都保留已收集用量（成功请求丢日志防线）。
-			oc := base
+			oc := mergeDispatchBase(ctx, base)
 			oc.HTTPStatus = 0
 			oc.Terminal = true
 			oc.BusinessFrameSent = true
@@ -251,7 +266,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 				}
 			}
 			p.observeDispatchOutcome(ctx, oc, timeoutHealth(f, framesSent))
-			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: img, tools: tools}, start))
+			l := logWithCtx(ctx, p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), domain.FormatOpenAIResponses, logStatusForFailure(f), f.ET, u, start))
 			l.TTFTMS = ttft
 			l.Stream = observation
 			l.ErrorMessage = f.message()
@@ -260,7 +275,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 			p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 			return f.handled(err)
 		}
-		oc := base
+		oc := mergeDispatchBase(ctx, base)
 		oc.Result = ResultSuccess
 		oc.HTTPStatus = 200
 		oc.Commit = CommitResponseStarted

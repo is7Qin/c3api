@@ -79,7 +79,7 @@ func TestWSFinalErrorFooter(t *testing.T) {
 			var budget atomic.Pointer[h7BudgetCtx]
 			f.streamBudget = replayBudget(&budget)
 			expired := make(chan struct{}, 1)
-			var live, crossed, armed bool
+			var live, crossed bool
 			f.pipelineFlowAppend = func(o AttemptOutcome) {
 				flow.append(o)
 				b := budget.Load()
@@ -87,11 +87,6 @@ func TestWSFinalErrorFooter(t *testing.T) {
 				if mode != "fast" && live {
 					b.trigger() // during accounting, after the last protocol flush
 					crossed = b.Err() == context.DeadlineExceeded
-					select {
-					case <-expired:
-						armed = true
-					case <-time.After(300 * time.Millisecond): // no setter if already sealed
-					}
 				}
 			}
 			resp, done, err := finalH1(t, f.Proxy, expired)
@@ -141,7 +136,7 @@ func TestWSFinalErrorFooter(t *testing.T) {
 				require.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
 				require.NotContains(t, body, "[DONE]")
 			}
-			armed = armed || len(expired) != 0
+			armed := len(expired) != 0 // the handler has joined its watcher
 			t.Logf("WS → H1: crossed=%t events=%q bytes=%d usage=1 errors=%d expired=%t readErr=%v", crossed, types, len(data), len(es), armed, readErr)
 			require.NoError(t, readErr, "complete H1 footer after all SSE frames")
 			require.False(t, armed)
@@ -190,9 +185,18 @@ func finalRefusalAfter(t *testing.T, frame string, read <-chan struct{}, prefix 
 // Inject at the real synchronous account action, never at dispatch or logging.
 func finalActionFixture(t *testing.T, rt http.RoundTripper, n int, quota bool, act func()) (*retryFixture, func()) {
 	t.Helper()
-	calls := 0
 	if quota {
-		f, hr, _ := newQuotaProxyTransport(t, rt, "ws", codexPATExt(10, "fixture"))
+		calls := 0
+		var extra []*domain.Account
+		if n == 2 {
+			tpl, other := preDeliveryCodexAccount(11)
+			tpl.CodexResponsesTransport = "ws"
+			extra = []*domain.Account{other}
+		}
+		f, hr, _ := quotaReplica(t, newHealthReadback(t), rt, "ws", codexPATExt(10, "fixture"), extra)
+		if n == 2 {
+			pinWSRoute(f.Proxy, 10, 11)
+		}
 		hr.client.AddHook(&filesAfterEval{after: func() error {
 			calls++
 			act()
@@ -205,16 +209,22 @@ func finalActionFixture(t *testing.T, rt http.RoundTripper, n int, quota bool, a
 		}
 	}
 	f := newRetryFixture(t, rt, "ws", n, true)
+	return f, finalFatalAction(t, f, rt, act)
+}
+
+func finalFatalAction(t *testing.T, f *retryFixture, rt http.RoundTripper, act func()) func() {
+	t.Helper()
+	calls := 0
 	next := sdkbridge.NewFailureHandler(sdkbridge.FailureDeps{Store: &f.failures, Failer: f.sched})
 	f.codex = sdkbridge.NewCodex(func(e sdkbridge.CredentialFailure) {
 		calls++
 		act()
 		next(e)
 	}, testEgressPool(rt), f.codexTable, sdkbridge.RotationDeps{})
-	return f, func() {
+	return func() {
 		require.Equal(t, 1, calls)
 		require.Equal(t, 1, recorderCalls(&f.failures))
-		ri, ok := f.sched.Runtime(1)
+		ri, ok := f.sched.Runtime(f.accounts[0].ID)
 		require.True(t, ok)
 		require.Equal(t, domain.StatusDisabled, ri.Status)
 	}
@@ -257,12 +267,7 @@ func TestWSFinalMessagesRefusalH1(t *testing.T) {
 				b := budget.Load()
 				if b.Err() == nil {
 					b.trigger() // synchronous credential action, before any error write
-					select {
-					case <-expired:
-						crossed = b.Err() == context.DeadlineExceeded && context.Cause(b) == errGatewayUpstreamTimeout
-					case <-time.After(3 * time.Second):
-						t.Error("no write deadline during account action")
-					}
+					crossed = b.Err() == context.DeadlineExceeded && context.Cause(b) == errGatewayUpstreamTimeout
 				}
 			})
 			f.key("ck-1", 1, domain.ProtocolConvertMessToResp)
@@ -324,13 +329,12 @@ func TestWSFinalMessagesRefusalH1(t *testing.T) {
 			}
 			t.Logf("H1 prefix=%q tail=%q readErr=%v deadline=%t create=1 status=%d commit=%s usage=1 errors=1 fatal=%d rules=%d", want, tail, readErr, crossed, tc.status, *es[0].CommitState, recorderCalls(&f.failures), f.sched.RuleEventsSubmitted())
 			require.Equal(t, tc.block == "expire", crossed)
+			require.NoError(t, readErr, "complete H1 footer")
+			require.Empty(t, expired, "no write in flight during the account action")
 			if crossed {
-				require.NotErrorIs(t, readErr, context.DeadlineExceeded)
 				require.Empty(t, tail)
 				return
 			}
-			require.NoError(t, readErr, "complete H1 footer")
-			require.Empty(t, expired)
 			if tc.block == "open" {
 				want = append(want, "content_block_stop")
 			}
@@ -411,7 +415,7 @@ func runFinalCallbackH1(t *testing.T, frame, prefix, mode string, n int) {
 	}
 	var budget atomic.Pointer[h7BudgetCtx]
 	expired := make(chan struct{}, 1)
-	var live, crossed, armed bool
+	var live, crossed bool
 	quota := frame == wsErrFrame429
 	owed := prefix == "delta" || prefix == "heartbeat" && frame != codexWSIneligibleFrame
 	f, check := finalActionFixture(t, rt, n, quota, func() {
@@ -420,18 +424,6 @@ func runFinalCallbackH1(t *testing.T, frame, prefix, mode string, n int) {
 		if mode == "expire" && live {
 			b.trigger()
 			crossed = b.Err() == context.DeadlineExceeded && context.Cause(b) == errGatewayUpstreamTimeout
-			limit := 300 * time.Millisecond // negative control: no setter after handoff
-			if owed {
-				limit = 3 * time.Second
-			}
-			select {
-			case <-expired:
-				armed = true
-			case <-time.After(limit):
-				if owed {
-					t.Error("deadline did not take effect during account reporting")
-				}
-			}
 		}
 	})
 	q, flow := wireObserverHarness(t, f.Proxy)
@@ -468,7 +460,7 @@ func runFinalCallbackH1(t *testing.T, frame, prefix, mode string, n int) {
 	wire := body.String()
 	errorEvents, failedEvents := strings.Count(wire, "event: error\n"), strings.Count(wire, "event: response.failed\n")
 	doneEvents := strings.Count(wire, "data: [DONE]")
-	armed = armed || len(expired) != 0
+	armed := len(expired) != 0 // the handler has joined its watcher
 	creates := 0
 	if second != nil {
 		creates = len(second.framesSnapshot())
@@ -485,10 +477,8 @@ func runFinalCallbackH1(t *testing.T, frame, prefix, mode string, n int) {
 	require.Zero(t, f.observationRejected.Load())
 	require.NotContains(t, wire, "subscription_sharing_user_not_eligible")
 	require.NotContains(t, wire, "You've reached your usage limit")
-	if !owed || !crossed {
-		require.NoError(t, readErr)
-	}
-	require.Equal(t, owed && crossed, armed)
+	require.NoError(t, readErr, "idle budget expiry must leave the H1 footer writable")
+	require.False(t, armed)
 	require.NotNil(t, resp)
 	require.Equal(t, "HTTP/1.1", resp.Proto)
 	if prefix != "empty" {
@@ -590,7 +580,7 @@ func TestWSFinalCancelDuringAction(t *testing.T) {
 		for _, prefix := range []string{"empty", "heartbeat", "delta"} {
 			for _, mode := range []string{"cancel", "expire_cancel"} {
 				t.Run(tc.name+"/"+prefix+"/"+mode, func(t *testing.T) {
-					runFinalCancel(t, tc.frame, prefix, mode)
+					runFinalCancel(t, tc.frame, prefix, mode, 0)
 				})
 			}
 		}
@@ -599,7 +589,70 @@ func TestWSFinalCancelDuringAction(t *testing.T) {
 	t.Run("ingress_deadline", testFinalIngressDeadline)
 }
 
-func runFinalCancel(t *testing.T, frame, prefix, mode string) {
+// Cancellation during a quota action stops even a final, non-retryable
+// rejection. The recovery path must not be the only disconnect check.
+func TestWSFinalQuotaStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame string
+		limit       int
+	}{
+		{"limit_1", wsErrFrame429, 1},
+		{"limit_2", wsErrFrame429, 2},
+		{"veto_400", wsQuotaOuterRisk, 2}, // terminal 400 before quota projection
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runFinalCancel(t, tc.frame, "empty", "cancel", tc.limit)
+		})
+	}
+	// Keep Done live past the actual deadline. No forced disconnect or
+	// second dispatch is needed to observe the ingress stop at report time.
+	for _, mode := range []string{"elapsed_before_done", "live_deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			rt, ws := finalRefusal(t, wsErrFrame429, "empty", nil)
+			var parent reviewLagContext
+			f, check := finalActionFixture(t, rt, 2, true, func() {
+				require.True(t, time.Now().Before(parent.d))
+				if mode == "elapsed_before_done" {
+					<-time.After(time.Until(parent.d))
+				}
+				require.NoError(t, parent.Err())
+			})
+			f.cfg.FailoverAttempts = 1
+			q, flow := wireObserverHarness(t, f.Proxy)
+			w := &reviewReceiptWriter{ResponseRecorder: httptest.NewRecorder()}
+			parent = reviewLagContext{t.Context(), time.Now().Add(time.Second)}
+			AIRouter(f.Proxy).ServeHTTP(w, contResponsesReq(retryRequest).WithContext(parent))
+			check()
+			require.NoError(t, parent.Err())
+			require.Len(t, ws.framesSnapshot(), 1)
+			f.requireOneReservation(t, 10)
+			require.Zero(t, f.sched.RuleEventsSubmitted())
+			require.Zero(t, q.GlobalInflight())
+			obs := flow.snapshot()
+			require.Len(t, obs, 1)
+			require.Equal(t, ResultFailed, obs[0].Result)
+			require.EqualValues(t, 429, obs[0].HTTPStatus)
+			attempts := f.attempts.snapshot()
+			require.Len(t, attempts, 1)
+			require.Equal(t, 429, attempts[0].StatusCode)
+			require.Equal(t, string(domain.Err429), attempts[0].ErrorType)
+			if mode == "live_deadline" {
+				require.Equal(t, 429, w.Code)
+				require.Contains(t, w.Body.String(), domain.ResponsesQuotaMessage)
+				require.Equal(t, domain.Err429, f.drain(t, 1, 429).ErrorType)
+				return
+			}
+			require.False(t, time.Now().Before(parent.d))
+			require.Zero(t, w.headers+w.writes+w.flushes)
+			require.Empty(t, w.Body.String())
+			row := f.drain(t, 1, 499)
+			require.Equal(t, domain.ErrAbort, row.ErrorType)
+			require.Nil(t, row.Stream)
+		})
+	}
+}
+
+func runFinalCancel(t *testing.T, frame, prefix, mode string, limit int) {
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	w := &pressureFlushGate{httptest.NewRecorder(), make(chan struct{}), make(chan struct{})}
@@ -608,7 +661,12 @@ func runFinalCancel(t *testing.T, frame, prefix, mode string) {
 	var budget context.Context
 	var expire context.CancelFunc
 	var live, crossed bool
-	f, check := finalActionFixture(t, rt, 2, frame == wsErrFrame429, func() {
+	quota := frame == wsErrFrame429 || frame == wsQuotaOuterRisk
+	n := 2
+	if quota && limit == 0 {
+		n = 1 // keep the single-account cancellation controls independent of successors
+	}
+	f, check := finalActionFixture(t, rt, n, quota, func() {
 		live = budget.Err() == nil
 		if live && mode == "expire_cancel" {
 			expire()
@@ -616,6 +674,10 @@ func runFinalCancel(t *testing.T, frame, prefix, mode string) {
 		}
 		cancel()
 	})
+	w.Code = 0 // distinguish no header write from an empty 200
+	if limit > 0 {
+		f.cfg.FailoverAttempts = limit
+	}
 	f.streamBudget = func(ctx context.Context) (context.Context, context.CancelFunc) {
 		if mode == "expire_cancel" {
 			b := newH7BudgetCtx(ctx)
@@ -634,7 +696,7 @@ func runFinalCancel(t *testing.T, frame, prefix, mode string) {
 	f.requireReleased(t)
 	check()
 	obs, attempts := flow.snapshot(), f.attempts.snapshot()
-	pipeline := frame == wsErrFrame429 && prefix == "empty"
+	pipeline := quota && prefix == "empty"
 	t.Logf("action=1 live=%t crossed=%t parent=%v creates=%d attempts=%d errors=%d usage=%d", live, crossed, parent.Err(), len(first.framesSnapshot()), len(attempts), len(es), len(us))
 	require.Equal(t, !pipeline, live)
 	require.Equal(t, live && mode == "expire_cancel", crossed)
@@ -648,13 +710,27 @@ func runFinalCancel(t *testing.T, frame, prefix, mode string) {
 	require.NotContains(t, w.Body.String(), "event: error")
 	require.NotContains(t, w.Body.String(), "response.failed")
 	require.NotContains(t, w.Body.String(), "[DONE]")
-	if pipeline { // caller is gone: keep the 429 attempt; retry observes the disconnect
+	if pipeline { // caller is gone: preserve the attempt even when recovery stops
 		require.Equal(t, ResultFailed, obs[0].Result)
+		require.EqualValues(t, 429, obs[0].HTTPStatus)
 		require.Len(t, attempts, 1)
 		require.Equal(t, 429, attempts[0].StatusCode)
+		require.Equal(t, string(domain.Err429), attempts[0].ErrorType)
+		require.EqualValues(t, 1, attempts[0].Ordinal)
+		require.EqualValues(t, 10, attempts[0].AccountID)
+		require.Equal(t, attempts[0].RequestID, es[0].RequestID)
+		require.Empty(t, us)
+		require.Len(t, f.accounts, n)
+		if n == 2 {
+			ri, ok := f.sched.Runtime(11)
+			require.True(t, ok)
+			require.Nil(t, ri.LastUsedAt)
+		}
+		t.Logf("limit=%d attempt=429 final=%d/%s status=%d bytes=%d", f.cfg.FailoverAttempts, es[0].StatusCode, es[0].ErrorType, w.Code, w.Body.Len())
 		require.Equal(t, 499, es[0].StatusCode)
 		require.Equal(t, domain.ErrAbort, es[0].ErrorType)
-		require.Empty(t, us)
+		require.Zero(t, w.Code)
+		require.False(t, w.Flushed)
 		require.Empty(t, w.Body.String())
 		return
 	}

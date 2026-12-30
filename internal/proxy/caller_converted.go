@@ -20,6 +20,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/protoconv"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
 )
@@ -110,7 +111,7 @@ type convertedStreamUsage struct {
 	it, ot, cr, cc, cc1h int64
 	cache                anthropicCacheState
 	tools                domain.ToolCallCounts
-	sealed               bool
+	sealed, generated    bool
 	sourceTerminal       domain.StreamTerminal // independent of usage sealing and mapper.Done()
 }
 
@@ -282,6 +283,7 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 					info = classifyResponsesFrame(ev)
 					if info.Terminal {
 						sampled.sourceTerminal = domain.StreamTerminalSeen
+						sampled.generated = sampled.generated || info.usageTerminal()
 					}
 				}
 				if ttft == nil && !info.Protocol {
@@ -338,10 +340,23 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		})
 		err = result.Err
 		source := sampleStreamSource(result, sampled.sourceTerminal, nil)
+		var facts responseExitFacts
+		var borrowedFatal bool
+		if err != nil {
+			facts = directResponseExit(out, result, nil)
+			if sampled.generated {
+				facts.stopBeforeClose(ctx, r.Context(), time.Time{}, true)
+			}
+			if target == domain.FormatOpenAIResponses && result.ReadErr != nil && !result.ReadMasked && !facts.state.WriteFailed && !result.Through {
+				err, borrowedFatal = (responseDelivery{}).externalReadCause(facts)
+			}
+		}
+		if err == nil || result.Through || facts.denied {
+			out.Finish()
+		}
 		upstream.close()
 		// A flushed target survives gateway timeout, not ingress loss or write failure.
 		if err != nil && canSettleConvertedTail(result.Through, err) {
-			facts := directResponseExit(out, result, nil)
 			facts.finishRead(ctx, r.Context())
 			err = facts.err
 		}
@@ -370,19 +385,28 @@ func (c *convertedCaller) Call(ctx context.Context, w http.ResponseWriter, r *ht
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CacheCreation1hTokens: cc1h}
 		timing := AttemptTiming{LatencyMS: time.Since(start).Milliseconds(), TTFTMS: ttft}
 		if err != nil {
+			state := facts.state
+			if facts.denied {
+				base := convertedOutcome(reqID, sel, reqModel, opTag, timing, usage, ResultFailed, 502, CommitUpstreamResponded, false, true, false)
+				return p.finishDeliveryStop(ctx, w, r.Context(), groupID, start, sel, client, base, u, facts, false, source.freeze(r.Context(), ctx, state))
+			}
 			// 统一出口判定（§3.7）：取消/写失败不补写；未提交交 pipeline；已提交写 SSE error。
 			exit := classifyStreamExit(ctx, out, err, usage, ttft)
 			if exit == streamExitUncommitted {
-				source.handoff(r.Context(), ctx, out)
-				// 未提交读取失败 → pipeline（handled=false，可 failover/写 JSON）
-				// 网关预算到期（零帧）给错误打标记：pipeline 归类成 timeout（§3.1）。
-				return upstreamStatusOf(err), nil, false, markGatewayBudget(ctx, err)
+				if d := dispatchFromContext(ctx); d != nil {
+					d.carryStreamObservation(source.freeze(r.Context(), ctx, state))
+				}
+				// Conversion owns its writer; both vetoes travel on the outer
+				// call failure, never on a direct stream receipt.
+				code := upstreamStatusOf(err)
+				err = markGatewayBudget(ctx, err)
+				if target == domain.FormatOpenAIResponses && (state.FrameRefused || borrowedFatal) {
+					err = withRetryAdvice(err, sdkbridge.RetryAdvice{Forbidden: true})
+				}
+				return code, nil, false, err
 			}
 			// 已提交 / 写失败：唯一归因（§3 序 0a–0c + 1–5）。
 			f := streamFailureOf(ctx, exit, err, upstreamKeyOf(sel))
-			// 交付事实快照（必须在补写 SSE error 帧之前）：补写失败会把 WriteFailed
-			// 由 false 翻成 true，晚读会让同一次故障的取值漂移。
-			state := out.State()
 			framesSent, writeFailed := state.Delivery == sserelay.DeliveryBusiness, state.WriteFailed
 			observation := source.freeze(r.Context(), ctx, state)
 			if exit != streamExitClientCancel && state.Delivery != sserelay.DeliveryNone {

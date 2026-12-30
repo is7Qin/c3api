@@ -554,10 +554,15 @@ func TestQuotaHalfOpenHTTPBudget(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			mr := miniredis.RunT(t)
 			var deadline, receipt time.Time
+			w := &reviewWriteDeadline{ResponseRecorder: httptest.NewRecorder()}
 			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
 				_ = r.Body.Close()
+				require.Zero(t, w.current, "an upstream POST must not own the downstream deadline")
 				deadline, _ = r.Context().Deadline()
-				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(sseData("", t6RespDone)))}, nil
+				body := quotaCloseBody{strings.NewReader(sseData("", t6RespDone)), func() {
+					require.Zero(t, w.current, "no downstream guard during upstream Close")
+				}}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: body}, nil
 			})
 			f, hr, _ := quotaReplica(t, halfOpenHealth(t, mr), rt, "http", codexPATExt(10, "fixture"), nil)
 			suspendForReview(t, mr, f)
@@ -578,10 +583,14 @@ func TestQuotaHalfOpenHTTPBudget(t *testing.T) {
 			ctx, cancel := context.WithDeadline(t.Context(), parent)
 			defer cancel()
 			before := time.Now()
-			w := &reviewWriteDeadline{ResponseRecorder: httptest.NewRecorder()}
 			f.HandleResponses(w, contResponsesReq(req).WithContext(ctx))
 			require.Equal(t, 200, w.Code, w.Body.String())
 			require.Equal(t, deadline, w.onWrite, "the same absolute review deadline must protect downstream delivery")
+			require.Equal(t, deadline, w.onFlush)
+			if mode == "aggregate" {
+				require.Equal(t, deadline, w.onHeader)
+			}
+			require.Zero(t, w.current)
 			if mode == "parent" {
 				require.True(t, deadline.Equal(parent))
 			} else {
@@ -596,10 +605,19 @@ func TestQuotaHalfOpenHTTPBudget(t *testing.T) {
 
 type reviewWriteDeadline struct {
 	*httptest.ResponseRecorder
-	current, onWrite time.Time
+	current, onHeader, onWrite, onFlush time.Time
 }
 
 func (w *reviewWriteDeadline) SetWriteDeadline(d time.Time) error { w.current = d; return nil }
+func (w *reviewWriteDeadline) WriteHeader(code int) {
+	w.onHeader = w.current
+	w.ResponseRecorder.WriteHeader(code)
+}
+func (w *reviewWriteDeadline) FlushError() error {
+	w.onFlush = w.current
+	w.Flush()
+	return nil
+}
 func (w *reviewWriteDeadline) Write(p []byte) (int, error) {
 	w.onWrite = w.current
 	return w.ResponseRecorder.Write(p)
@@ -943,6 +961,7 @@ type reviewPipeWriter struct {
 	conn     net.Conn
 	buffered bool
 	err      error
+	returned func()
 }
 
 func (w *reviewPipeWriter) SetWriteDeadline(d time.Time) error { return w.conn.SetWriteDeadline(d) }
@@ -952,6 +971,9 @@ func (w *reviewPipeWriter) Write(p []byte) (int, error) {
 	}
 	n, err := w.conn.Write(p)
 	w.err = err
+	if w.returned != nil {
+		w.returned()
+	}
 	return n, err
 }
 func (w *reviewPipeWriter) FlushError() error {
@@ -960,7 +982,7 @@ func (w *reviewPipeWriter) FlushError() error {
 }
 
 func TestQuotaHalfOpenBlockedWrite(t *testing.T) {
-	for _, mode := range []string{"aggregate", "converted flush", "stream"} {
+	for _, mode := range []string{"aggregate", "converted flush", "stream", "stream pipe first", "stream timer first"} {
 		t.Run(mode, func(t *testing.T) {
 			up, calls := newCodexHTTPUpstream(t, codexHTTPStep{status: 200, events: []string{t6RespItemEv, t6RespDone}})
 			mr := miniredis.RunT(t)
@@ -979,6 +1001,45 @@ func TestQuotaHalfOpenBlockedWrite(t *testing.T) {
 				r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"new"}]}`))
 				r.Header.Set("Authorization", "Bearer ck-1")
 				f.HandleChat(w, r)
+			case "stream pipe first", "stream timer first":
+				// Both legs have the same real pipe error and the same elapsed D.
+				// Only the second leg has an independent gateway cancellation signal.
+				wire := &pressureReviewConn{Conn: conn}
+				w.conn = wire
+				var d time.Time
+				f.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
+					d, _ = parent.Deadline()
+					require.NotZero(t, d)
+					budget := context.WithCancel
+					if mode == "stream pipe first" {
+						budget = lagReviewDone
+					}
+					ctx, cancel := budget(parent)
+					w.returned = func() {
+						require.ErrorIs(t, w.err, os.ErrDeadlineExceeded)
+						require.False(t, time.Now().Before(d))
+						if mode == "stream pipe first" {
+							require.NoError(t, ctx.Err())
+						} else {
+							waitReviewDeadline(t, ctx)
+							require.ErrorIs(t, context.Cause(ctx), errGatewayUpstreamTimeout)
+						}
+					}
+					return ctx, cancel
+				}
+				f.HandleResponses(w, contResponsesReq(retryRequest))
+				require.Equal(t, []time.Time{d}, wire.deadlines)
+				us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				require.Empty(t, us)
+				require.Len(t, es, 1)
+				require.Empty(t, f.attempts.snapshot())
+				if mode == "stream pipe first" {
+					require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+					requireCommitState(t, es[0], CommitNotSent)
+				} else {
+					require.Equal(t, domain.ErrTimeout, es[0].ErrorType)
+					requireCommitState(t, es[0], CommitUpstreamResponded)
+				}
 			case "stream":
 				f.HandleResponses(w, contResponsesReq(retryRequest))
 			default:

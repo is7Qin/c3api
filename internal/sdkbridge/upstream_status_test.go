@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	bpssdk "github.com/is7Qin/bps-sdk"
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
 
@@ -133,6 +134,7 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 		require.Zero(t, ResponsesCallRejection(nil, rejected))
 		require.Empty(t, prior.Code, "Code 仅是首帧守卫标记，不能据它判断非 2xx 拒绝")
 		require.Equal(t, want, ResponsesRejectionOf(rejected))
+		require.False(t, IsWSReadRejection(nil, rejected))
 	})
 	t.Run("upgrade-426", func(t *testing.T) {
 		_, err := a.DialPrepared(t.Context(), p, a.DirectEgress(), codexsdk.Identity{})
@@ -140,6 +142,11 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 		require.ErrorAs(t, err, &dial)
 		require.Equal(t, 426, dial.StatusCode)
 		require.Equal(t, want, ResponsesRejectionOf(err))
+		require.False(t, IsWSReadRejection(nil, err))
+		_, err = a.StreamBodyPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+		require.Equal(t, want, ResponsesRejectionOf(err))
+		require.ErrorAs(t, err, &dial)
+		require.False(t, IsWSReadRejection(nil, err))
 	})
 	t.Run("raw-http-read-is-not-a-new-rejection", func(t *testing.T) {
 		resp := wsReuseStream(t, a, cred, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
@@ -148,6 +155,8 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 		require.ErrorIs(t, err, prior)
 		require.Equal(t, want, ResponsesRejectionOf(err), "读错链里仍能看到上次调用的真实拒绝")
 		require.Zero(t, ResponsesReadRejection(resp.Body, MarkWSReadError(resp.Body, err)))
+		require.False(t, IsWSReadRejection(resp.Body, err))
+		require.True(t, QuotaRejection{}.RedactBody(err))
 
 		// 聚合读错由 SDK 隔离；翻译信封时不能跳过外层的来源否决。
 		_, err = a.ResponsesPrepared(t.Context(), p, a.DirectEgress(), body, codexsdk.Identity{}, domain.CodexResponsesTransportHTTP)
@@ -156,7 +165,7 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 	})
 
 	const failed = `{"type":"response.failed","response":{"error":{"type":"Usage_Limit_Reached"}}}`
-	upstream := func(t *testing.T, fallback bool) *Codex {
+	upstream := func(t *testing.T, fallback bool) string {
 		t.Helper()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !isWebsocketUpgrade(r) {
@@ -184,9 +193,9 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 			_ = c.Write(r.Context(), websocket.MessageText, []byte(failed))
 		}))
 		t.Cleanup(srv.Close)
-		return transportTestCodex(t, srv.URL)
+		return srv.URL
 	}
-	client := upstream(t, false)
+	client := transportTestCodex(t, upstream(t, false))
 	prepared := mustPrepare(t, client, cred)
 	t.Run("first-frame-guard", func(t *testing.T) {
 		siwc := siwcTestCred()
@@ -218,16 +227,107 @@ func TestResponsesQuotaOrigin(t *testing.T) {
 		{"lazy-http-read", reason, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := wsReuseStream(t, upstream(t, tc.fallback), cred, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+			client := transportTestCodex(t, upstream(t, tc.fallback))
+			resp := wsReuseStream(t, client, cred, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
 			defer resp.Body.Close()
 			raw, err := io.ReadAll(resp.Body)
 			require.Empty(t, raw)
 			require.Error(t, err)
+			// The read gate accepts both real rejections. Only the current
+			// transport determines which one is a direct WS refusal.
+			require.True(t, IsWSReadRejection(resp.Body, err))
+			require.Equal(t, !tc.fallback, ManagedWSBody(resp.Body))
+			if tc.fallback {
+				require.IsType(t, &codexsdk.HTTPError{}, err)
+				require.Equal(t, 402, err.(*codexsdk.HTTPError).StatusCode)
+				require.Equal(t, QuotaRejection{QuotaReason: reason}, ResponsesReadRejection(resp.Body, err))
+				require.False(t, IsWSReadRejection(resp.Body, fmt.Errorf("historical: %w", err)))
+				require.False(t, IsWSReadRejection(resp.Body, MarkWSReadError(resp.Body, err)))
+				require.Zero(t, ResponsesReadRejection(resp.Body, &codexsdk.HTTPError{StatusCode: 402, Raw: []byte(frame)}))
+			}
 			err = MarkWSReadError(resp.Body, err)
 			payload, fallback := ResponsesReadPayload(err)
 			require.NotEmpty(t, payload)
 			require.Equal(t, tc.fallback, fallback)
 			require.Equal(t, QuotaRejection{QuotaReason: tc.want}, ResponsesReadRejection(resp.Body, err))
+		})
+	}
+	for _, tc := range []struct {
+		name, raw string
+		borrowed  error
+		redact    bool
+	}{
+		{"ordinary-429", `{"error":{"code":"rate_limit_exceeded"}}`, nil, false},
+		{"unsafe", frame + "junk", nil, true},
+		{"borrowed", "", prior, true},
+		{"borrowed-wrapped", "", fmt.Errorf("old: %w", prior), true},
+	} {
+		t.Run("lazy-"+tc.name, func(t *testing.T) {
+			ws := newOfficialRewriteTransport(t, upstream(t, true))
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if isWebsocketUpgrade(r) {
+					return ws.RoundTrip(r)
+				}
+				defer r.Body.Close()
+				if tc.borrowed != nil {
+					return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(tc.borrowed)), ContentLength: -1}, nil
+				}
+				return &http.Response{Request: r, StatusCode: 429, Body: io.NopCloser(strings.NewReader(tc.raw)), ContentLength: int64(len(tc.raw))}, nil
+			})
+			client := NewCodex(nil, testEgressPool(rt), nil, RotationDeps{})
+			resp := wsReuseStream(t, client, cred, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+			defer resp.Body.Close()
+			_, err := io.ReadAll(resp.Body)
+			require.Error(t, err)
+			fallback, managed := codexsdk.ResponsesWSBody(resp.Body)
+			require.True(t, fallback && managed)
+			if tc.borrowed != nil {
+				require.ErrorIs(t, err, prior)
+				require.False(t, IsWSReadRejection(resp.Body, err))
+				require.Zero(t, ResponsesReadRejection(resp.Body, err))
+			} else {
+				require.IsType(t, &codexsdk.HTTPError{}, err)
+				require.Equal(t, QuotaRejection{Unsafe: tc.redact}, ResponsesReadRejection(resp.Body, err))
+			}
+			require.Equal(t, tc.redact, QuotaRejection{}.RedactBody(err))
+		})
+	}
+	// A BPS fatal can reach the Codex fallback on either side of POST 200.
+	// Only a body read needs isolation here; neither is a Codex verdict.
+	for _, tc := range []struct {
+		name   string
+		err    error
+		opened bool
+	}{
+		{"opening", bpssdk.ErrAuthFatal, false},
+		{"sentinel", bpssdk.ErrAuthFatal, true},
+		{"empty-401", &bpssdk.AuthFatalError{APIError: bpssdk.APIError{Status: 401, Class: bpssdk.ClassAuthFatal}}, true},
+	} {
+		t.Run("lazy-bps-"+tc.name, func(t *testing.T) {
+			ws := newOfficialRewriteTransport(t, upstream(t, true))
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if isWebsocketUpgrade(r) {
+					return ws.RoundTrip(r)
+				}
+				defer r.Body.Close()
+				if !tc.opened {
+					return nil, tc.err
+				}
+				return &http.Response{Request: r, StatusCode: 200, Body: io.NopCloser(iotest.ErrReader(tc.err))}, nil
+			})
+			client := NewCodex(nil, testEgressPool(rt), nil, RotationDeps{})
+			resp := wsReuseStream(t, client, cred, codexsdk.Identity{}, domain.CodexResponsesTransportWS)
+			defer resp.Body.Close()
+			_, err := io.ReadAll(resp.Body)
+			require.ErrorIs(t, err, tc.err)
+			require.True(t, IsBPSAccountFatal(err))
+			require.Equal(t, tc.opened, codexsdk.ResponsesBusinessStream(resp))
+			cause, opened := ResponsesExternalRead(resp, err)
+			require.Equal(t, tc.opened, opened)
+			require.True(t, IsAttemptAccountFatal(cause))
+			require.False(t, IsWSReadRejection(resp.Body, err))
+			require.False(t, IsFatal(err))
+			require.Zero(t, ResponsesReadRejection(resp.Body, err))
 		})
 	}
 	t.Run("declared-failure", func(t *testing.T) {

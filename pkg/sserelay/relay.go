@@ -374,8 +374,7 @@ func (b *readBuf) release() {
 // relayBufio 池化的逐流缓冲组：读缓冲 + 帧组装缓冲 + 前导帧暂存（写侧由
 // Output 自带写 bufio）。
 //
-// 流结束解除对 src 的引用后归还。普通 watcher 已汇合；仍在保护终写的
-// managed watcher 属于 Output，不持有此读缓冲。
+// 流结束解除对 src 的引用后归还。Output 的 watcher 不持有此读缓冲。
 type relayBufio struct {
 	rb    readBuf
 	frame bytes.Buffer
@@ -407,6 +406,7 @@ func RelayWithReadCause(ctx context.Context, dst http.ResponseWriter, src io.Rea
 // 非 EOF 错误，即便被遮蔽；处理同批数据时提早退出，不认领尚未消费的后缀错误。
 type RelayResult struct {
 	Err, ReadErr       error
+	ReadMasked         bool // a consumed source error was displaced, even by an equal-valued error
 	Through            bool // a WriteThrough actually flushed, even if a later event failed
 	PreludeLimit       bool // only the local pending queue, not a reader or callback error
 	PayloadIntercepted bool // FailOnErrorPayload actually stopped a frame
@@ -449,7 +449,8 @@ func relayWithResult(ctx context.Context, dst http.ResponseWriter, src io.Reader
 		out: out, rb: &rb.rb, frame: &rb.frame,
 		hold: &rb.hold,
 	}
-	// 有写预算时，唯一 watcher 已由 Output 启动，且要覆盖 Relay 返回后的补写。
+	// Start before taking mu: a timed heartbeat may already be stuck in Write.
+	// A managed owner has already started the same watcher at checkout.
 	var borrow context.Context
 	if out.writeTimeout <= 0 {
 		out.startDeadlineWatcher(ctx)
@@ -472,10 +473,10 @@ func relayWithResult(ctx context.Context, dst http.ResponseWriter, src io.Reader
 	// 同批到达而丢失。DrainFlush 仍受写权保护，不会释放暂存或重试失败写。
 	var writeErr error
 	if err == nil || r.result.Through {
-		writeErr = out.DrainFlush()
+		writeErr = out.drainFlush(nil, err == nil && cfg.Terminal != nil)
 	}
 	// 正常 EOF 的协议终止帧（调用方注入）：在 deadline watcher 仍存活时写出，
-	// 使阻塞写同样受取消/超时解阻（普通 watcher 最早在 endRelay 汇合）。
+	// 使阻塞写同样受取消/超时解阻；外置 Output 的补写继续由同一 watcher 保护。
 	if err == nil && writeErr == nil && cfg.Terminal != nil {
 		if frame := cfg.Terminal(); len(frame) > 0 {
 			if _, writeErr = out.WriteFrame(frame); writeErr == nil {
@@ -491,6 +492,7 @@ func relayWithResult(ctx context.Context, dst http.ResponseWriter, src io.Reader
 		writeErr = le
 	}
 	if writeErr != nil {
+		r.result.ReadMasked = r.result.ReadErr != nil
 		if r.unmaskedRead {
 			r.maskedRead = err
 		}
@@ -600,14 +602,16 @@ func (r *relay) run(borrow context.Context) error {
 				}
 				if frame.Len() > 0 {
 					// 残帧前先停定时器，防心跳与残帧竞争；写错误必须传播。
-					r.out.StopTimer()
+					if err := r.out.stopTimer(true); err != nil {
+						return err
+					}
 					if err := flushFrame(true); err != nil {
 						return err
 					}
 				}
 				return nil
 			}
-			if err := r.out.drainFlush(borrow); err != nil {
+			if err := r.out.drainFlush(borrow, false); err != nil {
 				return err
 			}
 			borrow = nil
@@ -751,9 +755,13 @@ func (r *relay) normalize(err error) error {
 		return context.Canceled
 	}
 	if cause := r.ctx.Err(); cause != nil {
-		if err != cause { // 相同值不算被遮蔽；直接读因在归一化前已独立记录。
-			r.maskedRead = err
+		// The legacy API keeps identical context sentinels unmasked. Never
+		// compare a source error with a second opaque dynamic error.
+		if err == context.DeadlineExceeded && cause == context.DeadlineExceeded {
+			return err
 		}
+		r.maskedRead = err
+		r.result.ReadMasked = r.result.ReadErr != nil
 		return cause
 	}
 	r.unmaskedRead = true

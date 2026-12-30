@@ -46,12 +46,14 @@ func ResponsesWSBodyBackpressure(body io.ReadCloser) WSBackpressure {
 	return codexsdk.ResponsesWSBodyBackpressure(body)
 }
 
-func directReadFatal(err error) bool {
+func readFatalShape(err error) (direct, isolated bool) {
 	switch err.(type) {
 	case *codexsdk.AccountDisabledError, *codexsdk.AuthPermanentlyRevokedError, *codexsdk.RefreshOAuthError, *codexsdk.CallbackDeliveryError:
-		return true
+		return true, false
+	case *fallbackReadError:
+		return false, true
 	}
-	return false
+	return false, false
 }
 
 // IsWSReadRejection accepts only a consumed direct SDK rejection, including
@@ -59,8 +61,37 @@ func directReadFatal(err error) bool {
 // by the SDK (HTTPError) or fallbackResponseBody (fatal). Never unwrap here.
 func IsWSReadRejection(body io.ReadCloser, err error) bool {
 	_, managed := codexsdk.ResponsesWSBody(body)
+	if !managed || err == nil {
+		return false
+	}
 	_, httpErr := err.(*codexsdk.HTTPError)
-	return managed && (httpErr || directReadFatal(err))
+	direct, _ := readFatalShape(err)
+	return httpErr || direct
+}
+
+// IsAttemptAccountFatal is the retry classifier. A match on an external
+// reader only disqualifies replay; it cannot authorize a provider callback.
+func IsAttemptAccountFatal(err error) bool {
+	return IsFatal(err) || IsBPSAccountFatal(err)
+}
+
+type fallbackReadError struct{ error }
+
+func (e *fallbackReadError) Unwrap() error { return e.error }
+
+// ResponsesExternalRead is for an unmasked read after IsWSReadRejection.
+// Only a fallback POST body adds an isolation layer. Ordinary HTTP may
+// return a previous fallback's marker verbatim; leave its status hidden.
+func ResponsesExternalRead(resp *http.Response, err error) (error, bool) {
+	fallback, managed := codexsdk.ResponsesWSBody(resp.Body)
+	lazyPOST := managed && fallback && codexsdk.ResponsesBusinessStream(resp)
+	if e, ok := err.(*fallbackReadError); ok {
+		_, immediate := resp.Body.(fallbackResponseBody)
+		if immediate || lazyPOST {
+			err = e.error
+		}
+	}
+	return err, !managed || lazyPOST
 }
 
 // ResponsesReadAdvice cannot grant replay. Only the SDK's WS view (including

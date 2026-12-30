@@ -13,8 +13,8 @@
 ## 帧回调顺序和读因
 
 - 组帧 → `BeforeEvent` → 可选 `FailOnErrorPayload`（含 `OnLargeErrorPayload`）→ `ProcessFrame(Event, FrameState) ([]byte, FrameAction, error)` → `relay.emit`。未装 `ProcessFrame` 则仍走 `Mapper` → `OnEvent` → 普通写出；被 Mapper 丢弃也要采样原帧。`ProcessFrame` **取代**这两个回调，调用方负责映射、原帧采样和本帧动作；没有第二个暂存判据。所有切片只在本次回调内有效。
-- `BeforeEvent`、载荷检查或 `ProcessFrame` 报错立刻停止，不消费该帧的返回字节、不释放暂存、不调 `Terminal`。干净 EOF 仍派发末行或缺空行片段（`Residual=true`），不替调用方判断协议完整性。正常 EOF 的 `Terminal` 在最后一次 drain 之后、停 watcher 之前调用，协议转换仍可按需补尾。
-- `RelayResult.Err` 是主错。`ReadErr` 只认**实际消费**的直接非 EOF 读错，即使被取消或写错遮蔽。`Read(n>0, err)` 必须先处理数据；中途退出不能认领后缀错误。读前取消、本地行长/前导上限、写错和回调错误都不是读因。`RelayWithReadCause` 的第二值仍是旧的被遮蔽读路径投影（含本地保护），不能拿 `ReadErr` 替换。
+- `BeforeEvent`、载荷检查或 `ProcessFrame` 报错立刻停止，不消费该帧的返回字节、不释放暂存、不调 `Terminal`。干净 EOF 仍派发末行或缺空行片段（`Residual=true`），不替调用方判断协议完整性。正常 EOF 的 `Terminal` 在最后一次 drain（含撤销写保护）之后、停 watcher 之前调用；必须在该次 drain 锁内重新检查写权，即使回调不产出字节也可能改变转换器状态。失权不调用、不抹去此前的 `Through`。
+- `RelayResult.Err` 是主错。`ReadErr` 只认**实际消费**的直接非 EOF 读错，即使被取消或写错遮蔽。`ReadMasked` 只在这次源错误被替换时置位（包括同值的写错、心跳覆盖真正读到的 `context.Canceled`），不比较动态错误、不查历史链。`Read(n>0, err)` 必须先处理数据；中途退出不能认领后缀错误。读前取消、本地行长/前导上限、写错和回调错误都不是读因。`RelayWithReadCause` 的第二值仍是旧的被遮蔽读路径投影（含本地保护），不能拿 `ReadErr` 替换。
 - `PayloadIntercepted` 只在 `FailOnErrorPayload` 实际截走当前帧时置位；reader、writer 或任一回调返回同型 `PayloadError` 都不算。
 
 ## 前导帧动作和上限
@@ -31,12 +31,14 @@
 
 - `Output` 是唯一写者。`Output.State()` 在 `StopTimer` 汇合心跳后一次读取 `DeliveryNone < DeliveryEnvelope < DeliveryPrelude < DeliveryBusiness` 和真实写错。可能隐式写头前先保护信封，正字节以底层 writer 实际接受为准，不是客户端确认。心跳、Commit、合成错误组不晋升前导或业务。只有明确不支持 flush 的兼容 writer 允许按完整接受降级，真实 `FlushError` 不得吞掉。
 - `writeBatch` 只持一次原写锁和连续写预算。前导切业务先排空 bufio、复核写权、合用一次 wire flush，不混写两个类别。`settleWireLocked` 按操作前缓冲 + 本次接受 − 操作后缓冲计算，含隐式 flush、部分写和失败路径。`DrainFlush`、心跳和 `WriteError` 都须先排已有类别。
-- `OutputState.BusinessBytes` 只在 `settleWireLocked` 累加当前 `DeliveryBusiness` 段的正差；即使已交付业务，后续心跳或错误组也不计。`DownstreamIOError` 只记实际写或刷失败；`WriteBudgetClaimed` 只记 `endWriteLocked` 未收回 stamp。两者可并存；合成超期仍置 `WriteFailed`、`IOErr`，不算真实写错。三项只供观察，不参与写权或交付裁决。
+- `OutputState.BusinessBytes` 只在 `settleWireLocked` 累加当前 `DeliveryBusiness` 段的正差；即使已交付业务，后续心跳或错误组也不计。`DownstreamIOError` 只记实际写或刷失败；`WriteBudgetClaimed` 只记连续慢写的定时器认领，不含外部取消。两者可并存；合成超期仍置 `WriteFailed`、`IOErr`，不算真实写错。三项只供观察，不参与写权或交付裁决。
 - `WriteFrame` 的纯缓冲快路只适用于当前已是业务段、整帧放得下且累计仍低于阈值的续帧。只累加 bufio 接受量，不碰 wire 或交付状态；其余仍走同一换段、写保护和实际接受量结算。恰好填满缓冲不自动刷，恰好达到阈值则刷。
-- `sealLocked` 在禁写的同一锁内发布 managed stop，锁外 `joinWatcher`。同时可见的外部取消不能抢过已发布的 stop；已认领的超时、已经进入的 setter 必须等到结束。仅 `WriteError` 自身最后一次真实 flush 成功时，期间的单纯外部取消不改变其 nil 返回；写入中或排前一段时失权不得继续，真实写错、超时认领和 panic 不能当成功。错误通知不产生 `Through`。
-- 已成功 `WriteThrough` 后，空闲取消不能破坏 HTTP/1.1 最终 chunk；watcher 和下一次真实尾部写/刷竞争同一空闲令牌，正在阻塞的写仍须解阻。普通 relay 在收尾汇合 watcher；有 `WriteTimeout` 的 `Output` 从创建一直持有 watcher 到终写、`Finish` 或 `Release`，禁止另起 watcher 或按槽续期。归池前先汇合、读 `ReleaseAndReportDeadline` 返回的真实过期事实，归池后不再访问。
-- 普通外置 `Output` 允许 `Ctx` 为空或与 relay 不同。首次读前 drain 在现有锁内借用不同的 relay 取消信号；批内换段、真实写和 flush 后必须同时保有两方写权。汇合普通 watcher 后随最终快照归还该信号。归还前 relay 已取消则该 Output 禁补写，即使不支持写期限；归还后才发生的 relay 取消不影响外置 owner。`ReleaseAndReportDeadline` 仍只报告实际设置成功的立即过期期限。带 `WriteTimeout` 的 relay 仍要求两者共用非空 `Done`。
-- `WriteBoundedError` 是 relay 之后的冷终写，复用 `WriteError` 内核。已有连续写预算则仍由原 watcher 保护；普通输出只设一次不晚于存活期限和既有保护的写期限。只有本次确实安装、终写真正 flush 成功、写权及期限仍有效时才归还本次期限；空操作、失败或失权不得复活 wire。
+- `inFlight` 只为可能触及 wire 的整块操作登记正 stamp，含隐式直写、换段、头和 flush；纯缓冲不登记。普通写不采时钟，连续慢写计时同 tick 也递增。唯一 watcher 无锁认领；取消关闭后续准入，只有在途写才打断，首帧前、心跳后和 `Through` 后空闲都不碰 wire。真实写败先退 stamp 再取消上游，避免误伤 HTTP/1.1 最终 chunk。
+- 普通 watcher 在首次 drain 前启动（此时定时心跳可能已经阻塞），有 `WriteTimeout` 则从 `NewOutput` 启动；两种都保护外置 owner 的合法尾写。`WriteError` 成功、`Finish` 和 `Release` 共用 `sealAndUnlock`，在同一次加锁中禁写并停心跳与 watcher，在锁外汇合两者，包括已进入但不支持的 setter。仅错误组自身最后一次真实 flush 成功时，期间的单纯外部取消不改变 `WriteError` 的 nil 返回；写入中或排前一段时失权不得继续，真实写错、超时认领、过期、撤销失败和 panic 不能当成功。错误通知不产生 `Through`。归池前读取 `ReleaseAndReportDeadline` 的实际打断期限结果，归池后不再访问。
+- 普通外置 `Output` 允许 `Ctx` 为空或与 relay 不同。首次读前 drain 在现有锁内借用不同的取消信号，批内换段、真实写和 flush 后须同时保有两方写权。在该锁被定时心跳占用时，watcher 仍可先认领取消；已被认领的心跳迟到返回 nil 也不能继续 flush。`endRelay` 随最终快照归还借用信号；归还前 relay 已取消则禁补写，即使不支持写期限；归还后才发生的 relay 取消不影响外置 owner。带 `WriteTimeout` 的 relay 仍要求两者共用非空 `Done`。
+- `WriteDeadline` 是绝对上限，仅在物理块准入前安装，安装后、换段、flush 和收尾仍复核。不支持安装不等于豁免。准入前取消只撤销仍有效的自有保护；准入后只在成功收回 stamp、写完且仍有效时撤销。`FrameRefused` 标记非空帧被拒，暂存和空操作不算；`GuardExpiredBeforeWrite` 标记实际安装后准入前已过期或回滚失败（不可交接，不是写错）；`WriteDeadlineWon` 只标记已准入写超出绝对上限且先于外部取消，不由 writer 返回的错误值推断。
+- 交接前从 `State()` 读取 `GuardUnreturned`：本 `Output` 实际安装且未成功归还的保护一律不可借给下一次写，即使 watcher 未抢到在途块、`ReleaseAndReportDeadline()` 返回 false。此位不证明时钟过期、I/O 错误或网关先赢；`GuardExpiredBeforeWrite` 仍只记准入前异常。
+- `WriteBoundedError` 是 relay 之后的冷终写，复用 `WriteError` 内核。`armed` 必须是此前**已安装**的真实期限。即使连续写预算更短，两次采样之间仍须执行这个绝对上限；若由此前的期限保护，既不续期也不代为撤销。仅本次确实安装、终写真正 flush 成功且写权和期限仍有效时才归还。与普通复核不同，冷终写在安装期间取消不写也不恢复。
 
 ## 不变量
 
@@ -48,6 +50,7 @@
   默认 `: keepalive\n`，开启后只写 `\n\n`；定时和显式 `Heartbeat()` 共用同一写锁与
   `writeHeartbeatLocked`，先排空业务再独立 flush。心跳可置 `Committed`，不计
   `BusinessFrameSent`，不占首帧即时 flush。`interval<=0` 只关定时器，不禁显式心跳。
+- `payloadPrefilter` 仅在 65–128 B 先搜 `rror"` 后核对完整锚点；假后缀可复用尾引号，完整锚点不重叠。对低引号密度英文、重复畸形后缀和稀疏 r 的未加引号文本可能更慢，不扩大该区间。
 - **`PayloadError` 命中路径不是零增长**：新增 `Code` 字段让 `PayloadError` 结构体
   **32 → 48 B**（`unsafe.Sizeof` 实测；**+16 B/次分配**）。命中路径的每 op 增量 = 该路径上
   **发生尺寸增长的那几次**分配 × 16 B ⇒ **+32…+48 B/op**（实测 `Nested`/`Empty`/`Nested4K` **+32**、

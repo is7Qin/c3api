@@ -163,6 +163,222 @@ type terminalTail func() error
 
 func (r terminalTail) Read([]byte) (int, error) { return 0, r() }
 
+func TestResponsesTerminalDeadlineOwner(t *testing.T) {
+	for _, provider := range []string{"static", "review"} {
+		for _, lane := range rejectionLanes(true)[:2] {
+			for _, owner := range []string{"ingress", "gateway", "reader"} {
+				t.Run(provider+lane.path+"/"+owner, func(t *testing.T) {
+					caller := &reviewCaller{}
+					h := &terminalHandle{}
+					ctx := t.Context()
+					src := io.MultiReader(strings.NewReader(sseData("", t6RespDone)), terminalTail(func() error {
+						h.SelectionHandle, caller.sel.Handle = caller.sel.Handle, h
+						switch owner {
+						case "ingress":
+							waitReviewDeadline(t, ctx)
+						case "gateway":
+							waitReviewDeadline(t, caller.ctx)
+							require.ErrorIs(t, context.Cause(caller.ctx), errGatewayUpstreamTimeout)
+						case "reader":
+							require.NoError(t, caller.ctx.Err())
+						}
+						return context.DeadlineExceeded
+					}))
+					f, hr, closes := terminalFixture(t, provider, src)
+					h.closes = closes
+					q, flow := wireObserverHarness(t, f.Proxy)
+					reviewPrices(t, f)
+					quota := reviewKey(f, lane.dir)
+					before := quota.consumed.Load()
+					caller.wrap(f, lane.dir)
+					if owner == "ingress" {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+						defer cancel()
+					} else if owner == "gateway" {
+						f.cfg.UpstreamStreamTimeout = 500 * time.Millisecond
+						if hr == nil {
+							f.streamBudget = func(parent context.Context) (context.Context, context.CancelFunc) {
+								var cancel context.CancelFunc
+								caller.ctx, cancel = context.WithTimeoutCause(parent, 500*time.Millisecond, errGatewayUpstreamTimeout)
+								return caller.ctx, cancel
+							}
+						}
+					}
+					r := httptest.NewRequestWithContext(ctx, http.MethodPost, lane.path, strings.NewReader(lane.body))
+					r.Header.Set("Authorization", "Bearer ck-1")
+					w := f.serve(r)
+					require.NotNil(t, h.SelectionHandle)
+					if lane.dir == "" {
+						require.Equal(t, sseData("", t6RespDone), w.Body.String())
+					} else {
+						require.NotContains(t, w.Body.String(), `"error"`)
+						require.Equal(t, 1, strings.Count(w.Body.String(), "data: [DONE]"))
+					}
+					us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+					f.requireReleased(t)
+					require.Empty(t, f.attempts.snapshot())
+					require.Len(t, us, 1)
+					require.EqualValues(t, 30, us[0].TotalTokens)
+					require.Positive(t, us[0].Cost)
+					require.Equal(t, us[0].Cost, quota.consumed.Load()-before)
+					requireCommitState(t, us[0], CommitResponseStarted)
+					obs := flow.snapshot()
+					require.Len(t, obs, 1)
+					require.NoError(t, obs[0].Validate())
+					require.Zero(t, q.GlobalInflight())
+					if owner == "ingress" {
+						require.Equal(t, ResultClientCancel, obs[0].Result)
+						require.Zero(t, snapshotQualityAttempts(q))
+						require.Empty(t, h.stepped)
+						require.Zero(t, f.sched.RuleEventsSubmitted())
+						require.Len(t, es, 1)
+						require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+					} else {
+						require.Equal(t, ResultSuccess, obs[0].Result)
+						require.Empty(t, es)
+						if hr != nil {
+							require.Equal(t, []int{1}, h.stepped)
+						}
+					}
+					if hr != nil {
+						stage, until, _ := reviewRecord(t, hr)
+						require.Zero(t, until)
+						require.Equal(t, owner == "reader", stage == 0)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A live read can report an explicit cancellation. Only Close crosses the
+// review deadline; that later clock must not undo the earlier cancellation.
+func TestResponsesTerminalCancelBeforeClose(t *testing.T) {
+	for _, mode := range []string{"cancel", "cancel slow close", "reader timeout slow close"} {
+		t.Run(mode, func(t *testing.T) {
+			caller := &reviewCaller{}
+			posts, closes := 0, 0
+			h := &terminalHandle{closes: &closes}
+			done := sseData("", t6RespDone)
+			rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+				defer r.Body.Close()
+				posts++
+				src := io.MultiReader(strings.NewReader(done), terminalTail(func() error {
+					require.NoError(t, caller.ctx.Err())
+					h.SelectionHandle, caller.sel.Handle = caller.sel.Handle, h
+					if mode == "reader timeout slow close" {
+						return context.DeadlineExceeded
+					}
+					return context.Canceled
+				}))
+				body := quotaCloseBody{src, func() {
+					closes++
+					if mode != "cancel" {
+						waitReviewDeadline(t, caller.ctx)
+						require.ErrorIs(t, context.Cause(caller.ctx), errGatewayUpstreamTimeout)
+					}
+				}}
+				return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: body}, nil
+			})
+			f, hr := reviewDeliveryFixture(t, rt, "http", false)
+			caller.wrap(f, "")
+			q, flow := wireObserverHarness(t, f.Proxy)
+			reviewPrices(t, f)
+			quota := reviewKey(f, "")
+			before := quota.consumed.Load()
+			w := f.serve(contResponsesReq(retryRequest))
+			require.Equal(t, done, w.Body.String())
+			require.Equal(t, 1, posts)
+			require.Equal(t, 1, closes)
+			require.NotNil(t, h.SelectionHandle)
+			stage, until, _ := reviewRecord(t, hr)
+			require.EqualValues(t, 1, stage)
+			require.Zero(t, until)
+			us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+			f.requireReleased(t)
+			require.Empty(t, f.attempts.snapshot())
+			require.Len(t, us, 1)
+			requireCommitState(t, us[0], CommitResponseStarted)
+			require.EqualValues(t, 30, us[0].TotalTokens)
+			require.Positive(t, us[0].Cost)
+			require.Equal(t, us[0].Cost, quota.consumed.Load()-before)
+			if mode == "reader timeout slow close" {
+				requireExactlyOneSuccessObservation(t, q, flow, CallerCodexHTTP)
+				require.Equal(t, []int{1}, h.stepped)
+				require.Empty(t, es)
+				return
+			}
+			obs := flow.snapshot()
+			require.Len(t, obs, 1)
+			require.NoError(t, obs[0].Validate())
+			require.Equal(t, ResultClientCancel, obs[0].Result)
+			require.Zero(t, q.GlobalInflight())
+			require.Zero(t, snapshotQualityAttempts(q))
+			require.Empty(t, h.stepped)
+			require.Zero(t, f.sched.RuleEventsSubmitted())
+			require.Len(t, es, 1)
+			require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+		})
+	}
+}
+
+// An authorized correction inherits the earlier of ingress and the original
+// dispatch budget. Recreating a timer at the ingress instant races its cause.
+func TestResponsesTerminalRetryDeadlineOwner(t *testing.T) {
+	for _, owner := range []string{"ingress", "gateway"} {
+		t.Run(owner, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The ingress timer notifies a millisecond after its deadline.
+				parent, cancel := context.WithTimeout(t.Context(), 2*time.Second+time.Millisecond)
+				defer cancel()
+				client := reviewLagContext{parent, time.Now().Add(2 * time.Second)}
+				caller := &reviewCaller{}
+				posts := 0
+				done := sseData("", t6RespDone)
+				rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					posts++
+					if posts == 1 {
+						return reasoningReply(r, 400, reasoningRejection), nil
+					}
+					body := io.MultiReader(strings.NewReader(done), terminalTail(func() error {
+						waitReviewDeadline(t, caller.ctx)
+						return context.DeadlineExceeded
+					}))
+					return &http.Response{Request: r, StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(body)}, nil
+				})
+				f := newRetryFixture(t, rt, "http", 2, true)
+				if owner == "gateway" {
+					f.cfg.UpstreamStreamTimeout = time.Second
+				}
+				caller.wrap(f, "")
+				_, flow := wireObserverHarness(t, f.Proxy)
+				w := f.serve(contResponsesReq(reasoningRequest(true)).WithContext(client))
+				require.Equal(t, 2, posts)
+				require.Equal(t, done, w.Body.String())
+				obs := flow.snapshot()
+				require.Len(t, obs, 2)
+				require.True(t, obs[0].RevisedInput)
+				require.NoError(t, obs[1].Validate())
+				if owner == "gateway" {
+					require.Equal(t, ResultSuccess, obs[1].Result)
+					require.NoError(t, client.Err())
+					f.drain(t, 1, 200)
+					return
+				}
+				require.Equal(t, ResultClientCancel, obs[1].Result)
+				require.True(t, caller.ctx.Done() == client.Done(), "do not recreate the ingress clock")
+				us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+				require.Len(t, us, 1)
+				require.Len(t, es, 1)
+				require.Equal(t, domain.ErrAbort, es[0].ErrorType)
+				f.requireReleased(t)
+			})
+		})
+	}
+}
+
 // The next Read returns the same deadline error in all three timeout cases.
 // Only the request deadline belongs to the client.
 func TestTerminalDeliveryConvertedTailOwner(t *testing.T) {

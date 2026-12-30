@@ -139,7 +139,7 @@ func AsPayloadError(ev Event) *PayloadError {
 }
 
 // payloadPrefilter 是 O(1) 判形的单锚点预筛：锚点 `"error"`（含首尾引号）是两种形态的
-// 共同子串，任一出现位置满足下列之一即命中：
+// 共同子串，任一非重叠的完整锚点满足下列之一即命中：
 //
 //	紧随 `:{`          ⇒ chat 形状（`"error":{…}`）
 //	前 7 B 恰为 `"type":` ⇒ responses 形状（`"type":"error"`）
@@ -149,14 +149,23 @@ func AsPayloadError(ev Event) *PayloadError {
 // 只判首个出现位置会漏（T-multi）。`"error":null` / `"error":"boom"` 两处都不满足
 // ⇒ **不进解析**（保住 T-null 的 0 alloc）。
 func payloadPrefilter(data []byte) bool {
-	off := 0
-	for off < len(data) {
-		i := bytes.Index(data[off:], payloadAnchor)
+	// 65–128 B 的常见 JSON 帧中，引号频繁。只在这档先找更少见的 `rror"`，再核对 `"e`。
+	skip := 0
+	if len(data) > 64 && len(data) <= 128 {
+		skip = 2
+	}
+	needle := payloadAnchor[skip:]
+	for off := 0; off+len(payloadAnchor) <= len(data); {
+		i := bytes.Index(data[off+skip:], needle)
 		if i < 0 {
 			return false
 		}
-		i += off
+		i += off // 搜索起点和针同移，i 仍是完整锚点的起点。
 		j := i + len(payloadAnchor)
+		if skip != 0 && !bytes.Equal(data[i:i+skip], payloadAnchor[:skip]) {
+			off = j - 1 // 仅假后缀的闭引号还可作下一锚点的开引号。
+			continue
+		}
 		if j+1 < len(data) && data[j] == ':' && data[j+1] == '{' {
 			return true
 		}

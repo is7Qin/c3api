@@ -215,7 +215,7 @@ type attemptState struct {
 	stripTier      bool
 	wsQueued       bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
 	wsDelayed      bool // a retry actually parked, not just a shared deadline
-	writeExpired   bool // any previous or current watcher expired this HTTP wire
+	writeExpired   bool // interrupted wire or unreturned guard; neither permits handoff
 	// hardContinuation（Responses REST/WS）：已解析的续接绑定或受管文件引用——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
 	hardContinuation bool
@@ -367,17 +367,12 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	// opening and first round separately so the relay can outlive the check.
 	dispatchCtx := ctx
 	var reviewDeadline time.Time
-	var reviewOpenExpired bool
 	review := scheduler.QuotaCheckFor(sel)
 	if review != nil && st.client == nil {
-		bounded, cancel := context.WithDeadlineCause(ctx, review.Deadline(), errGatewayUpstreamTimeout)
-		dispatchCtx, cancelRetry = bounded, cancel
-		// Write and Flush do not observe ctx. Arm once, before the relay's
-		// cancellation watcher can shorten the deadline. On handled exits
-		// net/http owns the final buffered flush and connection reset.
-		if http.NewResponseController(w).SetWriteDeadline(review.Deadline()) == nil {
-			reviewDeadline = review.Deadline()
-		}
+		// This is a logical cap, not an installed connection deadline. Keep it
+		// for a final response until a successor is actually dispatched.
+		reviewDeadline = review.Deadline()
+		dispatchCtx, cancelRetry = dispatchBudget(ctx, reviewDeadline)
 	}
 	for dispatched := 1; dispatched <= maxAttempts; dispatched++ {
 		// 用量身份（规格 §3）：每轮当次选中解析——Search 走既有
@@ -394,7 +389,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		if precheck && review == nil && p.failoverPrecheckPrice(ctx, format, reqID, groupID, start, reqModel, mapped, sel) {
 			sel.HandleOrDetached().Release()
 			sel = nil
-			sink.writePrecheckRejected(w, st)
+			sink.writePrecheckRejected(st.finalWriter(ctx, w, reviewDeadline, false), st)
 			return
 		}
 		// Dispatch ownership: exactly one owner-created AttemptContext + observer
@@ -407,24 +402,12 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 				sel.HandleOrDetached().Release()
 				sel = nil
 				if local != nil {
-					p.rejectRetry(ctx, w, st, reqID, reqModel, start, local)
+					p.rejectRetry(ctx, st.finalWriter(ctx, w, reviewDeadline, false), st, reqID, reqModel, start, local)
 					return
 				}
 				break
 			}
-			// Keep the review guard through reservation, pricing and admission.
-			// Only this eligible successor can inherit the wire. An actual
-			// watcher expiry on a committed wire already vetoed recovery.
-			if !reviewDeadline.IsZero() {
-				reviewOpenExpired = false // never try a failed clear again at the final sink
-				if http.NewResponseController(w).SetWriteDeadline(time.Time{}) != nil {
-					sel.HandleOrDetached().Release()
-					plan.AbandonLastAttempt()
-					sel = nil
-					break
-				}
-				reviewDeadline, st.writeExpired = time.Time{}, false
-			}
+			reviewDeadline = time.Time{} // this eligible successor starts with its own budget
 		}
 		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
@@ -432,8 +415,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 					p.wsConns.promote(st.client)
 				}
 			} else if cancelRetry == nil {
-				retryCtx, cancel := context.WithDeadlineCause(ctx, *deadline, errGatewayUpstreamTimeout)
-				dispatchCtx, cancelRetry = retryCtx, cancel
+				dispatchCtx, cancelRetry = dispatchBudget(ctx, *deadline)
 			}
 		}
 		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow, scheduler.SelectedPin(&plan))
@@ -473,10 +455,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 				if h := dispatch.handoff; h != nil {
 					stream, pressure, recognized = h.stream, h.pressure, h.recognized
 					observation = h.observation
-					st.writeExpired = st.writeExpired || h.writeExpired
-				}
-				if review != nil && code == 0 && dispatch.write.out == nil && !reviewDeadline.IsZero() {
-					reviewOpenExpired = !time.Now().Before(reviewDeadline)
+					st.writeExpired = st.writeExpired || h.writeExpired || h.guardUnreturned
 				}
 				// Keep a committed terminal's exclusive target even when its
 				// writer was revoked. Only the joined watcher proves wire expiry.
@@ -540,10 +519,8 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			detail.Signals |= requestSignal(r.Context())
 			observation = &detail
 		}
-		// A joined watcher actually expired the wire. Only the unused deadline
-		// of an idle review may be cleared for a real, eligible successor.
-		deadWire := st.writeExpired && (st.deliveredCommitted() || reviewDeadline.IsZero())
-		advice.veto = advice.veto || stream.capacity || last.face == localRejection || last.localPressure || deadWire
+		// A joined interruption or an unreturned guard makes the wire unusable.
+		advice.veto = advice.veto || stream.capacity || last.face == localRejection || last.localPressure || st.writeExpired
 		if last.localPressure && pressure.reason != "" {
 			last.message = pressure.diagnostic(last.message)
 		}
@@ -576,6 +553,13 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		isolated := !last.localPressure && last.kind == rule.KindNetwork && scheduler.NoteProxyFailure(&plan, callErr, time.Now())
 		if last.quota != nil {
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, last.quota)
+			// A terminal refusal never reaches retryReady. Keep this 429
+			// attempt, but take the same 499 exit if ingress ended during
+			// reporting, including when its deadline beat Done.
+			if st.client == nil && !st.deliveredCommitted() {
+				deadline, ok := ctx.Deadline()
+				in.canceled = ctx.Err() != nil || ok && !time.Now().Before(deadline)
+			}
 		} else if last.punish && !isolated && !(last.default429 && d.capacity && d.first == recoveryPrevious) {
 			p.sched.MarkResult(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model)
 		}
@@ -636,7 +620,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		nextSel, nextAttempt, local := p.reserveRetry(ctx, r, &plan, &st, reqModel, callStart, d, previous)
 		if local != nil {
-			p.rejectRetry(ctx, w, st, reqID, reqModel, start, local)
+			p.rejectRetry(ctx, st.finalWriter(ctx, w, reviewDeadline, false), st, reqID, reqModel, start, local)
 			return
 		}
 		if nextSel == nil {
@@ -657,7 +641,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// A no-op or denied Previous can end recovery without another dispatch check.
 		if d.first == recoveryRevised {
 			if e := p.admissionInterrupted(ctx, nil); e != nil {
-				p.rejectRetry(ctx, w, st, reqID, reqModel, start, e)
+				p.rejectRetry(ctx, st.finalWriter(ctx, w, reviewDeadline, false), st, reqID, reqModel, start, e)
 				return
 			}
 		}
@@ -666,17 +650,11 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		l := p.failoverAttemptLog(ctx, reqID, groupID, lastSel.AccountID, reqModel, usageIdentity(format, lastSel, reqModel), format, start, lastOrdinal, last)
 		l.Stream = lastStream
 		p.recordAttemptLog(ctx, start, lastSel, l)
-		final.boundResponseWrite(ctx, reviewDeadline)
-		last.writeRejection(w, final, sink, lastHdr, lastBody, lastErr, upstreamKeyOf(lastSel))
+		last.writeRejection(final.finalWriter(ctx, w, reviewDeadline, false), final, sink, lastHdr, lastBody, lastErr, upstreamKeyOf(lastSel))
 		if last403 != nil && last.status == http.StatusForbidden {
 			last403.observe(p.codex, reqID)
 		}
 		return
-	}
-	// A timeout opening the stream can leave just an elapsed pre-arm, not
-	// an expired writer. Preserve the original uncommitted 502 in that case.
-	if reviewOpenExpired && !last.localPressure && !st.writeExpired && !st.deliveredCommitted() && ctx.Err() == nil {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	p.writeFailoverExhausted(ctx, w, format, reqID, groupID, start, reqModel, lastSel, lastOrdinal, lastStream, last, lastErr, lastHdr, lastBody, final, sink, lastNotBefore, reviewDeadline)
 	if last403 != nil && last.quota != nil {
@@ -877,21 +855,7 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 		l.ErrorMessage = optionalMessage(lastErrMsg)
 	}
 	p.recordLog(l)
-	if st.end != nil && st.end.out != nil {
-		st.boundResponseWrite(ctx, reviewDeadline)
-	} else if last.localPressure && ctx.Err() != nil {
-		return
-	} else if last.localPressure && !st.writeExpired {
-		// Output has been released. Bound the single final sink (including
-		// net/http's buffered flush), never another attempt or a dead wire.
-		deadline := time.Now().Add(managedWSWriteTimeout)
-		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-			deadline = d
-		}
-		if reviewDeadline.IsZero() || deadline.Before(reviewDeadline) {
-			_ = http.NewResponseController(w).SetWriteDeadline(deadline)
-		}
-	}
+	w = st.finalWriter(ctx, w, reviewDeadline, last.localPressure)
 	if last.quota != nil {
 		sink.writeQuota(w, st, notBefore)
 		return

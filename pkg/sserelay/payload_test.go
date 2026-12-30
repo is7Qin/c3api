@@ -165,6 +165,55 @@ func TestAsPayloadErrorNotType(t *testing.T) { // T-notype
 	}
 }
 
+// 畸形帧直接断言预筛，否则解析失败返回的 nil 会掩盖锚点推进错误。
+func TestPayloadAnchorPrefilter(t *testing.T) {
+	for _, tc := range []struct {
+		name, head, tail string
+		want             bool
+	}{
+		{"假后缀的闭引号可复用", "", `rror"error":{`, true},
+		{"完整锚点的闭引号不可复用", "", `"error"error":{`, false},
+		{"相邻完整锚点", "", `"error""error":{`, true},
+		{"裸后缀", `rror":{`, "", false},
+		{"缺引号", "", `xerror":{`, false},
+		{"首字母不符", "", `"Error":{`, false},
+		{"多次落空后命中对象", "", `xerror":{},"Error":{},"error":null,"error":{`, true},
+		{"多次落空后命中末尾类型", "", `xerror":{},"Error":{},"error":null,"type":"error"`, true},
+		{"开头命中对象", `"error":{`, "", true},
+		{"锚点后无字节", "", `"error"`, false},
+		{"锚点后仅冒号", "", `"error":`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, size := range []int{64, 65, 128, 129} {
+				pad := strings.Repeat("x", size-len(tc.head)-len(tc.tail))
+				data := []byte(tc.head + pad + tc.tail)
+				require.Equal(t, tc.want, payloadPrefilter(data), "%d B", size)
+			}
+		})
+	}
+}
+
+func TestPayloadAnchorError(t *testing.T) {
+	for _, tc := range []struct {
+		name, tail string
+		want       *PayloadError
+	}{
+		{"内层对象", `","xerror":{},"error":{"type":"busy","message":"retry","code":"limit"}}`,
+			&PayloadError{Type: "busy", Message: "retry", Code: "limit"}},
+		{"顶层类型", `","error":null,"code":"bad","message":"failed","type":"error"}`,
+			&PayloadError{Type: "error", Message: "failed", Code: "bad"}},
+		// encoding/json 能识别大小写不同的键，但不能仅凭后缀放行解析。
+		{"大小写不同", `","Error":{"message":"ignored"}}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := buildFrame(t, 96, `{"pad":"`, tc.tail)
+			before := bytes.Clone(data)
+			require.Equal(t, tc.want, AsPayloadError(Event{Data: data}))
+			require.Equal(t, before, data)
+		})
+	}
+}
+
 // --- 4 KiB 扫判闸（spec r16 §3-1 ② / §5.2 T-gate 组） ---
 //
 // 夹具长度与锚点位置**全部写死**：`>` 与 `>=`、"判到底"与"头尾窗口"的差别只有这些
@@ -473,6 +522,38 @@ func TestAsPayloadErrorHitAllocs(t *testing.T) {
 }
 
 // --- benchmarks（B/op 由 -benchmem 回填；命中路径与未命中路径分列） ---
+
+func BenchmarkPayloadShortMiss(b *testing.B) {
+	const delta = `{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"Hello"}`
+	literal := []byte(`"error"`)
+	for _, tc := range []struct {
+		name, body string
+		size       int
+	}{
+		{"responses", delta, 106},
+		{"chat", plainChunk, 93},
+		{"messages", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`, 85},
+		{"gemini", `{"candidates":[{"content":{"parts":[{"text":"Hello"}],"role":"model"},"index":0}]}`, 82},
+	} {
+		data := []byte(tc.body)
+		ev := Event{Data: data}
+		require.Len(b, data, tc.size, "%s", tc.name)
+		require.Nil(b, AsPayloadError(ev), "%s", tc.name)
+		require.Equal(b, -1, bytes.Index(data, literal), "%s", tc.name)
+		b.Run(tc.name+"/production", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = AsPayloadError(ev)
+			}
+		})
+		b.Run(tc.name+"/literal", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = bytes.Index(data, literal)
+			}
+		})
+	}
+}
 
 func benchAsPayloadError(b *testing.B, data string) {
 	b.Helper()

@@ -57,7 +57,7 @@ func validatedReservation(plan *scheduler.AttemptPlan, sel *api.Selection, attem
 // (never a placeholder); commit/result/status come from the observed code,
 // callErr and the dispatch's frozen cancellation verdict.
 func retryOutcomeForAttempt(attempt api.Attempt, code int, callErr error, clientCancel bool) AttemptOutcome {
-	accountFatal := !clientCancel && callErr != nil && (sdkbridge.IsFatal(callErr) || sdkbridge.IsBPSAccountFatal(callErr))
+	accountFatal := !clientCancel && callErr != nil && sdkbridge.IsAttemptAccountFatal(callErr)
 	// Only an account-fatal 4xx can override the ordinary status shape.
 	// A fatal 501 still has to be terminal, and not_sent needs a real error.
 	fatal4xx := accountFatal && code >= 400 && code < 500

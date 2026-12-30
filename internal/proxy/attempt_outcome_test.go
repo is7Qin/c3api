@@ -74,9 +74,12 @@ func TestAttemptOutcomeContract(t *testing.T) {
 		require.False(t, CanRetry(CallerChat, o))
 	})
 	t.Run("upstream5xx upstream_responded terminal", func(t *testing.T) {
-		o := dispatchedFailedBase(500, CommitUpstreamResponded, true)
-		require.NoError(t, o.Validate())
-		require.False(t, CanRetry(CallerChat, o))
+		for _, status := range []AttemptStatus{500, 502} {
+			o := dispatchedFailedBase(status, CommitUpstreamResponded, true)
+			require.NoError(t, o.Validate())
+			require.True(t, o.IsCountedForQuality(), "an upstream 502 is not a local admission failure")
+			require.False(t, CanRetry(CallerChat, o))
+		}
 	})
 	t.Run("network not_sent and sent_ambiguous", func(t *testing.T) {
 		o := dispatchedFailedBase(0, CommitNotSent, false)

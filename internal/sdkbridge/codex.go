@@ -697,8 +697,12 @@ type fallbackResponseBody struct{ io.ReadCloser }
 
 func (b fallbackResponseBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if directReadFatal(err) {
-		err = fmt.Errorf("%w", err)
+	if err != nil && err != io.EOF {
+		// Add exactly one layer even when the reader returns a previous
+		// fallback's marker, so stripping ours preserves that wrapper.
+		if direct, isolated := readFatalShape(err); direct || isolated {
+			err = &fallbackReadError{err}
+		}
 	}
 	return n, err
 }

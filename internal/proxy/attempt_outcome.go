@@ -216,6 +216,7 @@ type AttemptOutcome struct {
 	RevisedInput bool
 	// The dispatch failed, but local WS pressure is not a sample of account quality.
 	localPressure bool
+	localDelivery bool // generated response denied locally, not an upstream 502
 }
 
 func (o AttemptOutcome) inputCorrectionSource() bool {
@@ -233,7 +234,7 @@ func (o AttemptOutcome) IsDispatched() bool {
 }
 
 func (o AttemptOutcome) IsCountedForQuality() bool {
-	return o.IsDispatched() && o.Result != ResultClientCancel && !o.localPressure
+	return o.IsDispatched() && o.Result != ResultClientCancel && !o.localPressure && !o.localDelivery
 }
 
 func (o AttemptOutcome) IsFailed() bool {

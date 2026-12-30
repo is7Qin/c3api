@@ -381,7 +381,7 @@ func (p *Proxy) nonstreamCodexResponses(ctx context.Context, w http.ResponseWrit
 
 // nonstreamCodexResponsesCore 非流式 codex resp core（渲染经注入 output——core
 // 体内无转换分支）：setModel 改写（与 typed 非流式 SDK 路径 params.Model =
-// sel.Model 等价；短路守卫零分配）→ 适配层 Responses → out.Body 写出（直连 =
+// sel.Model 等价；短路守卫零分配）→ 适配层 Responses → out.Render 后按准入写出（直连 =
 // 合成体原样转发 application/json；转换 = responses 合成体经 protoconv 反向映射
 // 回客户端协议 + 客户端模型回填）→ 合成体顶层 usage 提取（SDK 把 response.usage
 // 提升到合成体顶层；无 type 字段）。turn-state：槽位路径既不带也不捕获（Sink=nil）
@@ -440,31 +440,64 @@ func (p *Proxy) nonstreamCodexResponsesCore(ctx context.Context, r *http.Request
 		p.riskHTTPError(ctx, sel.AccountID, reqModel, err, rb)
 		return code, rb, false, withCodexRecovery(ctx, responseDelivery{}, err, advice, correction, capacity)
 	}
-	// 写出字节：直连原样透传合成体；转换路径反向映射回客户端协议（+ 客户端模型
-	// 回填）。转换失败在任何字节写出前返回，交 failover 分类（→ 500）。
-	delivered, err := out.Body(raw)
-	if err != nil {
+	// Rendering owns no bytes on the wire. The same absolute review cap is
+	// checked after the SDK, after rendering (including errors), and at the
+	// actual header/body/flush. Once committed, preserve aggregate settlement.
+	w := out.Writer()
+	var block responseBlock
+	var stop deliveryStop
+	if check != nil {
+		block = responseBlock{ResponseWriter: w, ctx: ctx, deadline: check.Deadline()}
+		stop = deliveryStopped(ctx, r.Context(), block.deadline)
+	}
+	var data []byte
+	if stop == deliveryLive {
+		data, err = out.Render(raw)
+		if check != nil {
+			stop = deliveryStopped(ctx, r.Context(), block.deadline)
+		}
+	}
+	if stop == deliveryLive && err != nil {
 		// A partial result cannot be replayed, even over HTTP (including fallback).
 		forbidden := sdkbridge.ConvertedWSResponse(ctx) || gjson.GetBytes(raw, "status").Str == "incomplete"
 		return http.StatusInternalServerError, nil, false, withRetryAdvice(err, sdkbridge.RetryAdvice{Forbidden: forbidden})
 	}
-	if check != nil && delivered {
-		// A successful Write can still be sitting in net/http's buffer. A
-		// failed final flush withholds completion, never authorizes a replay.
-		delivered = sserelay.FlushWriter(out.Writer()) == nil
+	var delivered bool
+	if stop == deliveryLive {
+		w.Header().Set("Content-Type", "application/json")
+		if check == nil {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		} else if block.admit() {
+			w.WriteHeader(http.StatusOK)
+			_, writeErr := block.Write(data)
+			delivered = writeErr == nil
+		} else {
+			stop = deliveryStopped(ctx, r.Context(), block.deadline)
+			if stop == deliveryLive {
+				stop = deliveryCanceled // setter failed, not a gateway timeout
+			}
+		}
 	}
 	// 合成体顶层 usage：缺失/显式 null → ok=false → 恒 0。
 	var it, ot, cr, cc int64
 	if t, ok := responsesBodyUsage(raw); ok {
 		it, ot, cr, cc = t.it, t.ot, t.cr, t.cc
-		// 推进（§3.3）：SDK 的聚合臂在返回前已 Close（连接同步归还进 idle 表），
-		// 所以此刻推进/退休看得见那条连接。仅"成功取到 usage"才推进。
-		sel.HandleOrDetached().StepIdentity()
+		// The SDK has closed the aggregate; advance only after admission.
+		if stop == deliveryLive {
+			sel.HandleOrDetached().StepIdentity()
+		}
 	}
 	// 宿主工具/图片计数（非流式：合成体 output 顶层；同一 imgOn 门）。
 	oc := respOutputCountsBody(raw, respImageDetectOn(sel))
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: oc.Img, tools: oc.toolCounts()}
-	o := mergeDispatchBase(ctx, codexDispatchBase(sel, reqModel, reqID, start, ut, nil))
+	base := codexDispatchBase(sel, reqModel, reqID, start, ut, nil)
+	if stop != deliveryLive {
+		facts := responseExitFacts{generated: true, stopped: stop}
+		facts.state.GuardUnreturned = block.armed
+		return p.finishDeliveryStop(ctx, w, r.Context(), groupID, start, sel, out.LogFormat(), base, ut, facts, false, nil)
+	}
+	o := mergeDispatchBase(ctx, base)
 	o.Result = ResultSuccess
 	o.HTTPStatus = AttemptStatus(http.StatusOK)
 	o.Commit = CommitResponseStarted
@@ -501,9 +534,9 @@ type codexStreamSample struct {
 	reviewable     bool // only while the whole pre-business prefix fits the original hold
 	reviewFrames   uint8
 	reviewBytes    uint32
-	correction     *sdkbridge.InputCorrection
+	inputReject    *sdkbridge.ResponsesRejection // frozen before draining the earlier business segment
 	quota          *sdkbridge.QuotaRejection
-	verifiedReject bool // this relay event or managed read, even without a correction
+	generated      bool // complete source answer, including a dropped mapping
 	seenData       bool // includes held and mapper-dropped data, even [DONE]
 	canOpen        bool // dispatch scope present and first non-comment event still pending
 	usageTaken     bool
@@ -549,6 +582,7 @@ type codexReadEvidence struct {
 	correction     sdkbridge.InputCorrection
 	refusal        sdkbridge.QuotaRejection
 	pressure       wsPressure
+	quotaEvent     bool // a complete SSE declaration, not a failed SDK Read
 }
 
 func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response, result sserelay.RelayResult, out *sserelay.Output, delivery responseDelivery, backend, clientTerminal bool) codexReadEvidence {
@@ -557,6 +591,10 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 		return e // a local pending queue stop is never an SDK pressure or read event
 	}
 	body := resp.Body
+	if s.inputReject != nil && (!e.state.WriteFailed || e.state.WriteDeadlineWon) {
+		e.verifiedReject, e.recognized = true, true
+		e.err, e.correction = newCodexInputRejection(*s.inputReject), s.inputReject.Correction
+	}
 	e.advice = codexReadAdvice(ctx, body, e.err)
 	// A heartbeat can mask an already consumed rejection. A writer, an
 	// unconsumed suffix or a foreign HTTP reader cannot establish one.
@@ -573,9 +611,13 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 		e.wsRefusal = e.recognized && sdkbridge.ManagedWSBody(body)
 		if e.wsRefusal {
 			e.gatewayExpired = ctx.Err() != nil && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
+		} else if result.ReadMasked && e.refusal.QuotaReason != "" {
+			// A displaced lazy POST rejection proves quota and transport
+			// status, not eligibility to retry, correct input or wait.
+			e.advice = sdkbridge.RetryAdvice{Forbidden: true}
 		}
 		if r := sdkbridge.ResponsesCallRejection(resp, result.ReadErr); r.Status != 0 {
-			s.verifiedReject, e.recognized = true, true
+			e.verifiedReject, e.recognized = true, true
 			e.err, e.correction = newCodexInputRejection(r), r.Correction
 		} else if e.refusal == (sdkbridge.QuotaRejection{}) {
 			e.err = sdkbridge.MarkWSReadError(body, e.err)
@@ -592,14 +634,15 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 		}
 	} else if s.quota != nil {
 		e.refusal = *s.quota
+		e.quotaEvent = true
 		e.recognized = e.refusal.QuotaReason != ""
-	} else if s.verifiedReject {
-		e.recognized = true
-		if s.correction != nil {
-			e.correction = *s.correction
+	} else if result.ReadErr != nil && !result.ReadMasked && !e.state.WriteFailed {
+		var opened, borrowedFatal bool
+		e.err, opened = sdkbridge.ResponsesExternalRead(resp, e.err)
+		e.err, borrowedFatal = delivery.externalReadCause(e.responseExitFacts)
+		if opened && borrowedFatal {
+			e.advice = sdkbridge.RetryAdvice{Forbidden: true}
 		}
-	} else if result.ReadErr != nil && !e.state.WriteFailed {
-		e.err = delivery.externalReadCause(e.responseExitFacts)
 	}
 	if e.readErr == nil && e.recognized {
 		e.readErr = e.err
@@ -628,6 +671,8 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 			e.err = e.source.withDiagnostics(e.err)
 		}
 	}
+	ret := e.receipt(route)
+	e.advice.Forbidden = e.advice.Forbidden || ret.evidence.veto
 	if !direct {
 		// Conversions own their existing mapper/terminal and outer proof.
 		e.pressure.carry(ctx)
@@ -639,7 +684,6 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 		rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
 		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, false)
 	}
-	ret := e.receipt(route)
 	ret.writeBlocked = ret.activeWrite() && (e.gatewayExpired || ctx.Err() != nil)
 	ret.evidence = retryEvidence(e.advice)
 	if route == routeUncommitted && !delivery.isCommitted() && !e.gatewayExpired && e.advice == (sdkbridge.RetryAdvice{}) {
@@ -653,17 +697,18 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 	return e.status, rb, false, err
 }
 
-// A complete HTTP quota event remains a 429 even if the budget unblocked
-// a heartbeat. A WS refusal reports quota independently of that real write
-// timeout. Neither overrides a client abort.
+// A complete SSE quota event remains a 429 even if the budget unblocked
+// a heartbeat. An SDK read refusal (WS or lazy POST) reports quota
+// independently of that write timeout. Neither overrides a client abort.
 func (e *codexReadEvidence) localFailure(exit streamExitKind, err error, key string) (streamFailure, *AttemptHealthEvent) {
-	if e.quota && (exit == streamExitCommitted || !e.wsRefusal && e.gatewayExpired) {
+	if e.quota && (exit == streamExitCommitted || e.quotaEvent && e.gatewayExpired) {
 		f := failureFromStatus(http.StatusTooManyRequests)
 		f.Message = err.Error()
 		return f, nil
 	}
 	f := streamFailureAt(exit, e.gatewayExpired && !e.ingressDeadline, err, key)
-	if e.fatal != nil && !e.state.WriteFailed {
+	if e.fatal != nil {
+		// Only the frozen Prepared owns this action, even if its K/E is stale.
 		return f, nil
 	}
 	return f, timeoutHealth(f, e.state.Delivery == sserelay.DeliveryBusiness)
@@ -755,6 +800,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		return streamUpstreamStatus(resp.StatusCode), readUpstreamBody(resp), false, nil
 	}
 	opts := sserelay.OutputOptions{Ctx: ctx, Cancel: cancel}
+	check := scheduler.QuotaCheckFor(sel)
+	if check != nil {
+		opts.WriteDeadline = check.Deadline()
+	}
 	// Inspect the actual stream before the first Read can switch to HTTP.
 	if sdkbridge.ManagedWSBody(resp.Body) {
 		opts.WriteTimeout = managedWSWriteTimeout
@@ -762,7 +811,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, opts)
 	write.out = out
 	sample := codexStreamSample{sourceTerminal: domain.StreamTerminalUnseen}
-	check := scheduler.QuotaCheckFor(sel)
 	sample.canConfirm = check != nil
 	sample.canOpen = delivery.scope != nil
 	// Capture the mapper and its state, not the entire stream plan.
@@ -781,6 +829,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			info, cancelled := classifyResponsesSource(ev, pending)
 			if info.Terminal {
 				sample.sourceTerminal = domain.StreamTerminalSeen
+				sample.generated = sample.generated || info.usageTerminal()
 			}
 			// The SSE name can independently declare cancellation, even on a delta.
 			if pending && (info.FailureEvent || cancelled || string(ev.Event) == "response.cancelled") {
@@ -791,15 +840,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				// failure JSON at EOF still establishes quota without the blank line.
 				if !state.Residual {
 					if r := sdkbridge.ResponsesStreamRejection(resp, ev.Event, ev.Data); r.Status != 0 {
-						// Drain accepted frames, not the relay's still-held prelude.
+						// The SDK has consumed this rejection. A gateway denial of
+						// its drain cannot replace it; a physical write failure can.
+						sample.inputReject = new(r)
 						if err := out.DrainFlush(); err != nil {
 							return nil, sserelay.Drop, err
 						}
-						sample.verifiedReject = true
-						if r.Correction.Available() {
-							sample.correction = new(r.Correction)
-						}
-						return nil, sserelay.Drop, newCodexInputRejection(r)
+						return nil, sserelay.Drop, errUnsafeResponsesFailure
 					}
 				}
 				if q := sdkbridge.ResponsesStreamQuota(resp, ev.Data); q.QuotaReason != "" || q.Unsafe {
@@ -917,18 +964,21 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			sdkbridge.ResponsesReadRejection(resp.Body, result.ReadErr) == (sdkbridge.QuotaRejection{}) &&
 			sdkbridge.ResponsesWSBodyBackpressure(resp.Body).Reason == ""
 	}
-	if opts.WriteTimeout > 0 {
-		// No pending write: stop the watcher before Close, a credential callback
-		// or diagnostics can exhaust an otherwise reusable HTTP wire.
-		seal := clientTerminalSeen || !direct && (result.Err == nil || read.state.Delivery == sserelay.DeliveryNone)
-		if direct && !seal {
+	// Finalize the writer before Close only when no eligible tail remains.
+	// Leave pooling, cancellation, identity and accounting to their owners.
+	denied := read.err != nil && read.stopBeforeClose(ctx, r.Context(), opts.WriteDeadline, sample.generated)
+	sealed := denied || clientTerminalSeen || !direct && result.Err == nil
+	if opts.WriteTimeout > 0 && !sealed {
+		if direct {
 			read.sampleEnd(ctx, r.Context())
 			early := routeResponsesExit(read.responseExitFacts)
-			seal = read.state.WriteFailed || read.clientEnded || read.gatewayExpired || early == routeUncommitted || early == routeHeartbeat && !read.capacity
+			sealed = read.state.WriteFailed || read.clientEnded || read.gatewayExpired || early == routeUncommitted || early == routeHeartbeat && !read.capacity
+		} else {
+			sealed = read.state.Delivery == sserelay.DeliveryNone
 		}
-		if seal {
-			out.Finish()
-		}
+	}
+	if sealed {
+		out.Finish()
 	}
 	source := sampleStreamSource(result, sample.sourceTerminal, resp.Body)
 	upstream.close()
@@ -936,7 +986,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		p.codex.FatalPrepared(prep, read.fatal)
 	}
 	var route responseRoute
-	if direct || read.wsRefusal && read.err != nil || canSettleConvertedTail(read.through, read.err) {
+	if direct || read.stopped != deliveryLive || read.wsRefusal && read.err != nil || canSettleConvertedTail(read.through, read.err) {
 		// A flushed conversion settles locally, with the same precedence for
 		// write failure and ingress loss as direct delivery. Never infer a
 		// direct truncation from a conversion's clean EOF.
@@ -953,9 +1003,14 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	it, ot, cr, cc := sample.it, sample.ot, sample.cr, sample.cc
 	ut := usageTuple{it: it, ot: ot, cr: cr, cc: cc, calls: counts.imageCount(), tools: counts.toolCounts()}
 	if err != nil {
+		if denied {
+			observation := source.freeze(r.Context(), ctx, read.state)
+			base := codexDispatchBase(sel, reqModel, reqID, start, ut, ttft)
+			return p.finishDeliveryStop(ctx, w, r.Context(), groupID, start, sel, plan.logFormat, base, ut, read.responseExitFacts, delivery.isCommitted(), observation)
+		}
 		usage := AttemptUsage{InputTokens: it, OutputTokens: ot, CacheReadTokens: cr, CacheCreationTokens: cc, CallCount: counts.imageCount()}
 		exit := read.localExit()
-		if !direct && !read.wsRefusal {
+		if !direct && !read.wsRefusal && read.stopped == deliveryLive {
 			exit = classifyStreamExit(ctx, out, err, usage, ttft)
 			if exit == streamExitUncommitted {
 				route = routeUncommitted
@@ -1000,10 +1055,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				owner = dispatchFromContext(ctx)
 			}
 			owner.carryStreamObservation(observation)
+			if owner != nil && read.state.GuardUnreturned {
+				owner.ensureHandoff().guardUnreturned = true
+			}
 			return read.returnFailure(ctx, delivery, route, usage, ttft, direct)
 		}
-		canWrite := exit == streamExitCommitted && !read.gatewayExpired && (!read.wsRefusal || ctx.Err() == nil)
-		if !canWrite {
+		canWrite := !sealed && exit == streamExitCommitted && !read.gatewayExpired && (!read.wsRefusal || ctx.Err() == nil)
+		if !sealed && !canWrite {
 			out.Finish()
 		}
 		framesSent, writeFailed := read.state.Delivery == sserelay.DeliveryBusiness, read.state.WriteFailed
@@ -1077,7 +1135,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		p.finish(ctx, start, sel, withCommit(l, commitStateFor(framesSent, writeFailed, clientEnded(exit, f))))
 		// Only this exchange can attest the bounded scalars. A plain HTTP
 		// reader can return a previous codexInputRejection verbatim.
-		if rejection, ok := readErr.(*codexInputRejection); ok && sample.verifiedReject {
+		if rejection, ok := readErr.(*codexInputRejection); ok && read.verifiedReject {
 			readErr = &sserelay.PayloadError{Code: rejection.code, Message: rejection.message}
 		}
 		return f.handled(readErr)
@@ -1100,16 +1158,15 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 
 // --- codex responses 输出渲染 seam ---
 //
-// codexRespBody 渲染 codex responses 上游**非流式**响应给客户端（Body/LogFormat
+// codexRespBody 渲染 codex responses 上游**非流式**响应给客户端（Render/LogFormat
 // 两方法；流式已改走 sserelay raw relay，不再经此 seam 逐帧重帧）：
 //   - 直连 = 合成体原样透传；
 //   - 协议转换 = protoconv 反向映射回客户端协议。
 //
 // core 只拨号/取用量/记 outcome，渲染经此注入——core 体内无任何转换分支。
 type codexRespBody interface {
-	// Body 写出非流式合成体。仅「转换前置失败」（ConvertResponse 出错、字节未写出）
-	// 返回 error（→ 500）；写出阶段错误按现状忽略（响应已定型）。
-	Body(raw []byte) (bool, error)
+	// Render only converts; the caller checks admission before any headers.
+	Render(raw []byte) ([]byte, error)
 	// LogFormat 日志 Format 口径（直连 = openai-responses；转换 = 客户端协议）。
 	LogFormat() domain.RequestFormat
 	// Writer 客户端响应写出面（本地拒绝等网关自身错误直接写，不经转换）。
@@ -1119,15 +1176,7 @@ type codexRespBody interface {
 // codexDirectOutput 直连非流式渲染：合成体原样透传。
 type codexDirectOutput struct{ w http.ResponseWriter }
 
-func (o *codexDirectOutput) Body(raw []byte) (bool, error) {
-	o.w.Header().Set("Content-Type", "application/json")
-	o.w.WriteHeader(http.StatusOK)
-	// 写出阶段错误按现状忽略：WriteHeader(200) 已定型响应，状态码/头不可再改，
-	// 无 failover 可分类路径（非流式无「首帧前失败」语义）。与 caller_chat /
-	// caller_responses / caller_images 非流式写路径同款（见 codexRespBody.Body 契约）。
-	n, err := o.w.Write(raw)
-	return n == len(raw) && err == nil, nil
-}
+func (o *codexDirectOutput) Render(raw []byte) ([]byte, error) { return raw, nil }
 
 func (o *codexDirectOutput) LogFormat() domain.RequestFormat { return domain.FormatOpenAIResponses }
 
@@ -1146,20 +1195,15 @@ func newCodexConvertedOutput(w http.ResponseWriter, dir domain.ProtocolConvert, 
 	return &codexConvertedOutput{w: w, dir: dir, clientModel: clientModel}
 }
 
-func (o *codexConvertedOutput) Body(raw []byte) (bool, error) {
+func (o *codexConvertedOutput) Render(raw []byte) ([]byte, error) {
 	conv, err := protoconv.ConvertResponse(raw, o.dir)
 	if err != nil {
-		return false, fmt.Errorf("protocol response conversion failed: %w", err)
+		return nil, fmt.Errorf("protocol response conversion failed: %w", err)
 	}
 	if o.clientModel != "" {
 		conv = rewriteResponseModelJSON(conv, o.clientModel)
 	}
-	o.w.Header().Set("Content-Type", "application/json")
-	o.w.WriteHeader(http.StatusOK)
-	// 写出阶段错误按现状忽略：响应已由 WriteHeader(200) 定型，无恢复路径（转换
-	// 前置失败已在入口返回 error → 500，见 codexRespBody.Body 契约）。
-	n, err := o.w.Write(conv)
-	return n == len(conv) && err == nil, nil
+	return conv, nil
 }
 
 func (o *codexConvertedOutput) Writer() http.ResponseWriter { return o.w }

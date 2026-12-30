@@ -69,6 +69,8 @@ type OutputOptions struct {
 	// a non-nil Done channel. Standalone writes do not require Ctx.
 	// Zero disables it. The writer must support SetWriteDeadline or Unwrap.
 	WriteTimeout time.Duration
+	// WriteDeadline is an absolute cap, armed only for real wire operations.
+	WriteDeadline time.Time
 }
 
 // Delivery 是本次输出的单调交付进度。正字节以底层 writer 接受为准，不是客户端确认。
@@ -87,6 +89,10 @@ type OutputState struct {
 	WriteFailed, SelfCanceled bool
 	DownstreamIOError         bool // 实际写或刷新失败，不含合成的写超时
 	WriteBudgetClaimed        bool // watcher 赢得本次连续写；可与真实写错并存
+	FrameRefused              bool // a nonempty frame was denied admission, not a failed Write
+	GuardExpiredBeforeWrite   bool // an installed guard elapsed or couldn't be returned before admission
+	GuardUnreturned           bool // this Output installed a guard and never returned it; do not lend the wire
+	WriteDeadlineWon          bool // an admitted write exceeded the absolute cap before Done
 	IOErr                     error
 	BusinessBytes             int64 // 底层 writer 实际接受的业务段字节，不含前导和信封
 }
@@ -110,9 +116,9 @@ type Output struct {
 	released         bool        // 已归还池（Release 幂等）
 	emptyHeartbeat   bool        // 心跳只写空分隔符
 	writeExpired     bool        // watcher writes; read only after join
-	heartbeatPending bool        // 有写预算时，等 endWriteLocked 赢过 watcher 再重置保活
-	through          bool        // under mu: subsequent wire calls need the idle token
-	tailIdle         atomic.Bool // after WriteThrough, claimed by cancellation or the next wire call
+	inheritedGuard   bool        // the final block's absolute cap is already on the wire, not ours to clear
+	heartbeatPending bool        // 等 endWriteLocked 赢过 watcher 并成功撤销保护后再重置保活
+	relayReturned    atomic.Bool // ignore only the distinct relay signal after handback
 
 	flushBytes    int
 	interval      time.Duration
@@ -124,13 +130,14 @@ type Output struct {
 	stopCh  chan struct{}
 	timerWG sync.WaitGroup
 
-	stopWatch    chan struct{}
-	watchWG      sync.WaitGroup
-	writeTimeout time.Duration
-	writeTimer   *time.Timer
-	writeEpoch   time.Time
-	writeStamp   int64
-	inFlight     atomic.Int64 // 0 = idle, positive = current write stamp, writeClaimed = watcher won
+	stopWatch     chan struct{}
+	watchWG       sync.WaitGroup
+	writeTimeout  time.Duration
+	writeDeadline time.Time
+	writeTimer    *time.Timer
+	writeEpoch    time.Time
+	writeStamp    int64
+	inFlight      atomic.Int64 // 0 = idle, positive = current write stamp, negative = closed to writes
 }
 
 // outputPool 池化 Output 本体（含写缓冲与状态），使 Interval<=0 路径相对迁移前零新增
@@ -154,6 +161,12 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 	o.ctx = opts.Ctx
 	o.cancel = opts.Cancel
 	o.writeTimeout = opts.WriteTimeout
+	o.writeDeadline = opts.WriteDeadline
+	if !o.writeDeadline.IsZero() && o.ctx != nil {
+		if d, ok := o.ctx.Deadline(); ok && d.Before(o.writeDeadline) {
+			o.writeDeadline = d
+		}
+	}
 	if o.writeTimeout > 0 {
 		o.writeEpoch = time.Now()
 		o.startDeadlineWatcher(o.ctx)
@@ -168,10 +181,16 @@ func NewOutput(w http.ResponseWriter, interval time.Duration, opts OutputOptions
 	return o
 }
 
-// The ordinary relay owns this watcher until its terminal drain. With a write
-// budget Output owns it through the final write (successful WriteError, Finish
-// or Release), including writes after StopTimer.
+// Managed outputs start this at checkout, ordinary outputs just before the
+// relay's first drain. Either way the watcher belongs to Output, not the reader.
 func (o *Output) startDeadlineWatcher(ctx context.Context) {
+	if o.stopWatch != nil {
+		// A second ordinary Relay may borrow a different signal. Retire the
+		// previous observer before replacing its channel, never its veto.
+		close(o.stopWatch)
+		o.joinWatcher()
+		o.relayReturned.Store(false)
+	}
 	o.stopWatch = make(chan struct{})
 	o.watchWG.Add(1)
 	go o.watchDeadline(ctx)
@@ -183,19 +202,15 @@ func (o *Output) joinWatcher() {
 	o.stopWatch = nil
 }
 
-// Only the ordinary watcher ends with the relay. Drop its borrowed signal at
-// the final snapshot, before a caller can perform a separate final write.
+// Keep watching the owner's signal through any eligible tail. Publish the
+// handback before the last cancellation check: a watcher that already took the
+// borrowed signal necessarily saw a cancellation that also vetoes this tail.
 func (o *Output) endRelay() OutputState {
-	if o.writeTimeout <= 0 {
-		close(o.stopWatch)
-		o.joinWatcher()
-	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.writeTimeout <= 0 && (o.relayCtx != nil || o.state.Delivery == DeliveryNone) {
-		// Revocation before handback is final. Removing the watcher must
-		// not turn a denied first frame into a standalone write on drain.
-		o.finished = o.finished || o.checkWriteLocked() != nil
+	if o.relayCtx != nil {
+		o.relayReturned.Store(true)
+		o.finished = o.finished || checkCancel(o.relayCtx) != nil
 		o.relayCtx = nil
 	}
 	return o.state
@@ -205,9 +220,15 @@ func (o *Output) endRelay() OutputState {
 // leave the deadline in place through net/http's final buffered flush.
 func (o *Output) watchDeadline(ctx context.Context) {
 	defer o.watchWG.Done()
-	var done <-chan struct{}
+	var done, owner <-chan struct{}
 	if ctx != nil {
 		done = ctx.Done()
+	}
+	if o.writeTimeout <= 0 && o.ctx != nil {
+		owner = o.ctx.Done()
+		if owner == done {
+			owner = nil
+		}
 	}
 	var tick <-chan time.Time
 	timer := o.writeTimer
@@ -230,20 +251,11 @@ func (o *Output) watchDeadline(ctx context.Context) {
 		case <-o.stopWatch:
 			return
 		case <-done:
-			// Both signals may be ready. After this check, sealing must
-			// wait for the setter. A claimed tick already owns that right.
-			if o.writeTimeout > 0 {
-				select {
-				case <-o.stopWatch:
-					return
-				default:
-				}
+			if o.relayReturned.Load() {
+				done = nil
+				continue
 			}
-			// A flushed terminal still needs net/http's final chunk. Retire
-			// without expiring the wire only if no tail I/O won the token.
-			if o.tailIdle.CompareAndSwap(true, false) {
-				return
-			}
+		case <-owner:
 		case <-tick:
 			if !o.claimExpired(o.inFlight.Load()) {
 				timer.Reset(time.Second)
@@ -254,20 +266,80 @@ func (o *Output) watchDeadline(ctx context.Context) {
 			if o.cancel != nil {
 				o.cancel()
 			}
+			o.interruptWrite()
+			return
 		}
-		o.writeExpired = http.NewResponseController(o.w).SetWriteDeadline(time.Now()) == nil
+		// Closing admission and taking a live stamp are one operation. An
+		// idle cancellation never owns the socket, even before the first byte.
+		if o.inFlight.Swap(writeCanceled) > 0 {
+			o.interruptWrite()
+		}
 		return
 	}
 }
 
-// Stamp only the outer write. Strictly advancing even on the same clock tick
-// prevents a stale sample from claiming a later write (zero is reserved).
-func (o *Output) beginWriteLocked() {
-	o.writeStamp = max(o.writeStamp+1, time.Since(o.writeEpoch).Nanoseconds()+1)
-	o.inFlight.Store(o.writeStamp)
+func (o *Output) interruptWrite() {
+	now := time.Now()
+	// A successful claim sees the arm published before admission. Never
+	// move an already elapsed physical deadline forward.
+	o.writeExpired = (o.state.GuardUnreturned || o.inheritedGuard) && !now.Before(o.writeDeadline) ||
+		http.NewResponseController(o.w).SetWriteDeadline(now) == nil
 }
 
-const writeClaimed = -1
+const (
+	writeClaimed  = -1 // the continuous timer owns cancellation
+	writeCanceled = -2 // an external signal has closed admission
+)
+
+// prior is non-nil only for the separate cold final guard, never for review
+// alone. A timer heartbeat may already be in flight when Relay starts watching.
+func (o *Output) beginWriteLocked(prior *time.Time) error {
+	if err := o.checkWriteLocked(); err != nil {
+		return err
+	}
+	if o.state.GuardUnreturned {
+		return io.ErrClosedPipe // an earlier block never returned its guard
+	}
+	d := o.writeDeadline
+	if !d.IsZero() && (prior == nil || prior.IsZero() || d.Before(*prior)) {
+		err := http.NewResponseController(o.w).SetWriteDeadline(d)
+		if err != nil && err != http.ErrNotSupported && errors.Unwrap(err) != http.ErrNotSupported {
+			return err
+		}
+		o.state.GuardUnreturned = err == nil
+		if err := o.checkWriteLocked(); err != nil {
+			o.rollbackArm(prior)
+			return err
+		}
+	}
+	// Strictly advance even on the same clock tick to reject a stale sample.
+	o.writeStamp++
+	if o.writeTimeout > 0 {
+		o.writeStamp = max(o.writeStamp, time.Since(o.writeEpoch).Nanoseconds()+1)
+	}
+	if !o.inFlight.CompareAndSwap(0, o.writeStamp) {
+		o.rollbackArm(prior)
+		if err := o.checkWriteLocked(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	return nil
+}
+
+// An installed, live review arm still belongs to the writer before admission.
+// A cold final guard, by contrast, is returned only after an actual flush.
+func (o *Output) rollbackArm(prior *time.Time) {
+	if !o.state.GuardUnreturned {
+		return
+	}
+	if !time.Now().Before(o.writeDeadline) || prior == nil && http.NewResponseController(o.w).SetWriteDeadline(time.Time{}) != nil {
+		o.state.GuardExpiredBeforeWrite = true
+		o.finished = true
+	} else if prior == nil {
+		o.state.GuardUnreturned = false
+	}
+}
 
 func (o *Output) claimExpired(stamp int64) bool {
 	return stamp > 0 && time.Since(o.writeEpoch)-time.Duration(stamp-1) >= o.writeTimeout &&
@@ -276,9 +348,25 @@ func (o *Output) claimExpired(stamp int64) bool {
 
 // 跨写边界复核写权。外部 ctx 失效不是 I/O 错，watcher 认领则由 endWriteLocked 定案。
 func (o *Output) checkWriteLocked() error {
-	if o.writeTimeout > 0 && o.inFlight.Load() == writeClaimed {
+	stamp := o.inFlight.Load()
+	if stamp == writeClaimed {
 		return context.DeadlineExceeded
 	}
+	if err := o.signalErr(); err != nil {
+		return err
+	}
+	// A timer heartbeat can own mu before the first drain publishes the
+	// borrowed signal. Its watcher has already revoked the physical block.
+	if stamp == writeCanceled {
+		return context.Canceled
+	}
+	if !o.writeDeadline.IsZero() && !time.Now().Before(o.writeDeadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (o *Output) signalErr() error {
 	if o.relayCtx != nil {
 		if err := checkCancel(o.relayCtx); err != nil {
 			return err
@@ -290,20 +378,57 @@ func (o *Output) checkWriteLocked() error {
 	return nil
 }
 
-func (o *Output) endWriteLocked(err *error) {
-	if o.inFlight.CompareAndSwap(o.writeStamp, 0) {
-		if *err == nil && o.heartbeatPending {
-			o.nextHeartbeat = time.Now().Add(o.interval)
+// Retire the outer stamp before returning a still-live guard. A real wire
+// failure has already retired its stamp in failLocked, before calling Cancel.
+func (o *Output) endWriteLocked(err *error, ok *bool, final bool, prior *time.Time) {
+	won := o.inFlight.CompareAndSwap(o.writeStamp, 0)
+	if !won {
+		switch o.inFlight.Load() {
+		case writeClaimed:
+			o.state.WriteBudgetClaimed = true
+			if !o.state.WriteFailed {
+				*err = context.DeadlineExceeded
+				o.failLocked(*err, false)
+			}
+		case writeCanceled:
+			// Only a terminal error group's own successful last flush may
+			// survive a cancellation. Never restore a claimed deadline.
+			lastFlush := final && *ok && prior == nil && (o.writeDeadline.IsZero() || time.Now().Before(o.writeDeadline))
+			if *err == nil && !lastFlush {
+				*err = o.checkWriteLocked()
+			}
 		}
-	} else {
-		// 即便 Write/Flush 晚到成功或已看到 watcher 发出的取消，也是写超时。
-		// 但不能覆盖 writer 自己返回的真实错误；两种证据可并存。
-		o.state.WriteBudgetClaimed = true
-		if !o.state.WriteFailed {
+	} else if !o.writeDeadline.IsZero() {
+		// The block can panic with a nil named error. Never clear its guard.
+		if p := recover(); p != nil {
+			panic(p)
+		}
+		late := !time.Now().Before(o.writeDeadline)
+		if revoked := o.signalErr(); revoked != nil {
+			if late || !final || prior != nil {
+				*err = revoked
+			}
+		} else if late {
 			*err = context.DeadlineExceeded
 			o.failLocked(*err, false)
+			o.state.WriteDeadlineWon = o.state.SelfCanceled
+		} else if *err == nil && o.state.GuardUnreturned && (!final || *ok) {
+			var restore time.Time
+			if prior != nil {
+				restore = *prior
+			}
+			if *err = http.NewResponseController(o.w).SetWriteDeadline(restore); *err != nil {
+				o.failLocked(*err, false)
+			} else {
+				o.state.GuardUnreturned = false
+			}
 		}
-		o.inFlight.Store(0)
+	}
+	if *err != nil && ok != nil {
+		*ok = false
+	}
+	if *err == nil && o.heartbeatPending {
+		o.nextHeartbeat = time.Now().Add(o.interval)
 	}
 	o.heartbeatPending = false
 }
@@ -329,7 +454,7 @@ func (o *Output) heartbeatLoop(stop chan struct{}) {
 func (o *Output) fireHeartbeat() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.finished || o.state.WriteFailed {
+	if o.stopCh == nil || o.finished || o.state.WriteFailed {
 		return
 	}
 	if time.Now().Before(o.nextHeartbeat) {
@@ -355,12 +480,12 @@ func (o *Output) WriteFrame(frame []byte) (ok bool, err error) {
 		}
 		return err == nil, err
 	}
-	if o.writeTimeout > 0 && mayWrite {
-		o.beginWriteLocked()
-		defer func() {
-			o.endWriteLocked(&err)
-			ok = err == nil
-		}()
+	if mayWrite && (o.stopWatch != nil || o.state.Delivery != DeliveryNone || !o.writeDeadline.IsZero()) {
+		if err := o.beginWriteLocked(nil); err != nil {
+			o.state.FrameRefused = true
+			return false, err
+		}
+		defer o.endWriteLocked(&err, &ok, false, nil)
 	}
 	_, err = o.writeBusinessLocked(frame, false)
 	return err == nil, err
@@ -379,29 +504,22 @@ func (o *Output) writeBatch(staged [][]byte, current []byte, action FrameAction)
 	if o.finished || o.state.WriteFailed || len(current) == 0 {
 		return false, nil
 	}
-	if o.writeTimeout > 0 {
-		o.beginWriteLocked()
-		defer func() {
-			o.endWriteLocked(&err)
-			flushed = flushed && err == nil
-		}()
+	if action == Hold && len(staged) == 0 && o.segment <= DeliveryPrelude &&
+		len(current) <= o.bw.Available() && o.pending+len(current) < o.flushBytes {
+		return false, o.appendLocked(current, DeliveryPrelude)
 	}
-	if err := o.checkWriteLocked(); err != nil {
+	if err := o.beginWriteLocked(nil); err != nil {
+		o.state.FrameRefused = true
 		return false, err
 	}
+	defer o.endWriteLocked(&err, &flushed, false, nil)
 	for _, frame := range staged {
 		if err := o.appendLocked(frame, DeliveryPrelude); err != nil {
 			return false, err
 		}
 	}
 	if action == Write || action == WriteThrough {
-		flushed, err = o.writeBusinessLocked(current, action == WriteThrough)
-		if action == WriteThrough && flushed {
-			o.through = true
-			o.tailIdle.Store(true)
-			err = o.checkWriteLocked() // cancellation may have won before publication
-		}
-		return flushed && err == nil, err
+		return o.writeBusinessLocked(current, action == WriteThrough)
 	}
 	if err := o.appendLocked(current, DeliveryPrelude); err != nil {
 		return false, err
@@ -438,10 +556,10 @@ func (o *Output) Heartbeat() error {
 
 // 心跳单独刷新，不占首业务即时刷新资格。
 func (o *Output) writeHeartbeatLocked() (err error) {
-	if o.writeTimeout > 0 {
-		o.beginWriteLocked()
-		defer o.endWriteLocked(&err)
+	if err := o.beginWriteLocked(nil); err != nil {
+		return err
 	}
+	defer o.endWriteLocked(&err, nil, false, nil)
 	if o.segment != DeliveryNone {
 		if err := o.flushLocked(false); err != nil {
 			return err
@@ -467,11 +585,11 @@ func (o *Output) Commit() (err error) {
 	if o.finished || o.state.WriteFailed || o.state.Delivery != DeliveryNone {
 		return nil
 	}
-	SetSSEHeaders(o.w.Header())
-	if o.writeTimeout > 0 {
-		o.beginWriteLocked()
-		defer o.endWriteLocked(&err)
+	if err := o.beginWriteLocked(nil); err != nil {
+		return err
 	}
+	defer o.endWriteLocked(&err, nil, false, nil)
+	SetSSEHeaders(o.w.Header())
 	if err := o.beforeWireLocked(); err != nil {
 		return err
 	}
@@ -480,132 +598,115 @@ func (o *Output) Commit() (err error) {
 	return err
 }
 
-// WriteBoundedError is the final owner's WriteError after Relay has returned.
-// A live write-budget watcher keeps sole ownership. For an ordinary relay the
-// watcher has joined, so install a one-write deadline unless an earlier guard
-// is already armed. Legacy writers without deadline support remain unbounded.
+// WriteBoundedError caps one eligible final write. armed denotes an actual
+// prior wire deadline, not a logical cap; only a live local arm can be returned.
 func (o *Output) WriteBoundedError(frame []byte, limit time.Duration, armed time.Time) error {
+	return o.writeError(frame, limit, &armed)
+}
+
+// WriteError writes a nonempty error group only on a live, committed output.
+func (o *Output) WriteError(frame []byte) error {
+	return o.writeError(frame, 0, nil)
+}
+
+func (o *Output) writeError(frame []byte, limit time.Duration, prior *time.Time) error {
 	if len(frame) == 0 {
 		return nil
 	}
-	installed, err := o.boundFinalWrite(limit, armed)
-	if err != nil {
-		return err
-	}
-	if !installed.IsZero() && !time.Now().Before(installed) {
-		return context.DeadlineExceeded // the setter itself consumed the budget
-	}
-	flushed, err := o.writeError(frame)
-	if err != nil || !flushed || installed.IsZero() {
-		return err
-	}
-	// A local guard must not truncate net/http's terminating chunk during
-	// later cleanup. Never revive an expired wire or remove a borrowed guard.
-	if o.ctx != nil && o.ctx.Err() != nil {
-		return o.ctx.Err()
-	}
-	if !time.Now().Before(installed) {
-		return context.DeadlineExceeded
-	}
-	return http.NewResponseController(o.w).SetWriteDeadline(armed)
-}
-
-// A nonzero result identifies only a deadline installed by this call.
-func (o *Output) boundFinalWrite(limit time.Duration, armed time.Time) (time.Time, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.finished || o.state.WriteFailed || o.state.Delivery == DeliveryNone {
-		return time.Time{}, io.ErrClosedPipe
-	}
-	if err := o.checkWriteLocked(); err != nil {
-		return time.Time{}, err
-	}
-	now := time.Now()
-	deadline := now.Add(limit)
-	if o.ctx != nil {
-		if d, ok := o.ctx.Deadline(); ok && d.Before(deadline) {
-			deadline = d
-		}
-	}
-	if !deadline.After(now) || !armed.IsZero() && !armed.After(now) {
-		return time.Time{}, context.DeadlineExceeded
-	}
-	if o.writeTimeout > 0 {
-		return time.Time{}, nil // writeExpired still belongs to the watcher
-	}
-	if o.writeExpired {
-		return time.Time{}, context.DeadlineExceeded
-	}
-	if !armed.IsZero() && !deadline.Before(armed) {
-		return time.Time{}, nil
-	}
-	err := http.NewResponseController(o.w).SetWriteDeadline(deadline)
-	if err == http.ErrNotSupported || errors.Unwrap(err) == http.ErrNotSupported {
-		return time.Time{}, nil
-	}
-	return deadline, err
-}
-
-// WriteError 写非空终态错误帧（须已提交且未写失败/未 finish）。成功后禁写并
-// 汇合写预算 watcher，防止清理期间的取消截断最终分块。空帧、不可写或 ctx
-// 已取消/超时时不补写，同样返回 nil。
-func (o *Output) WriteError(frame []byte) error {
-	_, err := o.writeError(frame)
-	return err
-}
-
-func (o *Output) writeError(frame []byte) (flushed bool, err error) {
-	o.mu.Lock()
-	accepted := false
+	seal := false
 	defer func() {
-		// endWriteLocked 先裁决 watcher 是否抢赢。空操作和 panic 都不是终写成功。
-		final := accepted && err == nil
-		flushed = flushed && final
-		join := final && o.sealLocked()
-		o.mu.Unlock()
-		if join {
-			o.joinWatcher()
+		if seal {
+			o.sealAndUnlock()
+		} else {
+			o.mu.Unlock()
 		}
 	}()
-	if o.finished || o.state.WriteFailed || o.state.Delivery == DeliveryNone || len(frame) == 0 {
-		return false, nil
+	if o.finished || o.state.WriteFailed || o.state.Delivery == DeliveryNone {
+		if prior != nil {
+			return io.ErrClosedPipe
+		}
+		return nil
 	}
-	if o.ctx != nil && o.ctx.Err() != nil {
-		// 写 deadline 已失效（取消/总超时后 relay 设立即过期写 deadline）：
-		// 不承诺 SSE error 必达，禁补写。
-		return false, nil
+	if prior != nil {
+		if err := o.checkWriteLocked(); err != nil {
+			return err
+		}
+		// A continuous budget alone needs no duplicate arm. But a prior
+		// physical deadline still applies between samples, even when the
+		// nominal timeout is shorter. Only a stricter cap replaces it.
+		now := time.Now()
+		d := now.Add(limit)
+		if o.ctx != nil {
+			if earlier, ok := o.ctx.Deadline(); ok && earlier.Before(d) {
+				d = earlier
+			}
+		}
+		if !prior.IsZero() && prior.Before(d) {
+			d = *prior
+		}
+		if !d.After(now) {
+			return context.DeadlineExceeded
+		}
+		if (!prior.IsZero() || o.writeTimeout <= 0 || d.Sub(now) < o.writeTimeout) && (o.writeDeadline.IsZero() || d.Before(o.writeDeadline)) {
+			o.writeDeadline = d
+		}
+		o.inheritedGuard = !prior.IsZero() && prior.Equal(o.writeDeadline)
+	} else if o.ctx != nil && o.ctx.Err() != nil {
+		return nil
 	}
-	if o.writeTimeout > 0 {
-		o.beginWriteLocked()
-		defer o.endWriteLocked(&err)
+	if err := o.beginWriteLocked(prior); err != nil {
+		if prior != nil && err == context.Canceled {
+			return nil // canceled while arming: no group, no restoration
+		}
+		return err
 	}
-	// 先将此前可交付的内容完整刷出；错误组本身不推进交付。
+	if !o.state.GuardUnreturned {
+		prior = nil // no cold guard to return: the ordinary last-flush rule applies
+	}
+	if err := o.writeErrorGroupLocked(frame, prior); err != nil {
+		return err
+	}
+	seal = true
+	return nil
+}
+
+// The deferred disarm must itself return successfully before the caller seals.
+func (o *Output) writeErrorGroupLocked(frame []byte, prior *time.Time) (err error) {
+	var flushed bool
+	defer o.endWriteLocked(&err, &flushed, true, prior)
 	if o.segment != DeliveryNone {
 		if err := o.flushLocked(false); err != nil {
-			return false, err
+			return err
 		}
 	}
 	if err := o.appendLocked(frame, DeliveryEnvelope); err != nil {
-		return false, err
+		return err
 	}
 	flushed, err = o.flushResultLocked(false, true)
-	accepted = err == nil
-	return flushed, err
+	return err
 }
 
 // DrainFlush flush-on-drain：即将从上游读（可能阻塞）之前调用，flush 已写入
 // 的完整帧（同一读批多帧 = 一次写系统调用）。空 pending / 已 finish / 写失败为
 // no-op（禁写一致）。
-func (o *Output) DrainFlush() error { return o.drainFlush(nil) }
+func (o *Output) DrainFlush() error { return o.drainFlush(nil, false) }
 
-// The first drain precedes the first Read. Borrow the ordinary watcher's
-// distinct signal under this existing lock, even when a heartbeat is active.
-func (o *Output) drainFlush(borrow context.Context) (err error) {
+// The first drain borrows the relay signal. The last checks Terminal only
+// after the physical block (including its deferred disarm) has completed.
+func (o *Output) drainFlush(borrow context.Context, terminal bool) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if borrow != nil {
 		o.relayCtx = borrow
 	}
+	if err := o.drainLocked(); err != nil || !terminal {
+		return err
+	}
+	return o.checkEOFLocked()
+}
+
+func (o *Output) drainLocked() (err error) {
 	if o.finished || o.state.WriteFailed {
 		return nil
 	}
@@ -614,72 +715,87 @@ func (o *Output) drainFlush(borrow context.Context) (err error) {
 		o.pending = 0
 		return nil
 	}
-	if o.writeTimeout > 0 {
-		o.beginWriteLocked()
-		defer o.endWriteLocked(&err)
+	if err := o.beginWriteLocked(nil); err != nil {
+		return err
 	}
+	defer o.endWriteLocked(&err, nil, false, nil)
 	return o.flushLocked(false)
 }
 
 // StopTimer 停定时器并在 mu 外汇合在途回调（幂等；之后仍允许终态写）。
-func (o *Output) StopTimer() {
+func (o *Output) StopTimer() { o.stopTimer(false) }
+
+// Residual delivery and Terminal each need authority at their own boundary.
+func (o *Output) checkEOFLocked() error {
+	if o.state.WriteFailed {
+		return o.state.IOErr
+	}
+	if o.finished {
+		return io.ErrClosedPipe
+	}
+	return o.checkWriteLocked()
+}
+
+func (o *Output) stopTimer(residual bool) (err error) {
 	o.mu.Lock()
+	if residual {
+		err = o.checkEOFLocked()
+	}
+	o.stopTimerAndUnlock()
+	return err
+}
+
+func (o *Output) stopTimerAndUnlock() {
 	ch := o.stopCh
-	o.stopCh = nil
+	o.stopCh = nil // a queued tick must not start a write after unlock
 	o.mu.Unlock()
-	if ch == nil {
-		return
+	if ch != nil {
+		close(ch)
+		o.timerWG.Wait()
 	}
-	close(ch)
-	o.timerWG.Wait()
 }
 
-// Publish stop with the write barrier and report whether the owner must join.
-// Relay owns the ordinary watcher unless Release cleans up a panic exit.
-func (o *Output) sealLocked() bool {
+// Publish the write barrier and both stops together. Only the owner joins,
+// outside mu, including when a deadline setter has already been entered.
+func (o *Output) sealAndUnlock() {
 	o.finished = true
-	if o.stopWatch == nil || o.writeTimeout <= 0 && !o.released {
-		return false
+	join := o.stopWatch != nil
+	if join {
+		close(o.stopWatch)
 	}
-	close(o.stopWatch)
-	return true
-}
-
-// Finish ends all writes without flushing. The owner may still inspect delivery
-// state until Release, but cancellation can no longer expire the wire.
-func (o *Output) Finish() {
-	o.StopTimer()
-	o.mu.Lock()
-	join := o.sealLocked()
-	o.mu.Unlock()
+	o.stopTimerAndUnlock()
 	if join {
 		o.joinWatcher()
 	}
 }
 
+// Finish ends all writes without flushing. The owner may still inspect delivery
+// state until Release, but cancellation can no longer expire the wire.
+func (o *Output) Finish() {
+	o.mu.Lock()
+	o.sealAndUnlock()
+}
+
 // Release 归还 Output 到池（先 StopTimer/Finish 语义；解除 wire/缓冲引用）。
 func (o *Output) Release() { o.ReleaseAndReportDeadline() }
 
-// ReleaseAndReportDeadline 替代 Release，同时返回 watcher 是否已成功设置立即过期的
-// 写期限。续用同一 wire 时不可重置。两种释放方式归池后都不得再访问该 Output。
+// ReleaseAndReportDeadline 替代 Release，汇合后返回 watcher 是否以真实过期的
+// 写期限打断在途块（含已安装且已过期的保护）。归池后不得再访问该 Output。
 func (o *Output) ReleaseAndReportDeadline() bool {
-	o.StopTimer()
 	o.mu.Lock()
 	if o.released {
 		o.mu.Unlock()
 		return false
 	}
 	o.released = true
-	if o.sealLocked() {
-		o.mu.Unlock()
-		o.joinWatcher()
-		o.mu.Lock()
-	}
-	if o.writeTimeout > 0 {
-		o.writeEpoch = time.Time{}
-		o.writeStamp, o.writeTimeout = 0, 0
-		o.inFlight.Store(0)
-	}
+	o.sealAndUnlock()
+	// All readers and both workers are done. Only the releasing owner may
+	// access the lease from this point on.
+	o.writeEpoch, o.writeDeadline = time.Time{}, time.Time{}
+	o.writeStamp, o.writeTimeout = 0, 0
+	o.inheritedGuard = false
+	o.inFlight.Store(0)
+	o.relayReturned.Store(false)
 	o.bw.Reset(nil)
 	o.w = nil
 	o.ctx, o.relayCtx = nil, nil // also clear the borrowed signal on a panic exit
@@ -687,13 +803,8 @@ func (o *Output) ReleaseAndReportDeadline() bool {
 	o.pending = 0
 	o.state = OutputState{}
 	o.segment = DeliveryNone
-	if o.through {
-		o.tailIdle.Store(false)
-		o.through = false
-	}
 	expired := o.writeExpired
 	o.writeExpired = false
-	o.mu.Unlock()
 	outputPool.Put(o)
 	return expired
 }
@@ -731,13 +842,13 @@ func (o *Output) failLocked(err error, downstreamIO bool) {
 	o.state.WriteFailed = true
 	o.state.DownstreamIOError = downstreamIO
 	o.state.IOErr = err
-	if o.inFlight.Load() == writeClaimed {
-		o.state.SelfCanceled = true // watcher owns cancellation at the claim, not on write return
+	// Retire before self-canceling. A timeout that won the CAS owns Cancel
+	// even if it has not yet reached the setter (or Cancel itself is blocked).
+	if !o.inFlight.CompareAndSwap(o.writeStamp, 0) && o.inFlight.Load() == writeClaimed {
+		o.state.SelfCanceled = true
 		return
 	}
-	if o.ctx == nil || o.ctx.Err() == nil {
-		o.state.SelfCanceled = true
-	}
+	o.state.SelfCanceled = (o.ctx == nil || o.ctx.Err() == nil) && (o.relayCtx == nil || o.relayCtx.Err() == nil)
 	if o.cancel != nil {
 		o.cancel()
 	}
@@ -799,9 +910,6 @@ func (o *Output) settleWireLocked(total int, err error) error {
 		if o.segment == DeliveryBusiness {
 			o.state.BusinessBytes += int64(total - buffered)
 		}
-		if o.through {
-			o.tailIdle.Store(true)
-		}
 		o.state.Delivery = max(o.state.Delivery, o.segment)
 		if err == nil {
 			return o.checkWriteLocked() // 直写或隐式写后，未必还有显式 flush。
@@ -816,13 +924,10 @@ func (o *Output) settleWireLocked(total int, err error) error {
 // 只有无 watcher 的独立 WriteFrame 首写仍由 writer 返回真实成败。
 // Relay 回调也可能撤销写权，首次物理写和后续写一样须在此复核。
 func (o *Output) beforeWireLocked() error {
-	if o.state.Delivery != DeliveryNone || o.segment != DeliveryBusiness || o.stopWatch != nil {
+	if o.state.Delivery != DeliveryNone || o.segment != DeliveryBusiness || o.stopWatch != nil || !o.writeDeadline.IsZero() {
 		if err := o.checkWriteLocked(); err != nil {
 			return err
 		}
-	}
-	if o.through && !o.tailIdle.CompareAndSwap(true, false) {
-		return context.Canceled // watcher retired rather than expiring the idle wire
 	}
 	o.state.Delivery = max(o.state.Delivery, DeliveryEnvelope)
 	return nil
@@ -867,9 +972,6 @@ func (o *Output) flushWireLocked(finalError bool) (bool, error) {
 	}
 	// 只有 FlushWriter 的明确兼容哨兵可退化为接受全部字节；不能吞掉包装或联合写错。
 	err := FlushWriter(o.w)
-	if o.through {
-		o.tailIdle.Store(true)
-	}
 	if err != nil && err != http.ErrNotSupported {
 		o.failLocked(err, true)
 		return false, err
@@ -883,7 +985,7 @@ func (o *Output) flushWireLocked(finalError bool) (bool, error) {
 		return false, err
 	}
 	if o.interval > 0 {
-		if o.writeTimeout > 0 {
+		if o.writeStamp > 0 {
 			o.heartbeatPending = true
 		} else {
 			o.nextHeartbeat = time.Now().Add(o.interval)
