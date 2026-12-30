@@ -285,7 +285,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			cancelOpening = cancel
 			opening = r.WithContext(bounded)
 		}
-		up, prep, facts, dialErr := p.dialCodexWS(opening, sel, frame, st.retryDeadline)
+		up, prep, facts, capacity, dialErr := p.dialCodexWS(opening, sel, frame, st.retryDeadline)
 		if dialErr == nil {
 			// frameHook：每帧判死嗅探（唯一跨边界点——读帧成功后、usage
 			// 嗅探与 client.Write 前调用，即 relayWS 的 frameHook 调用序）；
@@ -354,7 +354,7 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 				callErr = &codex403Failure{err: callErr, original: dialErr, prep: prep, rowXID: rowXID,
 					entry: sdkbridge.WSDial, transport: domain.CodexResponsesTransportWS, facts: facts}
 			}
-			return code, nil, nil, false, withRetryAdvice(callErr, sdkbridge.ResponsesRetryAdvice(dialErr))
+			return code, nil, nil, false, withCallAdvice(callErr, sdkbridge.ResponsesRetryAdvice(dialErr), capacity)
 		}
 	}
 	if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS {

@@ -1344,9 +1344,10 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 ### 事件模型与匹配语义
 
-- **事件来源**：每次上游 dispatch attempt 终态产生一个事件 `{kind, http_status, error_message, account_id, template_id, group_id, model, occurred_at, reset_at, candidate_fingerprint}`，经有界队列投递规则 worker 匹配（队列满时丢弃并计数告警，不阻塞请求路径——**整链 best-effort 是有意契约**：风暴下允许丢事件，不丢请求）。
+- **事件来源**：上游 dispatch attempt 结束时通常产生一个事件 `{kind, http_status, error_message, account_id, template_id, group_id, model, occurred_at, reset_at, candidate_fingerprint}`，经有界队列投递规则 worker 匹配（队列满时丢弃并计数告警，不阻塞请求路径——**整链 best-effort 是有意契约**：风暴下允许丢事件，不丢请求）。
+- **Codex 后端 Responses 容量拒绝例外**：若网关核实首跳为容量拒绝（429），首条匹配规则与默认 `seed-429` 完全一致，且决定等待后用原输入重试同一账号，则该跳仍记为 429 失败并计入质量统计，但不投递健康事件、不触发默认节流。即使等待未获准、中途取消或同号预留失败，也不补投。自定义惩罚规则不适用此例外，后续尝试（同号或换号）均按当时的规则处理。
 - **条件投递**：仅当规则集中存在 `when.kind` 为 `nil`（任意）或 `ok` 的规则时，`ok` 事件才进入匹配；否则 ok 事件直接被跳过（性能优化）。ok 事件只服务于自定义观测/恢复类规则（种子规则不含 ok 规则——健康恢复由 RuntimeHealth 探针承担，见上节）。
-- **首中即停**：按 `priority` 升序逐规则匹配，首个命中即执行其 `then` 全部动作，不再继续。
+- **首中即停**：规则 worker 对收到的事件按 `priority` 升序逐规则匹配，首个命中即执行其 `then` 全部动作，不再继续。
 - **命中不清零窗口**：计数窗口为滑动窗口，命中不重置计数（自然衰减）；统计窗口固定粒度近似，误差 ≤ 一个粒度。
 - **throttle 语义**：命中且 `then.throttle` 提供 → RuntimeHealth 状态机迁移（`READY → RETRY_AFTER|OPEN → PROBING → READY`），键 `(account, QualityClassID|wildcard, identity_revision)`；跨实例 ≤1s 收敛（Redis 全量快照 + 定向事件）。到期不自动 READY——进入 PROBING 由单 permit 探针接管。
 - **fail_account 语义**：命中即走统一 FailureHandler：进程本地 fail-closed latch 先生效（本实例立即禁选，同代际静态重载不清除），PG CAS 成功才落 `failed_at` + C +1（K 不变——失效写入不是身份写入）+ 组级 NOTIFY（其它实例收敛；PG 写失败不重试——latch 兜底本实例，远端由其它路径收敛）。

@@ -65,20 +65,20 @@ var errCodexExtMissing = errors.New("codex account missing account_ext snapshot 
 // 刚换上的新凭据 Auth。
 //
 // 错误经适配层翻译（DialError → 信封 + Refreshed；裸 fatal → 统一回调上报）。
-func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, retryDeadline *time.Time) (*sdkbridge.Stream, sdkbridge.Prepared, sdkbridge.Dial403Facts, error) {
+func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, retryDeadline *time.Time) (*sdkbridge.Stream, sdkbridge.Prepared, sdkbridge.Dial403Facts, bool, error) {
 	var facts sdkbridge.Dial403Facts
 	if p.codex == nil {
-		return nil, sdkbridge.Prepared{}, facts, errCodexWSNotIntegrated
+		return nil, sdkbridge.Prepared{}, facts, false, errCodexWSNotIntegrated
 	}
 	if sel.Ext == nil {
-		return nil, sdkbridge.Prepared{}, facts, errCodexExtMissing
+		return nil, sdkbridge.Prepared{}, facts, false, errCodexExtMissing
 	}
 	cred := sel.HandleOrDetached().Credential()
 	// 只取条目句柄，不经 codexRequestPrep（§5.3）：WS 的身份与首帧绑定，下面按
 	// frame 组装。
 	prep, err := p.codex.Prepare(&cred)
 	if err != nil {
-		return nil, sdkbridge.Prepared{}, facts, err
+		return nil, sdkbridge.Prepared{}, facts, false, err
 	}
 	// 身份判定和首次 Send 必须使用同一份首帧（已按本次 sel 改写模型）。
 	call := sdkbridge.CallRequest{Thread: sel.HandleOrDetached().Thread(), Frame: frame}
@@ -95,7 +95,8 @@ func (p *Proxy) dialCodexWS(r *http.Request, sel *api.Selection, frame []byte, r
 	if env, ok := err.(*sdkbridge.EnvelopeError); ok && env.Status == http.StatusForbidden {
 		facts = prep.Dial403Facts(err, &cred)
 	}
-	return stream, prep, facts, markGatewayBudget(ctx, err)
+	capacity := err != nil && codexCapacityRefusal(ctx, sel, err, sdkbridge.WSDial)
+	return stream, prep, facts, capacity, markGatewayBudget(ctx, err)
 }
 
 // handleCodexDialError codex WS 拨号失败分类与收尾（返回
@@ -151,7 +152,7 @@ func (p *Proxy) handleCodexDialError(r *http.Request, reqID string, groupID int6
 	l := logWithCtx(r.Context(), p.buildLog(reqID, groupID, sel.AccountID, reqModel, sel.LogMappedModel(reqModel), sel.Format, code, domain.Err4xx, usageTuple{}, start))
 	l.ErrorMessage = optionalMessage(em)
 	p.finish(r.Context(), start, sel, l)
-	then, punish := p.sched.Classify(rule.Event{AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code, Model: sel.Model, ErrorMessage: em})
+	then, punish, _ := p.sched.Classify(rule.Event{AccountID: sel.AccountID, Kind: rule.Kind4xx, HTTPStatus: &code, Model: sel.Model, ErrorMessage: em})
 	if punish {
 		p.sched.MarkResult(sel.AccountID, rule.Kind4xx, nil, code, em, sel.Model)
 	}

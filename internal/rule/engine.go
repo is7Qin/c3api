@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -141,6 +142,7 @@ type compiledRule struct {
 	httpStatusSet *intSet
 	modelSet      *stringSet
 	containsSet   *substringSet
+	default429    bool
 }
 
 func compileRule(r domain.Rule) (compiledRule, error) {
@@ -161,11 +163,15 @@ func compileRule(r domain.Rule) (compiledRule, error) {
 
 func compileRules(in []domain.Rule) ([]compiledRule, error) {
 	out := make([]compiledRule, 0, len(in))
+	seed := seed429()
 	for _, r := range in {
 		cr, err := compileRule(r)
 		if err != nil {
 			return nil, err
 		}
+		// Compare the live rule by value on reload, independent of database ID and timestamps.
+		cr.default429 = r.Name == seed.Name && r.Enabled == seed.Enabled && r.Priority == seed.Priority &&
+			r.DeletedAt == nil && reflect.DeepEqual(r.When, seed.When) && reflect.DeepEqual(r.Then, seed.Then)
 		out = append(out, cr)
 	}
 	return out, nil
@@ -340,6 +346,17 @@ func (e *RuleEngine) Reload(ctx context.Context) error {
 	return nil
 }
 
+func seed429() domain.Rule {
+	return domain.Rule{
+		Name: "seed-429", Enabled: true, Priority: 10,
+		When: domain.RuleWhen{Kind: new("429")},
+		Then: domain.RuleThen{
+			Throttle:      &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeRetryAfter, UseReset: true},
+			CustomMessage: new("rate limited"),
+		},
+	}
+}
+
 // seedRules 规则表为空时写入种子规则（fresh setup 哲学；kind=error
 // 旧规则不迁移——管理面重建；ResponseCode/CustomMessage nil=不覆写，拒绝内容仅按来源和协议公开；
 // 惩罚动作全部 typed throttle——持久 status/cooldown 已随 cutover 删除，
@@ -383,17 +400,12 @@ func (e *RuleEngine) seedRules(ctx context.Context) error {
 	if n > 0 {
 		return nil
 	}
-	throttleRetry := &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeRetryAfter, UseReset: true}
 	throttleOpen := func(ms int64) *domain.ThrottleAction {
 		d := ms
 		return &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeOpen, DurationMs: &d}
 	}
 	seeds := []domain.Rule{
-		{
-			Name: "seed-429", Enabled: true, Priority: 10,
-			When: domain.RuleWhen{Kind: new("429")},
-			Then: domain.RuleThen{Throttle: throttleRetry, CustomMessage: new("rate limited")},
-		},
+		seed429(),
 		{
 			Name: "seed-4xx-400", Enabled: true, Priority: 15,
 			When: domain.RuleWhen{Kind: new("4xx"), HTTPStatus: new(400)},
@@ -448,7 +460,7 @@ func (e *RuleEngine) seedRules(ctx context.Context) error {
 func (e *RuleEngine) ReloadRules(ctx context.Context) error { return e.Reload(ctx) }
 
 // matchBasic 单值+预编译 Set 早退（零分配）。唯一实现：热路径
-// HandleEvent/Classify 直接调用；非热路径 Match 先把 when 编译成 compiledRule
+// HandleEvent/ClassifyWithDefault429 直接调用；非热路径 Match 先把 when 编译成 compiledRule
 // 再走同一函数，杜绝两套判定漂移。
 func matchBasic(ev Event, r compiledRule) bool {
 	if r.When.Kind != nil && kindFromString(*r.When.Kind) != ev.Kind {
@@ -636,6 +648,12 @@ func strPtr(s string) *string { return new(s) }
 // 应用——含窗口条件规则的"可能命中"保守判定）。
 // 零分配：仅读规则集切片（RLock 快照）+ 字符串比较。
 func (e *RuleEngine) Classify(ev Event) (then domain.RuleThen, punish bool) {
+	then, punish, _ = e.ClassifyWithDefault429(ev)
+	return then, punish
+}
+
+// ClassifyWithDefault429 also reports whether the first match is the exact seed-429 rule.
+func (e *RuleEngine) ClassifyWithDefault429(ev Event) (then domain.RuleThen, punish bool, default429 bool) {
 	e.rulesMu.RLock()
 	rules := e.rules
 	e.rulesMu.RUnlock()
@@ -644,17 +662,17 @@ func (e *RuleEngine) Classify(ev Event) (then domain.RuleThen, punish bool) {
 			continue
 		}
 		hasPunish := r.Then.Throttle != nil || r.Then.FailAccount
-		return r.Then, hasPunish
+		return r.Then, hasPunish, r.default429
 	}
 	return Unmatched(ev.Kind)
 }
 
 // Unmatched 无匹配规则或无法取得账号快照时，不透传错误、不惩罚；成功不处理。
-func Unmatched(kind Kind) (domain.RuleThen, bool) {
+func Unmatched(kind Kind) (then domain.RuleThen, punish bool, default429 bool) {
 	if kind == KindOK {
-		return domain.RuleThen{}, false
+		return domain.RuleThen{}, false, false
 	}
-	return domain.RuleThen{ResponseCode: new(502), CustomMessage: new("upstream rejected request")}, false
+	return domain.RuleThen{ResponseCode: new(502), CustomMessage: new("upstream rejected request")}, false, false
 }
 
 // UnifiedMessage 只取规则提供的公开文案。false 时由调用方按协议和来源决定

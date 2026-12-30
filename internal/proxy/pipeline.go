@@ -214,6 +214,7 @@ type attemptState struct {
 	stream         bool         // 流式标志（读请求阶段提取，恒定）
 	stripTier      bool
 	wsQueued       bool // 准入已启动 Reader；relay 前拒绝不再等客户端关闭握手
+	wsDelayed      bool // a retry actually parked, not just a shared deadline
 	writeExpired   bool // any previous or current watcher expired this HTTP wire
 	// hardContinuation（Responses REST/WS）：previous_response_id 钉选派生——
 	// 类型化重试矩阵对 hard 尝试恒不迁移（绑定账号失败即终态）。
@@ -307,6 +308,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	var (
 		last          attemptDisposition
 		d             recoveryDecision
+		capacityHop   recoveryTarget // actual plan edge, never inferred from budget or the spent bit
 		lastSel       *api.Selection
 		lastOrdinal   uint8
 		lastErr       error
@@ -400,7 +402,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// (handled=false classification). Only a new dispatch replaces the
 		// cleanup anchor; completion of an observation does not.
 		if dispatched > 1 {
-			if ok, local := p.retryReady(ctx, st.retryDeadline); !ok {
+			if ok, local := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.capacity); !ok {
 				sel.HandleOrDetached().Release()
 				sel = nil
 				if local != nil {
@@ -425,7 +427,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		if deadline := st.retryDeadline; deadline != nil {
 			if st.client != nil {
-				if p.wsConns != nil {
+				if st.wsDelayed && p.wsConns != nil {
 					p.wsConns.promote(st.client)
 				}
 			} else if cancelRetry == nil {
@@ -532,13 +534,17 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		in := recoveryInput{
 			outcome: failure, remaining: maxAttempts - dispatched, evidence: advice,
 			classified: last.kind == rule.Kind429 || last.face == upstreamRejection, punish: last.punish,
+			default429: last.default429, capacityHop: capacityHop,
 			canRevise: correction.Available() && st.acceptsInputCorrection(sel), correctionUsed: revised != nil,
 			restrictedUsed: st.restrictedUsed, committed: st.deliveredCommitted(),
 			// Admission is independent of this hop's frozen attribution. A late
 			// disconnect can stop recovery even on an isolated egress failure.
 			bound: stream.route == routeBound, canceled: !final && ctx.Err() != nil, now: time.Now(),
 		}
-		if in.canRevise {
+		if advice.capacityRefusal {
+			in.evidence.capacityRefusal = last.kind == rule.Kind429 && last.quota == nil && review == nil && pressure.reason == ""
+		}
+		if in.canRevise || in.evidence.capacityRefusal {
 			in.outcome = withCarriedUsage(failure, dispatch)
 		}
 		in.outcome.HardContinuation = st.hardContinuation
@@ -554,7 +560,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		isolated := !last.localPressure && last.kind == rule.KindNetwork && scheduler.NoteProxyFailure(&plan, callErr, time.Now())
 		if last.quota != nil {
 			p.reportQuota(ctx, sel, scheduler.QuotaSource(sel), groupID, last.quota)
-		} else if last.punish && !isolated {
+		} else if last.punish && !isolated && !(last.default429 && d.capacity && d.first == recoveryPrevious) {
 			p.sched.MarkResult(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model)
 		}
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
@@ -578,7 +584,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			lastBody = nil // private diagnostics never become public exhaustion bodies
 		}
 		var previous domain.EgressPin
-		if d.onExhausted == recoveryPrevious || d.first == recoveryRevised {
+		if d.onExhausted == recoveryPrevious || d.first == recoveryPrevious || d.first == recoveryRevised {
 			previous = scheduler.DispatchedEgress(&plan)
 		}
 		sel = nil
@@ -618,6 +624,14 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		if nextSel == nil {
 			break
+		}
+		capacityHop = recoveryStop
+		if d.capacity {
+			capacityHop = recoveryNext // includes a spill that skipped Previous
+			if d.first == recoveryPrevious && nextAttempt.AccountID == attempt.AccountID &&
+				nextAttempt.PreviousAttemptID != nil && *nextAttempt.PreviousAttemptID == attempt.AttemptID {
+				capacityHop = recoveryPrevious
+			}
 		}
 		sel, attempt = nextSel, nextAttempt
 	}
@@ -678,6 +692,7 @@ type attemptDisposition struct {
 	kind          rule.Kind
 	quota         *quotaRefusal
 	punish        bool
+	default429    bool
 	localPressure bool
 	face          failureFace
 }
@@ -731,7 +746,7 @@ func (p *Proxy) classifyFailoverAttempt(sel *api.Selection, failure AttemptOutco
 			d.message = withEgressNote(d.message, sel)
 		}
 	}
-	d.then, d.punish = p.failoverRule(sel, d.kind, d.status, d.message)
+	d.then, d.punish, d.default429 = p.failoverRule(sel, d.kind, d.status, d.message)
 	if failure.localPressure {
 		d.localPressure, d.punish = true, false
 	}
@@ -749,7 +764,7 @@ func failoverRuleKind(status int, cause error) rule.Kind {
 	return scheduler.RuleKindOf(status)
 }
 
-func (p *Proxy) failoverRule(sel *api.Selection, kind rule.Kind, status int, message string) (domain.RuleThen, bool) {
+func (p *Proxy) failoverRule(sel *api.Selection, kind rule.Kind, status int, message string) (then domain.RuleThen, punish bool, default429 bool) {
 	ev := rule.Event{AccountID: sel.AccountID, Model: sel.Model, Kind: kind, ErrorMessage: message}
 	if status != 0 {
 		ev.HTTPStatus = &status
@@ -816,7 +831,7 @@ func (p *Proxy) writeFailoverExhausted(ctx context.Context, w http.ResponseWrite
 		if last.face == accountFatalAudit {
 			kind = failoverRuleKind(lastCode, lastErr)
 		}
-		then, _ = p.failoverRule(lastSel, kind, lastCode, lastErrMsg)
+		then, _, _ = p.failoverRule(lastSel, kind, lastCode, lastErrMsg)
 	}
 	status := passthroughStatus(then, lastCode)
 	// 已提交 wire（零业务帧交接后仍失败）：头/状态都不可再改，错误面归 sink

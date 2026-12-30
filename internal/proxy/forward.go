@@ -113,8 +113,10 @@ type Proxy struct {
 	contBinder *ContBindWorker
 	inflight   atomic.Int64
 	fileSpools atomic.Int32 // per-instance limit across keys, from upload read through dispatch
-	waiting    *admission.Queue
-	admission  admissionCounters
+	// Capacity recovery must observe shutdown even when waiting is disabled.
+	admissionStopped atomic.Bool
+	waiting          *admission.Queue
+	admission        admissionCounters
 	// observationRejected 被观测面拒绝的终态尝试累计（Validate 拒收的非法
 	// outcome，如零业务帧的 sent_ambiguous；只可能是编程错误）。进程内、自启动起。
 	// 不导出、不设 public 访问器：唯一读者是同包的 DispatchObserverStats

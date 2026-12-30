@@ -314,14 +314,14 @@ func TestTruncationWithoutContentIsUpstreamResponsibility(t *testing.T) {
 	// 直接问规则引擎：同一 (kind, message) 的落点。对照行把 reason 拼回去，证明本
 	// 用例有鉴别力（拼上 reason 就落 p16 全透 ⇒ 无动作）。
 	msg := (&streamTruncated{content: false, code: 1011}).Error()
-	then, punish := p.sched.Classify(rule.Event{AccountID: 10, Kind: rule.Kind5xx, ErrorMessage: msg})
+	then, punish, _ := p.sched.Classify(rule.Event{AccountID: 10, Kind: rule.Kind5xx, ErrorMessage: msg})
 	require.True(t, punish, "截断文案必须落 seed-5xx（有惩罚）")
 	require.NotNil(t, then.Throttle)
 	require.Equal(t, int64(600000), *then.Throttle.DurationMs)
 	require.NotNil(t, then.CustomMessage)
 	require.Equal(t, "Upstream request failed", *then.CustomMessage)
 
-	then, punish = p.sched.Classify(rule.Event{AccountID: 10, Kind: rule.Kind5xx, ErrorMessage: msg + " " + truncationReason})
+	then, punish, _ = p.sched.Classify(rule.Event{AccountID: 10, Kind: rule.Kind5xx, ErrorMessage: msg + " " + truncationReason})
 	require.False(t, punish, "对照：文案里带 reason 会落 seed-5xx-503-overload（全透）⇒ 冷却消失")
 	require.Nil(t, then.Throttle)
 	require.Nil(t, then.CustomMessage, "对照：过载规则全透，客户端会拿到上游原文")

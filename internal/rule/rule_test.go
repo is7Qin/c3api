@@ -439,6 +439,101 @@ func TestSeedRules(t *testing.T) {
 	require.Equal(t, int64(7), mustCountAny(t, st))
 }
 
+func TestCapacitySeed429(t *testing.T) {
+	ctx := t.Context()
+	e, st := newTestEngine(t)
+	ev := Event{AccountID: 1, Kind: Kind429, HTTPStatus: new(429), Model: "m"}
+	seed := domain.Rule{
+		Name: "seed-429", Enabled: true, Priority: 10, CreatedAt: at(0), UpdatedAt: at(1),
+		When: domain.RuleWhen{Kind: new("429")},
+		Then: domain.RuleThen{
+			Throttle:      &domain.ThrottleAction{Scope: domain.ThrottleScopeAccount, Mode: domain.ThrottleModeRetryAfter, UseReset: true},
+			CustomMessage: new("rate limited"),
+		},
+	}
+	check := func(t *testing.T, want domain.RuleThen, wantPunish, wantDefault bool) {
+		t.Helper()
+		then, punish, default429 := e.ClassifyWithDefault429(ev)
+		require.Equal(t, want, then)
+		require.Equal(t, wantPunish, punish)
+		require.Equal(t, wantDefault, default429)
+		then, punish = e.Classify(ev)
+		require.Equal(t, want, then)
+		require.Equal(t, wantPunish, punish)
+	}
+	t.Run("seeded", func(t *testing.T) { check(t, seed.Then, true, true) })
+
+	// Recreate the rule with new pointers, ID and timestamps.
+	rows, err := st.ListRules(ctx, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, rows)
+	require.NoError(t, st.DeleteRule(ctx, rows[0].ID))
+	seed.ID, err = st.CreateRule(ctx, seed)
+	require.NoError(t, err)
+	require.NoError(t, e.Reload(ctx))
+	t.Run("recreated", func(t *testing.T) { check(t, seed.Then, true, true) })
+
+	for _, tc := range []struct {
+		name   string
+		edit   func(*domain.Rule)
+		punish bool
+	}{
+		{"renamed", func(r *domain.Rule) { r.Name = "custom" }, true},
+		{"priority", func(r *domain.Rule) { r.Priority++ }, true},
+		{"any kind", func(r *domain.Rule) { r.When.Kind = nil }, true},
+		{"scoped", func(r *domain.Rule) { r.When.AccountID = new(int64(1)) }, true},
+		{"model set", func(r *domain.Rule) { r.When.ModelIn = []string{"m"} }, true},
+		{"window", func(r *domain.Rule) { r.When.Count429GE = new(3) }, true},
+		{"response code", func(r *domain.Rule) { r.Then.ResponseCode = new(429) }, true},
+		{"message", func(r *domain.Rule) { r.Then.CustomMessage = new("busy") }, true},
+		{"duration", func(r *domain.Rule) { r.Then.Throttle.DurationMs = new(int64(30000)) }, true},
+		{"throttle", func(r *domain.Rule) { r.Then.Throttle = openThrottle() }, true},
+		{"fail", func(r *domain.Rule) { r.Then = domain.RuleThen{FailAccount: true} }, true},
+		{"pass", func(r *domain.Rule) { r.Then = domain.RuleThen{} }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := seed
+			r.Then.Throttle = new(*seed.Then.Throttle)
+			tc.edit(&r)
+			require.NoError(t, st.UpdateRule(ctx, r))
+			require.NoError(t, e.Reload(ctx))
+			check(t, r.Then, tc.punish, false)
+		})
+	}
+
+	t.Run("deleted", func(t *testing.T) {
+		// Unlike the database, the in-memory store can hand Reload a deleted row.
+		r := seed
+		r.DeletedAt = new(at(2))
+		require.NoError(t, st.UpdateRule(ctx, r))
+		require.NoError(t, e.Reload(ctx))
+		_, _, default429 := e.ClassifyWithDefault429(ev)
+		require.False(t, default429)
+	})
+
+	t.Run("first match across reloads", func(t *testing.T) {
+		require.NoError(t, st.UpdateRule(ctx, seed))
+		first := domain.Rule{
+			Name: "first", Enabled: true, Priority: 5,
+			When: domain.RuleWhen{Kind: new("429"), Count429GE: new(3)},
+			Then: domain.RuleThen{FailAccount: true},
+		}
+		first.ID, err = st.CreateRule(ctx, first)
+		require.NoError(t, err)
+		require.NoError(t, e.Reload(ctx))
+		check(t, first.Then, true, false)
+		first.Enabled = false
+		require.NoError(t, st.UpdateRule(ctx, first))
+		check(t, first.Then, true, false) // only a reload replaces the snapshot
+		require.NoError(t, e.Reload(ctx))
+		check(t, seed.Then, true, true)
+		seed.Enabled = false
+		require.NoError(t, st.UpdateRule(ctx, seed))
+		require.NoError(t, e.Reload(ctx))
+		check(t, domain.RuleThen{ResponseCode: new(502), CustomMessage: new("upstream rejected request")}, false, false)
+	})
+}
+
 // mustCountAny 表内规则数（接受唯一约束包装 store；种子幂等测试用）。
 // 形参收窄到本包的 ruleStore：本包测试不再需要 import 存储实现层。
 func mustCountAny(t *testing.T, st ruleStore) int64 {

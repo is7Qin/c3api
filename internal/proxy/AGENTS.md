@@ -322,14 +322,17 @@
 ## 共享失败收尾与 Codex Responses 退避
 
 - `failoverLoopWithPlan` 是换号与失败收尾的唯一执行者。`handled=true` 由 caller 收尾；否则先量耗时、解包本跳证据、观测真实拒绝，再由 `classifyFailoverAttempt` 只读规则给出 `attemptDisposition`（不写响应、日志、健康或释放租约）。`decideRecovery` 只用本跳事实、原规则处置和剩余预算决定下一步；本地折算的 400 不能授权重派。
-- 决议后按原处置投递一次健康事件，结束观测并记录一行 `attempt_logs`，再写最终错误。观测只投影原始 `AttemptOutcome`：BPS 否决不把 0/429/503 变成已交付；未能再次派发时由 `foldOwner` 封最后一条真实边。预检、等待、预留失败不是新尝试。骨架先归还本跳租约，再等待、预留或按原 `attemptDisposition` 收尾。499 不写客户端，确定性拒绝走 `recordAttemptLog` 和 `writeRejection`，不重复分类或释放。账号判死单独审计、不额外投递健康。`writeFailoverExhausted` 仅用最后一次真实派发收尾；普通 429 复用原 `Classify`，其它耗尽规则查找只控制响应。
+- 决议后按原处置投递一次健康事件（下述容量首跳例外），结束观测并记录一行 `attempt_logs`，再写最终错误。观测只投影原始 `AttemptOutcome`：BPS 否决不把 0/429/503 变成已交付；未能再次派发时由 `foldOwner` 封最后一条真实边。预检、等待、预留失败不是新尝试。骨架先归还本跳租约，再等待、预留或按原 `attemptDisposition` 收尾。499 不写客户端，确定性拒绝走 `recordAttemptLog` 和 `writeRejection`，不重复分类或释放。账号判死单独审计、不额外投递健康。`writeFailoverExhausted` 仅用最后一次真实派发收尾；普通 429 复用原 `Classify`，其它耗尽规则查找只控制响应。
 - 真实 WS 业务帧进入底层 Write 后报错，或写后因传输、读取、渲染或聚合失败而没有明确结果，
   **禁止重放**，即使下游只有心跳或完全未交付。静态首帧写错、Codex 首帧写成功后预读失败由调用点否决；
   Codex 首帧 `Send` 失败保留 SDK 建议。REST 流在截断归一前冻结 `ResponsesReadAdvice`，合并载荷否决；
   非流式转换的本地输出失败按 `ConvertedWSResponse` 判实际传输。拨号、SDK 自动预热、写前失败、
   明确业务拒绝（含首帧判死）、尺寸回退和实际 HTTP 请求仍走原策略。已建立的原生 WS 只走既有中继。
-- 只有 `sdkbridge` 读取 SDK 的 Responses 提交事实和最早重试时间。升级或预热被明确拒绝且 SDK 能证明业务轮尚未发出，才允许考虑原输入同号重试。打开响应体后的读错和 SSE 载荷只可否决重放，原始 HTTP 流返回的历史错误不能贡献等待提示。已建立的原生 WS 只走既有中继。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
-- `CanRetry` 只判基础资格；`failover_attempts` 包含首跳，`decideRecovery` 每跳至多允许一次普通候选预留和一次耗尽后同号预留。已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，沿用原调度策略。对同一输入，只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`。缺省同号等待 5 秒，所有退避加 0 至 1 秒抖动，合计上限 10 秒，每个请求只等一次。默认 `seed-429` 仍会冷却，禁止同号。
+- 只有 `sdkbridge` 读取 SDK 的 Responses 提交事实和最早重试时间。原输入同号仅考虑 SDK 明确未发出业务轮的升级/预热拒绝，或下述完整容量拒绝；`Forbidden` 始终否决。打开响应体后的读错和 SSE 载荷只可否决重放，原始 HTTP 流返回的历史错误不能贡献等待提示。已建立的原生 WS 只走既有中继。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
+- `CanRetry` 只判基础资格；`failover_attempts` 包含首跳，`decideRecovery` 每跳至多允许一次普通候选预留和一次同号预留。容量特例之外，已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`；默认 `seed-429` 仍会冷却。缺省同号等待 5 秒，所有退避加 `[0,1s)` 抖动，合计上限 10 秒，每个请求只等一次。
+- **Codex 后端 Responses 容量拒绝**：只在 REST（含转换）调用失败或原生 WS 拨号失败时，投影前由 `sdkbridge.ResponsesCapacityRefusal` 核准本跳完整 429、严格错误信封和精确 `error.message`。仅直接拒绝的 POST、升级和 SDK 证明未发送的预热可入选；POST 已发出，不是 `Unsent`。选 WS 却收到 POST 拒绝，还必须由本跳同步 `wsFallback` 证明业务写前回退（升级 426、本地超长、预热 1009）；业务 1009、缺证或冷却旁路不算。绝不从日志、展示文案、旧错误链或读流推断。平台面、半开、耗尽、判死、已提交（含心跳）、有用量或业务、背压、更正输入不享受此例外。
+- 只有原输入首跳、机会未用、有剩余预算、规则不惩罚或首个匹配精确等于默认 `seed-429` 时，才选先等再同号同出口 A→A；提示非法则停止，有效未来提示是最早唤醒时间。选择即消耗未提交拒绝共用的机会，且仅此次选择免投默认冷却，不改变观测、响应和记账，后续取消或预留失败不补投。A2 再遇目标拒绝按当时规则正常处置；无未来提示才允许换 B 一次，B 再拒绝则停，即使上限更高也不加跳。规则重载不撤销该上限或追加机会；遇不同失败退出序列，沿用原矩阵和绝对期限。
+- 仅在无正提示且默认等待从未开始（关闭、无票或仍存活的期限容不下等待），或已等完并重验通过而 `ReservePrevious` 恰好返回 `RejectBusy` 时，可用原计划 `Next` 直接 A→B。B 是第二次真实派发；过期、失效、换出口、等待中断或未满足提示都不能这样跳过 A2。两条路径仍须重验并共享首跳绝对期限；有期限不代表 WS 真的退避过，立即换号仍交接首次准入已读的后继帧。见 `TestCapacity*`。
 - **一次更正输入，不重放 400**：仅 REST → Codex Responses（含转换）可使用 SDK 的不透明更正能力。直连已开流时只认当跳 `streamReturn.correction`；调用期和其它路径只认最外层 `*attemptRetryFailure`，不沿错误链寻找。首个业务声明明确拒绝、未提交客户端、无用量/工具/输出、无硬钉或惩罚且预算足够时，`decideRecovery` 才可选 `recoveryRevised`。仅在此后由 SDK 对转换、策略之后的 `route.body` 生成副本，省略唯一命中历史 reasoning 项的 `encrypted_content`；不记录选择器、不改原体、身份或认证。`RevisedInput` 只标记已更正的原始 400（`upstream_responded`，非判死）；普通 `CanRetry` 不放行。
 - 流式未提交出口只在读后 `sdkbridge.ManagedWSBody(resp.Body)` 为真时信任 SDK 对此前消息的判定：本跳明确给出更正能力，才允许已核实的 `codex.response.metadata` 头前导。HTTP（含 426 和惰性 1009 回退）此前有任何数据仍否决更正，包括暂存或映射丢弃的帧。不能按配置的传输、TTFT 或 `Content` 推断资格；心跳、暂存溢出等已提交情形仍不更正。
 - 更正成功后释放原租约，经 `retryReady` 和一次 `refreshGate` 重验授权、配额与冻结策略，不重取并发许可或重算付款人。只用原计划 `ReservePrevious`，不等待、不改选；无变化、超期或预留失败保留原拒绝，断连、停止或本地拒绝优先。每跳重新预检、映射和 `Prepare`；后续普通换号只有 Codex Responses 仍用副本。更正与未提交 429 各限一次，共用尝试上限及最早绝对期限；若再退避，原体和副本均按容量计入。见 `TestReasoningRecovery*`。
@@ -340,7 +343,7 @@
 
 - `codex-conversation` 的 `ws_fallback_*` 是 SDK 进程级决策计数，不是实际 POST 或成功次数。`local_oversize` 是本地写前超限；`peer_1009` 是本条消息首个文本帧前对端以 1009 关闭（不能据此推断限制来源）；`upgrade_426` 是后端握手被拒；`cooldown_bypass` 只计数，不告警。选择的传输仍是 WS。
 - 缓存客户端经 `CaptureCodexWSFallback` 同步写入当前 `dispatchScope`，包括流式读体时才决定的回退；无 owner 不补造归属。`failoverLoopWithPlan` 在本跳完成后按 `(template_id, 客户端 format, reason)` 独立领取每进程一分钟的非滑动窗口，只保留命中的标量。表不逐出，按历史模板 ID × 有限格式 × 三种原因增长。正常退出在清理和 `flow.settle` 后按跳序写 `codex websocket fallback to http`；时间戳不是决策时刻，后续重试可能延迟写出，panic 不写。
-- 按 `request_id` 和 `attempt_ordinal` 关联。握手不带长度和复用字段；消息的 `frame_bytes` 是最终 WS JSON 字节数，`advertised_limit_bytes=0` 表示未知，`ws_reused` 表示本次取用缓存连接。只读 SDK 事实，不扫描正文、不记录模型或身份材料，不改变重试、健康、计费。回退 HTTP 若又触发既有 4xx 指纹或 403 证据，各自独立观测。
+- 按 `request_id` 和 `attempt_ordinal` 关联。握手不带长度和复用字段；消息的 `frame_bytes` 是最终 WS JSON 字节数，`advertised_limit_bytes=0` 表示未知，`ws_reused` 表示本次取用缓存连接。告警只读 SDK 事实，不扫描正文、不记录模型或身份材料，不改变重试、健康、计费；容量拒绝只用采样前的当跳事实。回退 HTTP 若又触发既有 4xx 指纹或 403 证据，各自独立观测。
 
 ## 关键不变量
 

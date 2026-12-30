@@ -15,7 +15,7 @@ import (
 // The host can veto replay at a known WS write or post-write failure.
 type attemptRetryFailure struct {
 	error
-	advice     sdkbridge.RetryAdvice
+	evidence   recoveryEvidence
 	correction sdkbridge.InputCorrection // executor only, never an unsent grant
 }
 
@@ -23,14 +23,18 @@ func (e *attemptRetryFailure) Unwrap() error { return e.error }
 
 // Only an uncommitted, direct rejection without conflicting advice can
 // carry a correction. The envelope itself stays safe even when vetoed.
-func withCodexCorrection(ctx context.Context, delivery responseDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection) error {
+func withCodexRecovery(ctx context.Context, delivery responseDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection, capacityRefusal bool) error {
 	if _, direct := err.(*codexInputRejection); direct && c.Available() && a == (sdkbridge.RetryAdvice{}) && ctx.Err() == nil && !delivery.isCommitted() {
 		return &attemptRetryFailure{error: err, correction: c}
 	}
-	return withRetryAdvice(err, a)
+	return withCallAdvice(err, a, capacityRefusal)
 }
 
 func withRetryAdvice(err error, a sdkbridge.RetryAdvice) error {
+	return withCallAdvice(err, a, false)
+}
+
+func withCallAdvice(err error, a sdkbridge.RetryAdvice, capacityRefusal bool) error {
 	// A borrowed reader may return a prior handoff verbatim. Strip that
 	// request-local wrapper before the current call gets classified.
 	for {
@@ -40,10 +44,12 @@ func withRetryAdvice(err error, a sdkbridge.RetryAdvice) error {
 		}
 		err = f.error
 	}
-	if a == (sdkbridge.RetryAdvice{}) {
+	if !capacityRefusal && a == (sdkbridge.RetryAdvice{}) {
 		return err
 	}
-	return &attemptRetryFailure{error: err, advice: a}
+	evidence := retryEvidence(a)
+	evidence.capacityRefusal = capacityRefusal
+	return &attemptRetryFailure{error: err, evidence: evidence}
 }
 
 // Call-time failures only. An error-chain match is not a handoff.
@@ -62,8 +68,7 @@ func retryEvidence(a sdkbridge.RetryAdvice) recoveryEvidence {
 func unwrapRecoveryEvidence(err error) (error, recoveryEvidence) {
 	var evidence recoveryEvidence
 	if f, ok := err.(*attemptRetryFailure); ok {
-		err = f.error
-		evidence = retryEvidence(f.advice)
+		err, evidence = f.error, f.evidence
 	}
 	evidence.veto = evidence.veto || bpsRetryVeto(err)
 	return err, evidence
@@ -80,7 +85,7 @@ func wsDialContext(ctx context.Context, deadline *time.Time) (context.Context, c
 // Check interruptions before reserving and again after the price precheck.
 // Admission's peer channel signals read failure only. A queued data header
 // belongs to the relay on immediate failover, but ends a delayed retry.
-func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time) (bool, *formatError) {
+func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time, wsDelayed, capacity bool) (bool, *formatError) {
 	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
 	var peer <-chan struct{}
 	if rm != nil && rm.wait != nil {
@@ -89,10 +94,15 @@ func (p *Proxy) retryReady(ctx context.Context, deadline *time.Time) (bool, *for
 	if e := p.admissionInterrupted(ctx, peer); e != nil {
 		return false, e
 	}
+	// A disabled queue has no Done signal. Only capacity may treat its
+	// absence as permission to spill; keep ordinary immediate retries unchanged.
+	if capacity && p.admissionStopped.Load() {
+		return false, errAdmissionStopped
+	}
 	if deadline == nil {
 		return true, nil
 	}
-	if pending := rm.pendingWS(); pending != nil {
+	if pending := rm.pendingWS(); wsDelayed && pending != nil {
 		select {
 		case <-pending.done:
 			if pending.err != nil {
@@ -123,22 +133,39 @@ func (p *Proxy) retryLimit(ctx context.Context, st *attemptState, started time.T
 	return deadline
 }
 
+type retryWaitResult uint8
+
+const (
+	retryWaitStopped     retryWaitResult = iota
+	retryWaitUnavailable                 // default delay could not start; no provider hint outstanding
+	retryWaitReady
+)
+
 // Wait exactly once, outside the account lease, with the original user and
 // key permits. The queue ticket accounts for capacity only. No slot watches
 // or grants are involved and the ordinary admission timeout is independent.
-func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState, model string, target admission.Target, started, earliest time.Time) (bool, *formatError) {
+func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState, model string, target admission.Target, started time.Time, d recoveryDecision) (retryWaitResult, *formatError) {
 	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)
-	if rm == nil || p.waiting == nil || st.deliveredCommitted() {
-		return false, nil
+	if rm == nil || r == nil || target.ID <= 0 || target.Limit <= 0 || st.deliveredCommitted() {
+		return retryWaitStopped, nil
 	}
 	deadline := p.retryLimit(ctx, st, started)
 	now := time.Now()
-	if earliest.IsZero() {
-		earliest = now.Add(5 * time.Second)
+	if !now.Before(deadline) {
+		return retryWaitStopped, nil
+	}
+	// A capacity hint can expire between the decision and scheduling (e.g.
+	// while recording the attempt). A still-positive hint never allows a spill.
+	earliest, miss := d.earliest, retryWaitStopped
+	if earliest.IsZero() || d.capacity && !earliest.After(now) {
+		earliest, miss = now.Add(5*time.Second), retryWaitUnavailable
+	}
+	if p.waiting == nil {
+		return miss, nil
 	}
 	wake := earliest.Add(rand.N(time.Second))
 	if wake.Sub(now) > 10*time.Second || !wake.Before(deadline) {
-		return false, nil
+		return miss, nil
 	}
 	retained := st.retained + cap(st.first)
 	// Materializing a body or first-frame identity adds a string. Headers are borrowed.
@@ -148,13 +175,16 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	m := &rm.meta
 	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, retained, target)
 	if ticket == nil {
-		return false, p.admissionInterrupted(ctx, nil)
+		if ok, e := p.retryReady(ctx, &deadline, false, d.capacity); !ok {
+			return retryWaitStopped, e
+		}
+		return miss, nil
 	}
 	defer ticket.Close()
 	var next <-chan struct{}
 	if st.client != nil {
 		if p.wsConns != nil && !p.wsConns.park(st.client, p.waiting.Done()) {
-			return false, errAdmissionStopped
+			return retryWaitStopped, errAdmissionStopped
 		}
 		if rm.wait == nil {
 			rm.wait = &admissionWait{p: p}
@@ -163,7 +193,7 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 			rm.wait.ws.client = st.client
 			rm.wait.peer = rm.wait.ws.start(ctx, p)
 		}
-		st.wsQueued = true
+		st.wsQueued, st.wsDelayed = true, true
 		next = rm.wait.ws.done
 	}
 	timer := time.NewTimer(time.Until(wake))
@@ -174,13 +204,16 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	case <-next:
 	case <-timer.C:
 	}
-	return p.refreshRetry(ctx, r, st, model, deadline)
+	if ok, e := p.refreshRetry(ctx, r, st, model, deadline, d.capacity); !ok {
+		return retryWaitStopped, e
+	}
+	return retryWaitReady, nil
 }
 
-// Revalidate locally after a wait or changed input. Keep the ingress permits
+// Revalidate after a delay decision or changed input. Keep the ingress permits
 // and frozen payer; ordinary immediate retries do not pass through here.
-func (p *Proxy) refreshRetry(ctx context.Context, r *http.Request, st *attemptState, model string, deadline time.Time) (bool, *formatError) {
-	if ok, e := p.retryReady(ctx, &deadline); !ok {
+func (p *Proxy) refreshRetry(ctx context.Context, r *http.Request, st *attemptState, model string, deadline time.Time, capacity bool) (bool, *formatError) {
+	if ok, e := p.retryReady(ctx, &deadline, st.wsDelayed, capacity); !ok {
 		return false, e
 	}
 	rm, _ := ctx.Value(ctxKeyReqMeta{}).(*reqMeta)

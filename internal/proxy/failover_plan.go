@@ -79,24 +79,32 @@ func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection,
 }
 
 // A nil selection without a local rejection keeps the last real failure.
-// Only exhaustion of Next can reach the fallback. Both kinds of Previous
-// use the same reservation, identity and egress gates.
+// Next falls back only on exhaustion. Capacity's reverse order allows only
+// an unstarted default wait or a busy Previous after waiting, never a stale lease.
 func (p *Proxy) reserveRetry(ctx context.Context, r *http.Request, plan *scheduler.AttemptPlan, st *attemptState, model string, started time.Time, d recoveryDecision, previous domain.EgressPin) (next *api.Selection, attempt api.Attempt, local *formatError) {
 	for _, target := range [...]recoveryTarget{d.first, d.onExhausted} {
 		if target == recoveryStop {
 			break
 		}
 		if target == recoveryRevised {
-			if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started)); !ok {
+			if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.capacity); !ok {
 				return nil, api.Attempt{}, e
 			}
 		}
 		// Observation and logging can race a disconnect after the decision.
-		if ok, e := p.retryReady(ctx, st.retryDeadline); !ok {
+		if ok, e := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.capacity); !ok {
 			return nil, api.Attempt{}, e
 		}
+		spill := d.capacity && target == recoveryPrevious && d.waitBefore == target && d.onExhausted == recoveryNext
 		if target == d.waitBefore {
-			if ok, e := p.waitRetry(ctx, r, st, model, scheduler.PreviousTarget(plan), started, d.earliest); !ok {
+			wait, e := p.waitRetry(ctx, r, st, model, scheduler.PreviousTarget(plan), started, d)
+			if wait == retryWaitUnavailable && spill {
+				if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.capacity); !ok {
+					return nil, api.Attempt{}, e
+				}
+				continue
+			}
+			if wait != retryWaitReady {
 				return nil, api.Attempt{}, e
 			}
 		}
@@ -109,6 +117,9 @@ func (p *Proxy) reserveRetry(ctx context.Context, r *http.Request, plan *schedul
 			}
 		case recoveryPrevious, recoveryRevised:
 			next, attempt, err = p.sched.ReservePrevious(plan)
+			if spill && next == nil && err == scheduler.RejectBusy {
+				continue
+			}
 			next, attempt, err = validatedReservation(plan, next, attempt, err)
 		default:
 			return nil, api.Attempt{}, nil

@@ -470,7 +470,7 @@ func TestBPSDeadlineDisposition(t *testing.T) {
 			require.Equal(t, tc.attempts, len(attempts), "dispatch count")
 			if veto, ok := err.(*attemptRetryFailure); tc.attempts == 1 {
 				require.True(t, ok)
-				require.Equal(t, sdkbridge.RetryAdvice{Forbidden: true}, veto.advice)
+				require.Equal(t, recoveryEvidence{veto: true}, veto.evidence)
 			} else {
 				require.False(t, ok)
 			}

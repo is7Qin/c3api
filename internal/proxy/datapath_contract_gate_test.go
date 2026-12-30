@@ -120,8 +120,9 @@ const (
 	// codex_quota.go：reportQuota 与 canceledCodexCall 只借用来源租约，不改句柄或释放点。
 	// responses_exit.go: shared direct stream exit and dispatch receipt.
 	// responses_prelude.go: frame-local disclosure and opening checks, no lease.
+	// codexCapacityRefusal 只读本跳 *api.Selection 的凭据面与传输方式，不涉及句柄或租约释放。
 	datapathScanFiles     = 78
-	datapathContractSites = 109
+	datapathContractSites = 110
 	// Release and abandon the successor if an idle review wire cannot be reclaimed.
 	datapathReleaseSites  = 35
 	datapathHandleCalls   = 47
