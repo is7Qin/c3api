@@ -65,7 +65,7 @@ retrying: completed migrations have already committed.
 `0027_order_checkout_expiry` migration adds nullable `orders.checkout_expires_at`
 without a backfill. It does not change `orders.expires_at` or the contract
 watermark. This image stays NotReady at 0026. Wait until **every replica** is
-updated before enabling [GMPay](../../README.md#gmpay-hosted-checkout).
+updated before enabling GMPay.
 
 **Application rollback:** Disable GMPay sales first. Keep the new pods serving
 signed notifications until all outstanding orders settle. Only then roll back
