@@ -70,9 +70,9 @@ affinity_wait_timeout = "150ms"
 # admission_wait_timeout_total、admission_queue_full_total、admission_wait_cancelled_total、
 # admission_wait_duration_ms_total、affinity_wait_hit_total、affinity_spill_total。
 max_waiting = 512
-# upstream_timeout 保留段名（改名 proxy_timeout 会使旧键无字段对应 → ErrorUnused
-# 启动报错）；同源供 http.Server.ReadTimeout（slowloris 截断，见 main.go）。
-upstream_timeout = "120s"
+# 非流式上游请求超时，覆盖完整响应体读取，不只是等待首字节。
+# HTTP 入站请求读取和账号健康探测也使用此值，但各自最多 120s。
+upstream_timeout = "600s"
 upstream_stream_timeout = "30m"
 # 总尝试次数（含首次）——合法域 1..8（上限 = AttemptPlan 固定 attempted-ID
 # 去重集容量，>8 无法保证跨账号 failover 不重复选号）；0/负值或 >8 启动即

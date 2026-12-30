@@ -52,7 +52,8 @@ max_body_size = 67108864
 # 全局在途请求上限（并发闸门，中间件层）：超限的新请求立即 429，不排队。
 # 0 = server 侧兜底为 50000（配置下限不校验，见 config.go validate 注释）。
 max_inflight = 50000
-upstream_timeout = "120s"
+# 非流式上游请求超时（含完整响应体读取）；HTTP 入站读取和账号健康探测各自最多 120s。
+upstream_timeout = "600s"
 upstream_stream_timeout = "30m"
 # 合法域 1..8（上限 = AttemptPlan 固定去重集），0/负值或 >8 启动即失败。
 failover_attempts = 3

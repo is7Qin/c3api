@@ -334,7 +334,7 @@ flowchart LR
 - **去抖**（`internal/invalidate/invalidate.go`）：Mark 路径零锁零 DB（atomic CAS 合并 + 非阻塞唤醒）；200ms 窗口自首次变更计时，到点 flush 一次合并重载；后沿语义（完成后再脏立即再执行）。读端永不阻塞：重载单 goroutine 串行。
 - **多实例广播语义**：每实例一个 Listener，同一 NOTIFY 全实例接收 → 各自去抖窗口执行（含发布实例自身，自播仅跳过 Src==自己）；全实例最终收敛（幂等重载 + DB 权威）。
 - **启动双刷**：main 侧 `snapReg.ReloadAll` 统一首刷（`main.go:651`，全成功置位 bootLoaded）→ dispatcher 首连 FullRefresh CAS 消费后跳过五路仅补 ReloadSettings；部分失败不置位 → 首连仍全量。
-- **停机链**：10s shutdown 预算（`main.go:734-756`）→ `Shutdown(2s)` 优雅窗口 → `Close` 强断 → waitForInflight 100ms 轮询 → `wm.Shutdown` 反向排空；httpSrv ReadTimeout=upstream_timeout / IdleTimeout=60s / 不设 WriteTimeout（`main.go:698-723`）。
+- **停机链**：10s shutdown 预算（`main.go:734-756`）→ `Shutdown(2s)` 优雅窗口 → `Close` 强断 → waitForInflight 100ms 轮询 → `wm.Shutdown` 反向排空；就绪和未就绪的 HTTP 服务均设 `ReadTimeout=min(proxy.upstream_timeout, 120s)`（只限请求头和请求体读取）/ `IdleTimeout=60s` / 不设 `WriteTimeout`（`cmd/server/wiring_run.go`、`cmd/server/notready.go`）。
 
 ## 10. 多实例一致性
 
@@ -374,7 +374,7 @@ flowchart LR
 | `auth` | jwtauth.Issuer | jwt_secret（必填；`C3API_AUTH_JWT_SECRET` 亦可） |
 | `db` | repository.OpenPG | dsn（必填）/max_conns（20 = billing 8 + stats 8 worker + 余量）；**OpenPG 自动补丁**：lock_timeout=5s 会话级 + 计费结算事务 per-tx 10s 超时 + MaxConnLifetime=30m 滚动轮换——DSN 无需手工配置，用户 DSN 显式同名参数时尊重不覆盖；**不设会话级 statement_timeout**（与 admin 面大窗口聚合实测冲突，降级为计费路径 per-query 超时；`internal/config/config.go:58-61` + `internal/repository/repository.go:855-873`） |
 | **`redis`** | pkg/redisx → discovery / concSync | **必需依赖**（实例发现等易失协调态）：`addr` 必填，空/不可达启动即失败；env `C3API_REDIS_ADDR` / `C3API_REDIS_PASSWORD` / `C3API_REDIS_DB`；password 空 = 无鉴权（占位值被拒）；`db < 0` 非法 |
-| `proxy` | proxy.New | max_body_size/max_inflight/upstream_timeout/upstream_stream_timeout/failover_attempts（合法域 1..8，越界启动失败）/usage_capture/behind_cdn/low_balance_max_concurrency+low_balance_threshold_usd（低余额用户级并发钳制，0=关闭）/stream_keepalive_interval（客户端 SSE 保活注释间隔，默认 10s；0=关闭通用定时保活） |
+| `proxy` | proxy.New | max_body_size/max_inflight/upstream_timeout（非流式上游请求默认 600s，含完整响应体读取；入站读取和账号健康探测沿用该值但上限 120s）/upstream_stream_timeout（默认 30m）/failover_attempts（合法域 1..8，越界启动失败）/usage_capture/behind_cdn/low_balance_max_concurrency+low_balance_threshold_usd（低余额用户级并发钳制，0=关闭）/stream_keepalive_interval（客户端 SSE 保活注释间隔，默认 10s；0=关闭通用定时保活） |
 | `upstream` | httpx.TransportConfig | 连接池参数（max_idle_conns 8192 / max_idle_conns_per_host 2048 / force_http2 / http2_shards 1（代码默认=部署模板默认；合法域 1..64，越界启动失败；样例给 8）/ idle_conn_timeout 90s / dial_timeout 10s） |
 | `scheduler` | scheduler.Config | default_max_concurrency/sync_interval |
 | `usage` | usage.Recorder + StatsAggWorker + ErrLogWorker + RetentionWorker | batch_size/flush_interval/log_retention_days=30/quota_flush_interval/stats_agg_interval（默认 5m，0=禁用聚合）/flush_workers=8/errlog_* 族（注释内默认 4096/500/500ms/7 天）/stats_retention_days=180 |

@@ -132,7 +132,7 @@ type ProxyConfig struct {
 	ConcurrencyWaitTimeout time.Duration `koanf:"concurrency_wait_timeout"`
 	AffinityWaitTimeout    time.Duration `koanf:"affinity_wait_timeout"`
 	MaxWaiting             int           `koanf:"max_waiting"`
-	UpstreamTimeout        time.Duration `koanf:"upstream_timeout"`
+	UpstreamTimeout        time.Duration `koanf:"upstream_timeout"` // 非流式上游请求超时，含完整响应体读取
 	UpstreamStreamTimeout  time.Duration `koanf:"upstream_stream_timeout"`
 	// FailoverAttempts 总尝试次数（含首次）——合法域 1..8（intelligent routing
 	// 契约：AttemptPlan 固定 [8] attempted-ID 集去重，>8 无法保证不重复选号；
@@ -161,6 +161,11 @@ type ProxyConfig struct {
 	// 不改写上游透传字节。codex images 合成路径由 SDK 自带 60s 保活驱动，
 	// 不受此键影响（60s 不满足最严 LB 的 ≤60s 读超时）。
 	StreamKeepaliveInterval time.Duration `koanf:"stream_keepalive_interval"`
+}
+
+// ReadAndProbeTimeout 让 HTTP 入站请求读取和账号健康探测沿用更短的上游超时，但不超过 120s。
+func (p ProxyConfig) ReadAndProbeTimeout() time.Duration {
+	return min(p.UpstreamTimeout, 2*time.Minute)
 }
 
 type UpstreamConfig struct {
@@ -229,7 +234,7 @@ func defaults() *Config {
 		Proxy: ProxyConfig{
 			MaxBodySize: 64 << 20, MaxInflight: 50000,
 			ConcurrencyWaitTimeout: 2 * time.Second, AffinityWaitTimeout: 150 * time.Millisecond, MaxWaiting: 512,
-			UpstreamTimeout: 120 * time.Second, UpstreamStreamTimeout: 30 * time.Minute,
+			UpstreamTimeout: 10 * time.Minute, UpstreamStreamTimeout: 30 * time.Minute,
 			FailoverAttempts: domain.DefaultFailoverAttempts, UsageCapture: true, BehindCDN: true,
 			LowBalanceMaxConcurrency: 5, LowBalanceThresholdUSD: 10, StreamKeepaliveInterval: 10 * time.Second,
 		},

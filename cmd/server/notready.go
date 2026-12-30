@@ -71,7 +71,7 @@ func serveNotReady(ctx context.Context, in *infraFace) {
 		Addr:              in.cfg.Server.Addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: in.cfg.Server.ReadHeaderTimeout,
-		ReadTimeout:       in.cfg.Proxy.UpstreamTimeout,
+		ReadTimeout:       in.cfg.Proxy.ReadAndProbeTimeout(),
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    in.cfg.Server.MaxHeaderBytes,
 	}

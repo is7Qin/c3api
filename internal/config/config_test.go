@@ -83,6 +83,36 @@ func TestFilesConfig(t *testing.T) {
 	require.EqualValues(t, 42, c.Proxy.FilesTemplateID)
 }
 
+func TestLoadUpstreamTimeouts(t *testing.T) {
+	clearC3APIEnv(t)
+	setenvRequired(t)
+	for _, tc := range []struct{ name, path string }{
+		{"defaults", ""},
+		{"example", "../../config.example.toml"},
+		{"deploy", "../../deploy/config.toml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Load(tc.path)
+			require.NoError(t, err)
+			require.Equal(t, 10*time.Minute, c.Proxy.UpstreamTimeout)
+			require.Equal(t, 30*time.Minute, c.Proxy.UpstreamStreamTimeout)
+			require.Equal(t, 2*time.Minute, c.Proxy.ReadAndProbeTimeout())
+		})
+	}
+
+	path := writeConfig(t, `proxy = { upstream_timeout = "45s" }`)
+	c, err := Load(path)
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, c.Proxy.UpstreamTimeout)
+	require.Equal(t, 45*time.Second, c.Proxy.ReadAndProbeTimeout())
+
+	t.Setenv("C3API_PROXY_UPSTREAM_TIMEOUT", "720s")
+	c, err = Load(path)
+	require.NoError(t, err)
+	require.Equal(t, 720*time.Second, c.Proxy.UpstreamTimeout)
+	require.Equal(t, 2*time.Minute, c.Proxy.ReadAndProbeTimeout())
+}
+
 func TestAdmissionConfig(t *testing.T) {
 	clearC3APIEnv(t)
 	setenvRequired(t)

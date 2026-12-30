@@ -293,9 +293,9 @@ func newCodexFace(d codexDeps) *codexFace {
 	// 快照（与选号门同一视图，revision fence fail-closed）；codex 凭据走 SDK
 	// 适配器 usage 快照路径（fatal 权威保持）；api_key 族无合成探测面（owner
 	// 裁决：/v1/models 与流量无关，已删除——探测视为通过，恢复由时间窗+真实
-	// 流量判定）。超时同上游请求预算。probe 经 healthWorker 在 Start 期一次性
+	// 流量判定）。探测超时与 HTTP 入站读取相同。probe 经 healthWorker 在 Start 期一次性
 	// 交给 runtimeHealth（Start 前记录 fail-closed 停在 OPEN/PROBING，绝不 READY）。
-	probe := newHealthProber(sched.ProbeAccount, sched.Runtime, codexAdapter, cfg.Proxy.UpstreamTimeout, bpsHealthProbe(bpsAdapter.ProbeEgress, bpsAdapter.Probe))
+	probe := newHealthProber(sched.ProbeAccount, sched.Runtime, codexAdapter, cfg.Proxy.ReadAndProbeTimeout(), bpsHealthProbe(bpsAdapter.ProbeEgress, bpsAdapter.Probe))
 	f.probe = probe
 	// 多实例集群 N 注入（discovery 接管，consumer spec §2.2）：gate 预算
 	// ceil(剩余/N) + limit RPM ceil(rpm/N)。N = Redis 心跳活体数（disco 实时读

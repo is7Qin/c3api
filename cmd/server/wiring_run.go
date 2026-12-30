@@ -530,18 +530,15 @@ func buildRuntime(ctx context.Context, in *infraFace, hl *healthFace, nf *notify
 		Ready: in.schema.status,
 	})
 
-	// http.Server 超时：IdleTimeout 防 keep-alive 空闲连接
-	// 与 goroutine 无限驻留（有效 key 吃满 50000 并发面数小时即修复面）；ReadTimeout
-	// = proxy.upstream_timeout 同源单一事实源（120s）——只限请求头+体读取时长，不
-	// 限制响应写出（net/http 语义），SSE 长流不受影响。slowloris 场景：1KB/s ×
-	// 4MB ≈ 4096s → 120s 截断。
+	// IdleTimeout 防 keep-alive 空闲连接与 goroutine 无限驻留。
+	// ReadTimeout 只限请求头和请求体读取，最多 120s，防止慢上传随上游超时一起延长。
 	// 不设 WriteTimeout：会切断 SSE 长流（03-streaming.md 依赖节）；写侧
 	// 防线是 C 方向的 SetWriteDeadline。
 	httpSrv := &http.Server{
 		Addr:              cfg.Server.Addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: cfg.Server.ReadHeaderTimeout,
-		ReadTimeout:       cfg.Proxy.UpstreamTimeout,
+		ReadTimeout:       cfg.Proxy.ReadAndProbeTimeout(),
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    cfg.Server.MaxHeaderBytes,
 	}
