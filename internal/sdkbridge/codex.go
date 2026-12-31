@@ -478,6 +478,10 @@ func (a *Codex) Search(ctx context.Context, cred *domain.AccountCredential, eg *
 // 错误翻译同 ResponsesPrepared；transport 语义同 ResponsesPrepared（构造期
 // 参数 ⇒ 换值换 client 条目）。
 func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.Client, payload []byte, id codexsdk.Identity, transport domain.CodexResponsesTransport) (*http.Response, error) {
+	return a.streamBodyPrepared(ctx, p, eg, payload, id, transport, false)
+}
+
+func (a *Codex) streamBodyPrepared(ctx context.Context, p Prepared, eg *egress.Client, payload []byte, id codexsdk.Identity, transport domain.CodexResponsesTransport, once bool) (*http.Response, error) {
 	if p.entry == nil {
 		return nil, errUnprepared
 	}
@@ -485,7 +489,12 @@ func (a *Codex) StreamBodyPrepared(ctx context.Context, p Prepared, eg *egress.C
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.StreamBody(ctx, payload, id)
+	var resp *http.Response
+	if once {
+		resp, err = client.StreamBodyOnce(ctx, payload, id)
+	} else {
+		resp, err = client.StreamBody(ctx, payload, id)
+	}
 	if err != nil {
 		return nil, a.translateError(p.entry, p.srcRev, p.failureEpoch, err)
 	}

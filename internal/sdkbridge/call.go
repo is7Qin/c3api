@@ -132,3 +132,8 @@ func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client
 func (a *Codex) StreamBodyCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
 	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
 }
+
+// StreamBodyCallOnce 只限制本次业务发送，不改变共享 client 的回退策略。
+func (a *Codex) StreamBodyCallOnce(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
+	return a.streamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport, true)
+}
