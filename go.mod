@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	entgo.io/ent v0.14.6
 	github.com/adhocore/gronx v1.20.14
-	github.com/alicebob/miniredis/v2 v2.40.0
+	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/coder/websocket v1.8.15
