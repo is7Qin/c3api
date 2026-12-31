@@ -85,7 +85,7 @@ func TestCodexCredentialMethodsDoNotBypassPrepare(t *testing.T) {
 		"免登记表最多 2 条：再长就不是例外，是通道")
 
 	root := moduleRoot(t)
-	forbidden := map[string]bool{"ResponsesWithCompletion": true, "StreamBodyOnce": true}
+	forbidden := map[string]bool{"ResponsesWithCompletion": true, "StreamBodyOnce": true, "StreamBodyForCapacity": true}
 	for _, name := range unpreparedEntryNames {
 		forbidden[name] = true
 	}
@@ -134,12 +134,13 @@ func TestCodexCredentialMethodsDoNotBypassPrepare(t *testing.T) {
 // + 恰好跨过一次 `/recover`"的组合下才可见。冻结语义是三条入口共同的契约，就该由一条
 // 覆盖三处调用点的机械门来保证。
 var requestLevelEpochCallSites = map[string]string{
-	"ResponsesPrepared":  "translateError",
-	"streamBodyPrepared": "translateError",
-	"translateDialError": "translateError",
-	"StreamBodyPrepared": "streamBodyPrepared",
-	"StreamBodyCall":     "StreamBodyPrepared",
-	"StreamBodyCallOnce": "streamBodyPrepared",
+	"ResponsesPrepared":     "translateError",
+	"streamBodyPrepared":    "translateError",
+	"translateDialError":    "translateError",
+	"StreamBodyPrepared":    "streamBodyPrepared",
+	"StreamBodyCall":        "StreamBodyPrepared",
+	"StreamBodyCallOnce":    "streamBodyPrepared",
+	"StreamBodyCallOrdered": "streamBodyPrepared",
 }
 
 // 请求级只能原样转发 p 并按冻结的 p.srcRev / p.failureEpoch 翻译一次。

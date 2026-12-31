@@ -124,8 +124,10 @@
     `deactivated_workspace`，走 `dialUpgradeError → upstreamTerminalVerdict`）**不**触发
     Auth 回调 ⇒ 冻结 E 在真实 `DialPrepared` 上可观测（恰一次上报 `SourceFailureEpoch=1`）。
   三条入口的覆盖由源码门 `TestCodexPreparedRequestLevelEpochStaysFrozen` 负责：
-  `ResponsesPrepared`/`StreamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
-  实参必须是 `p.failureEpoch`，出现任何 `*.failureEpoch.Load(...)` 即红。
+  `ResponsesPrepared`/`streamBodyPrepared`/`translateDialError` 的 `translateError` 第 3
+  实参必须是 `p.failureEpoch`；`StreamBodyCall` 经 `StreamBodyPrepared`，`StreamBodyCallOnce`
+  和 `StreamBodyCallOrdered` 直接转发到 `streamBodyPrepared`。这些入口都只转发冻结句柄，
+  出现任何 `*.failureEpoch.Load(...)` 即红。
 - **轮转回写（`rotation.go`）：CAS(K + 旧 AT) → 本地标记 → 组级广播 → 其他实例组重载**
   （spec `credential-rotation-propagation` §N1/§N3/§N4）：
   - `RotationStore.WriteOAuthRotationCAS(ctx, domain.RotationWrite)`：谓词

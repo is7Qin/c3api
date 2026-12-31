@@ -78,6 +78,7 @@ func TestCapacityStreamBlocked(t *testing.T) {
 		{"rejected", 0, []string{rejected}},
 		{"escaped error", 0, []string{escaped}},
 		{"direct payload", 0, []string{strings.Replace(regular, `"type":"error"`, `"type":"response.metadata"`, 1)}},
+		{"direct payload duplicate directives", 0, []string{strings.Replace(veto(`{"x-should-retry":"false","x-should-retry":"true"}`), `"type":"error"`, `"type":"response.metadata"`, 1)}},
 		{"dropped rejected before ordinary refusal", 4, []string{rejected, ordinary}},
 		{"dropped rejected before capacity", 3, []string{rejected, regular}},
 		{"negative hint", 0, []string{veto(`{"X-Should-Retry":"false"}`)}},
@@ -115,6 +116,140 @@ func TestCapacityStreamBlocked(t *testing.T) {
 				f.drain(t, 1, 429)
 			})
 		})
+	}
+}
+
+func TestCapacityStreamFatal(t *testing.T) {
+	for _, lane := range rejectionLanes(true)[:2] {
+		for _, phase := range []string{"upgrade", "prewarm", "business", "fallback"} {
+			for _, tc := range []struct {
+				name, frame, fatal string
+				status, public     int
+			}{
+				{"turn", orderedTurn, "deactivated_workspace", 429, 429},
+				{"regular denied", streamRegularCapacity, "token_invalidated", 0, 502},
+				{"other message", strings.Replace(streamRegularCapacity, capacityMessage, "busy", 1), "deactivated_workspace", 429, 200},
+			} {
+				t.Run(lane.path+"/"+phase+"/"+tc.name, func(t *testing.T) {
+					frame := strings.Replace(tc.frame, `"error":{`, `"detail":{"code":"`+tc.fatal+`"},"error":{`, 1)
+					if phase == "upgrade" || phase == "fallback" {
+						// Only the transport knows the status.
+						frame = strings.Replace(frame, `"type":"error","status":429,`, "", 1)
+					} else if tc.name == "regular denied" {
+						frame = `{"headers":{"x-should-retry":"false"},` + frame[1:]
+					}
+					a, b := &codexWSUpstream{frameScript: []string{frame}}, &codexWSUpstream{frameScript: capacityWinner("resp_B")}
+					if phase == "prewarm" {
+						a.prewarmScript = []string{frame}
+					}
+					first, next := capacityPeers(t, true, a), capacityPeers(t, true, b)
+					synctest.Test(t, func(t *testing.T) {
+						gets, posts := 0, 0
+						rt := roundTripperFuncProxy(func(r *http.Request) (*http.Response, error) {
+							if r.Method == http.MethodGet {
+								gets++
+								switch {
+								case gets > 1:
+									return next.RoundTrip(r)
+								case phase == "fallback":
+									return reasoningReply(r, 426, `{}`), nil
+								case phase != "upgrade":
+									return first.RoundTrip(r)
+								}
+							} else {
+								posts++
+								_ = r.Body.Close()
+							}
+							resp := capacityReply(r, frame, "")
+							if tc.name == "regular denied" {
+								resp.Header.Set("X-Should-Retry", "false")
+							}
+							return resp, nil
+						})
+						f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, 2, true)
+						q, flow := wireObserverHarness(t, f.Proxy)
+						start := time.Now()
+						w := lane.serve(f)
+						require.Zero(t, time.Since(start))
+						calls, id, _ := f.failures.snapshot()
+						require.Equal(t, 1, calls)
+						require.EqualValues(t, 1, id)
+						rows := flow.snapshot()
+						require.NotEmpty(t, rows)
+						require.True(t, rows[0].AccountFatal)
+						require.EqualValues(t, tc.status, rows[0].HTTPStatus)
+						require.NotContains(t, w.Body.String(), tc.fatal)
+						require.NotContains(t, w.Body.String(), capacityMessage)
+						us, es := drainSurface(t, f.Proxy, &f.logs, &f.errs)
+						f.requireReleased(t)
+						if tc.public == 200 {
+							requireCapacityFlow(t, q, flow, []int64{1, 2})
+							require.Len(t, us, 1)
+						} else {
+							requireCapacityFlow(t, q, flow, []int64{1})
+							require.Equal(t, 1, gets)
+							require.Empty(t, b.framesSnapshot())
+							require.Empty(t, us)
+							require.Len(t, es, 2) // fatal audit and final rejection
+						}
+						require.Equal(t, tc.public, w.Code)
+						wantPosts, wantCreates := 0, 0
+						if phase == "fallback" {
+							wantPosts = 1
+						}
+						if phase == "business" {
+							wantCreates = 1
+						}
+						require.Equal(t, wantPosts, posts)
+						require.Len(t, a.framesSnapshot(), wantCreates)
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestCapacityStreamPrewarmDeclaration(t *testing.T) {
+	frame := func(declaration string) string {
+		return strings.Replace(streamRegularCapacity, `"type":"error"`, declaration, 1)
+	}
+	rejected := frame(`"type":"response.rejected","headers":{"X-Should-Retry":"false"}`)
+	for _, lane := range rejectionLanes(true)[:2] {
+		for _, tc := range []struct {
+			name   string
+			frames []string
+			status int
+		}{
+			{"escaped", []string{frame(`"ty\u0070e":"error"`)}, 429},
+			{"rejected", []string{rejected}, 429},
+			{"failed", []string{frame(`"type":"response.failed"`)}, 429},
+			{"other message", []string{strings.Replace(rejected, capacityMessage, "busy", 1)}, 200},
+			{"unknown then close", []string{frame(`"type":"other"`)}, 200},
+			{"close", []string{}, 200},
+		} {
+			t.Run(lane.path+"/"+tc.name, func(t *testing.T) {
+				a := &codexWSUpstream{prewarmScript: tc.frames}
+				b := &codexWSUpstream{frameScript: capacityWinner("resp_B")}
+				rt := capacityPeers(t, true, a, b)
+				synctest.Test(t, func(t *testing.T) {
+					f := newRetryFixture(t, rt, domain.CodexResponsesTransportWS, 2, false)
+					q, flow := wireObserverHarness(t, f.Proxy)
+					start := time.Now()
+					w := lane.serve(f)
+					require.Zero(t, time.Since(start))
+					require.Len(t, a.prewarmsSnapshot(), 1)
+					require.Empty(t, a.framesSnapshot())
+					require.Equal(t, tc.status, w.Code)
+					if tc.status == 429 {
+						require.Zero(t, b.upgradesN())
+						requireCapacityFlow(t, q, flow, []int64{1})
+					} else {
+						requireCapacityFlow(t, q, flow, []int64{1, 2})
+					}
+					f.drain(t, 1, tc.status)
+				})
+			})
+		}
 	}
 }
 
@@ -174,7 +309,11 @@ func TestCapacityStreamOrderMatrix(t *testing.T) {
 						require.True(t, json.Valid(w.Body.Bytes()), wire)
 						require.Equal(t, 1, strings.Count(wire, "rate limited"), wire)
 					} else {
-						require.Contains(t, wire, "Hello")
+						if i == 0 {
+							require.Equal(t, progressWire(peers[len(peers)-1].frameScript...)+"data: [DONE]\n\n", wire)
+						} else {
+							require.Equal(t, 1, strings.Count(wire, "Hello"), wire)
+						}
 						if i == 4 {
 							require.True(t, json.Valid(w.Body.Bytes()), wire)
 						} else {

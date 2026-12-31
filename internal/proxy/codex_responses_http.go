@@ -653,9 +653,9 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 		status = statusOf(result.ReadErr)
 		e.recognized = e.fatal != nil || e.refusal.QuotaReason != "" || status >= 400 && status < 600
 		e.wsRefusal = e.recognized && sdkbridge.ManagedWSBody(body)
-		if orderedWS && e.wsRefusal && status == http.StatusTooManyRequests {
-			// Resolve the original read before marking, projection or any host
-			// veto. Only the SDK may refine its conservative turn prohibition.
+		if orderedWS && e.wsRefusal && (status == http.StatusTooManyRequests || e.fatal != nil) {
+			// A direct fatal can hide the frame's 429. Resolve the original
+			// read before marking it; only the SDK may refine the turn veto.
 			d := sdkbridge.ResponsesCapacityRead(body, result.ReadErr)
 			switch d.Kind {
 			case sdkbridge.CapacityVeto:
@@ -842,7 +842,10 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	face, orderedWS := codexStreamFace(transport, sel.CredentialType)
 	single := owner != nil && owner.handoff != nil && owner.handoff.singleSubmit
 	var resp *http.Response
-	if single {
+	var fatalVeto bool
+	if orderedWS {
+		resp, err = p.codex.StreamBodyCallOrdered(ctx, prep, sel.Egress, call, transport, single, &fatalVeto)
+	} else if single {
 		resp, err = p.codex.StreamBodyCallOnce(ctx, prep, sel.Egress, call, transport)
 	} else {
 		resp, err = p.codex.StreamBodyCall(ctx, prep, sel.Egress, call, transport)
@@ -872,7 +875,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// normalization. In particular a prewarm without Unsent can only veto.
 		var capacity capacitySource
 		var decision sdkbridge.CapacityDecision
-		if orderedWS {
+		if fatalVeto {
+			decision.Kind = sdkbridge.CapacityVeto
+		} else if orderedWS {
 			var fallback sdkbridge.WSFallbackEvent
 			if owner != nil {
 				fallback = owner.wsFallback
