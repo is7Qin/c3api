@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 	codexsdk "github.com/is7Qin/codex-sdk"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -314,6 +316,268 @@ func TestResponsesCapacityFallback(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The same server script distinguishes an immediate prewarm refusal from the
+// business body's Read. An empty reply closes that phase with 1009 instead.
+type capacityWire struct {
+	dials, prewarms, creates, posts atomic.Int32
+	fallbacks                       []WSFallbackEvent // synchronous on the consuming goroutine
+}
+
+func capacityWS(t *testing.T, prewarm, business string) (*Codex, *capacityWire) {
+	t.Helper()
+	wire := &capacityWire{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isWebsocketUpgrade(r) {
+			wire.posts.Add(1)
+			w.WriteHeader(429)
+			_, _ = io.WriteString(w, capacityEvent)
+			return
+		}
+		wire.dials.Add(1)
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, frame, err := c.Read(r.Context())
+			if err != nil || gjson.GetBytes(frame, "type").Str != "response.create" {
+				return
+			}
+			warm := gjson.GetBytes(frame, "generate").Type == gjson.False
+			reply := business
+			if warm {
+				wire.prewarms.Add(1)
+				reply = prewarm
+			} else {
+				wire.creates.Add(1)
+			}
+			if reply == "" {
+				_ = c.Close(websocket.StatusMessageTooBig, "")
+				return
+			}
+			if c.Write(r.Context(), websocket.MessageText, []byte(reply)) != nil || !warm || reply != transportWSCompletedFrame {
+				return
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	opt := Options{WSFallbackObserver: func(_ context.Context, e WSFallbackEvent) { wire.fallbacks = append(wire.fallbacks, e) }}
+	return NewCodex(nil, testEgressPool(newOfficialRewriteTransport(t, srv.URL)), nil, RotationDeps{}, opt), wire
+}
+
+func capacityRequest() CallRequest {
+	return CallRequest{Frame: []byte(`{"model":"gpt-4o","input":"fixture"}`), Thread: NewThreads(RotatePolicy{}).Open("fixture", "")}
+}
+
+func TestResponsesCapacityOrdered(t *testing.T) {
+	const ws = domain.CodexResponsesTransportWS
+	withWait := strings.Replace(capacityTurn, `"status"`, `"headers":{"Retry-After":2},"status"`, 1)
+	conflict := strings.Replace(capacityTurn, `"error":{`, `"headers":{"Retry-After":30},"error":{"headers":{"retry-after":0},`, 1)
+	denied := strings.Replace(capacityEvent, `"error":{`, `"error":{"headers":{"x-should-retry":"false"},`, 1)
+	for _, tc := range []struct {
+		name, raw         string
+		read              bool
+		want              codexsdk.CapacityDisposition
+		unsent, forbidden bool
+	}{
+		{"prewarm turn", withWait, false, CapacityOrdered, true, false},
+		{"prewarm regular has no Unsent", capacityEvent, false, CapacityVeto, false, false},
+		{"prewarm conflicting hints", conflict, false, CapacityVeto, true, false},
+		{"business turn", withWait, true, CapacityOrdered, false, true},
+		{"business regular", capacityEvent, true, CapacityOrdered, false, false},
+		{"business denied", denied, true, CapacityVeto, false, false},
+		{"business other message", strings.Replace(capacityEvent, "later", "now", 1), true, CapacityOrdinary, false, false},
+		{"business 503", `{"type":"error","status":503,"error":{}}`, true, CapacityOrdinary, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warm := tc.raw
+			if tc.read {
+				warm = transportWSCompletedFrame
+			}
+			a, wire := capacityWS(t, warm, tc.raw)
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			resp, err := a.StreamBodyCall(ctx, mustPrepare(t, a, transportTestCred()), a.DirectEgress(), capacityRequest(), ws)
+			var got CapacityDecision
+			if tc.read {
+				require.NoError(t, err)
+				_, err = io.ReadAll(resp.Body)
+				require.True(t, IsWSReadRejection(resp.Body, err))
+				got = ResponsesCapacityRead(resp.Body, err)
+				for _, other := range []error{fmt.Errorf("wrapped: %w", err), errors.Join(err), MarkWSReadError(resp.Body, err)} {
+					require.Zero(t, ResponsesCapacityRead(resp.Body, other))
+				}
+				require.Zero(t, ResponsesCapacityRead(http.NoBody, err))
+				require.Zero(t, ResponsesCapacityCall(NewEnvelopeError(429, tc.raw, err), WSFallbackEvent{}))
+				require.NoError(t, resp.Body.Close())
+				require.Zero(t, ResponsesCapacityRead(resp.Body, err))
+				require.Equal(t, int32(1), wire.creates.Load())
+			} else {
+				require.Error(t, err)
+				require.Nil(t, resp)
+				require.Zero(t, wire.creates.Load())
+				got = ResponsesCapacityCall(err, WSFallbackEvent{})
+				require.Equal(t, tc.unsent, ResponsesCapacityRefusal(err, RESTStream, ws, WSFallbackEvent{}))
+			}
+			require.Equal(t, int32(1), wire.dials.Load())
+			require.Equal(t, int32(1), wire.prewarms.Load())
+			require.Empty(t, wire.fallbacks)
+			advice := ResponsesRetryAdvice(err)
+			require.Equal(t, tc.unsent, advice.Unsent)
+			require.Equal(t, tc.forbidden, advice.Forbidden)
+			require.Equal(t, tc.want, got.Kind)
+			if tc.raw == withWait {
+				require.NotZero(t, got.NotBefore)
+				require.Equal(t, advice.NotBefore, got.NotBefore)
+			} else {
+				require.Zero(t, got.NotBefore)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name              string
+		status            int
+		raw               string
+		post, deny, short bool
+		want              codexsdk.CapacityDisposition
+	}{
+		{"upgrade 429", 429, capacityTurn, false, false, false, CapacityOrdered},
+		{"upgrade 429 denied", 429, capacityEvent, false, true, false, CapacityVeto},
+		{"upgrade 429 incomplete", 429, capacityEvent, false, false, true, CapacityVeto},
+		{"426 then POST", 429, capacityBody, true, false, false, CapacityOrdered},
+		{"426 then denied POST", 429, capacityBody, true, true, false, CapacityVeto},
+		{"426 then POST 503", 503, `{}`, true, false, false, CapacityOrdinary},
+		{"upgrade 503", 503, " \t{ }\r\n", false, false, false, CapacityUpgrade},
+		{"upgrade 503 denied", 503, `{}`, false, true, false, CapacityOrdinary},
+		{"upgrade 503 empty", 503, "", false, false, false, CapacityOrdinary},
+		{"upgrade 503 incomplete", 503, `{}`, false, false, true, CapacityOrdinary},
+		{"upgrade 503 nonempty", 503, `{"error":{}}`, false, false, false, CapacityOrdinary},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				resp := capacityReply(r, tc.raw)
+				if tc.post && isWebsocketUpgrade(r) {
+					resp.StatusCode = 426
+					return resp, nil
+				}
+				resp.StatusCode = tc.status
+				resp.Header.Set("Retry-After", "3")
+				if tc.deny {
+					resp.Header.Set("X-Should-Retry", "false")
+				}
+				if tc.short {
+					resp.ContentLength++
+				}
+				return resp, nil
+			})
+			err, event := capacityCall(t, rt, RESTStream, ws, false)
+			require.Equal(t, tc.post, event.Reason == WSFallbackUpgrade426)
+			got := ResponsesCapacityCall(err, event)
+			require.Equal(t, tc.want, got.Kind)
+			if tc.want != CapacityOrdered && tc.want != CapacityUpgrade {
+				require.Zero(t, got.NotBefore)
+				return
+			}
+			require.NotZero(t, got.NotBefore)
+			require.Equal(t, ResponsesRetryAdvice(err).NotBefore, got.NotBefore)
+			env := err.(*EnvelopeError)
+			he := env.Err.(*codexsdk.HTTPError)
+			copied := *he
+			for _, other := range []error{nil, (*EnvelopeError)(nil), he, fmt.Errorf("wrapped: %w", err), errors.Join(err),
+				NewEnvelopeError(env.Status, env.Body, &copied), NewEnvelopeError(env.Status, env.Body, fmt.Errorf("wrapped: %w", he))} {
+				require.Zero(t, ResponsesCapacityCall(other, event))
+			}
+			noGrant := func(err error, fallback WSFallbackEvent) {
+				t.Helper()
+				d := ResponsesCapacityCall(err, fallback)
+				require.Zero(t, d.NotBefore)
+				if tc.status == 429 {
+					require.Equal(t, CapacityVeto, d.Kind)
+				} else {
+					require.NotEqual(t, CapacityOrdered, d.Kind)
+					require.NotEqual(t, CapacityUpgrade, d.Kind)
+				}
+			}
+			he.Code = "guard"
+			noGrant(err, event)
+			he.Code = ""
+			noGrant(err, WSFallbackEvent{Reason: WSFallbackPeer1009, Phase: WSFallbackBusiness})
+			noGrant(NewEnvelopeError(env.Status+1, env.Body, he), event)
+			noGrant(NewEnvelopeError(env.Status, "different", he), event)
+			if tc.post {
+				noGrant(err, WSFallbackEvent{})
+				return
+			}
+			dial := he.Unwrap().(*codexsdk.DialError)
+			for _, old := range []error{he, dial} {
+				borrowed, fallback := capacityCall(t, roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, old }), RESTStream, ws, false)
+				require.ErrorIs(t, borrowed, old)
+				require.Zero(t, ResponsesCapacityCall(borrowed, fallback))
+			}
+			dial.StatusCode++
+			noGrant(err, event)
+			dial.StatusCode--
+			dial.Body = []byte("different")
+			noGrant(err, event)
+			he.Raw, dial.Body = nil, nil
+			noGrant(NewEnvelopeError(env.Status, "", he), event)
+		})
+	}
+	require.True(t, ResponsesCapacityTarget([]byte(strings.Replace(capacityEvent, `"type"`, `"t\u0079pe"`, 1))))
+	require.False(t, ResponsesCapacityTarget([]byte(capacityBody)))
+	require.True(t, ResponsesInputPortable([]byte(`{"input":"file_id"}`)))
+	require.False(t, ResponsesInputPortable([]byte(`{"input":"fixture","previous_response_id":"prior"}`)))
+}
+
+func TestResponsesCapacitySingleSubmit(t *testing.T) {
+	const ws = domain.CodexResponsesTransportWS
+	t.Run("prewarm 1009 may POST", func(t *testing.T) {
+		a, wire := capacityWS(t, "", "")
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		resp, err := a.StreamBodyCallOnce(ctx, mustPrepare(t, a, transportTestCred()), a.DirectEgress(), capacityRequest(), ws)
+		require.Nil(t, resp)
+		require.Error(t, err)
+		require.Equal(t, int32(1), wire.prewarms.Load())
+		require.Zero(t, wire.creates.Load())
+		require.Equal(t, int32(1), wire.posts.Load())
+		require.Len(t, wire.fallbacks, 1)
+		require.Equal(t, WSFallbackPrewarm, wire.fallbacks[0].Phase)
+		require.Equal(t, CapacityOrdered, ResponsesCapacityCall(err, wire.fallbacks[0]).Kind)
+	})
+	t.Run("business 1009 only legacy may POST", func(t *testing.T) {
+		a, wire := capacityWS(t, transportWSCompletedFrame, "")
+		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+		defer cancel()
+		p, call := mustPrepare(t, a, transportTestCred()), capacityRequest()
+		resp, err := a.StreamBodyCallOnce(ctx, p, a.DirectEgress(), call, ws)
+		require.NoError(t, err)
+		_, err = io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, int32(1), wire.prewarms.Load())
+		require.Equal(t, int32(1), wire.creates.Load())
+		require.Zero(t, wire.posts.Load())
+		require.Empty(t, wire.fallbacks)
+		require.True(t, IsWSMessageTooLarge(err))
+		require.True(t, ResponsesRetryAdvice(err).Forbidden)
+		var size interface{ StatusCode() int }
+		require.ErrorAs(t, err, &size)
+		require.Equal(t, 400, size.StatusCode())
+
+		resp, err = a.StreamBodyCall(ctx, p, a.DirectEgress(), call, ws)
+		require.NoError(t, err)
+		_, err = io.ReadAll(resp.Body)
+		require.True(t, IsWSReadRejection(resp.Body, err))
+		require.Zero(t, ResponsesCapacityRead(resp.Body, err))
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, int32(2), wire.creates.Load())
+		require.Equal(t, int32(1), wire.posts.Load())
+		require.Len(t, wire.fallbacks, 1)
+		require.Equal(t, WSFallbackBusiness, wire.fallbacks[0].Phase)
+	})
 }
 
 func TestResponsesCapacityWSEvent(t *testing.T) {

@@ -3,14 +3,66 @@ package sdkbridge
 
 import (
 	"bytes"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"io"
 	"net/http"
 
 	codexsdk "github.com/is7Qin/codex-sdk"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
+
+type CapacityDecision = codexsdk.CapacityDecision
+
+const (
+	CapacityOrdinary = codexsdk.CapacityOrdinary
+	CapacityOrdered  = codexsdk.CapacityOrdered
+	CapacityVeto     = codexsdk.CapacityVeto
+	CapacityUpgrade  = codexsdk.CapacityUpgrade
+)
+
+// ResponsesCapacityCall is for the immediate Codex backend RESTStream result
+// with WS selected. Identify the target before checking legacy eligibility:
+// a regular capacity prewarm without Unsent must veto even ordinary failover.
+func ResponsesCapacityCall(err error, fallback WSFallbackEvent) CapacityDecision {
+	env, ok := err.(*EnvelopeError)
+	if !ok || env == nil {
+		return CapacityDecision{}
+	}
+	he, ok := env.Err.(*codexsdk.HTTPError)
+	if !ok || he == nil {
+		return CapacityDecision{}
+	}
+	d := codexsdk.ResponsesCapacityDecision(he)
+	switch d.Kind {
+	case CapacityOrdered:
+		if !ResponsesCapacityRefusal(env, RESTStream, domain.CodexResponsesTransportWS, fallback) {
+			return CapacityDecision{Kind: CapacityVeto}
+		}
+	case CapacityUpgrade:
+		// The SDK proved a complete, direct 5xx with an empty JSON object.
+		// The host still owns status retryability and the current hop.
+		if fallback != (WSFallbackEvent{}) || env.Status != he.StatusCode || he.Code != "" ||
+			env.Body != string(he.Raw) || !capacityDialMatches(he) {
+			return CapacityDecision{}
+		}
+	}
+	return d
+}
+
+// ResponsesCapacityRead needs the original Read error before marking or Close.
+func ResponsesCapacityRead(body io.ReadCloser, err error) CapacityDecision {
+	return codexsdk.WSReadDecision(body, err)
+}
+
+// ResponsesCapacityTarget is a veto-only check for an identified failure event.
+func ResponsesCapacityTarget(raw []byte) bool {
+	return codexsdk.ResponsesCapacityTarget(raw)
+}
+
+// ResponsesInputPortable checks the logical Responses input before SDK shaping.
+func ResponsesInputPortable(body []byte) bool {
+	return codexsdk.ResponsesInputPortable(body)
+}
 
 // ResponsesCapacityRefusal accepts only this Responses call's immediate result
 // and synchronous fallback event. It never grants replay or reads a stream.
@@ -37,10 +89,9 @@ func ResponsesCapacityRefusal(err error, entry ResponsesEntrypoint, transport do
 		raw = e.Raw
 		payload, selected := e.ResponsesEventPayload()
 		event = payload != nil
-		switch cause := e.Unwrap(); {
-		case cause != nil: // Only an immediate DialError proves an upgrade rejection.
-			dial, ok := cause.(*codexsdk.DialError)
-			if !ok || dial == nil || !directWS || event || dial.StatusCode != env.Status || !bytes.Equal(dial.Body, raw) {
+		switch {
+		case e.Unwrap() != nil: // Only an immediate DialError proves an upgrade rejection.
+			if !directWS || event || !capacityDialMatches(e) {
 				return false
 			}
 		case event:
@@ -56,7 +107,7 @@ func ResponsesCapacityRefusal(err error, entry ResponsesEntrypoint, transport do
 	// Only inspect the concrete producer above. The SDK marks retained prefixes
 	// and unverified HTTP responses Unsafe even when the bytes form valid JSON.
 	q := ResponsesRejectionOf(env.Err)
-	if q.Unsafe || q.QuotaReason != "" || len(raw) == 0 || len(raw) > 256<<10 { // SDK firstFrameGuardMaxBytes
+	if q.Unsafe || q.QuotaReason != "" || len(raw) == 0 {
 		return false
 	}
 	if entry != WSDial && env.Body != string(raw) { // translation must still agree; never parse the public copy
@@ -66,7 +117,13 @@ func ResponsesCapacityRefusal(err error, entry ResponsesEntrypoint, transport do
 	if a.Forbidden || event && !a.Unsent {
 		return false
 	}
-	return matchesCapacityRefusal(raw, event, a.Unsent)
+	kind := codexsdk.ClassifyResponsesCapacity(raw, event)
+	return kind == codexsdk.CapacityTurn && a.Unsent || kind == codexsdk.CapacityRegular && !a.Unsent
+}
+
+func capacityDialMatches(he *codexsdk.HTTPError) bool {
+	dial, ok := he.Unwrap().(*codexsdk.DialError)
+	return ok && dial != nil && dial.StatusCode == he.StatusCode && len(he.Raw) != 0 && bytes.Equal(dial.Body, he.Raw)
 }
 
 // A rejected POST cannot account for a preceding WS business write (peer 1009).
@@ -80,61 +137,4 @@ func capacityPreBusinessFallback(e WSFallbackEvent) bool {
 		return e.Phase == WSFallbackPrewarm
 	}
 	return false
-}
-
-func matchesCapacityRefusal(raw []byte, event, unsent bool) bool {
-	const message = "Codex is at capacity, please try again later"
-	// Only rule out definite misses. Escaped spellings still need the strict decoder.
-	if !bytes.Contains(raw, []byte(message)) && bytes.IndexByte(raw, '\\') < 0 {
-		return false
-	}
-	var v struct {
-		Type       string         `json:"type"`
-		Status     jsontext.Value `json:"status"`
-		StatusCode jsontext.Value `json:"status_code"`
-		RequestID  jsontext.Value `json:"request_id"`
-		Headers    jsontext.Value `json:"headers"`
-		Error      struct {
-			Message string         `json:"message"`
-			Code    string         `json:"code"`
-			Type    string         `json:"type"`
-			Param   string         `json:"param"`
-			Headers jsontext.Value `json:"headers"`
-		} `json:"error"`
-	}
-	// JSON v2 rejects duplicate names and resets explicit null strings to "".
-	// The event must declare its type; a transport rejection may omit it.
-	if !event {
-		v.Type = "error"
-	}
-	if json.Unmarshal(raw, &v, json.RejectUnknownMembers(true)) != nil || v.Type != "error" || v.Error.Message != message {
-		return false
-	}
-	if v.RequestID != nil && v.RequestID.Kind() != '"' ||
-		v.Headers != nil && v.Headers.Kind() != '{' || v.Error.Headers != nil && v.Error.Headers.Kind() != '{' {
-		return false
-	}
-	status := v.Status
-	if status == nil {
-		status = v.StatusCode
-	} else if v.StatusCode != nil {
-		return false
-	}
-	if (event || status != nil) && string(status) != "429" {
-		return false
-	}
-	if turn := codexsdk.IsResponsesTurnLimit(v.Error.Code, v.Error.Type); turn || unsent {
-		return turn && unsent
-	}
-	// Status is already proven. Check each selector independently so a known
-	// code cannot mask an input or exhaustion type (or vice versa).
-	for _, s := range [...]string{v.Error.Code, v.Error.Type} {
-		if s == "" {
-			continue
-		}
-		if n, ok := UpstreamStatusFrom(s, ""); !ok || n != http.StatusTooManyRequests || codexsdk.IsQuotaExhaustion(s) {
-			return false
-		}
-	}
-	return true
 }

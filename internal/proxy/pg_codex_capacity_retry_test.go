@@ -23,6 +23,15 @@ import (
 )
 
 func TestCapacityRetryPG(t *testing.T) {
+	testCapacityRetryPG(t, domain.CodexResponsesTransportHTTP)
+}
+
+func TestCapacityStreamRetryPG(t *testing.T) {
+	testCapacityRetryPG(t, domain.CodexResponsesTransportWS)
+}
+
+func testCapacityRetryPG(t *testing.T, transport domain.CodexResponsesTransport) {
+	t.Helper()
 	ctx := t.Context()
 	pool := pgtest.OpenPool(t, pgtest.Clone(t))
 	db := stdlib.OpenDBFromPool(pool)
@@ -43,30 +52,49 @@ func TestCapacityRetryPG(t *testing.T) {
 		{"B success", 3, []int64{1, 1, 2}, []int64{1}},
 		{"renamed seed", 2, []int64{1, 2}, []int64{1}},
 	} {
+		if transport == domain.CodexResponsesTransportWS && tc.name == "renamed seed" {
+			continue // a POST-only control for the legacy spill policy
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodPost {
-					w.WriteHeader(405)
-					return
+			var peers []*codexWSUpstream
+			var rt http.RoundTripper
+			if transport == domain.CodexResponsesTransportWS {
+				for i := range tc.ids {
+					script := []string{orderedTurn}
+					if i == 0 {
+						script = []string{t6RespCreated, progressFrame, orderedWarm}
+					} else if int32(i+1) == tc.success {
+						script = []string{completed}
+					}
+					peers = append(peers, &codexWSUpstream{frameScript: script})
 				}
-				n := posts.Add(1)
-				if n == tc.success {
-					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = io.WriteString(w, sseData("", completed))
-					return
-				}
-				if n == 1 {
-					w.Header().Set("Retry-After", "1")
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(429)
-				_, _ = io.WriteString(w, capacityBody)
-			}))
-			defer up.Close()
+				rt = capacityPeers(t, false, peers...)
+			} else {
+				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost {
+						w.WriteHeader(405)
+						return
+					}
+					n := posts.Add(1)
+					if n == tc.success {
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, sseData("", completed))
+						return
+					}
+					if n == 1 {
+						w.Header().Set("Retry-After", "1")
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(429)
+					_, _ = io.WriteString(w, capacityBody)
+				}))
+				defer up.Close()
+				rt = newProxyOfficialRewriteTransportWithAssert(t, up.URL)
+			}
 			f := &retryFixture{}
 			re := rule.New(rule.Config{}, repos.Rules, nil, &f.health, nil)
-			f.setupRetry(t, newProxyOfficialRewriteTransportWithAssert(t, up.URL), domain.CodexResponsesTransportHTTP, 2, nil, re)
+			f.setupRetry(t, rt, transport, 2, nil, re)
 			// Force a second read: the marker must survive a database round trip,
 			// but not a persisted rename with identical actions.
 			if tc.name == "renamed seed" {
@@ -99,7 +127,15 @@ func TestCapacityRetryPG(t *testing.T) {
 			require.NoError(t, f.errlog.Close(ctx))
 			require.NoError(t, f.rec.Close(ctx))
 			f.requireReleased(t)
-			require.EqualValues(t, len(tc.ids), posts.Load())
+			if transport == domain.CodexResponsesTransportHTTP {
+				require.EqualValues(t, len(tc.ids), posts.Load())
+			} else {
+				for _, peer := range peers {
+					require.Len(t, peer.prewarmsSnapshot(), 1)
+					require.Len(t, peer.framesSnapshot(), 1)
+				}
+				require.NotContains(t, w.Body.String(), "resp_t6")
+			}
 			requireCapacityFlow(t, q, flow, tc.ids)
 			requireCapacityHealth(t, f, tc.punished...)
 			failures := len(tc.ids)

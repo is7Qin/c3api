@@ -123,11 +123,11 @@ const (
 	// stream_observation.go: scalar HTTP error details, no lease.
 	// codexCapacityRefusal 只读本跳 *api.Selection 的凭据面与传输方式，不涉及句柄或租约释放。
 	// finishDeliveryStop 借用本跳 *api.Selection 记录交付中止，沿用 finish 释放租约。
-	datapathScanFiles     = 79
-	datapathContractSites = 111
-	// failoverLoopWithPlan 不再预设复核写期限，删去清除失败时释放后继租约的一处调用。
-	datapathReleaseSites  = 34
-	datapathHandleCalls   = 46
+	datapathScanFiles = 79
+	// abandonReservation 统一无效预留的归还与回卷（Selection +1，Release / 句柄各 -1）。
+	datapathContractSites = 112
+	datapathReleaseSites  = 33
+	datapathHandleCalls   = 45
 	datapathContractFloor = 84 // V0 下限
 	datapathReleaseFloor  = 33 // V0 下限
 )

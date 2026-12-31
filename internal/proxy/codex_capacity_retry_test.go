@@ -178,7 +178,7 @@ func TestCapacityBorrowedFailure(t *testing.T) {
 				}), domain.CodexResponsesTransportHTTP, 1, true)
 				_, old := f.streamFailure(t, domain.CodexResponsesTransportWS)
 				require.Equal(t, 429, statusOf(old))
-				prior = withCallAdvice(old, sdkbridge.ResponsesRetryAdvice(old), true)
+				prior = withCallAdvice(old, sdkbridge.ResponsesRetryAdvice(old), capacityLegacy)
 				if phase == "transport" {
 					prior = old
 				}
@@ -198,6 +198,14 @@ func TestCapacityBorrowedFailure(t *testing.T) {
 }
 
 func TestCapacityEgress(t *testing.T) {
+	testCapacityEgress(t, domain.CodexResponsesTransportHTTP)
+}
+
+func TestCapacityOrderedWaitEgress(t *testing.T) {
+	testCapacityEgress(t, domain.CodexResponsesTransportWS)
+}
+
+func testCapacityEgress(t *testing.T, transport domain.CodexResponsesTransport) {
 	for _, tc := range []struct {
 		name  string
 		slots int
@@ -210,8 +218,13 @@ func TestCapacityEgress(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				tr := &retryLineTransport{post: func(r *http.Request) *http.Response { _ = r.Body.Close(); return capacityReply(r, capacityBody, "") }}
-				f := newRetryFixture(t, tr, domain.CodexResponsesTransportHTTP, 2, true)
+				tr := &retryLineTransport{post: func(r *http.Request) *http.Response {
+					if r.Body != nil {
+						_ = r.Body.Close()
+					}
+					return capacityReply(r, capacityBody, "")
+				}}
+				f := newRetryFixture(t, tr, transport, 2, true)
 				lines := []*domain.Proxy{{ID: 7, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7007, Enabled: true}, {ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7008, Enabled: true}, {ID: 9, Scheme: domain.ProxySchemeHTTP, Host: "127.0.0.1", Port: 7009, Enabled: true}}
 				f.accounts[0].MaxConcurrency = tc.slots
 				if tc.name == "named" {
@@ -285,10 +298,10 @@ func TestCapacityRules(t *testing.T) {
 		ids, throttle, fail []int64
 		submitted           int
 	}{
-		{"renamed", []int64{1, 2}, []int64{1, 2}, nil, 2},
-		{"edited", []int64{1, 2}, []int64{1, 2}, nil, 2},
-		{"window", []int64{1, 2}, nil, nil, 2},
-		{"fail", []int64{1, 2}, nil, []int64{1, 2}, 2},
+		{"renamed", []int64{1}, []int64{1}, nil, 1},
+		{"edited", []int64{1}, []int64{1}, nil, 1},
+		{"window", []int64{1}, nil, nil, 1},
+		{"fail", []int64{1}, nil, []int64{1}, 1},
 		{"pass", []int64{1, 1, 2}, nil, nil, 0},
 		{"reload after A1", []int64{1, 1, 2}, nil, []int64{1, 2}, 2},
 	} {
@@ -376,15 +389,15 @@ func TestCapacitySuccessor(t *testing.T) {
 		name, firstHint, lastHint string
 		ids                       []int64
 	}{
-		{"future", "2", "7", []int64{1, 1}},
+		{"future", "2", "1", []int64{1, 1, 2}},
 		{"invalid", "2", "1", []int64{1, 1}},
 		{"expired", "Fri, 01 Jan 1999 00:00:00 GMT", "1", []int64{1, 1, 2}},
 		{"expired before scheduling", "1", "1", []int64{1, 1, 2}},
-		{"ordinary with hint", "0", "1", []int64{1, 1, 2, 3, 4}},
+		{"ordinary with hint", "0", "7", []int64{1, 1}},
 		{"restricted", "", "1", []int64{1, 1}},
-		{"different 5xx", "", "1", []int64{1, 1, 2, 3, 4}},
-		{"different B", "", "1", []int64{1, 1, 2, 3, 4}},
-		{"late first", "", "1", []int64{1, 2, 3, 4}},
+		{"different 5xx", "", "1", []int64{1, 1, 2}},
+		{"different B", "", "", []int64{1, 1, 2}},
+		{"late first", "", "1", []int64{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -424,20 +437,27 @@ func TestCapacitySuccessor(t *testing.T) {
 					}})
 				}
 				w := f.serve(contResponsesReq(retryRequest))
-				if tc.name == "late first" {
-					require.Zero(t, time.Since(start))
-				} else {
-					delay := 5 * time.Second
-					if tc.firstHint == "2" {
-						delay = 2 * time.Second
-					}
-					require.GreaterOrEqual(t, time.Since(start), delay)
-					require.Less(t, time.Since(start), delay+time.Second)
-				}
-				require.Equal(t, 429, w.Code)
-				require.Equal(t, tc.lastHint, w.Header().Get("Retry-After"))
 				requireCapacityFlow(t, q, flow, tc.ids)
-				f.drain(t, len(tc.ids), 429)
+				switch tc.name {
+				case "late first":
+					require.Zero(t, time.Since(start))
+				case "future":
+					require.GreaterOrEqual(t, time.Since(start), 9*time.Second)
+					require.Less(t, time.Since(start), 11*time.Second)
+				case "invalid":
+					require.GreaterOrEqual(t, time.Since(start), 2*time.Second)
+					require.Less(t, time.Since(start), 3*time.Second)
+				default:
+					require.GreaterOrEqual(t, time.Since(start), 5*time.Second)
+					require.Less(t, time.Since(start), 6*time.Second)
+				}
+				status, stored := 429, 429
+				if tc.name == "different B" {
+					status, stored = 502, 503
+				}
+				require.Equal(t, status, w.Code)
+				require.Equal(t, tc.lastHint, w.Header().Get("Retry-After"))
+				f.drain(t, len(tc.ids), stored)
 				f.sched.FlushRules()
 				events := f.health.throttles()
 				first := 1
@@ -783,6 +803,9 @@ func TestCapacityWire(t *testing.T) {
 			{"create", [4]int{1, 1, 1, 0}, 1},
 		} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.phase, stream), func(t *testing.T) {
+				if tc.phase == "create" && stream {
+					tc.wire, tc.attempts = [4]int{2, 2, 2, 0}, 2 // one account, no B
+				}
 				var up *httptest.Server
 				var ws *codexWSUpstream
 				if tc.phase == "business1009" {
@@ -823,25 +846,25 @@ func TestCapacityWire(t *testing.T) {
 func TestCapacityMatrix(t *testing.T) {
 	now := time.Date(2026, time.August, 15, 12, 0, 0, 0, time.UTC)
 	first := recoveryInput{outcome: retryBase(CommitUpstreamResponded, ResultFailed, 429, false), now: now, remaining: 7,
-		classified: true, punish: true, default429: true, evidence: recoveryEvidence{capacityRefusal: true}}
+		classified: true, punish: true, default429: true, evidence: recoveryEvidence{capacity: capacityLegacy}}
 	repeat := first
 	repeat.outcome.Ordinal, repeat.outcome.PreviousAttemptID = 2, &first.outcome.ID
-	repeat.outcome.ID, repeat.capacityHop, repeat.restrictedUsed = "a2", recoveryPrevious, true
+	repeat.outcome.ID, repeat.capacityHop, repeat.restrictedUsed = "a2", legacyPrevious, true
 	repeat.default429, repeat.evidence.unsent = false, true // a punitive reload does not revoke B
 	spill := repeat
-	spill.outcome.AccountID, spill.capacityHop = 2, recoveryNext
+	spill.outcome.AccountID, spill.capacityHop = 2, legacyNext
 	spill.evidence.unsent = false
 	for _, in := range []recoveryInput{first, repeat, spill} {
 		var got recoveryDecision
 		require.Zero(t, testing.AllocsPerRun(1000, func() { got = decideRecovery(in) }))
 		switch in.capacityHop {
-		case recoveryStop:
+		case capacityIdle:
 			require.Equal(t, recoveryPrevious, got.first)
 			require.Equal(t, recoveryPrevious, got.waitBefore)
 			require.True(t, got.consumeRestricted)
-		case recoveryPrevious:
-			require.Equal(t, recoveryDecision{first: recoveryNext, capacity: true}, got)
-		case recoveryNext:
+		case legacyPrevious:
+			require.Equal(t, recoveryDecision{first: recoveryNext, hop: legacyNext}, got)
+		case legacyNext:
 			require.Zero(t, got)
 		}
 		in.evidence.invalidHint = true
@@ -877,7 +900,7 @@ func TestCapacityMatrix(t *testing.T) {
 	}
 	repeat.evidence.notBefore = now.Add(time.Nanosecond)
 	require.Zero(t, decideRecovery(repeat))
-	repeat.evidence.capacityRefusal = false
+	repeat.evidence.capacity = capacityNone
 	require.Zero(t, decideRecovery(repeat), "a different restricted turn cannot reuse the spent opportunity")
 	repeat.evidence.unsent = false
 	require.Equal(t, recoveryDecision{first: recoveryNext}, decideRecovery(repeat), "ordinary hint is advisory")

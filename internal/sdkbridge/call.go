@@ -132,3 +132,13 @@ func (a *Codex) ResponsesCall(ctx context.Context, p Prepared, eg *egress.Client
 func (a *Codex) StreamBodyCall(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
 	return a.StreamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport)
 }
+
+// StreamBodyCallOnce 只限制本次业务发送，不改变共享 client 的回退策略。
+func (a *Codex) StreamBodyCallOnce(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport) (*http.Response, error) {
+	return a.streamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport, true, nil)
+}
+
+// StreamBodyCallOrdered 保留本次有序流的判死前容量否决，不改写判死错误。
+func (a *Codex) StreamBodyCallOrdered(ctx context.Context, p Prepared, eg *egress.Client, r CallRequest, transport domain.CodexResponsesTransport, once bool, fatalVeto *bool) (*http.Response, error) {
+	return a.streamBodyPrepared(ctx, p, eg, r.Frame, r.httpIdentity(ctx), transport, once, fatalVeto)
+}

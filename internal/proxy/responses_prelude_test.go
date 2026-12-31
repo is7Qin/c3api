@@ -271,6 +271,95 @@ func TestResponsesOpeningSequence(t *testing.T) {
 	}
 }
 
+func TestCapacityStreamPrelude(t *testing.T) {
+	const empty = `"usage":null,"incomplete_details":null,"output":[],"tool_calls":[ ],"output_text":"","delta":null`
+	const config = `"object":"response","model":"a","created_at":1,"instructions":"tool_call","tools":[{"type":"web_search"}],"tool_choice":"auto","parallel_tool_calls":true,"metadata":{"output_text":"opaque"},"temperature":1,"top_p":1,"max_output_tokens":64,"text":{},"reasoning":{},"service_tier":"auto","store":false`
+	const clean = `{"type":"response.created","sequence_number":0,"event_id":"a","headers":{"x-ok":"a"},"response_id":"id","status":200,` + empty + `,"response":{"\u0069d":"i\u0064","status":"in_progress","error":null,` + empty + `,` + config + `}}`
+	for _, tc := range []struct {
+		fields              string
+		allow, deferDisplay bool
+	}{
+		{`"response_id":"a"`, true, false},
+		{`"response":{"id":"a","status":"queued"}`, false, false},
+		{`"response":{"id":"a","response_id":"a"}`, false, false},
+		{`"response":{"id":"a","headers":{}}`, false, false},
+		{`"response":{"id":"a","type":"response"}`, false, false},
+		{`"response":{"id":"a","event_id":"x"}`, false, false},
+		{`"response_id":"a","id":"a"`, false, false},
+		{`"response_id":"a","headers":null`, false, false},
+		{`"response_id":"a","headers":[]`, false, false},
+		{`"response_id":"a","headers":{"x":0,"ReTRY-\u0041fter":0}`, false, false},
+		{`"response_id":"a","heade\u0072s":{"X-SHOULD-retRY":"true"}`, false, false},
+		{`"response_id":"a","headers":{"Retry-After-Sec":1}`, true, false},
+		{`"response_id":"a","error":null`, false, true},
+		{`"response_id":"a","response":{"id":"b"}`, false, true},
+		{`"response_id":"a","response":{"id":"a","\u0069d":"a"}`, false, true},
+		{`"response_id":"a","response":{"tools":[{"x":1,"\u0078":2}]}`, false, true},
+		{`"response_id":"a","output_text":"","output_\u0074ext":""`, false, true},
+	} {
+		ev := namedFrame("response.created", []byte(`{"type":"response.created",`+tc.fields+`}`))
+		o := responsesOpening{stage: retryCreated}
+		action := o.inspect(ev, classifyResponsesFrame(ev))
+		want := sserelay.Hold
+		if tc.deferDisplay {
+			want = sserelay.Defer
+		}
+		require.Equal(t, want, action, tc.fields)
+		require.Equal(t, tc.allow, o.retryPossible(), tc.fields)
+	}
+	for _, field := range []string{`"output_text":"hidden"`, `"delta":" "`, `"tool_calls":[{}]`, `"tool_calls":{}`, `"output":[1]`, `"usage":{}`, `"incomplete_details":{}`, `"status_code":200`, `"detail":null`, `"item":null`, `"part":null`, `"content":[]`, `"tool_call":null`, `"function_call":null`, `"other":1`} {
+		for _, raw := range []string{`{"type":"response.created","response_id":"id",` + field + `}`, `{"type":"response.created","response":{"id":"id",` + field + `}}`} {
+			ev := namedFrame("response.created", []byte(raw))
+			o := responsesOpening{stage: retryCreated}
+			o.inspect(ev, classifyResponsesFrame(ev))
+			require.False(t, o.retryPossible(), raw)
+		}
+	}
+	meta := namedFrame("codex.response.metadata", []byte(protocolMetadataFrame))
+	created := namedFrame("response.created", []byte(clean))
+	progress := namedFrame("response.in_progress", []byte(`{"type":"response.in_progress","response_id":"id"}`))
+	check := func() bool {
+		o := responsesOpening{stage: retryCreated}
+		for _, ev := range [...]sserelay.Event{meta, created, progress} {
+			if o.inspect(ev, classifyResponsesFrame(ev)) != sserelay.Hold {
+				return false
+			}
+		}
+		return o.retryPossible()
+	}
+	require.True(t, check())
+	if !racetest.Enabled {
+		require.Zero(t, testing.AllocsPerRun(1000, func() { check() }))
+	}
+	for _, ev := range []sserelay.Event{
+		namedFrame("codex.response.metadata", []byte(`{"type":"codex.response.metadata","response":{}}`)),
+		namedFrame("codex.response.metadata", []byte(`{"type":"codex.response.metadata","response_id":"a"}`)),
+		namedFrame("response.created", []byte(`{"ty\u0070e":"response.created","response_id":"a"}`)),
+		namedFrame("response.created", []byte(`{"type":"response.cre\u0061ted","response_id":"a"}`)),
+		namedFrame("response.created", []byte(`{"type":"response.created","tools":[] ,"response_id":"a"}`)),
+		namedFrame("response.created", []byte(`{"type":"response.created"}`)),
+		namedFrame("response.in_progress", created.Data), dataOnlyFrame(created.Data),
+		truncatedFrame("response.created", created.Data), progress, namedFrame("response.completed", []byte(t6RespDone)),
+	} {
+		s := codexStreamSample{opening: responsesOpening{stage: retryCreated}}
+		s.capacityPrelude(ev, classifyResponsesFrame(ev), sserelay.FrameState{}, false)
+		require.False(t, s.opening.retryPossible(), string(ev.Raw))
+	}
+	var s codexStreamSample
+	s.opening.stage = retryCreated
+	for i := 1; i <= 65; i++ {
+		s.capacityPrelude(meta, classifyResponsesFrame(meta), sserelay.FrameState{}, false)
+		require.Equal(t, i <= 64, s.opening.retryPossible())
+	}
+	for _, n := range []int{256 << 10, 256<<10 + 1} {
+		ev := namedFrame("response.created", append(created.Data, []byte(strings.Repeat(" ", n-len(created.Raw)))...))
+		require.Len(t, ev.Raw, n)
+		s := codexStreamSample{opening: responsesOpening{stage: retryCreated}}
+		s.capacityPrelude(ev, classifyResponsesFrame(ev), sserelay.FrameState{}, false)
+		require.Equal(t, n == 256<<10, s.opening.retryPossible())
+	}
+}
+
 func TestResponsesPreludeAllocs(t *testing.T) {
 	events := []sserelay.Event{
 		namedFrame("codex.response.metadata", []byte(protocolMetadataFrame)),
