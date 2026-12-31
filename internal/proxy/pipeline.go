@@ -308,7 +308,6 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 	var (
 		last          attemptDisposition
 		d             recoveryDecision
-		capacityHop   recoveryTarget // actual plan edge, never inferred from budget or the spent bit
 		lastSel       *api.Selection
 		lastOrdinal   uint8
 		lastStream    *domain.StreamObservation
@@ -398,7 +397,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		// (handled=false classification). Only a new dispatch replaces the
 		// cleanup anchor; completion of an observation does not.
 		if dispatched > 1 {
-			if ok, local := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.capacity); !ok {
+			if ok, local := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.hop != capacityIdle); !ok {
 				sel.HandleOrDetached().Release()
 				sel = nil
 				if local != nil {
@@ -420,6 +419,17 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		}
 		callCtx, dispatch := p.beginDispatch(dispatchCtx, sel, attempt, flow, scheduler.SelectedPin(&plan))
 		openDispatch = dispatch
+		if d.hop.ordered() {
+			if dispatch == nil {
+				abandonReservation(&plan, sel)
+				sel = nil
+				break
+			}
+			dispatch.ensureHandoff().singleSubmit = true
+			// The previous Output was released. Keep common headers; only
+			// the new caller can claim its selected transport on this wire.
+			w.Header().Del(headerUpstreamTransport)
+		}
 		if dispatch != nil && attempt.Ordinal == 1 {
 			p.noteFirstRoute(plan.FirstRouteReason(), st.hardContinuation)
 		}
@@ -527,21 +537,32 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		in := recoveryInput{
 			outcome: failure, remaining: maxAttempts - dispatched, evidence: advice,
 			classified: last.kind == rule.Kind429 || last.face == upstreamRejection, punish: last.punish,
-			default429: last.default429, capacityHop: capacityHop,
+			default429: last.default429, capacityHop: d.hop,
 			canRevise: correction.Available() && st.acceptsInputCorrection(sel), correctionUsed: revised != nil,
 			restrictedUsed: st.restrictedUsed, committed: st.deliveredCommitted(),
 			// Admission is independent of this hop's frozen attribution. A late
 			// disconnect can stop recovery even on an isolated egress failure.
 			bound: stream.route == routeBound, canceled: !final && ctx.Err() != nil, now: time.Now(),
 		}
-		if advice.capacityRefusal {
-			in.evidence.capacityRefusal = last.kind == rule.Kind429 && last.quota == nil && review == nil && pressure.reason == ""
+		if d.hop.ordered() || advice.capacity == capacityCall || advice.capacity == capacityRead {
+			// Disqualification cannot restore ordinary recovery. Conversions have
+			// an owner but hand off through the outer marker, not stream.route.
+			in.evidence.veto = advice.veto || last.quota != nil || review != nil || pressure.reason != "" ||
+				dispatch == nil || !st.stream || st.client != nil || w == nil || int(attempt.Ordinal) != dispatched ||
+				dispatchCtx.Err() != nil || advice.capacity != capacityUpgrade && last.kind != rule.Kind429
+		} else if advice.capacity == capacityLegacy && (last.kind != rule.Kind429 || last.quota != nil || review != nil || pressure.reason != "") {
+			in.evidence.capacity = capacityNone
 		}
-		if in.canRevise || in.evidence.capacityRefusal {
+		if in.canRevise || in.evidence.capacity != capacityNone || d.hop == orderedA2 {
 			in.outcome = withCarriedUsage(failure, dispatch)
 		}
 		in.outcome.HardContinuation = st.hardContinuation
 		d = decideRecovery(in)
+		// One cold check of the logical input, before SDK shaping or any
+		// exemption from the first refusal's health action.
+		if d.hop == orderedA2 && !sdkbridge.ResponsesInputPortable(body) {
+			d = recoveryDecision{}
+		}
 		if d.first == recoveryRevised {
 			revised, failure.RevisedInput = correction.Apply(body)
 			failure.Terminal = !failure.RevisedInput
@@ -560,7 +581,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 				deadline, ok := ctx.Deadline()
 				in.canceled = ctx.Err() != nil || ok && !time.Now().Before(deadline)
 			}
-		} else if last.punish && !isolated && !(last.default429 && d.capacity && d.first == recoveryPrevious) {
+		} else if last.punish && !isolated && !(last.default429 && (d.hop == legacyPrevious || d.hop == orderedA2)) {
 			p.sched.MarkResult(sel.AccountID, last.kind, nil, last.status, last.message, sel.Model)
 		}
 		p.observeDispatchFailure(dispatch, failure, st.hardContinuation)
@@ -608,10 +629,11 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		if d.first == recoveryStop || d.first == recoveryRevised && !failure.RevisedInput {
 			break
 		}
-		if d.consumeRestricted {
-			// Even immediate migration consumes the opportunity. During a delay
-			// keep the refusal body and hint, not the original SDK error chain.
-			st.restrictedUsed = true
+		st.restrictedUsed = st.restrictedUsed || d.consumeRestricted
+		// Each ticket covers this input and only the current refusal. A second
+		// wait does not consume another opportunity or retain the SDK chain.
+		retained := st.retained
+		if d.waitBefore != recoveryStop || d.consumeRestricted {
 			lastErr = nil
 			st.retained += cap(lastBody)
 			if charge, ok := callErr.(redactedTurnBody); ok {
@@ -619,6 +641,7 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 			}
 		}
 		nextSel, nextAttempt, local := p.reserveRetry(ctx, r, &plan, &st, reqModel, callStart, d, previous)
+		st.retained = retained
 		if local != nil {
 			p.rejectRetry(ctx, st.finalWriter(ctx, w, reviewDeadline, false), st, reqID, reqModel, start, local)
 			return
@@ -626,13 +649,14 @@ func (p *Proxy) failoverLoopWithPlan(ctx context.Context, w http.ResponseWriter,
 		if nextSel == nil {
 			break
 		}
-		capacityHop = recoveryStop
-		if d.capacity {
-			capacityHop = recoveryNext // includes a spill that skipped Previous
-			if d.first == recoveryPrevious && nextAttempt.AccountID == attempt.AccountID &&
-				nextAttempt.PreviousAttemptID != nil && *nextAttempt.PreviousAttemptID == attempt.AttemptID {
-				capacityHop = recoveryPrevious
-			}
+		if d.hop.ordered() && (!d.hop.follows(&attempt, &nextAttempt) || nextSel.AccountID != nextAttempt.AccountID ||
+			nextSel.CandidateFingerprint != nextAttempt.CandidateFingerprint || nextSel.Model != nextAttempt.MappedModel) {
+			abandonReservation(&plan, nextSel)
+			break
+		}
+		if d.hop == legacyPrevious && (nextAttempt.AccountID != attempt.AccountID ||
+			nextAttempt.PreviousAttemptID == nil || *nextAttempt.PreviousAttemptID != attempt.AttemptID) {
+			d.hop = legacyNext // legacy spill that skipped Previous
 		}
 		sel, attempt = nextSel, nextAttempt
 	}

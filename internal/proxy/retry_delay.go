@@ -23,18 +23,22 @@ func (e *attemptRetryFailure) Unwrap() error { return e.error }
 
 // Only an uncommitted, direct rejection without conflicting advice can
 // carry a correction. The envelope itself stays safe even when vetoed.
-func withCodexRecovery(ctx context.Context, delivery responseDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection, capacityRefusal bool) error {
-	if _, direct := err.(*codexInputRejection); direct && c.Available() && a == (sdkbridge.RetryAdvice{}) && ctx.Err() == nil && !delivery.isCommitted() {
+func withCodexRecovery(ctx context.Context, delivery responseDelivery, err error, a sdkbridge.RetryAdvice, c sdkbridge.InputCorrection, capacity capacitySource) error {
+	if _, direct := err.(*codexInputRejection); direct && c.Available() && capacity == capacityNone && a == (sdkbridge.RetryAdvice{}) && ctx.Err() == nil && !delivery.isCommitted() {
 		return &attemptRetryFailure{error: err, correction: c}
 	}
-	return withCallAdvice(err, a, capacityRefusal)
+	if capacity == capacityCall || capacity == capacityRead || capacity == capacityUpgrade {
+		deadline, ok := ctx.Deadline()
+		a.Forbidden = a.Forbidden || delivery.isCommitted() || ctx.Err() != nil || ok && !time.Now().Before(deadline) || dispatchFromContext(ctx) == nil
+	}
+	return withCallAdvice(err, a, capacity)
 }
 
 func withRetryAdvice(err error, a sdkbridge.RetryAdvice) error {
-	return withCallAdvice(err, a, false)
+	return withCallAdvice(err, a, capacityNone)
 }
 
-func withCallAdvice(err error, a sdkbridge.RetryAdvice, capacityRefusal bool) error {
+func withCallAdvice(err error, a sdkbridge.RetryAdvice, capacity capacitySource) error {
 	// A borrowed reader may return a prior handoff verbatim. Strip that
 	// request-local wrapper before the current call gets classified.
 	for {
@@ -44,11 +48,11 @@ func withCallAdvice(err error, a sdkbridge.RetryAdvice, capacityRefusal bool) er
 		}
 		err = f.error
 	}
-	if !capacityRefusal && a == (sdkbridge.RetryAdvice{}) {
+	if capacity == capacityNone && a == (sdkbridge.RetryAdvice{}) {
 		return err
 	}
 	evidence := retryEvidence(a)
-	evidence.capacityRefusal = capacityRefusal
+	evidence.capacity = capacity
 	return &attemptRetryFailure{error: err, evidence: evidence}
 }
 
@@ -141,7 +145,7 @@ const (
 	retryWaitReady
 )
 
-// Wait exactly once, outside the account lease, with the original user and
+// One ticket per delay, outside the account lease, with the original user and
 // key permits. The queue ticket accounts for capacity only. No slot watches
 // or grants are involved and the ordinary admission timeout is independent.
 func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState, model string, target admission.Target, started time.Time, d recoveryDecision) (retryWaitResult, *formatError) {
@@ -154,10 +158,16 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	if !now.Before(deadline) {
 		return retryWaitStopped, nil
 	}
-	// A capacity hint can expire between the decision and scheduling (e.g.
-	// while recording the attempt). A still-positive hint never allows a spill.
+	// The second wait has no default. If recording consumed the whole
+	// provider delay, B still needs the same gate refresh as after a wait.
 	earliest, miss := d.earliest, retryWaitStopped
-	if earliest.IsZero() || d.capacity && !earliest.After(now) {
+	if d.hop == orderedB && !earliest.After(now) {
+		if ok, e := p.refreshRetry(ctx, r, st, model, deadline, true); !ok {
+			return retryWaitStopped, e
+		}
+		return retryWaitReady, nil
+	}
+	if earliest.IsZero() || d.hop != capacityIdle && !earliest.After(now) {
 		earliest, miss = now.Add(5*time.Second), retryWaitUnavailable
 	}
 	if p.waiting == nil {
@@ -175,7 +185,7 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	m := &rm.meta
 	ticket := p.waiting.BeginDelay(m.UserID, m.KeyID, m.UserMaxConc, m.KeyMaxConc, retained, target)
 	if ticket == nil {
-		if ok, e := p.retryReady(ctx, &deadline, false, d.capacity); !ok {
+		if ok, e := p.retryReady(ctx, &deadline, false, d.hop != capacityIdle); !ok {
 			return retryWaitStopped, e
 		}
 		return miss, nil
@@ -204,7 +214,7 @@ func (p *Proxy) waitRetry(ctx context.Context, r *http.Request, st *attemptState
 	case <-next:
 	case <-timer.C:
 	}
-	if ok, e := p.refreshRetry(ctx, r, st, model, deadline, d.capacity); !ok {
+	if ok, e := p.refreshRetry(ctx, r, st, model, deadline, d.hop != capacityIdle); !ok {
 		return retryWaitStopped, e
 	}
 	return retryWaitReady, nil

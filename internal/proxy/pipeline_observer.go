@@ -37,6 +37,7 @@ type dispatchHandoff struct {
 	writeExpired    bool
 	guardUnreturned bool            // veto lending; not proof of a watcher interruption
 	recognized      bool            // confirmed before a later gateway deadline
+	singleSubmit    bool            // ordered A2/B only: never resubmit after a business write
 	reviewSIWC      bool            // independent eligibility check; never authorizes replay
 	reviewDone      <-chan struct{} // only the still-active bound writer's budget
 }

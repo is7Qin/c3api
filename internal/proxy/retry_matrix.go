@@ -15,11 +15,36 @@ const (
 	recoveryRevised // Previous with a changed input, never a replay
 )
 
-// A direct capacity rejection is independent of the SDK's unsent proof.
+// Provenance is independent of Unsent. A rejected target stays vetoed;
+// it is never converted to capacityNone to try ordinary failover instead.
+type capacitySource uint8
+
+const (
+	capacityNone capacitySource = iota
+	capacityLegacy
+	capacityCall
+	capacityRead
+	capacityUpgrade
+)
+
+// Only the loop knows which successor was actually dispatched. Legacy
+// capacity may spill directly to Next; ordered A2 and B never can.
+type capacityHop uint8
+
+const (
+	capacityIdle capacityHop = iota
+	legacyPrevious
+	legacyNext
+	orderedA2
+	orderedB
+)
+
+func (h capacityHop) ordered() bool { return h == orderedA2 || h == orderedB }
+
 type recoveryEvidence struct {
 	notBefore                 time.Time
 	unsent, veto, invalidHint bool
-	capacityRefusal           bool
+	capacity                  capacitySource
 }
 
 type recoveryInput struct {
@@ -27,8 +52,8 @@ type recoveryInput struct {
 	evidence                       recoveryEvidence
 	now                            time.Time
 	remaining                      int
-	classified, punish, default429 bool           // original rejection rule verdict
-	capacityHop                    recoveryTarget // actual successor of a capacity decision
+	classified, punish, default429 bool // original rejection rule verdict
+	capacityHop                    capacityHop
 	restrictedUsed                 bool
 	canRevise, correctionUsed      bool
 	canceled, committed            bool
@@ -38,13 +63,48 @@ type recoveryInput struct {
 type recoveryDecision struct {
 	first, onExhausted, waitBefore recoveryTarget
 	consumeRestricted              bool
-	capacity                       bool
+	hop                            capacityHop
 	earliest                       time.Time // zero with a wait target selects the default delay
+}
+
+// A2 must prove a fresh qualifying failure. It cannot correct the input,
+// retry a different failure, or start a second cycle. No read grants here.
+func orderedRecovery(in recoveryInput) recoveryDecision {
+	o, e := &in.outcome, &in.evidence
+	if in.capacityHop == orderedB || in.committed || in.canRevise || in.correctionUsed ||
+		e.invalidHint || o.AccountFatal || o.localPressure || o.localDelivery ||
+		o.Usage != (AttemptUsage{}) || o.Timing.TTFTMS != nil || !CanRetry(o.CallerCategory, *o) {
+		return recoveryDecision{}
+	}
+	refused := e.capacity == capacityCall && o.HTTPStatus == http.StatusTooManyRequests && in.classified
+	var d recoveryDecision
+	switch in.capacityHop {
+	case capacityIdle:
+		if !refused || o.Ordinal != 1 || in.restrictedUsed || in.punish && !in.default429 {
+			return recoveryDecision{}
+		}
+		d = recoveryDecision{first: recoveryPrevious, waitBefore: recoveryPrevious, consumeRestricted: true, hop: orderedA2}
+	case orderedA2:
+		upgrade := e.capacity == capacityUpgrade && IsRetryable5xx(o.HTTPStatus)
+		if o.Ordinal != 2 || !in.restrictedUsed || !refused && !upgrade {
+			return recoveryDecision{}
+		}
+		d = recoveryDecision{first: recoveryNext, hop: orderedB}
+	default:
+		return recoveryDecision{}
+	}
+	if e.notBefore.After(in.now) {
+		d.waitBefore, d.earliest = d.first, e.notBefore
+	}
+	return d
 }
 
 func decideRecovery(in recoveryInput) recoveryDecision {
 	if in.bound || in.evidence.veto || in.remaining <= 0 || in.canceled {
 		return recoveryDecision{}
+	}
+	if in.capacityHop.ordered() || in.evidence.capacity == capacityCall || in.evidence.capacity == capacityRead {
+		return orderedRecovery(in)
 	}
 	if in.canRevise {
 		// Validate the original terminal 400. Only an actual change can
@@ -59,26 +119,25 @@ func decideRecovery(in recoveryInput) recoveryDecision {
 	if !CanRetry(in.outcome.CallerCategory, in.outcome) {
 		return recoveryDecision{}
 	}
-	// Only consecutive refusals of the original, untouched input get A→A→B.
-	// A new rule can punish a successor but cannot extend or cancel this bound.
+	// Other entrants keep their existing best-effort preference for Previous.
 	o := &in.outcome
-	if in.evidence.capacityRefusal && o.HTTPStatus == http.StatusTooManyRequests && in.classified &&
+	if in.evidence.capacity == capacityLegacy && o.HTTPStatus == http.StatusTooManyRequests && in.classified &&
 		!in.committed && !in.correctionUsed && !o.AccountFatal && !o.localPressure && o.Usage == (AttemptUsage{}) && o.Timing.TTFTMS == nil {
 		future := in.evidence.notBefore.After(in.now)
 		switch {
-		case in.capacityHop == recoveryNext:
+		case in.capacityHop == legacyNext:
 			return recoveryDecision{}
-		case in.capacityHop == recoveryPrevious:
+		case in.capacityHop == legacyPrevious:
 			if in.evidence.invalidHint || future {
 				return recoveryDecision{}
 			}
-			return recoveryDecision{first: recoveryNext, capacity: true}
+			return recoveryDecision{first: recoveryNext, hop: legacyNext}
 		case o.Ordinal == 1 && !in.restrictedUsed && (!in.punish || in.default429):
 			if in.evidence.invalidHint {
 				return recoveryDecision{}
 			}
 			d := recoveryDecision{first: recoveryPrevious, waitBefore: recoveryPrevious, onExhausted: recoveryNext,
-				consumeRestricted: true, capacity: true}
+				consumeRestricted: true, hop: legacyPrevious}
 			if future {
 				d.earliest = in.evidence.notBefore
 			}

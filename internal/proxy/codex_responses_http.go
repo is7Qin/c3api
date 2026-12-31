@@ -274,11 +274,11 @@ func (s wsPressure) diagnostic(msg string) string {
 	return domain.TruncateErrMsg(fmt.Sprintf("%s (%s wait_ms=%d)", msg, s.reason, s.wait.Milliseconds()))
 }
 
-// Only a live call can attest this refusal. A selected WS transport can also
-// issue a POST: use this dispatch's synchronous event, not the sampled WARN.
-func codexCapacityRefusal(ctx context.Context, sel *api.Selection, err error, entry sdkbridge.ResponsesEntrypoint) bool {
+// Outside REST streams selecting WS, keep the original best-effort policy.
+// Use this dispatch's synchronous fallback event, never the sampled WARN.
+func codexCapacityRefusal(ctx context.Context, sel *api.Selection, err error, entry sdkbridge.ResponsesEntrypoint) capacitySource {
 	if sel.CredentialType.UpstreamFace() != credential.FaceCodexBackend {
-		return false
+		return capacityNone
 	}
 	var fallback sdkbridge.WSFallbackEvent
 	transport := sel.CodexResponsesTransport
@@ -289,11 +289,11 @@ func codexCapacityRefusal(ctx context.Context, sel *api.Selection, err error, en
 			fallback = d.wsFallback
 		}
 	}
-	if !sdkbridge.ResponsesCapacityRefusal(err, entry, transport, fallback) || ctx.Err() != nil {
-		return false
-	}
 	deadline, ok := ctx.Deadline()
-	return !ok || time.Now().Before(deadline)
+	if !sdkbridge.ResponsesCapacityRefusal(err, entry, transport, fallback) || ctx.Err() != nil || ok && !time.Now().Before(deadline) {
+		return capacityNone
+	}
+	return capacityLegacy
 }
 
 // Read advice and any correction from the direct bridge handoff before
@@ -682,7 +682,7 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 			d.ensureHandoff().recognized = true
 		}
 		rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
-		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, false)
+		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, capacityNone)
 	}
 	ret.writeBlocked = ret.activeWrite() && (e.gatewayExpired || ctx.Err() != nil)
 	ret.evidence = retryEvidence(e.advice)
@@ -740,6 +740,11 @@ func eligibleResponsesOpening(direct bool, face credential.Face, canOpen bool, b
 // → 不 MarkResult（200 ErrAbort——上游已消费请求，token 取断前已收 usage）；
 // 未提交读取失败 → pipeline；已提交 → 客户端协议 SSE error + recordStreamAbort。
 func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWriter, r *http.Request, reqID string, groupID int64, start time.Time, sel *api.Selection, reqModel string, cred *domain.AccountCredential, body []byte, plan codexStreamPlan, delivery responseDelivery) (int, []byte, bool, error) {
+	// Conversions own a local writer but still borrow this dispatch's scope.
+	owner := delivery.scope
+	if !plan.holdPrelude {
+		owner = dispatchFromContext(ctx)
+	}
 	ctx, cancel := p.streamBudgetCtx(ctx)
 	var local dispatchWrite
 	write := delivery.beginWrite(&local, cancel)
@@ -759,7 +764,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		return streamUpstreamStatus(statusOf(err)), upstreamBody(err), false, err
 	}
 	transport := sel.CodexResponsesTransport
-	resp, err := p.codex.StreamBodyCall(ctx, prep, sel.Egress, call, transport)
+	single := owner != nil && owner.handoff != nil && owner.handoff.singleSubmit
+	var resp *http.Response
+	if single {
+		resp, err = p.codex.StreamBodyCallOnce(ctx, prep, sel.Egress, call, transport)
+	} else {
+		resp, err = p.codex.StreamBodyCall(ctx, prep, sel.Egress, call, transport)
+	}
 	if err != nil {
 		// 客户端断开（上游响应前）优先归因。
 		if r.Context().Err() != nil {
@@ -781,9 +792,31 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// 字节，HTTP 状态可用，交 failover 循环分类。SDK StreamBody 对所有非
 		// 200 返 *HTTPError（含 201/204/3xx）——上游 2xx-非-200 归一 502
 		// （streamUpstreamStatus），不可直接 statusOf 当 4xx 处理。
-		capacity := codexCapacityRefusal(ctx, sel, err, sdkbridge.RESTStream)
+		// Inspect the original direct result, before event projection or status
+		// normalization. In particular a prewarm without Unsent can only veto.
+		var capacity capacitySource
+		var decision sdkbridge.CapacityDecision
+		if transport == domain.CodexResponsesTransportWS && sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend {
+			var fallback sdkbridge.WSFallbackEvent
+			if owner != nil {
+				fallback = owner.wsFallback
+			}
+			decision = sdkbridge.ResponsesCapacityCall(err, fallback)
+		} else {
+			capacity = codexCapacityRefusal(ctx, sel, err, sdkbridge.RESTStream)
+		}
 		err, advice, correction, quota := codexCallFailure(ctx, err)
 		code := streamUpstreamStatus(statusOf(err))
+		switch decision.Kind {
+		case sdkbridge.CapacityVeto:
+			advice.Forbidden = true
+		case sdkbridge.CapacityOrdered:
+			capacity, advice.NotBefore = capacityCall, decision.NotBefore
+		case sdkbridge.CapacityUpgrade:
+			if single && owner.attempt.Ordinal == 2 {
+				capacity, advice.NotBefore = capacityUpgrade, decision.NotBefore
+			}
+		}
 		err = markGatewayBudget(ctx, err)
 		if code == http.StatusForbidden {
 			err = &codex403Failure{err: err, prep: prep, rowXID: api.SnapshotRowXID(sel),
@@ -1049,10 +1082,6 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				if route == routeBound {
 					h.reviewDone = ctx.Done() // other routes seal and cancel before recording
 				}
-			}
-			owner := delivery.scope
-			if !direct { // conversions own their writer but still have a dispatch
-				owner = dispatchFromContext(ctx)
 			}
 			owner.carryStreamObservation(observation)
 			if owner != nil && read.state.GuardUnreturned {

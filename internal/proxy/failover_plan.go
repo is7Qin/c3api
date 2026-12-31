@@ -29,6 +29,12 @@ func (p *Proxy) newPlan(identity api.AttemptPlanIdentity, route api.RouteRef, ex
 	return p.sched.NewAttemptPlan(identity, route, execution, eligibility)
 }
 
+// Only a reservation that never became a dispatch may be refunded.
+func abandonReservation(plan *scheduler.AttemptPlan, sel *api.Selection) {
+	sel.HandleOrDetached().Release()
+	plan.AbandonLastAttempt()
+}
+
 // validatedReservation enforces the canonical
 // identity contract: a reserved Attempt that fails validation (e.g. a
 // model-less request resolving the default bucket) carries no usable
@@ -40,8 +46,7 @@ func validatedReservation(plan *scheduler.AttemptPlan, sel *api.Selection, attem
 		return nil, api.Attempt{}, err
 	}
 	if attempt.Validate() != nil {
-		sel.HandleOrDetached().Release()
-		plan.AbandonLastAttempt()
+		abandonReservation(plan, sel)
 		return nil, api.Attempt{}, api.ErrFormatUnavailable
 	}
 	// 财务上下文随选中固定（spec 2026-10-09 §4.2/§4.6）：供给准入门放行候选时
@@ -78,28 +83,45 @@ func (p *Proxy) selectNextWithPlan(plan *scheduler.AttemptPlan) (*api.Selection,
 	return validatedReservation(plan, sel, attempt, err)
 }
 
+// Only the two real adjacent edges are eligible. ReservePrevious and
+// SamePreviousEgress independently enforce the live plan and egress fences.
+func (h capacityHop) follows(prev, next *api.Attempt) bool {
+	if next.Ordinal != prev.Ordinal+1 || next.AttemptID == prev.AttemptID ||
+		next.PreviousAttemptID == nil || *next.PreviousAttemptID != prev.AttemptID ||
+		next.PreviousAccountID == nil || *next.PreviousAccountID != prev.AccountID {
+		return false
+	}
+	switch h {
+	case orderedA2:
+		return prev.Ordinal == 1 && next.AccountID == prev.AccountID && next.IdentityRevision == prev.IdentityRevision &&
+			next.CandidateFingerprint == prev.CandidateFingerprint && next.MappedModel == prev.MappedModel
+	case orderedB:
+		return prev.Ordinal == 2 && next.AccountID != prev.AccountID
+	}
+	return false
+}
+
 // A nil selection without a local rejection keeps the last real failure.
-// Next falls back only on exhaustion. Capacity's reverse order allows only
-// an unstarted default wait or a busy Previous after waiting, never a stale lease.
+// Only legacy capacity can spill on an unstarted default wait or busy Previous.
 func (p *Proxy) reserveRetry(ctx context.Context, r *http.Request, plan *scheduler.AttemptPlan, st *attemptState, model string, started time.Time, d recoveryDecision, previous domain.EgressPin) (next *api.Selection, attempt api.Attempt, local *formatError) {
 	for _, target := range [...]recoveryTarget{d.first, d.onExhausted} {
 		if target == recoveryStop {
 			break
 		}
-		if target == recoveryRevised {
-			if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.capacity); !ok {
+		if target == recoveryRevised || d.hop == orderedB && d.waitBefore != target {
+			if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.hop != capacityIdle); !ok {
 				return nil, api.Attempt{}, e
 			}
 		}
 		// Observation and logging can race a disconnect after the decision.
-		if ok, e := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.capacity); !ok {
+		if ok, e := p.retryReady(ctx, st.retryDeadline, st.wsDelayed, d.hop != capacityIdle); !ok {
 			return nil, api.Attempt{}, e
 		}
-		spill := d.capacity && target == recoveryPrevious && d.waitBefore == target && d.onExhausted == recoveryNext
+		spill := d.hop == legacyPrevious && target == recoveryPrevious && d.onExhausted == recoveryNext
 		if target == d.waitBefore {
 			wait, e := p.waitRetry(ctx, r, st, model, scheduler.PreviousTarget(plan), started, d)
 			if wait == retryWaitUnavailable && spill {
-				if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.capacity); !ok {
+				if ok, e := p.refreshRetry(ctx, r, st, model, p.retryLimit(ctx, st, started), d.hop != capacityIdle); !ok {
 					return nil, api.Attempt{}, e
 				}
 				continue
@@ -138,8 +160,7 @@ func (p *Proxy) reserveRetry(ctx context.Context, r *http.Request, plan *schedul
 		} else if scheduler.SamePreviousEgress(plan, previous, requestEgressHint(ctx, plan, next)) {
 			return next, attempt, nil
 		}
-		next.HandleOrDetached().Release()
-		plan.AbandonLastAttempt()
+		abandonReservation(plan, next)
 		return nil, api.Attempt{}, local
 	}
 	return nil, api.Attempt{}, nil
