@@ -66,7 +66,9 @@ func TestCapacityOrderedMatrixGuards(t *testing.T) {
 	a2.evidence.notBefore = now.Add(time.Second)
 	upgrade := a2
 	upgrade.evidence.capacity, upgrade.outcome.HTTPStatus, upgrade.classified = capacityUpgrade, 503, false
-	for _, in := range []recoveryInput{a, a2, upgrade} {
+	read, read2 := a, a2
+	read.evidence.capacity, read2.evidence.capacity = capacityRead, capacityRead
+	for _, in := range []recoveryInput{a, a2, read, read2, upgrade} {
 		var d recoveryDecision
 		require.Zero(t, testing.AllocsPerRun(1000, func() { d = decideRecovery(in) }))
 		if in.capacityHop == capacityIdle {
@@ -74,10 +76,20 @@ func TestCapacityOrderedMatrixGuards(t *testing.T) {
 		} else {
 			require.Equal(t, recoveryDecision{first: recoveryNext, waitBefore: recoveryNext, earliest: now.Add(time.Second), hop: orderedB}, d)
 		}
+		prefix := in
+		prefix.outcome.Timing.TTFTMS = new(int64)
+		if in.evidence.capacity == capacityRead {
+			require.Equal(t, d, decideRecovery(prefix), "only the verified source prefix preserves TTFT")
+			prefix.classified = false
+			require.Zero(t, decideRecovery(prefix))
+			prefix.classified, prefix.outcome.HTTPStatus = true, 503
+			require.Zero(t, decideRecovery(prefix))
+		} else {
+			require.Zero(t, decideRecovery(prefix))
+		}
 		for _, change := range []func(*recoveryInput){
 			func(i *recoveryInput) { i.evidence.veto = true },
 			func(i *recoveryInput) { i.evidence.invalidHint = true },
-			func(i *recoveryInput) { i.outcome.Timing.TTFTMS = new(int64) },
 			func(i *recoveryInput) { i.outcome.Usage.InputTokens = 1 },
 			func(i *recoveryInput) { i.outcome.localPressure = true },
 			func(i *recoveryInput) { i.outcome.HardContinuation = true },
@@ -97,7 +109,7 @@ func TestCapacityOrderedMatrixGuards(t *testing.T) {
 			require.Zero(t, decideRecovery(bad))
 		}
 	}
-	for _, source := range []capacitySource{capacityNone, capacityLegacy, capacityRead} {
+	for _, source := range []capacitySource{capacityNone, capacityLegacy} {
 		a2.evidence.capacity = source
 		require.Zero(t, decideRecovery(a2))
 	}

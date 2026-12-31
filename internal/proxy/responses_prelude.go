@@ -31,7 +31,17 @@ const (
 	openingCreated
 	openingProgress
 	openingBound
+
+	// Codex backend only. The same anonymous prefix and ID pairing as
+	// disclosure, but a verified pair remains held and can never Publish.
+	retryCreated
+	retryProgress
+	retryPaired
 )
+
+func (o *responsesOpening) retryPossible() bool {
+	return o.stage == retryCreated || o.stage == retryProgress || o.stage == retryPaired
+}
 
 // A zero opening checks disclosure only. No borrowed bytes survive inspect.
 type responsesOpening struct {
@@ -74,9 +84,9 @@ func (o *responsesOpening) inspect(ev sserelay.Event, info responsesFrameInfo) s
 	named := len(ev.Event) != 0 && string(ev.Event) != "message"
 	valid := kind != preludeUnknown && (!named || bytes.Equal(ev.Event, preludeNames[kind]))
 	var id wsResponseID
-	var queued bool
+	var queued, retrySafe bool
 	if valid {
-		id, queued, valid = preludeFields(ev.Data, kind)
+		id, queued, valid, retrySafe = preludeFields(ev.Data, kind)
 	}
 	if o.stage == openingBound {
 		if !valid || id.size != 0 && id != o.id {
@@ -91,18 +101,30 @@ func (o *responsesOpening) inspect(ev sserelay.Event, info responsesFrameInfo) s
 
 	// A safe but non-matching frame stays displayable. It still consumes the
 	// only opportunity to publish, except for a named, anonymous prefix.
+	if o.retryPossible() && (!retrySafe || queued || o.stage == retryPaired) {
+		o.stage = openingOff
+	}
 	switch o.stage {
-	case openingCreated:
+	case openingCreated, retryCreated:
 		if named && info.Protocol && id.size == 0 {
 			return sserelay.Hold
 		}
 		if named && kind == preludeCreated && !queued && id.size != 0 {
-			o.stage, o.id = openingProgress, id
+			o.id = id
+			if o.stage == retryCreated {
+				o.stage = retryProgress
+			} else {
+				o.stage = openingProgress
+			}
 		} else {
 			o.stage = openingOff
 		}
-	case openingProgress:
+	case openingProgress, retryProgress:
 		if named && kind == preludeProgress && !queued && id.size != 0 && id == o.id {
+			if o.stage == retryProgress {
+				o.stage = retryPaired
+				return sserelay.Hold
+			}
 			o.stage = openingBound
 			return sserelay.Publish
 		}
@@ -112,52 +134,118 @@ func (o *responsesOpening) inspect(ev sserelay.Event, info responsesFrameInfo) s
 }
 
 // Validate the entire object once, including unknown subtrees and escaped
-// duplicate keys. The following scans only project fields from that object.
-func preludeFields(data []byte, kind responsePreludeKind) (id wsResponseID, queued, ok bool) {
+// duplicate keys. Disclosure and retry share one projection, never a policy.
+func preludeFields(data []byte, kind responsePreludeKind) (id wsResponseID, queued, ok, retrySafe bool) {
 	if !isJSONObjectRoot(data) || !jsontext.Value(data).IsValid() {
-		return id, false, false
+		return
 	}
-	const (
-		idField = iota
-		status
-		failure
-		usage
-		output
-		item
-		part
-		response
-	)
-	keys := [...]string{
-		idField: "response_id", status: "status", failure: "error", usage: "usage",
-		output: "output", item: "item", part: "part", response: "response",
+	var top, nested preludeLayer
+	if !top.scan(data, kind, false) || top.response != nil && (!isJSONObjectRoot(top.response) || !nested.scan(top.response, kind, true)) {
+		return
 	}
-	var top [len(keys)][]byte
-	if scanUniqueTopLevelKeys(data, keys[:], top[:]) != "" ||
-		top[failure] != nil || !preludeNull(top[usage]) || !preludeEmptyOutput(top[output]) ||
-		!preludeAdded(top[item], kind == preludeItemAdded) || !preludeAdded(top[part], kind == preludePartAdded) {
-		return id, false, false
-	}
-	queued = modelStringEquals(top[status], "queued")
-	if !queued && !preludeNull(top[status]) && string(top[status]) != "200" && !modelStringEquals(top[status], "in_progress") {
-		return id, false, false
-	}
-	var nested [response][]byte
-	if raw := top[response]; raw != nil {
-		keys[idField] = "id"
-		if !isJSONObjectRoot(raw) || scanUniqueTopLevelKeys(raw, keys[:response], nested[:]) != "" ||
-			!preludeNull(nested[failure]) || !preludeNull(nested[usage]) || !preludeEmptyOutput(nested[output]) ||
-			!preludeNull(nested[item]) || !preludeNull(nested[part]) {
-			return id, false, false
-		}
-		if s := nested[status]; s != nil && !modelStringEquals(s, "in_progress") {
-			if !modelStringEquals(s, "queued") {
-				return id, false, false
+	id, ok = wsFrameID(top.id, nested.id)
+	return id, top.queued || nested.queued, ok, ok && !top.unsafe && !nested.unsafe
+}
+
+// All views are local to preludeFields. A field outside the no-result list
+// only disarms retry; return false solely for the original disclosure vetoes.
+type preludeLayer struct {
+	id, response   []byte
+	queued, unsafe bool
+}
+
+func (p *preludeLayer) scan(data []byte, kind responsePreludeKind, nested bool) bool {
+	var buf [6 * len("parallel_tool_calls")]byte
+	for i := skipSpace(data, skipSpace(data, 0)+1); data[i] != '}'; {
+		key, v, next := preludeMember(data, i, buf[:0])
+		i = next
+		switch string(key) {
+		case "response_id":
+			p.unsafe = p.unsafe || nested
+			if !nested {
+				p.id = v
 			}
-			queued = true
+		case "id":
+			p.unsafe = p.unsafe || !nested
+			if nested {
+				p.id = v
+			}
+		case "response":
+			p.unsafe = p.unsafe || nested || kind != preludeCreated && kind != preludeProgress
+			if !nested {
+				p.response = v
+			}
+		case "status":
+			p.queued = modelStringEquals(v, "queued")
+			if !p.queued && !modelStringEquals(v, "in_progress") && (nested || !preludeNull(v) && string(v) != "200") {
+				return false
+			}
+		case "error":
+			if !nested || !preludeNull(v) {
+				return false
+			}
+		case "usage":
+			if !preludeNull(v) {
+				return false
+			}
+		case "output":
+			if !preludeEmptyOutput(v) {
+				return false
+			}
+		case "item", "part":
+			p.unsafe = true
+			if !preludeAdded(v, !nested && (string(key) == "item" && kind == preludeItemAdded || string(key) == "part" && kind == preludePartAdded)) {
+				return false
+			}
+		case "incomplete_details":
+			p.unsafe = p.unsafe || !preludeNull(v)
+		case "tool_calls":
+			p.unsafe = p.unsafe || !preludeEmptyOutput(v)
+		case "output_text", "delta":
+			p.unsafe = p.unsafe || !preludeNull(v) && string(v) != `""`
+		case "headers":
+			p.unsafe = p.unsafe || nested || !preludeHeadersSafe(v)
+		case "type", "sequence_number", "event_id":
+			p.unsafe = p.unsafe || nested
+		case "object", "model", "created_at", "instructions", "tools", "tool_choice", "parallel_tool_calls", "metadata", "temperature", "top_p", "max_output_tokens", "text", "reasoning", "service_tier", "store":
+			p.unsafe = p.unsafe || !nested
+		default:
+			p.unsafe = true
 		}
 	}
-	id, ok = wsFrameID(top[idField], nested[idField])
-	return id, queued, ok
+	return true
+}
+
+// Input is a validated object. Only short ASCII field names can match;
+// unquote escaped spellings into caller-owned scratch, never into a map.
+func preludeMember(data []byte, i int, buf []byte) (key, value []byte, next int) {
+	key, end := parseJSONString(data, i)
+	if len(key) <= cap(buf) && bytes.IndexByte(key, '\\') >= 0 {
+		key, _ = jsontext.AppendUnquote(buf, data[i:end])
+	}
+	start := skipSpace(data, skipSpace(data, end)+1)
+	end = skipValue(data, start)
+	next = skipSpace(data, end)
+	if data[next] == ',' {
+		next = skipSpace(data, next+1)
+	}
+	return key, data[start:end], next
+}
+
+func preludeHeadersSafe(raw []byte) bool {
+	if raw[0] != '{' {
+		return false
+	}
+	var buf [6 * len("x-should-retry")]byte
+	for i := skipSpace(raw, 1); raw[i] != '}'; {
+		key, _, next := preludeMember(raw, i, buf[:0])
+		if len(key) == len("retry-after") && bytes.EqualFold(key, []byte("retry-after")) ||
+			len(key) == len("x-should-retry") && bytes.EqualFold(key, []byte("x-should-retry")) {
+			return false
+		}
+		i = next
+	}
+	return true
 }
 
 func preludeNull(raw []byte) bool {

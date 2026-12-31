@@ -333,13 +333,15 @@
 - 决议后按原处置投递一次健康事件（下述容量首跳例外），结束观测并记录一行 `attempt_logs`，再写最终错误。观测只投影原始 `AttemptOutcome`：BPS 否决不把 0/429/503 变成已交付；未能再次派发时由 `foldOwner` 封最后一条真实边。预检、等待、预留失败不是新尝试。骨架先归还本跳租约，再等待、预留或按原 `attemptDisposition` 收尾。499 不写客户端，确定性拒绝走 `recordAttemptLog` 和 `writeRejection`，不重复分类或释放。账号判死单独审计、不额外投递健康。`writeFailoverExhausted` 仅用最后一次真实派发收尾；普通 429 复用原 `Classify`，其它耗尽规则查找只控制响应。
 - 真实 WS 业务帧进入底层 Write 后报错，或写后因传输、读取、渲染或聚合失败而没有明确结果，
   **禁止重放**，即使下游只有心跳或完全未交付。静态首帧写错、Codex 首帧写成功后预读失败由调用点否决；
-  Codex 首帧 `Send` 失败保留 SDK 建议。REST 流在截断归一前冻结 `ResponsesReadAdvice`，合并载荷否决；
+  Codex 首帧 `Send` 失败保留 SDK 建议。REST 流在截断归一前冻结读裁决（通常为 `ResponsesReadAdvice`，明确容量读拒绝见下），合并载荷否决；
   非流式转换的本地输出失败按 `ConvertedWSResponse` 判实际传输。拨号、SDK 自动预热、写前失败、
   明确业务拒绝（含首帧判死）、尺寸回退和实际 HTTP 请求仍走原策略。已建立的原生 WS 只走既有中继。
 - 只有 `sdkbridge` 读取 SDK 的 Responses 提交事实和最早重试时间。原输入同号仅考虑 SDK 明确未发出业务轮的升级/预热拒绝，或下述完整容量拒绝。已合入的 veto 永不撤销；打开响应体后的读错和 SSE 载荷不能获得调用期许可，原始 HTTP 流返回的历史错误不能贡献等待提示。已建立的原生 WS 只走既有中继。未提交的 HTTP 429 用最后一跳有效提示的剩余整秒向上取整，规则覆写状态时仍不透头。
 - `CanRetry` 只判基础资格；`failover_attempts` 包含首跳。容量特例之外，已识别的业务轮拒绝若无法证明未提交或提示无效，禁止重放。明确未提交时，正提示先等再选，没有正提示先试普通候选。即使首次拒绝后未等就换号，再次收到同类拒绝也立即收尾，保留本跳提示。普通 429 的提示仅用于最终 HTTP 响应，只有普通遍历耗尽、本跳 429 的原 `Classify` 不惩罚且未提交 wire 时才考虑 `ReservePrevious`；默认 `seed-429` 仍会冷却。
 - **Codex 后端 Responses 调用期容量**：本次直接错误在投影前交 SDK 核准。只有完整 429、严格信封和精确文案的直接 POST、升级或有 `Unsent` 的预热可入选；POST 不是 `Unsent`。选 WS 收到 POST 拒绝还须本跳同步 `wsFallback` 证明写前回退（426、本地超长或预热 1009），业务 1009、缺证和冷却旁路不算。原输入首跳、机会未用、尚有预算、规则不惩罚或首个匹配精确等于默认 `seed-429` 才能选等待后同号。选择即消耗原受限机会且只免本跳默认冷却；取消或预留失败不补投。后继按当时规则正常处置。
 - **严格顺序仅限 REST 流式（含转换）选 WS 的 Codex 后端**。`ResponsesCapacityCall` 区分普通、目标否决、有序 429 和明确升级拒绝。普通码同文案但缺 `Unsent` 的预热、冲突或禁止提示、已更正输入、半开、额度、背压、无有效 owner、已提交（含心跳）、撤权、真实用量等均不得借目标走普通 Next。首跳只查一次 `ResponsesInputPortable(route.body)`，按原计划只准 A→A→B，不能跳过 A2，也不能从普通换号中途重开。A2 只有再次合格或本次直接、完整 `{}` 的可重试 Upgrade 5xx 才能去不同的 B；其它失败（含无独立许可的读错）以及 B 任意失败均停，绝不更正或追加 C。预留后核实相邻序号和两个前驱，A2 还核实 K、指纹、模型和出口；新派发清上跳未提交的传输头。A2/B 的 Codex 流（包括 B 选 HTTP）经 `dispatchHandoff.singleSubmit` 选 `StreamBodyCallOnce`，允许写前改道，不允许业务写后 1009 再 POST 或 401 再发；不承诺上游只执行一次。
+- **唯一业务读例外**：仅上述有序入口的实际受管 WS。`freezeRead` 在标记错误和关闭前，把原体及本跳直接 429 `ReadErr` 交 `ResponsesCapacityRead` 核实；仅 SDK 明确授权时用专用裁决替代通用 turn 否决，不声称未发送。`FailureEvent` / 直连 `PayloadError` 的目标声明在映射或早退前经 `ResponsesCapacityTarget` 只能追加否决。必须持有可用写端、`routeUncommitted` 且 `DeliveryNone`；遮蔽、撤权、提示冲突、最终背压等均停止，不能把已消费的拒绝改判成压力。直连用本跳回执，转换用 `withCodexRecovery`，只交回原调度循环。
+- **展示安全不等于可重试**：容量读只容许空前缀、无响应 ID 的协议元数据/计时，随后可有一条非 queued 的 created 和紧邻同 ID 的 progress。须完整具名、符合 `preludeFields` 分层白名单，无指令、用量、工具、结果或终态，按源帧 `FitsPrelude` 计入 64 帧 / 256 KiB，映射丢弃也检查。复用直连展示投影，不改变 `Hold/Defer/Publish`；仅本次有证读拒绝可保留暂存前导的真实 TTFT 并重派。
 - **等待与溢出**：首等默认 5 秒，有未来指令按其下限；每次加 `[0,1s)` 抖动且单次合计 ≤10 秒，共用首跳绝对期限。有序 A2 仅有未来指令才再等，记录期间过期直接重验。两等均先归还账号，以最后拒绝的目标领一张票，只计当前输入和最后拒绝；无票、关闭、忙或失效均停止，立即换 B 也要 `refreshRetry`。其余入口（选 HTTP、非流式、原生 WS 拨号）保留 `ResponsesCapacityRefusal`、最多一等与旧的非严格策略：无正提示且默认等待未开始，或等待后 `ReservePrevious` 仅因 `RejectBusy` 失败，才允许直接 A→B；后继遇不同错误按旧矩阵。WS 只有实际退避才不交接首次准入已读的后继帧。见 `TestCapacity*`。
 - **一次更正输入，不重放 400**：仅 REST → Codex Responses（含转换）可使用 SDK 的不透明更正能力。直连已开流时只认当跳 `streamReturn.correction`；调用期和其它路径只认最外层 `*attemptRetryFailure`，不沿错误链寻找。首个业务声明明确拒绝、未提交客户端、无用量/工具/输出、无硬钉或惩罚且预算足够时，`decideRecovery` 才可选 `recoveryRevised`。仅在此后由 SDK 对转换、策略之后的 `route.body` 生成副本，省略唯一命中历史 reasoning 项的 `encrypted_content`；不记录选择器、不改原体、身份或认证。`RevisedInput` 只标记已更正的原始 400（`upstream_responded`，非判死）；普通 `CanRetry` 不放行。
 - 流式未提交出口只在读后 `sdkbridge.ManagedWSBody(resp.Body)` 为真时信任 SDK 对此前消息的判定：本跳明确给出更正能力，才允许已核实的 `codex.response.metadata` 头前导。HTTP（含 426 和惰性 1009 回退）此前有任何数据仍否决更正，包括暂存或映射丢弃的帧。不能按配置的传输、TTFT 或 `Content` 推断资格；心跳、暂存溢出等已提交情形仍不更正。
@@ -939,7 +941,7 @@
       顺序释放暂存；未知字符串 type 仍算内容。回调内借用原字节，暂存必须复制。
     - **唯一提前配对入口** `eligibleResponsesOpening`：`codexDirectStreamPlan` 的 `holdPrelude`、
       本跳 `delivery.scope != nil`（与 quality 开关无关）、`UpstreamFace()==FaceSIWCPlatform` 和
-      读到候选后 `sdkbridge.ManagedWSBody(resp.Body)` 全部成立。读前的同名检查只决定连续写保护。
+      读到候选后 `sdkbridge.ManagedWSBody(resp.Body)` 全部成立。读前的同名检查只决定连续写保护和是否跟踪后端容量前缀，不授权提前展示或重试。
       不按 mapper、头、模板或预热推断；实际 POST、后端握手 426 回退、写前尺寸回退和首读 1009
       回退都不提前。`codexStreamSample.canOpen` 只用一次：首个非注释事件即消费，不能重启。
     - **配对**：允许若干无响应 ID 的 `codex.response.metadata` / `responsesapi.websocket_timing`，

@@ -68,15 +68,16 @@ type recoveryDecision struct {
 }
 
 // A2 must prove a fresh qualifying failure. It cannot correct the input,
-// retry a different failure, or start a second cycle. No read grants here.
+// retry a different failure, or start a second cycle. Only capacityRead can
+// carry the genuine TTFT of a verified, undisclosed source prefix.
 func orderedRecovery(in recoveryInput) recoveryDecision {
 	o, e := &in.outcome, &in.evidence
 	if in.capacityHop == orderedB || in.committed || in.canRevise || in.correctionUsed ||
 		e.invalidHint || o.AccountFatal || o.localPressure || o.localDelivery ||
-		o.Usage != (AttemptUsage{}) || o.Timing.TTFTMS != nil || !CanRetry(o.CallerCategory, *o) {
+		o.Usage != (AttemptUsage{}) || o.Timing.TTFTMS != nil && e.capacity != capacityRead || !CanRetry(o.CallerCategory, *o) {
 		return recoveryDecision{}
 	}
-	refused := e.capacity == capacityCall && o.HTTPStatus == http.StatusTooManyRequests && in.classified
+	refused := (e.capacity == capacityCall || e.capacity == capacityRead) && o.HTTPStatus == http.StatusTooManyRequests && in.classified
 	var d recoveryDecision
 	switch in.capacityHop {
 	case capacityIdle:

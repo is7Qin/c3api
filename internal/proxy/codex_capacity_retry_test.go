@@ -803,6 +803,9 @@ func TestCapacityWire(t *testing.T) {
 			{"create", [4]int{1, 1, 1, 0}, 1},
 		} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.phase, stream), func(t *testing.T) {
+				if tc.phase == "create" && stream {
+					tc.wire, tc.attempts = [4]int{2, 2, 2, 0}, 2 // one account, no B
+				}
 				var up *httptest.Server
 				var ws *codexWSUpstream
 				if tc.phase == "business1009" {

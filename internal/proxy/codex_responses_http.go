@@ -525,15 +525,22 @@ func codexReadAdvice(ctx context.Context, body io.ReadCloser, err error) sdkbrid
 	return sdkbridge.ResponsesReadAdvice(body, err, hostReadFailure)
 }
 
+// Both vetoes merge into an owned receipt. Only a capacity target must
+// also stop a standalone caller when there is no receipt to deliver.
+const (
+	vetoTurn uint8 = 1 << iota
+	vetoCapacity
+)
+
 // Retain only SDK facts on failure, never the relay's pooled event bytes.
 type codexStreamSample struct {
 	it, ot, cr, cc int64
 	ttft           *int64
 	counts         respStreamCounts
 	opening        responsesOpening
-	reviewable     bool // only while the whole pre-business prefix fits the original hold
-	reviewFrames   uint8
-	reviewBytes    uint32
+	reviewable     bool  // only while the whole pre-business prefix fits the original hold
+	prefixFrames   uint8 // SIWC review counts mapped bytes; backend retry counts source bytes
+	prefixBytes    uint32
 	inputReject    *sdkbridge.ResponsesRejection // frozen before draining the earlier business segment
 	quota          *sdkbridge.QuotaRejection
 	generated      bool // complete source answer, including a dropped mapping
@@ -543,7 +550,7 @@ type codexStreamSample struct {
 	terminal       codexStreamTerminal   // first nominated terminal, independent of mapper.Done
 	sourceTerminal domain.StreamTerminal // diagnostics also see frames intercepted before nomination
 	canConfirm     bool                  // an earlier refusal disarms review, not delivery
-	veto           bool
+	veto           uint8
 }
 
 // Count the mapped prefix, not the current queue. Publication never resets
@@ -555,17 +562,53 @@ func (s *codexStreamSample) reviewPrelude(info responsesFrameInfo, state sserela
 	if info.Content || info.Terminal {
 		s.reviewable = false // even a mapper omission cannot erase source evidence
 	} else if !state.Comment && !dropped {
-		s.reviewable = sserelay.FitsPrelude(int(s.reviewFrames), int(s.reviewBytes), n)
-		if s.reviewable {
-			s.reviewFrames++
-			s.reviewBytes += uint32(n)
-		}
+		s.reviewable = s.addPrefix(n)
+	}
+}
+
+func (s *codexStreamSample) addPrefix(n int) bool {
+	if !sserelay.FitsPrelude(int(s.prefixFrames), int(s.prefixBytes), n) {
+		return false
+	}
+	s.prefixFrames++
+	s.prefixBytes += uint32(n)
+	return true
+}
+
+// A mapper may consume an entire event without emitting any bytes. Inspect
+// candidates before conversion; direct delivery already does so in action.
+func (s *codexStreamSample) capacityPrelude(ev sserelay.Event, info responsesFrameInfo, state sserelay.FrameState, direct bool) {
+	if state.Residual || state.Pending || state.Comment || s.opening.stage == retryPaired ||
+		!info.Protocol && info.prelude != preludeCreated && info.prelude != preludeProgress || !s.addPrefix(len(ev.Raw)) {
+		s.opening.stage = openingOff
+	} else if !direct {
+		s.opening.inspect(ev, info)
+	}
+}
+
+func codexStreamFace(transport domain.CodexResponsesTransport, typ credential.Type) (face credential.Face, orderedWS bool) {
+	face = typ.UpstreamFace()
+	return face, face == credential.FaceCodexBackend && transport == domain.CodexResponsesTransportWS
+}
+
+// An in-band declaration is a veto only, never the SDK's direct read proof.
+func (s *codexStreamSample) vetoCapacityPayload(transport domain.CodexResponsesTransport, typ credential.Type, body io.ReadCloser, data []byte) {
+	// Recheck only on failure; capturing another flag grows every stream's callback.
+	_, selected := codexStreamFace(transport, typ)
+	if selected && sdkbridge.ManagedWSBody(body) && sdkbridge.ResponsesCapacityTarget(data) {
+		s.veto |= vetoCapacity
+	}
+}
+
+func (s *codexStreamSample) vetoTurnPayload(data []byte) {
+	if s.veto == 0 && sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data)) {
+		s.veto |= vetoTurn
 	}
 }
 
 func (s *codexStreamSample) observeError(ctx context.Context, p *Proxy, accountID int64, model string, backend bool, data []byte) {
 	if backend {
-		s.veto = s.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(data))
+		s.vetoTurnPayload(data)
 	}
 	if p.risk.CanObserve() {
 		p.riskHTTPCode(ctx, accountID, model, riskDeclaration(data, riskErrorFrame))
@@ -583,9 +626,10 @@ type codexReadEvidence struct {
 	refusal        sdkbridge.QuotaRejection
 	pressure       wsPressure
 	quotaEvent     bool // a complete SSE declaration, not a failed SDK Read
+	retrySource    capacitySource
 }
 
-func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response, result sserelay.RelayResult, out *sserelay.Output, delivery responseDelivery, backend, clientTerminal bool) codexReadEvidence {
+func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response, result sserelay.RelayResult, out *sserelay.Output, delivery responseDelivery, backend, orderedWS bool) codexReadEvidence {
 	e := codexReadEvidence{responseExitFacts: directResponseExit(out, result, delivery.scope)}
 	if e.err == nil || e.capacity {
 		return e // a local pending queue stop is never an SDK pressure or read event
@@ -595,20 +639,40 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 		e.verifiedReject, e.recognized = true, true
 		e.err, e.correction = newCodexInputRejection(*s.inputReject), s.inputReject.Correction
 	}
-	e.advice = codexReadAdvice(ctx, body, e.err)
 	// A heartbeat can mask an already consumed rejection. A writer, an
 	// unconsumed suffix or a foreign HTTP reader cannot establish one.
-	if sdkbridge.IsWSReadRejection(body, result.ReadErr) {
-		e.err = result.ReadErr
+	readRefusal := sdkbridge.IsWSReadRejection(body, result.ReadErr)
+	var status int
+	if readRefusal {
 		if sdkbridge.IsFatal(result.ReadErr) {
 			e.fatal = result.ReadErr
 		}
 		e.refusal = sdkbridge.ResponsesReadRejection(body, result.ReadErr)
 		// Unsafe alone vetoes disclosure. A lazy POST may establish a
 		// rejection too, but only an actual WS refusal owns the read budget.
-		status := statusOf(result.ReadErr)
+		status = statusOf(result.ReadErr)
 		e.recognized = e.fatal != nil || e.refusal.QuotaReason != "" || status >= 400 && status < 600
 		e.wsRefusal = e.recognized && sdkbridge.ManagedWSBody(body)
+		if orderedWS && e.wsRefusal && status == http.StatusTooManyRequests {
+			// Resolve the original read before marking, projection or any host
+			// veto. Only the SDK may refine its conservative turn prohibition.
+			d := sdkbridge.ResponsesCapacityRead(body, result.ReadErr)
+			switch d.Kind {
+			case sdkbridge.CapacityVeto:
+				s.veto |= vetoCapacity
+			case sdkbridge.CapacityOrdered:
+				e.retrySource, e.advice.NotBefore = capacityRead, d.NotBefore
+				e.advice.Forbidden = result.ReadMasked || e.state.WriteFailed || e.through || !s.opening.retryPossible() ||
+					e.fatal != nil || e.refusal != (sdkbridge.QuotaRejection{}) || s.generated || s.terminal.seen() || s.usageTaken ||
+					s.counts.imageCount() != 0 || s.counts.toolCounts().Total() != 0
+			}
+		}
+	}
+	if e.retrySource == capacityNone {
+		e.advice = codexReadAdvice(ctx, body, e.err)
+	}
+	if readRefusal {
+		e.err = result.ReadErr
 		if e.wsRefusal {
 			e.gatewayExpired = ctx.Err() != nil && errors.Is(context.Cause(ctx), errGatewayUpstreamTimeout)
 		} else if result.ReadMasked && e.refusal.QuotaReason != "" {
@@ -628,7 +692,7 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 				e.readErr = e.err
 			}
 		}
-		if result.Err == context.DeadlineExceeded && status == http.StatusTooManyRequests && e.refusal == (sdkbridge.QuotaRejection{}) {
+		if e.retrySource == capacityNone && result.Err == context.DeadlineExceeded && status == http.StatusTooManyRequests && e.refusal == (sdkbridge.QuotaRejection{}) {
 			// Restore the hint, never a grant to replay the masked failure.
 			e.advice.NotBefore = sdkbridge.ResponsesReadAdvice(body, result.ReadErr, true).NotBefore
 		}
@@ -651,10 +715,10 @@ func (s *codexStreamSample) freezeRead(ctx context.Context, resp *http.Response,
 	if e.correction.Available() && s.seenData && !sdkbridge.ManagedWSBody(body) {
 		e.correction = sdkbridge.InputCorrection{}
 	}
-	if pe, ok := e.err.(*sserelay.PayloadError); s.veto || ok && backend && e.recognized && sdkbridge.ResponsesPayloadVeto(pe.Code, pe.Type) {
+	if pe, ok := e.err.(*sserelay.PayloadError); s.veto != 0 || ok && backend && e.recognized && sdkbridge.ResponsesPayloadVeto(pe.Code, pe.Type) {
 		e.advice.Forbidden = true
 	}
-	if !e.recognized && !clientTerminal && (sdkbridge.IsWSBackpressure(e.err) || errors.Is(e.err, context.DeadlineExceeded) || e.state.WriteFailed) {
+	if !e.recognized && !e.through && (sdkbridge.IsWSBackpressure(e.err) || errors.Is(e.err, context.DeadlineExceeded) || e.state.WriteFailed) {
 		pressure := sdkbridge.ResponsesWSBodyBackpressure(body)
 		e.pressure = wsPressure{pressure.Reason, pressure.Wait}
 	}
@@ -673,6 +737,12 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 	}
 	ret := e.receipt(route)
 	e.advice.Forbidden = e.advice.Forbidden || ret.evidence.veto
+	if e.retrySource == capacityRead {
+		// A real refusal survives teardown. Permission to replace it does not
+		// survive a committed, expired or otherwise unavailable writer.
+		e.advice.Forbidden = e.advice.Forbidden || route != routeUncommitted || e.state.Delivery != sserelay.DeliveryNone ||
+			e.state.GuardUnreturned || e.gatewayExpired || e.verifiedReject || e.correction.Available()
+	}
 	if !direct {
 		// Conversions own their existing mapper/terminal and outer proof.
 		e.pressure.carry(ctx)
@@ -682,10 +752,15 @@ func (e *codexReadEvidence) returnFailure(ctx context.Context, delivery response
 			d.ensureHandoff().recognized = true
 		}
 		rb, err := codexAttemptFailure(e.err, e.advice, e.refusal)
-		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, capacityNone)
+		return e.status, rb, false, withCodexRecovery(ctx, delivery, err, e.advice, e.correction, e.retrySource)
 	}
 	ret.writeBlocked = ret.activeWrite() && (e.gatewayExpired || ctx.Err() != nil)
 	ret.evidence = retryEvidence(e.advice)
+	if e.retrySource == capacityRead {
+		deadline, ok := ctx.Deadline()
+		ret.evidence.capacity = capacityRead
+		ret.evidence.veto = ret.evidence.veto || delivery.scope == nil || delivery.isCommitted() || ctx.Err() != nil || ok && !time.Now().Before(deadline)
+	}
 	if route == routeUncommitted && !delivery.isCommitted() && !e.gatewayExpired && e.advice == (sdkbridge.RetryAdvice{}) {
 		ret.correction = e.correction
 	}
@@ -764,6 +839,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		return streamUpstreamStatus(statusOf(err)), upstreamBody(err), false, err
 	}
 	transport := sel.CodexResponsesTransport
+	face, orderedWS := codexStreamFace(transport, sel.CredentialType)
 	single := owner != nil && owner.handoff != nil && owner.handoff.singleSubmit
 	var resp *http.Response
 	if single {
@@ -796,7 +872,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		// normalization. In particular a prewarm without Unsent can only veto.
 		var capacity capacitySource
 		var decision sdkbridge.CapacityDecision
-		if transport == domain.CodexResponsesTransportWS && sel.CredentialType.UpstreamFace() == credential.FaceCodexBackend {
+		if orderedWS {
 			var fallback sdkbridge.WSFallbackEvent
 			if owner != nil {
 				fallback = owner.wsFallback
@@ -838,7 +914,8 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 		opts.WriteDeadline = check.Deadline()
 	}
 	// Inspect the actual stream before the first Read can switch to HTTP.
-	if sdkbridge.ManagedWSBody(resp.Body) {
+	managed := sdkbridge.ManagedWSBody(resp.Body)
+	if managed {
 		opts.WriteTimeout = managedWSWriteTimeout
 	}
 	out := newClientStreamOutput(w, r, plan.gw, p.cfg.StreamKeepaliveInterval, opts)
@@ -851,7 +928,9 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	direct := plan.holdPrelude
 	counts := &sample.counts
 	counts.imgOn = respImageDetectOn(sel)
-	face := sel.CredentialType.UpstreamFace()
+	if orderedWS && managed && owner != nil && !delivery.isCommitted() {
+		sample.opening.stage = retryCreated // recheck actual WS provenance on failure after any lazy fallback
+	}
 	sample.reviewable = p.siwcEligibility != nil && check == nil && delivery.scope != nil && face == credential.FaceSIWCPlatform
 	result := sserelay.RelayWithResult(ctx, w, resp.Body, sserelay.Config{
 		Output:   out,
@@ -869,6 +948,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 				sample.canConfirm = false
 			}
 			if info.FailureEvent {
+				sample.vetoCapacityPayload(sel.CodexResponsesTransport, sel.CredentialType, resp.Body, ev.Data)
 				// Only a complete event may authorize an input correction. A valid
 				// failure JSON at EOF still establishes quota without the blank line.
 				if !state.Residual {
@@ -888,7 +968,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 						return nil, sserelay.Drop, out.DrainFlush()
 					}
 					if face == credential.FaceCodexBackend && info.ErrorEvent {
-						sample.veto = sample.veto || sdkbridge.ResponsesPayloadVeto(errorPayloadSelectors(ev.Data))
+						sample.vetoTurnPayload(ev.Data)
 					}
 					// WriteError drains prior content after delivery has been frozen.
 					sample.quota = &q
@@ -898,11 +978,17 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			frame, drop := ev.Raw, false
 			if direct {
 				if pe := sserelay.AsPayloadError(ev); pe != nil {
+					if !info.FailureEvent {
+						sample.vetoCapacityPayload(sel.CodexResponsesTransport, sel.CredentialType, resp.Body, ev.Data)
+					}
 					if len(ev.Data) > 4<<10 { // relay omits selectors on large named errors
 						sample.observeError(ctx, p, sel.AccountID, reqModel, face == credential.FaceCodexBackend, ev.Data)
 					}
 					return nil, sserelay.Drop, &responseFrameFailure{pe, responsePayloadPublic(ev, pe, upstreamKeyOf(sel))}
 				}
+			}
+			if sample.opening.retryPossible() {
+				sample.capacityPrelude(ev, info, state, direct)
 			}
 			if mapper != nil {
 				frame, drop = mapper(ev)
@@ -982,7 +1068,7 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	})
 	// Both lanes require a flushed terminal, including any array delimiter.
 	clientTerminalSeen := result.Through
-	read := sample.freezeRead(ctx, resp, result, out, delivery, face == credential.FaceCodexBackend, clientTerminalSeen)
+	read := sample.freezeRead(ctx, resp, result, out, delivery, face == credential.FaceCodexBackend, orderedWS)
 	var closeLog truncationDiagnostic
 	var reviewSIWC bool
 	if direct {
@@ -1015,6 +1101,11 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 	}
 	source := sampleStreamSource(result, sample.sourceTerminal, resp.Body)
 	upstream.close()
+	// The pump may retire after queuing the refusal. This final fact vetoes
+	// replay only: it must not replace the consumed 429 with local pressure.
+	if read.retrySource == capacityRead && sdkbridge.ResponsesWSBodyBackpressure(resp.Body).Reason != "" {
+		read.advice.Forbidden = true
+	}
 	if read.fatal != nil {
 		p.codex.FatalPrepared(prep, read.fatal)
 	}
@@ -1087,7 +1178,13 @@ func (p *Proxy) streamCodexResponsesCore(ctx context.Context, w http.ResponseWri
 			if owner != nil && read.state.GuardUnreturned {
 				owner.ensureHandoff().guardUnreturned = true
 			}
-			return read.returnFailure(ctx, delivery, route, usage, ttft, direct)
+			code, rb, handled, cause := read.returnFailure(ctx, delivery, route, usage, ttft, direct)
+			if direct && owner == nil && (sample.veto&vetoCapacity != 0 || read.retrySource == capacityRead) {
+				// No receipt can be delivered. Preserve the stop on the outer
+				// error instead; never lend an unowned response a grant.
+				cause = withRetryAdvice(cause, sdkbridge.RetryAdvice{Forbidden: true})
+			}
+			return code, rb, handled, cause
 		}
 		canWrite := !sealed && exit == streamExitCommitted && !read.gatewayExpired && (!read.wsRefusal || ctx.Err() == nil)
 		if !sealed && !canWrite {
