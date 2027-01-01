@@ -179,6 +179,10 @@ var ownerSites = []ownerSite{
 		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "GetAccountWithTemplate", want: wantNotFound, singleRow: true,
 	},
 	{
+		id: "account_repo.ListAccountResources/sql", file: "account_repo.go", method: "ListAccountResources",
+		kind: kindRawSQL, witness: "supplier_user_id = $", entry: "ListAccountResources", want: wantEmptyList,
+	},
+	{
 		id: "account_repo.ListAccounts/ent", file: "account_repo.go", method: "ListAccounts",
 		kind: kindEntHelper, witness: "accountOwnerPred(", entry: "ListAccounts", want: wantEmptyList,
 	},
@@ -1417,6 +1421,30 @@ func fenceRows() []fenceRow {
 			},
 		},
 
+		{
+			label: "admin", site: "account_repo.ListAccountResources/sql", scope: asAdmin, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithExt(t, f.other.ID, "resource-admin")
+				rows, err := f.repos.ListAccountResources(ctx, []int64{a.ID})
+				return fenceOutcome{err: err, present: len(rows) == 1 && rows[a.ID].BindingID > 0}
+			},
+		},
+		{
+			label: "owner", site: "account_repo.ListAccountResources/sql", scope: asOwner, want: wantVisible,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithExt(t, f.owner.ID, "resource-owner")
+				rows, err := f.repos.ListAccountResources(ctx, []int64{a.ID, f.theirs.ID})
+				return fenceOutcome{err: err, present: len(rows) == 1 && rows[a.ID].BindingID > 0}
+			},
+		},
+		{
+			label: "foreign", site: "account_repo.ListAccountResources/sql", scope: asForeign, want: wantEmptyList,
+			run: func(t *testing.T, f *fenceFixture, ctx context.Context) fenceOutcome {
+				a := f.accountWithExt(t, f.other.ID, "resource-foreign")
+				rows, err := f.repos.ListAccountResources(ctx, []int64{a.ID})
+				return fenceOutcome{err: err, count: len(rows)}
+			},
+		},
 		// ---------- ListAccounts：列表 ⇒ 越域 = 空集 + 总数 0（不是错误） ----------
 		{
 			label: "admin", site: "account_repo.ListAccounts/ent", scope: asAdmin, want: wantVisible,

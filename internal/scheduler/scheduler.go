@@ -1090,12 +1090,14 @@ func (s *Scheduler) InvalidateAllSyncCtx(ctx context.Context) error {
 	return s.reload(ctx)
 }
 
-// RangeInFlightAccounts 只读已发布的本机账号正计数。按 ID 采样，跨组、跨出口不重复。
+// RangeInFlightAccounts 在同一已发布根分别采样普通账号与绑定的本机正计数，含排空中绑定。
 // 未发布静态视图返回 false；成功空载时 byID 是非 nil 空表。
-func (s *Scheduler) RangeInFlightAccounts(emit func(id, n int64)) bool {
-	return s.view.Load().rangeInFlight(func(id int64, _ admission.ResourceKey, n int64) {
-		if id != 0 { // v1 labels by account only; never use a binding as an account ID.
-			emit(id, n)
+func (s *Scheduler) RangeInFlightAccounts(account, binding func(id, n int64)) bool {
+	return s.view.Load().rangeInFlight(func(key admission.ResourceKey, n int64) {
+		if key.Kind == admission.BindingResource {
+			binding(key.ID, n)
+		} else {
+			account(key.ID, n)
 		}
 	})
 }

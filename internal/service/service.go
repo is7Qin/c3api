@@ -248,6 +248,7 @@ type AccountStore interface {
 	// 组装面；仓储实现已存在，接口此前未暴露）。越域/缺失 ⇒ repository.ErrNotFound。
 	GetAccountWithTemplate(ctx context.Context, id int64) (*domain.Account, error)
 	ListAccounts(ctx context.Context, q inputmodel.ListQuery) ([]*domain.Account, int64, error)
+	ListAccountResources(ctx context.Context, ids []int64) (map[int64]repository.AccountResource, error)
 	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
 	ReadAccountTerminations(ctx context.Context, ids []int64) ([]repository.AccountTermination, error)

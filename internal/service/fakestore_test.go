@@ -586,6 +586,11 @@ func fakeTermination(b repotest.Binding, tpl int64) repository.AccountTerminatio
 		CredentialType: b.CredentialType, Enabled: b.Enabled, Failed: b.Failed, FailureSource: b.FailureSource}
 }
 
+func (f *fakeStore) ListAccountResources(context.Context, []int64) (map[int64]repository.AccountResource, error) {
+	// Only PG fixtures support the cross-table, scoped page read.
+	return nil, repository.ErrNotFound
+}
+
 func (f *fakeStore) ReadAccountTerminations(ctx context.Context, ids []int64) ([]repository.AccountTermination, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

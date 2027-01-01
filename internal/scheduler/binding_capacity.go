@@ -5,14 +5,13 @@ import (
 	"reflect"
 
 	"github.com/is7qin/c3api/internal/admission"
-	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
 // Only a Responses template can own a binding. Legacy extension rows on
 // static templates do not change the ordinary account's resource.
 func accountResource(accountID int64, tpl *domain.Template, ext *domain.AccountExt) admission.ResourceKey {
-	if ext != nil && ext.BindingID != 0 && tpl != nil && credential.ChannelOf(tpl.CredentialType) != credential.ChannelStaticKey {
+	if ext != nil && ext.BindingID != 0 && tpl != nil && tpl.CredentialType.ValidAccountExt() {
 		return admission.ResourceKey{ID: ext.BindingID, Kind: admission.BindingResource}
 	}
 	return admission.ResourceKey{ID: accountID}

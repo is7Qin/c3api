@@ -22,7 +22,7 @@ func TestRangeInFlightAccounts(t *testing.T) {
 	sample := func(want ...[2]int64) bool {
 		t.Helper()
 		var got [][2]int64
-		ok := s.RangeInFlightAccounts(func(id, n int64) { got = append(got, [2]int64{id, n}) })
+		ok := s.RangeInFlightAccounts(func(id, n int64) { got = append(got, [2]int64{id, n}) }, func(int64, int64) { t.Fatal("unexpected binding") })
 		require.Equal(t, want, got)
 		return ok
 	}
@@ -71,28 +71,29 @@ func TestRangeInFlightAccountsBinding(t *testing.T) {
 	worker := AccConcSyncWorker{sched: s}
 	bound := concTarget{key: admission.ResourceKey{ID: reentryBinding, Kind: admission.BindingResource}, val: 1}
 	key := concTarget{key: admission.ResourceKey{ID: reentryBinding}, val: 1}
-	check := func(ids ...int64) {
+	check := func(want ...concTarget) {
 		t.Helper()
-		var got []int64
+		var got []concTarget
 		require.True(t, s.RangeInFlightAccounts(func(id, n int64) {
-			require.EqualValues(t, 1, n)
-			got = append(got, id)
+			got = append(got, concTarget{key: admission.ResourceKey{ID: id}, val: n})
+		}, func(id, n int64) {
+			got = append(got, concTarget{key: admission.ResourceKey{ID: id, Kind: admission.BindingResource}, val: n})
 		}))
-		require.ElementsMatch(t, ids, got, "v1 can only label a current receiver by A")
-		require.ElementsMatch(t, []concTarget{bound, key}, worker.collectAccounts(), "distinct resources, even in the gap")
+		require.ElementsMatch(t, want, got)
+		require.ElementsMatch(t, want, worker.collectAccounts(), "distinct resources, even in the gap")
 	}
-	check(41, reentryBinding)
+	check(bound, key)
 	m.set(10, []*domain.Account{ordinary})
 	m.set(20, nil)
 	require.NoError(t, s.reload(t.Context()))
 	s.compileOnce()
-	check(reentryBinding)
+	check(bound, key)
 	m.set(20, []*domain.Account{reentryAccount(42, 1)})
 	require.NoError(t, s.reload(t.Context()))
 	s.compileOnce()
-	check(42, reentryBinding)
+	check(bound, key)
 	old.Handle.Release()
-	require.Equal(t, []concTarget{key}, worker.collectAccounts())
+	check(key)
 }
 
 func BenchmarkInFlightAccounts(b *testing.B) {
@@ -108,7 +109,7 @@ func BenchmarkInFlightAccounts(b *testing.B) {
 			}
 			var total int64
 			for b.Loop() {
-				s.RangeInFlightAccounts(func(_, n int64) { total += n })
+				s.RangeInFlightAccounts(func(_, n int64) { total += n }, func(int64, int64) { b.Fatal("unexpected binding") })
 			}
 			require.Equal(b, int64(b.N*active), total)
 		})

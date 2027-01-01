@@ -137,6 +137,7 @@ var allowedServiceMethods = []string{
 	// GetAccountHealth 是调度器健康视图的只读投影（spec 2026-11-14 §3.2）：
 	// 不落库、不推进配置/身份代际——登记为读面。
 	"GetAccountHealth",
+	"GetAccountInflight", // 仅给已授权的当页视图投影计数，不改账号或共享观测。
 	"GetBalanceWarningThreshold",
 	"GetCode",
 	"GetCodeUses",

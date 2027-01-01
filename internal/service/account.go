@@ -452,15 +452,80 @@ func groupsOfPatch(p inputmodel.AccountPatch) []int64 {
 	return *p.GroupIDs
 }
 
-// AccountView 合并持久化账号与调度器的 EWMA、健康信息；并发由 handler 按页投影集群观测。
+// AccountView 合并持久化账号与调度器的 EWMA、健康信息；并发由 GetAccountInflight 按页投影集群观测。
 //
 // Health 是**冷却明细**（spec 2026-11-14 §3.2）：nil = 该账号无健康记录
 // （与「READY 但记录存在」区分——后者 State="ready"）。
 type AccountView struct {
 	*domain.Account
-	ErrRate  float64            `json:"err_rate"`
-	ErrCount int                `json:"err_count"`
-	Health   *AccountHealthView `json:"health"`
+	ErrRate     float64            `json:"err_rate"`
+	ErrCount    int                `json:"err_count"`
+	Health      *AccountHealthView `json:"health"`
+	Concurrency *int64             `json:"concurrency,omitempty"`
+}
+
+// GetAccountInflight projects only onto this request's authorized page. A
+// stale or failed second read must not affect the shared observation.
+func (s *Service) GetAccountInflight(ctx context.Context, rows []*AccountView, snap domain.InflightSnapshot) domain.InflightStatus {
+	var resources map[int64]repository.AccountResource
+	if snap.HasBindings() {
+		var ok bool
+		resources, ok = s.accountPageResources(ctx, rows)
+		if !ok {
+			snap = domain.InflightSnapshot{}
+		}
+	}
+	for _, row := range rows {
+		row.Concurrency = nil
+		var n int64
+		var known bool
+		if b := resources[row.ID].BindingID; b != 0 {
+			n, known = snap.BindingCount(b)
+		} else {
+			n, known = snap.AccountCount(row.ID)
+		}
+		if known {
+			row.Concurrency = new(n)
+		}
+	}
+	return snap.Status()
+}
+
+func (s *Service) accountPageResources(ctx context.Context, rows []*AccountView) (map[int64]repository.AccountResource, bool) {
+	needed := false
+	for _, row := range rows {
+		if row.Template == nil || row.Template.ID != row.TemplateID || row.Template.DeletedAt != nil || !row.Template.CredentialType.Valid() {
+			return nil, false
+		}
+		needed = needed || row.Template.CredentialType.ValidAccountExt()
+	}
+	if !needed {
+		return nil, true
+	}
+	ids := make([]int64, len(rows))
+	for i, row := range rows {
+		ids[i] = row.ID
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	resources, err := s.store.ListAccountResources(ctx, ids)
+	if err != nil || ctx.Err() != nil || len(resources) != len(rows) {
+		return nil, false
+	}
+	seen := make(map[int64]bool, len(rows))
+	for _, row := range rows {
+		r, ok := resources[row.ID]
+		if !ok || r.TemplateID != row.TemplateID || r.CredentialType != row.Template.CredentialType {
+			return nil, false
+		}
+		if b := r.BindingID; b != 0 {
+			if b < 0 || seen[b] || !r.CredentialType.ValidAccountExt() {
+				return nil, false
+			}
+			seen[b] = true
+		}
+	}
+	return resources, true
 }
 
 // AccountHealthView 账号级冷却明细（调度器健康投影的管理端副本）。

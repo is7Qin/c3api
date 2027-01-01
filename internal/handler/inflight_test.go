@@ -57,7 +57,7 @@ func TestPGInflightAccountScope(t *testing.T) {
 	require.NoError(t, repos.Accounts.FailAccountCAS(t.Context(), first.ID, first.IdentityRevision, first.FailureEpoch, domain.FailureSourceRule, at, diagnostic))
 	sched := stubSched{rt: []scheduler.AccountRuntime{{AccountID: first.ID, Concurrency: 4, ErrRate: 0.5, ErrCount: 3}}}
 	until := at.Add(2 * time.Second)
-	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, nil, map[int64]int64{first.ID: 7, foreign.ID: 13})
+	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, nil, map[int64]int64{first.ID: 7, foreign.ID: 13}, nil)
 	reads := 0
 	api, admin := overviewPGRouter(t, repos, sched, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot {
 		reads++
@@ -111,7 +111,7 @@ func TestPGInflightAccountScope(t *testing.T) {
 	require.Equal(t, new(0.5), own.Rows[0].ErrRate)
 	require.Equal(t, new(3), own.Rows[0].ErrCount)
 	require.Equal(t, new(8), own.Rows[0].MaxConcurrency)
-	snap = domain.NewInflightSnapshot(2, until, domain.InflightPartial, nil, map[int64]int64{first.ID: 2, foreign.ID: 13})
+	snap = domain.NewInflightSnapshot(2, until, domain.InflightPartial, nil, map[int64]int64{first.ID: 2, foreign.ID: 13}, nil)
 	var partial AccountListResponse
 	require.NoError(t, json.Unmarshal(page("").Body.Bytes(), &partial))
 	require.Equal(t, "partial", string(partial.InflightStatus))
@@ -126,7 +126,7 @@ func TestPGInflightAccountScope(t *testing.T) {
 	require.Equal(t, &last.ID, next.Rows[0].ID)
 	require.NotContains(t, w.Body.String(), `"concurrency"`)
 
-	snap = domain.NewInflightSnapshot(3, until, domain.InflightUnavailable, nil, nil)
+	snap = domain.NewInflightSnapshot(3, until, domain.InflightUnavailable, nil, nil, nil)
 	w = page("")
 	require.Contains(t, w.Body.String(), `"inflight_status":"unavailable"`)
 	require.NotContains(t, w.Body.String(), `"concurrency"`)

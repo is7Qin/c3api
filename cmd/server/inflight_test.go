@@ -134,7 +134,7 @@ func TestInflightWiring(t *testing.T) {
 		t.Helper()
 		require.NoError(t, p.observer.Start(ctx))
 		defer func() { require.NoError(t, p.observer.Close(ctx)) }() // 冻结首轮。
-		waitFlush(t, func() bool { return mr.Exists("c3api:inflight:v1:" + src) })
+		waitFlush(t, func() bool { return mr.Exists("c3api:inflight:v2:" + src) })
 	}
 	publish(a, "a")
 	publish(b, "b")

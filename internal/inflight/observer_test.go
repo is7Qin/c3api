@@ -28,7 +28,7 @@ func testRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
 
 func TestObserverPublish(t *testing.T) {
 	mr, rdb := testRedis(t)
-	const key = "c3api:inflight:v1:node-a"
+	const key = "c3api:inflight:v2:node-a"
 	n, ready := int64(2), true
 	users := func(emit func(id, n int64)) bool {
 		if n > 0 {
@@ -36,7 +36,7 @@ func TestObserverPublish(t *testing.T) {
 		}
 		return true
 	}
-	accounts := func(emit func(id, n int64)) bool {
+	accounts := func(emit, _ func(id, n int64)) bool {
 		if n > 0 {
 			emit(9, n+1)
 		}
@@ -50,7 +50,7 @@ func TestObserverPublish(t *testing.T) {
 	require.Equal(t, 6*time.Second, mr.TTL(key))
 	original, err := mr.Get(key)
 	require.NoError(t, err)
-	require.Equal(t, "\x07\x02\x00\x09\x03\x00", original)
+	require.Equal(t, "\x07\x02\x00\x01\x09\x03\x00", original)
 
 	mr.FastForward(2 * time.Second)
 	n, ready = 4, false
@@ -98,7 +98,7 @@ func TestObserverPublishLoop(t *testing.T) {
 			<-ctx.Done()
 			return ctx.Err()
 		}))
-		o := New(rdb, "node-a", testSource(), testSource(), nil, nil)
+		o := New(rdb, "node-a", testSource(), ordinary(testSource()), nil, nil)
 		signal, stop := context.WithCancel(t.Context())
 		require.NoError(t, o.Start(signal))
 		require.Error(t, o.Start(signal), "不能启动第二个发布循环")
@@ -121,7 +121,7 @@ func TestObserverPublishLoop(t *testing.T) {
 func TestObserverPublishClose(t *testing.T) {
 	mr, rdb := testRedis(t)
 	base := mr.CommandCount()
-	idle := New(rdb, "idle", testSource(), testSource(), nil, nil)
+	idle := New(rdb, "idle", testSource(), ordinary(testSource()), nil, nil)
 	require.NoError(t, idle.Close(t.Context()))
 	require.Error(t, idle.Start(t.Context()))
 
@@ -129,7 +129,7 @@ func TestObserverPublishClose(t *testing.T) {
 		// 本机采样尚未返回，Close 仍须尊重停机预算；迟到的报告不可再写。
 		release := make(chan struct{})
 		source := func(func(int64, int64)) bool { <-release; return true }
-		o := New(rdb, "busy", source, testSource(), nil, nil)
+		o := New(rdb, "busy", source, ordinary(testSource()), nil, nil)
 		require.NoError(t, o.Start(t.Context()))
 		synctest.Wait()
 		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -141,7 +141,7 @@ func TestObserverPublishClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// StartAll 后续 worker 失败时，回滚用的启动 ctx 没有停机期限。
 		source := func(func(int64, int64)) bool { <-time.After(2 * time.Second); return true }
-		o := New(rdb, "rollback", source, testSource(), nil, nil)
+		o := New(rdb, "rollback", source, ordinary(testSource()), nil, nil)
 		require.NoError(t, o.Start(t.Context()))
 		synctest.Wait()
 		start := time.Now()

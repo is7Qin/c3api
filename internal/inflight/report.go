@@ -9,73 +9,94 @@ import (
 	"math"
 )
 
-const maxReportBytes = 4 << 20
+const (
+	maxReportBytes = 4 << 20
+	accountTag     = 1
+	bindingTag     = 2
+)
 
-func reportKey(src string) string { return "c3api:inflight:v1:" + src }
+func reportKey(src string) string { return "c3api:inflight:v2:" + src }
 
-// Source 同步遍历一份本机视图，每个 ID 至多发一个正计数；false 表示尚未就绪。
+// Sources synchronously emit one positive count per local ID in each
+// namespace. False means not ready, never an empty sample.
 type Source func(emit func(id, n int64)) bool
+type AccountSource func(account, binding func(id, n int64)) bool
 
-// v1 先用户后账号，每段为 Uvarint (ID, 计数) 对，以单字节 0 结束。
-func encode(users, accounts Source) ([]byte, bool) {
+// v2 keeps the untagged user pairs, then prefixes each resource pair with
+// its namespace. Both sections end with a single zero byte.
+func encode(users Source, accounts AccountSource) ([]byte, bool) {
 	raw := make([]byte, 0, 512)
 	valid := true
-	emit := func(id, n int64) {
+	emit := func(tag byte, id, n int64) {
 		if !valid || id <= 0 || n <= 0 {
 			valid = false
 			return
 		}
-		var pair [2 * binary.MaxVarintLen64]byte
-		size := binary.PutUvarint(pair[:], uint64(id))
+		var pair [1 + 2*binary.MaxVarintLen64]byte
+		size := 0
+		if tag != 0 {
+			pair[0], size = tag, 1
+		}
+		size += binary.PutUvarint(pair[size:], uint64(id))
 		size += binary.PutUvarint(pair[size:], uint64(n))
-		if len(raw)+size >= maxReportBytes { // 至少还需一个结束符。
+		if len(raw)+size >= maxReportBytes { // reserve the terminator
 			valid = false
 			return
 		}
 		raw = append(raw, pair[:size]...)
 	}
-	for _, src := range [...]Source{users, accounts} {
-		if !src(emit) || !valid || len(raw) >= maxReportBytes {
-			return nil, false
-		}
-		raw = append(raw, 0)
+	if !users(func(id, n int64) { emit(0, id, n) }) || !valid {
+		return nil, false
 	}
-	return raw, true
+	raw = append(raw, 0)
+	if !accounts(func(id, n int64) { emit(accountTag, id, n) }, func(id, n int64) { emit(bindingTag, id, n) }) || !valid || len(raw) >= maxReportBytes {
+		return nil, false
+	}
+	return append(raw, 0), true
 }
 
-// decode 两段都完整且无尾随字节才交出私有 map，避免坏尾污染汇总。
-func decode(raw string) (users, accounts map[int64]int64, ok bool) {
+// decode publishes no maps until the last terminator is verified.
+func decode(raw string) (users, accounts, bindings map[int64]int64, ok bool) {
 	if len(raw) > maxReportBytes {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	buf := []byte(raw)
-	next := func() (int64, bool) {
+	positive := func() int64 {
 		v, size := binary.Uvarint(buf)
-		if size <= 0 || v > math.MaxInt64 || (size > 1 && buf[size-1] == 0) {
-			return 0, false // 截断、溢出或非最短编码（含多字节的 0）。
+		if size <= 0 || v > math.MaxInt64 || buf[size-1] == 0 {
+			return 0 // truncated, overflow, zero or overlong
 		}
 		buf = buf[size:]
-		return int64(v), true
+		return int64(v)
 	}
-	users, accounts = make(map[int64]int64), make(map[int64]int64)
-	for _, dst := range [...]map[int64]int64{users, accounts} {
-		for {
-			id, ok := next()
-			if !ok {
-				return nil, nil, false
+	users, accounts, bindings = make(map[int64]int64), make(map[int64]int64), make(map[int64]int64)
+	for section := range 2 {
+		for len(buf) > 0 && buf[0] != 0 {
+			dst := users
+			if section == 1 {
+				switch buf[0] {
+				case accountTag:
+					dst = accounts
+				case bindingTag:
+					dst = bindings
+				default:
+					return nil, nil, nil, false
+				}
+				buf = buf[1:]
 			}
-			if id == 0 {
-				break
-			}
-			n, ok := next()
-			if !ok || n == 0 || dst[id] != 0 {
-				return nil, nil, false
+			id, n := positive(), positive()
+			if id == 0 || n == 0 || dst[id] != 0 {
+				return nil, nil, nil, false
 			}
 			dst[id] = n
 		}
+		if len(buf) == 0 {
+			return nil, nil, nil, false
+		}
+		buf = buf[1:]
 	}
 	if len(buf) != 0 {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	return users, accounts, true
+	return users, accounts, bindings, true
 }

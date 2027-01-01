@@ -212,23 +212,23 @@ type concTarget struct {
 	val int64
 }
 
-// One published root, one receiver per resource. handoffBindings keeps
-// draining disjoint from byID; a drained resource has no account receiver.
-func (v *RoutingView) rangeInFlight(emit func(receiver int64, key admission.ResourceKey, n int64)) bool {
+// One published root, one sample per resource. handoffBindings keeps
+// draining disjoint from byID; reporting does not require a receiver.
+func (v *RoutingView) rangeInFlight(emit func(key admission.ResourceKey, n int64)) bool {
 	byID := v.byIDReadOnly()
 	if byID == nil {
 		return false
 	}
-	visit := func(receiver int64, c *accountCapacity) {
+	visit := func(c *accountCapacity) {
 		if n := c.concurrency.Load(); n > 0 {
-			emit(receiver, c.key, n)
+			emit(c.key, n)
 		}
 	}
-	for id, a := range byID {
-		visit(id, a.capacity)
+	for _, a := range byID {
+		visit(a.capacity)
 	}
 	for _, c := range v.static.draining {
-		visit(0, c)
+		visit(c)
 	}
 	return true
 }
@@ -239,7 +239,7 @@ func (w *AccConcSyncWorker) collectAccounts() []concTarget {
 		return nil
 	}
 	targets := make([]concTarget, 0, len(v.static.byID)+len(v.static.draining))
-	v.rangeInFlight(func(_ int64, key admission.ResourceKey, n int64) {
+	v.rangeInFlight(func(key admission.ResourceKey, n int64) {
 		targets = append(targets, concTarget{key: key, val: n})
 	})
 	return targets

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
@@ -311,6 +312,60 @@ func (r *AccountRepo) ListAccounts(ctx context.Context, q ListQuery) ([]*domain.
 		return nil, 0, err
 	}
 	return out, int64(total), nil
+}
+
+// AccountResource is a page-local proof, never an account or credential projection.
+type AccountResource struct {
+	TemplateID     int64
+	CredentialType credential.Type
+	BindingID      int64 `json:"-"` // zero for ordinary capacity, including legacy static extensions
+}
+
+// ListAccountResources rechecks the page's scope, liveness and template in
+// the same statement as ownership of the extension. Missing rows stay absent.
+func (r *Repository) ListAccountResources(ctx context.Context, ids []int64) (map[int64]AccountResource, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > 200 { // one account page (httpface.ClampLimit)
+		return nil, ErrInvalidInput
+	}
+	query := `SELECT a.id, a.template_id, t.credential_type, t.deleted_at IS NOT NULL, e.id, COALESCE(e.credential_type,'')
+		FROM accounts a JOIN templates t ON t.id=a.template_id
+		LEFT JOIN account_exts e ON e.account_id=a.id
+		WHERE a.deleted_at IS NULL AND a.id=ANY($1::bigint[])`
+	args := []any{ids}
+	if scope := domain.AccountScopeFrom(ctx); scope.Set {
+		query += ` AND a.supplier_user_id = $2`
+		args = append(args, scope.OwnerUID)
+	}
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]AccountResource, len(ids))
+	for rows.Next() {
+		var id int64
+		var resource AccountResource
+		var templateDeleted bool
+		var binding *int64
+		var extType credential.Type
+		if err := rows.Scan(&id, &resource.TemplateID, &resource.CredentialType, &templateDeleted, &binding, &extType); err != nil {
+			return nil, err
+		}
+		if _, duplicate := out[id]; duplicate || templateDeleted || !resource.CredentialType.Valid() {
+			return nil, ErrInvalidInput
+		}
+		if binding != nil && resource.CredentialType.ValidAccountExt() {
+			if *binding <= 0 || assertExtCredentialType(resource.CredentialType, extType) != nil {
+				return nil, ErrInvalidInput
+			}
+			resource.BindingID = *binding
+		}
+		out[id] = resource
+	}
+	return out, rows.Err()
 }
 
 // accountWithProxy 单读的出口展开包装（展开规则只有 expandProxies 一处）。
