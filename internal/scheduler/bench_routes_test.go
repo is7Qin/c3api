@@ -60,7 +60,7 @@ func BenchmarkBuildRoutesA3000M100(b *testing.B) {
 // 切片，叶构造（newSnapshotStatic，每叶 4.4–5.8 µs）与 attachCompilerFacts（持锁内
 // 5.1–5.8 ms）都在它之外 —— 这两个数字不被 U8 降低，所以"重建已 sub-ms"是错的。
 //
-//	after  = buildSnapshots（含新 buildRoutes）+ attachCompilerFacts
+//	after  = buildSnapshots（含新 buildRoutes）+ freezeAccounts
 //	before = 同上 + 把 routes 换成化石 buildRoutesReference 的结果（旧算法的重建级
 //	         上界，误差 = 新 buildRoutes 自身的 ~0.2 ms，占 before 的 <0.1%）
 func BenchmarkGroupRebuildA3000M100(b *testing.B) {
@@ -71,7 +71,7 @@ func BenchmarkGroupRebuildA3000M100(b *testing.B) {
 			groups, byID, err := buildSnapshots(byGroup, nil, testEgressPool, nil)
 			require.NoError(b, err)
 			routeBenchSink.groups = groups
-			routeBenchSink.facts = attachCompilerFacts(byID)
+			routeBenchSink.facts, _ = freezeAccounts(byID, nil)
 		}
 	})
 	b.Run("before/leaf+facts+buildRoutesReference", func(b *testing.B) {
@@ -79,7 +79,7 @@ func BenchmarkGroupRebuildA3000M100(b *testing.B) {
 		for b.Loop() {
 			groups, byID, err := buildSnapshots(byGroup, nil, testEgressPool, nil)
 			require.NoError(b, err)
-			facts := attachCompilerFacts(byID)
+			facts, _ := freezeAccounts(byID, nil)
 			for _, gs := range groups {
 				gs.routes = buildRoutesReference(gs.accounts)
 			}

@@ -515,8 +515,9 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim, samp
 	pools := s.buildIdentityPools(poolCtx, byID, oldByID, prevReg, reclaim)
 	cancelPool()
 	identitypool.CollectRetiredPools(prevReg, pools, reclaim.retireSink())
-	sv := newStaticView(groups, byID, pools)
-	receivers := s.acceptDispatch(sv, all, quotaBefore)
+	dispatch := s.beginDispatch(all)
+	sv := newStaticView(groups, byID, pools, &dispatch)
+	receivers := s.acceptDispatch(sv, all, quotaBefore, dispatch)
 	statuses.apply(byID)
 	if s.latch != nil {
 		for id, as := range byID {

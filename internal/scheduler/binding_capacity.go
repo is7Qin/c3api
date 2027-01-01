@@ -181,19 +181,16 @@ func (sv *StaticView) bindingCapacity(id int64) *accountCapacity {
 // Under publisher.mu, before staging. Only a freshly built leaf can need
 // rebinding: a reused leaf already has the working root's resource. Never
 // borrow runtime, routes or pools from an older publication.
-func (sv *StaticView) handoffBindings(pending *StaticView, current *RoutingView) {
+func (a *accountSnapshot) handoffBinding(id int64, pending *StaticView, current *RoutingView) {
 	if current == nil || current.static == nil {
 		return
 	}
-	published := current.static
-	for id, a := range sv.bindings {
-		capacity := pending.bindingCapacity(id)
-		if capacity == nil {
-			capacity = published.bindingCapacity(id)
-		}
-		if capacity != nil && capacity != a.capacity {
-			a.capacity = capacity
-		}
+	capacity := pending.bindingCapacity(id)
+	if capacity == nil {
+		capacity = current.static.bindingCapacity(id)
+	}
+	if capacity != nil && capacity != a.capacity {
+		a.capacity = capacity
 	}
 }
 

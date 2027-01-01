@@ -64,40 +64,53 @@ func (d dispatchAccount) accept(ch credential.Channel, proof quotaAccountProof, 
 	return d
 }
 
-// Publisher lock only, after both grouped and ungrouped parsing have succeeded.
+// Local to one freeze under publisher.mu; never retained by a static root.
 // Full scans replace the live set; a partial read can only supply positive facts.
-func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, before *healthView) []receiverUpdate {
-	// Resolve the final capacity before comparing limits. A reused leaf can
-	// come from an unpublished stage, so it needs the same check as a new one.
-	next.handoffBindings(s.publisher.pending, s.view.Load())
-	var receivers []receiverUpdate
-	previous := s.accounts.dispatch
-	current := previous
-	if all != nil && previous != nil {
-		current = make(map[int64]dispatchAccount, min(len(previous), len(all)))
+type groupedDispatch struct {
+	base, pending     *StaticView
+	published         *RoutingView
+	previous, current map[int64]dispatchAccount
+	full              bool
+	receivers         []receiverUpdate
+}
+
+func (s *Scheduler) beginDispatch(all []*domain.Account) groupedDispatch {
+	d := groupedDispatch{
+		base: s.publisher.targetLocked(), pending: s.publisher.pending, published: s.view.Load(),
+		previous: s.accounts.dispatch, current: s.accounts.dispatch, full: all != nil,
 	}
-	base := s.publisher.targetLocked()
-	for id, f := range next.facts {
-		c, limit := f.account.capacity, f.planKey.maxConcurrency
-		if c.availability.NeedsReceiver(limit) {
-			receivers = append(receivers, receiverUpdate{c, limit})
-		}
-		ch := credential.ChannelOf(f.planKey.credentialType)
-		if ch == credential.ChannelStaticKey {
-			continue
-		}
-		if current == nil {
-			current = make(map[int64]dispatchAccount)
-		}
-		if old, _ := base.Account(id); old == f.account {
-			// Never write even the same pointer to a reused published leaf.
-			if all != nil {
-				current[id] = previous[id]
-			}
-			continue
-		}
-		current[id] = previous[id].accept(ch, quotaProofOf(&f.static.acc, f.fingerprint), c.key, f.account)
+	if d.full && d.previous != nil {
+		d.current = make(map[int64]dispatchAccount, min(len(d.previous), len(all)))
 	}
+	return d
+}
+
+func (d *groupedDispatch) acceptGrouped(id int64, f *compilerAccountFacts, sameLeaf bool) {
+	// Even a reused pending leaf can differ from the installed receiver.
+	c, limit := f.account.capacity, f.planKey.maxConcurrency
+	if c.availability.NeedsReceiver(limit) {
+		d.receivers = append(d.receivers, receiverUpdate{c, limit})
+	}
+	ch := credential.ChannelOf(f.planKey.credentialType)
+	if ch == credential.ChannelStaticKey {
+		return
+	}
+	if d.current == nil {
+		d.current = make(map[int64]dispatchAccount)
+	}
+	if sameLeaf {
+		// Reusing a leaf, not a facts hit, is what forbids writing its permit.
+		if d.full {
+			d.current[id] = d.previous[id]
+		}
+		return
+	}
+	d.current[id] = d.previous[id].accept(ch, quotaProofOf(&f.static.acc, f.fingerprint), c.key, f.account)
+}
+
+// Only after all grouped owners and bindings are known can absence revoke.
+func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, before *healthView, d groupedDispatch) []receiverUpdate {
+	previous, current := d.previous, d.current
 	if all == nil {
 		// A loader without a universe can still prove a transfer on its
 		// full group scan. Absence alone never revokes a permit.
@@ -105,7 +118,7 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 			s.revokeDepartures(next, current, nil)
 		}
 		s.accounts.dispatch = current
-		return receivers
+		return d.receivers
 	}
 	present := observedQuotaAccounts(before)
 	ungrouped := make(map[int64]int64)
@@ -149,7 +162,7 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 	s.revokeDepartures(next, current, ungrouped)
 	s.accounts.dispatch = current
 	s.stageQuotaRetirement(before, present, next)
-	return receivers
+	return d.receivers
 }
 
 // The old A may still be present with incomplete evidence. A positive new

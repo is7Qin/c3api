@@ -51,7 +51,7 @@ func routeBenchProductionAccounts(accounts, templates int) []*domain.Account {
 
 // BenchmarkGroupRebuildProdT100A3000 / T89A3000 是 U22 的 before/after：
 //
-//	after  = buildSnapshots(..., 一张 reload 作用域的摘要表) + attachCompilerFacts
+//	after  = buildSnapshots(..., 一张 reload 作用域的摘要表) + freezeAccounts
 //	before = 同一条路径但传 nil（= 改动前的逐叶重算，逐字节同样的派生代码）
 //
 // 两条臂共用同一份夹具与同一段代码，唯一变量是缓存参数 ⇒ 差值就是本单元的全部
@@ -74,7 +74,7 @@ func benchmarkGroupRebuildProd(b *testing.B, accounts, templates int) {
 			groups, byID, err := buildSnapshots(byGroup, nil, testEgressPool, newTemplateDigestCache())
 			require.NoError(b, err)
 			routeBenchSink.groups = groups
-			routeBenchSink.facts = attachCompilerFacts(byID)
+			routeBenchSink.facts, _ = freezeAccounts(byID, nil)
 		}
 	})
 	b.Run("before/per-leaf-recompute", func(b *testing.B) {
@@ -83,7 +83,7 @@ func benchmarkGroupRebuildProd(b *testing.B, accounts, templates int) {
 			groups, byID, err := buildSnapshots(byGroup, nil, testEgressPool, nil)
 			require.NoError(b, err)
 			routeBenchSink.groups = groups
-			routeBenchSink.facts = attachCompilerFacts(byID)
+			routeBenchSink.facts, _ = freezeAccounts(byID, nil)
 		}
 	})
 }

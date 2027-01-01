@@ -217,8 +217,9 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	// 账号。从组里移除账号不是账号移除——它仍在全集里，资源保留；真正的删除由下一次
 	// 全量装载的全集差分发现（§3.3b-4）。
 	cfg := s.accounts.mergedLocked(byID, s.clientAccounts())
-	sv := newStaticView(m, byID, pools)
-	receivers := s.acceptDispatch(sv, nil, nil)
+	dispatch := s.beginDispatch(nil)
+	sv := newStaticView(m, byID, pools, &dispatch)
+	receivers := s.acceptDispatch(sv, nil, nil, dispatch)
 	statuses.apply(byID)
 	if base != nil {
 		sv.ungroupedQuota = base.ungroupedQuota
