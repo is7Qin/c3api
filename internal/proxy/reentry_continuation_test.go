@@ -79,7 +79,8 @@ func (h *reentryWrites) ProcessPipelineHook(next redis.ProcessPipelineHook) redi
 	})
 }
 
-func TestReentryContinuation(t *testing.T) {
+func reentryRedis(t *testing.T) (*redis.Client, *reentryWrites) {
+	t.Helper()
 	addr := os.Getenv("TEST_REENTRY_REDIS_ADDR")
 	if addr == "" {
 		t.Skip("requires dedicated empty loopback Redis 8")
@@ -109,6 +110,18 @@ func TestReentryContinuation(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, n)
 	})
+	return c, hook
+}
+
+func TestReentryBookOwner(t *testing.T) {
+	c, hook := reentryRedis(t)
+	checkBookOwnerMatrix(t, c, hook)
+	checkBookOwnerUpgrade(t, c)
+	t.Run("late_flush", func(t *testing.T) { checkBookOwnerLateFlush(t, c) })
+}
+
+func TestReentryContinuation(t *testing.T) {
+	c, hook := reentryRedis(t)
 	store, err := continuation.New(c, "cont-test-secret-0123456789")
 	require.NoError(t, err)
 	t.Run("hard_pin", func(t *testing.T) {
@@ -147,7 +160,7 @@ func TestReentryContinuation(t *testing.T) {
 				bindEgressLines(a, lines)
 				pool := testEgressPool(tr)
 				table := sdkbridge.NewBPSClientTable(pool)
-				rdb, err := redisx.Open(redisx.Options{Addr: addr})
+				rdb, err := redisx.Open(redisx.Options{Addr: c.Options().Addr})
 				require.True(t, err == nil)
 				t.Cleanup(func() { require.NoError(t, redisx.Close(rdb)) })
 				bps := sdkbridge.NewBPSWithTable(rdb, table, nil)

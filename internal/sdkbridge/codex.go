@@ -6,6 +6,7 @@ package sdkbridge
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1455,6 +1456,7 @@ func atUsable(cred *domain.AccountCredential) bool {
 //
 //	字段                  | 条目/Auth 重建 | 会话 ts（owner） | 会话/线程       | 说明
 //	--------------------- | ------------- | ---------------- | --------------- | ----
+//	网关账号 ID 变更       | 是（独立表项） | 是               | 取决于缓存域     | 同域可共享线程/轮次，但不能继承前任的 turn-state
 //	AT 换代（SDK 刷新）    | 是（凭摘要）   | 否               | 否              | 载荷摘要 credentialDigest 承载；零摘要 = **未知维度**（不触发重建，也不 shield 来源门，见 credSigReusable）
 //	RT 轮转（SDK / 管理面） | 是            | 否               | 否              | Auth 构造输入变了；上游对话身份未变
 //	PAT 变更              | 是            | 是               | 否              | PAT 既是秘密也是身份
@@ -1463,7 +1465,7 @@ func atUsable(cred *domain.AccountCredential) bool {
 //	出口 / 传输变更        | 否            | 否               | 否              | clientKey 层（出口 × 传输）
 //
 // 三套判据：credKey = Auth 构造输入（RT/PAT/上游账号 + 冻结的载荷摘要）；CredOwner =
-// 会话连续性身份（上游账号/PAT，**是 credKey 字段的子集**）；clientKey = 纯传输（出口/传输）。
+// 会话状态归属（网关账号 ID + 上游账号/PAT）；clientKey = 纯传输（出口/传输）。
 //
 // **AT 不是直接入键的字符串**，但"换代"仍然参与重建判定：承载它的是一枚随租借冻结的
 // 摘要（`domain.AccountCredential.CredentialDigest` = 调度器 `payloadDigest`，AT/RT/
@@ -1520,51 +1522,27 @@ func credSig(c *domain.AccountCredential) credKey {
 	}
 }
 
-// CredOwner 账号凭据的 **owner**（§3.2「凭据替换」的 ts 清空判据）——**条目构造期**
-// 的派生函数：entryFor 在建条目时把它写进 codexEntry.owner，请求准备阶段只读该字段
-// （Prepared.Owner）。**不要**在请求路径上对请求里的凭据快照重新散列——那会在"条目
-// 还没重建、凭据已经换了"的窗口里给出更新的 owner 与旧的 auth。
-//
-// 纯函数：不读缓存、不加锁、**零分配**（栈上两个累加器）。owner 只含**稳定身份标识**
-// ——CodexAccountID + PAT，**排除 AT 与 RT**：两者都会被 OAuth 刷新改写（RT 也会
-// 轮转），参与 owner 就等于每个刷新周期清一次该账号全部会话的 ts。会话的 ts 属于
-// 同一条上游对话；刷新只换令牌，不换对话身份。
-//
-// owner 的字段是 credKey 的**子集**：任何 owner 维度变化都会同时重建条目，因此
-// 冻结在条目上的 owner 恒等于当前凭据快照的 owner——结构上不存在"新 owner + 旧
-// auth"的分叉。installation 不属于此集合（会话身份配置，见字段矩阵）。
-//
-// 为什么非密码学哈希就够：比较是**账号内**的（会话池按账号建，owner 只和同一会话
-// 上一次对齐的值比），所以它只回答"这份凭据还是不是同一版"，跨账号碰撞在语义上
-// 无法发生；而"同一账号伪造自己凭据的碰撞"能拿到的只是自己那一条会话的旧 ts。
-// 逐字段喂入并夹一个分隔字节，避免 ("ab","c") 与 ("a","bc") 同值。
+// CredOwner 是共享会话中 turn-state 的归属标签，不授予访问权限。网关账号 ID 选表项，
+// 表项内上游账号与 PAT 参与 credKey；AT/RT 轮换不改变归属。只在 entryFor 冷建时与
+// Auth 一起冻结，热路径读 Prepared.Owner，不对请求快照重新散列。
 func CredOwner(cred *domain.AccountCredential) [16]byte {
-	const (
-		offsetA = 0xcbf29ce484222325 // FNV-1a 64 偏移基
-		offsetB = 0x9e3779b97f4a7c15 // 第二通道：不同初值，降低结构碰撞
-		prime   = 0x100000001b3
-	)
-	var out [16]byte
 	if cred == nil {
-		return out
+		return [16]byte{}
 	}
-	a, b := uint64(offsetA), uint64(offsetB)
-	mix := func(s string) {
-		for i := 0; i < len(s); i++ {
-			a = (a ^ uint64(s[i])) * prime
-			b = (b + uint64(s[i])) * prime
-			b ^= b >> 31
+	// 固定宽度账号 ID + 上游账号字节数明确两个变长字段的边界。分段写栈缓冲，长 PAT 也不分配。
+	var buf [sha256.BlockSize]byte
+	binary.LittleEndian.PutUint64(buf[:8], uint64(cred.AccountID))
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(len(cred.CodexAccountID)))
+	h := sha256.New()
+	h.Write(buf[:16])
+	for _, s := range [...]string{cred.CodexAccountID, cred.PATKey} {
+		for len(s) > 0 {
+			n := copy(buf[:], s)
+			h.Write(buf[:n])
+			s = s[n:]
 		}
-		a = (a ^ 0xff) * prime
-		b = (b + 0xff) * prime
 	}
-	// 字段顺序即语义：上游账号 → PAT（两者都在 credKey 里 ⇒ owner 与 auth 同版）。
-	for _, s := range [2]string{cred.CodexAccountID, cred.PATKey} {
-		mix(s)
-	}
-	binary.LittleEndian.PutUint64(out[0:8], a)
-	binary.LittleEndian.PutUint64(out[8:16], b)
-	return out
+	return [16]byte(h.Sum(buf[:0]))
 }
 
 // reportCredentialEvent 统一处理 SDK 判死回调、errors.As 补报和显式判死帧。

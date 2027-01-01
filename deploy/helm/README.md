@@ -95,6 +95,14 @@ concurrency key. **Never run old and new instances together.**
    Verify eligibility and enable each one explicitly; this quota rule does
    not apply to BPS.
 
+Codex accounts in a shared cache domain can keep the same thread and turn
+IDs, but a replacement account does not inherit the previous account's
+`turn-state` hint, even with identical credentials. Older hints cannot be
+attributed to a gateway account. After upgrade, even unchanged accounts in
+private domains may miss hints until they receive valid new ones. This can
+happen more than once and does not mean every `previous_response_id` will
+fail. Do not migrate or delete conversation records.
+
 **Rollback to 0027 is only for the same maintenance window.** Confirm no
 writes or traffic have resumed, drain and stop all processes again, then
 run `-migrate down -allow-destructive` once with the 0028 image. The runner

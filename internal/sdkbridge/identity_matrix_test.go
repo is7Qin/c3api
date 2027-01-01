@@ -11,6 +11,7 @@ package sdkbridge
 //
 //	字段                  | 条目/Auth 重建 | 会话 ts（owner） | 说明
 //	--------------------- | ------------- | ---------------- | ----
+//	网关账号 ID 变更       | 是            | 是               | 表项独立；共享会话不共享前任状态（TestReentryCodexOwnerBuckets）
 //	AT 换代（凭摘要）      | 是            | 否               | 载荷摘要 credentialDigest 承载（spec credential-rotation-propagation §N2）
 //	AT 换代（零摘要）      | 否            | 否               | 零值 = **未知维度**（§D4）：不触发重建，也不 shield 来源门
 //	RT 轮转               | 是            | 否               | Auth 构造输入变了
@@ -52,7 +53,7 @@ func TestIdentityMatrixATRotationReusesEntry(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Same(t, p1.entry, p2.entry, "零摘要 ⇒ 不重建条目（未知维度，不是另一份内容）")
-	require.Equal(t, p1.Owner(), p2.Owner(), "AT 换代不换 owner（会话 ts 不清）")
+	require.True(t, p1.Owner() == p2.Owner(), "AT 换代不换 owner（会话 ts 不清）")
 }
 
 // TestIdentityMatrixATRotationRebuildsEntryByDigest AT 换代由**随租借冻结的载荷
@@ -72,10 +73,9 @@ func TestIdentityMatrixATRotationRebuildsEntryByDigest(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotSame(t, p1.entry, p2.entry, "AT 换代（同 RT）⇒ 重建条目（摘要入 credKey）")
-	require.Equal(t, p1.Owner(), p2.Owner(), "owner 不含 AT/RT：同一条上游对话的会话 ts 不清")
+	require.True(t, p1.Owner() == p2.Owner(), "owner 不含 AT/RT：同一条上游对话的会话 ts 不清")
 	at, rt := p2.entry.rotationTokens()
-	require.Equal(t, "at-2", at, "新条目用 DB 新 AT 起步")
-	require.Equal(t, "rt-1", rt)
+	require.True(t, at == "at-2" && rt == "rt-1", "新条目用 DB 新 AT 起步，RT 不变")
 }
 
 // TestIdentityMatrixRTRotationRebuildsAuthKeepsOwner RT 是 Auth 构造输入：换 RT 重建
@@ -94,7 +94,7 @@ func TestIdentityMatrixRTRotationRebuildsAuthKeepsOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotSame(t, p1.entry, p2.entry, "RT 变化 ⇒ Auth 重建")
-	require.Equal(t, p1.Owner(), p2.Owner(), "RT 轮转不换对话身份（owner 不含 RT）")
+	require.True(t, p1.Owner() == p2.Owner(), "RT 轮转不换对话身份（owner 不含 RT）")
 	require.Same(t, p2.entry, a.clients.Get(7), "新条目成为当前版本")
 }
 
@@ -108,7 +108,7 @@ func TestIdentityMatrixPATRebuildsAuthAndOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotSame(t, p1.entry, p2.entry, "PAT 变化 ⇒ 重建")
-	require.NotEqual(t, p1.Owner(), p2.Owner(), "PAT 变化 ⇒ 换 owner（清 ts）")
+	require.True(t, p1.Owner() != p2.Owner(), "PAT 变化 ⇒ 换 owner（清 ts）")
 }
 
 // TestIdentityMatrixAccountIDRebindRebuildsAuthAndOwner 改绑上游账号：Auth 重建 +
@@ -126,7 +126,7 @@ func TestIdentityMatrixAccountIDRebindRebuildsAuthAndOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NotSame(t, p1.entry, p2.entry, "上游账号改绑 ⇒ 重建")
-	require.NotEqual(t, p1.Owner(), p2.Owner(), "上游账号改绑 ⇒ 换 owner（清 ts）")
+	require.True(t, p1.Owner() != p2.Owner(), "上游账号改绑 ⇒ 换 owner（清 ts）")
 }
 
 // TestIdentityMatrixInstallationKeepsEntryAndOwner installation 是**会话身份配置**：
@@ -144,7 +144,7 @@ func TestIdentityMatrixInstallationKeepsEntryAndOwner(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Same(t, p1.entry, p2.entry, "installation 不进 credKey（条目复用）")
-	require.Equal(t, p1.Owner(), p2.Owner(), "installation 不进 owner（会话层重建才是 ts 清空点）")
+	require.True(t, p1.Owner() == p2.Owner(), "installation 不进 owner（会话层重建才是 ts 清空点）")
 }
 
 // TestIdentityMatrixEgressOnlyChangesBucket 出口/传输只作用于 clientKey 层：条目与
@@ -167,6 +167,7 @@ func TestIdentityMatrixEgressOnlyChangesBucket(t *testing.T) {
 
 	require.NotSame(t, cA, cB, "换出口 ⇒ 换桶")
 	require.Same(t, p.entry, a.clients.Get(7), "条目不变（出口不进 credKey）")
+	require.True(t, p.Owner() == CredOwner(cred), "出口不改 owner")
 	require.Len(t, testEntryBuckets(a, p.entry), 2, "两个出口各一个桶，互不覆盖")
 
 	// 同出口再取一次命中同一个桶（身份维度不参与 clientKey）。
