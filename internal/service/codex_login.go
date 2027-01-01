@@ -12,7 +12,6 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	serviceerr "github.com/is7qin/c3api/internal/service/errors"
-	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // CodexLoginProvider implements one device-code request and one authorization
@@ -56,8 +55,7 @@ func (s *Service) StartDeviceLogin(ctx context.Context, provider domain.DeviceLo
 	}
 	code, err := p.StartDeviceFlow(ctx)
 	if err != nil {
-		s.log.Warn("device login: start flow failed", logx.Error(err))
-		// 上游细节只进日志：认证端点错误体可能含内部追踪串，不透给客户端。
+		s.log.Warn("device login: start flow failed")
 		return nil, fmt.Errorf("%w: 设备码申请失败（上游不可用）", serviceerr.ErrUpstream)
 	}
 	interval := int(code.Interval.Seconds())
@@ -76,7 +74,7 @@ func (s *Service) StartDeviceLogin(ctx context.Context, provider domain.DeviceLo
 func (s *Service) prepareLogin(ctx context.Context, groupID *int64, binding *domain.CodexImportConfig) (domain.CodexImportConfig, error) {
 	var cfg domain.CodexImportConfig
 	if groupID != nil {
-		if err := s.checkGroupsExist(ctx, []int64{*groupID}); err != nil {
+		if _, err := s.getGroupLive(ctx, *groupID); err != nil {
 			return cfg, err
 		}
 	}
@@ -126,7 +124,7 @@ func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.Devic
 	}
 	status, tokens, err := p.PollDeviceFlow(ctx, authID, userCode)
 	if err != nil {
-		s.log.Warn("device login: poll failed", logx.Error(err))
+		s.log.Warn("device login: poll failed")
 		return nil, fmt.Errorf("%w: 设备码轮询失败（上游不可用）", serviceerr.ErrUpstream)
 	}
 	switch status {
@@ -150,7 +148,7 @@ func (s *Service) CompleteDeviceLogin(ctx context.Context, provider domain.Devic
 // eligible under lock) cannot be fixed by resubmitting the same grant. Keep
 // preflight and callback errors at 400 and storage failures at 5xx.
 func loginImportError(err error) error {
-	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidInput) {
+	if errors.Is(err, ErrConflict) {
 		return fmt.Errorf("%w: 登录成功但账号写入失败——请在账号列表确认或重新登录", ErrConflict)
 	}
 	return err
@@ -168,19 +166,18 @@ func (s *Service) importOAuthLogin(ctx context.Context, tokens *domain.CodexLogi
 		row, err = newCodexOAuthRow(0, tokens.Email, tokens.AccountID, tokens.AccessToken, tokens.RefreshToken, tokens.ExpiresAt)
 	}
 	if err != nil {
-		s.log.Warn("device login: token bundle rejected", logx.Error(err))
-		// 校验文案是导入面词汇（codex_oauth_*）：对外给可操作提示，细节只进日志。
+		s.log.Warn("device login: token bundle rejected")
 		return nil, fmt.Errorf("%w: 登录响应凭据不完整，请重新登录", serviceerr.ErrUpstream)
 	}
 	// 代理已在上面（轮询前）校验过；这里只把同一份配置交给共享落库核心，
-	// 「仅新建行生效」的语义由 importCodexRow 承担（已存在账号只更新凭据列）。
+	// 「仅新建行生效」的语义由 importCodexRow 承担（存活账号只更新凭据列）。
 	outcomes := s.importCodexAccounts(ctx, []codexImportRow{row}, tplID, groupID, credType, cfg)
 	if len(outcomes) != 1 {
 		return nil, fmt.Errorf("service: 设备码登录落库结果缺失")
 	}
 	out := outcomes[0]
 	if out.Err != nil {
-		s.log.Warn("device login: import failed", logx.String("email", tokens.Email), logx.Error(out.Err))
+		s.log.Warn("device login: import failed")
 		return nil, loginImportError(out.Err)
 	}
 	return &domain.CodexLoginResult{

@@ -27,12 +27,13 @@ const (
 
 // Observer 周期发布本进程的完整采样，失败时旧值自然过期；集群观测独立按需读取。
 type Observer struct {
-	rdb             *redis.Client
-	src             string
-	users, accounts Source
-	members         func(context.Context, *redis.Client, time.Time) ([]string, error)
-	log             *logx.Logger
-	now             func() time.Time
+	rdb      *redis.Client
+	src      string
+	users    Source
+	accounts AccountSource
+	members  func(context.Context, *redis.Client, time.Time) ([]string, error)
+	log      *logx.Logger
+	now      func() time.Time
 
 	readGate chan struct{}
 	latest   atomic.Pointer[domain.InflightSnapshot]
@@ -45,7 +46,7 @@ type Observer struct {
 
 var _ worker.Worker = (*Observer)(nil)
 
-func New(rdb *redis.Client, src string, users, accounts Source, members func(context.Context, *redis.Client, time.Time) ([]string, error), log *logx.Logger) *Observer {
+func New(rdb *redis.Client, src string, users Source, accounts AccountSource, members func(context.Context, *redis.Client, time.Time) ([]string, error), log *logx.Logger) *Observer {
 	return &Observer{
 		rdb: rdb, src: src, users: users, accounts: accounts,
 		members: members, log: log, now: time.Now,

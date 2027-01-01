@@ -22,7 +22,7 @@ import (
 
 // AccountUsageCredential 账号 codex 凭据组装（纯数据面零上游调用）：
 // **单次** owner-scoped 读 `store.GetOwnedAccountCredential`——凭据列与父账号行的
-// `identity_revision` 在同一条 SQL（JOIN accounts）里读出，越域 / 账号缺失 / 无 ext
+// `identity_revision` 在同一条 SQL（JOIN accounts）里读出，越域 / 账号缺失或已删 / 无 ext
 // 行 ⇒ ErrNotFound（§2.5：归属谓词 AND 进同一条语句，不存在「先按 id 取行、再应用
 // 层比归属」）。调用方（handler fan-out）凭 nil/non-nil 分流：nil = 无上游能力
 // （null 快照），non-nil = 调 prober。
@@ -38,7 +38,7 @@ func (s *Service) AccountUsageCredential(ctx context.Context, accountID int64) (
 	cred, err := s.store.GetOwnedAccountCredential(ctx, accountID)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			return nil, nil // 越域 / 账号缺失 / api-key（无 ext 行）→ 无上游能力
+			return nil, nil // 越域 / 账号缺失或已删 / api-key（无 ext 行）→ 无上游能力
 		}
 		mapped := mapRepoErr(err)
 		// 非 ErrNotFound store 故障 → Warn + 透错（handler 侧记 null/null，

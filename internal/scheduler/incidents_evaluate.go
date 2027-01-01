@@ -186,15 +186,21 @@ type incidentEvalKey struct {
 // lane only (no lock); created in Scheduler.New.
 type incidentTracker struct {
 	states map[RouteRef]IncidentState
-	out    map[RouteRef]RouteIncident
 	active map[RouteRef]RouteIncident
 	keys   map[RouteRef]incidentEvalKey
+	staged []incidentUpdate // non-nil during one compile; one entry per changed vote
+}
+
+type incidentUpdate struct {
+	route RouteRef
+	key   incidentEvalKey
+	state IncidentState
+	mark  RouteIncident
 }
 
 func newIncidentTracker() *incidentTracker {
 	return &incidentTracker{
 		states: make(map[RouteRef]IncidentState),
-		out:    make(map[RouteRef]RouteIncident),
 		active: make(map[RouteRef]RouteIncident),
 		keys:   make(map[RouteRef]incidentEvalKey),
 	}
@@ -206,32 +212,44 @@ func (t *incidentTracker) evaluate(route RouteRef, vote incidentVote, minute int
 	}
 	key := incidentEvalKey{minute: minute, evidence: vote.evidence}
 	if prev, ok := t.keys[route]; ok && prev == key {
-		if last, ok := t.out[route]; ok {
-			return last
-		}
-		return RouteIncident{}
+		return t.active[route]
 	}
-	st := t.states[route]
-	nowActive := st.Update(vote.degraded)
-	t.states[route] = st
-	var res RouteIncident
-	if nowActive {
+	u := incidentUpdate{route: route, key: key, state: t.states[route]}
+	if u.state.Update(vote.degraded) {
 		if vote.degraded {
-			res = RouteIncident{
+			u.mark = RouteIncident{
 				Active: true, Kind: vote.kind,
 				Comparable: vote.comparable, Degraded: vote.degradedCount,
 				Domains: vote.domains, EvaluatedMinute: minute,
 			}
-			t.active[route] = res
-		} else if det, ok := t.active[route]; ok {
-			res = det // recovery streak: detection evidence stands until cleared
+		} else {
+			u.mark = t.active[route] // detection evidence stands until cleared
 		}
-	} else {
-		delete(t.active, route)
 	}
-	t.keys[route] = key
-	t.out[route] = res
-	return res
+	if t.staged != nil {
+		t.staged = append(t.staged, u)
+	} else {
+		t.apply(u)
+	}
+	return u.mark
+}
+
+func (t *incidentTracker) apply(u incidentUpdate) {
+	t.states[u.route] = u.state
+	t.keys[u.route] = u.key
+	if u.mark.Active {
+		t.active[u.route] = u.mark
+	} else {
+		delete(t.active, u.route)
+	}
+}
+
+func (t *incidentTracker) commitVotes() {
+	if t != nil {
+		for _, u := range t.staged {
+			t.apply(u)
+		}
+	}
 }
 
 // pruneAlive drops tracker entries for routes gone from a full compile.
@@ -243,7 +261,6 @@ func (t *incidentTracker) pruneAlive(keep map[RouteRef]*RouteDecision) {
 	for r := range t.states {
 		if _, ok := keep[r]; !ok {
 			delete(t.states, r)
-			delete(t.out, r)
 			delete(t.active, r)
 			delete(t.keys, r)
 		}
@@ -254,13 +271,7 @@ func (t *incidentTracker) activeCount() int {
 	if t == nil {
 		return 0
 	}
-	n := 0
-	for _, s := range t.states {
-		if s.Active {
-			n++
-		}
-	}
-	return n
+	return len(t.active)
 }
 
 // validateRouteIncident enforces the incident value contract: kind enum,

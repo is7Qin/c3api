@@ -215,7 +215,7 @@ func TestPGOverviewSummaryAndTrend(t *testing.T) {
 	}}
 	h, router := overviewPGRouter(t, repos, sched, OpsOptions{
 		Inflight: func(context.Context) domain.InflightSnapshot {
-			return domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, nil, map[int64]int64{1: 5, 2: 2})
+			return domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, nil, map[int64]int64{1: 5, 2: 2}, nil)
 		},
 		BillingAlerts: func() BillingAlerts { return BillingAlerts{LagMs: 12345, UnbilledRows: 123, QuarantinedRows: 2} },
 	})
@@ -381,7 +381,7 @@ func TestPGOverviewCacheHit(t *testing.T) {
 	)
 	cnt := &countingStore{Store: repos}
 	until := day0.Add(2 * time.Second)
-	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, nil, map[int64]int64{1: 7})
+	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, nil, map[int64]int64{1: 7}, nil)
 	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
 	h.now = func() time.Time { return day0 }
 
@@ -402,7 +402,7 @@ func TestPGOverviewCacheHit(t *testing.T) {
 		require.Zero(t, base.Accounts.Concurrency)
 		require.Empty(t, base.Accounts.InflightStatus)
 	}
-	snap = domain.NewInflightSnapshot(2, until, domain.InflightPartial, nil, map[int64]int64{1: 2})
+	snap = domain.NewInflightSnapshot(2, until, domain.InflightPartial, nil, map[int64]int64{1: 2}, nil)
 	w = router("GET", "/api/admin/overview")
 	var second OverviewResponse
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &second))
@@ -410,7 +410,7 @@ func TestPGOverviewCacheHit(t *testing.T) {
 	require.Equal(t, first.Summary.Requests, second.Summary.Requests)
 	require.Equal(t, int64(2), second.Accounts.Concurrency, "30s 内也要看到换代后的在途数")
 	require.Equal(t, "partial", string(second.Accounts.InflightStatus))
-	snap = domain.NewInflightSnapshot(3, until, domain.InflightUnavailable, nil, nil)
+	snap = domain.NewInflightSnapshot(3, until, domain.InflightUnavailable, nil, nil, nil)
 	w = router("GET", "/api/admin/overview")
 	require.Equal(t, http.StatusOK, w.Code)
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &second))
@@ -460,7 +460,7 @@ func TestPGUsersTopTopNOtherAndEmail(t *testing.T) {
 	seedUsersPG(t, repos, 4)
 	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 	// 两地第一名各 5，第二名同为用户 3；合并后 4+4 反超。99 不存在。
-	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 5, 2: 5, 3: 4 + 4, 4: 2, 99: 1}, nil)
+	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 5, 2: 5, 3: 4 + 4, 4: 2, 99: 1}, nil, nil)
 	var queried []int64
 	cnt := &countingStore{Store: repos, onEmail: func(ids []int64) { queried = ids }}
 	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
@@ -495,7 +495,7 @@ func TestPGUsersTopTopNOtherAndEmail(t *testing.T) {
 	for id := int64(1); id <= 101; id++ {
 		users[id] = 1
 	}
-	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, users, nil)
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, users, nil, nil)
 	for _, tc := range []struct {
 		query string
 		n     int
@@ -516,7 +516,7 @@ func TestPGUsersTopCacheHitAndEmpty(t *testing.T) {
 	seedUsersPG(t, repos, 3)
 	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 	until := now.Add(2 * time.Second)
-	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, map[int64]int64{1: 12, 2: 9, 3: 5}, nil)
+	snap := domain.NewInflightSnapshot(1, until, domain.InflightComplete, map[int64]int64{1: 12, 2: 9, 3: 5}, nil, nil)
 	cnt := &countingStore{Store: repos}
 	h, router := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot { return snap }})
 	h.now = func() time.Time { return now }
@@ -541,10 +541,10 @@ func TestPGUsersTopCacheHitAndEmpty(t *testing.T) {
 	w = router("GET", "/api/admin/users-top")
 	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, w.Body.String())
 	require.Equal(t, cached, h.usersTopCache.items)
-	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightUnavailable, nil, nil)
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightUnavailable, nil, nil, nil)
 	w = router("GET", "/api/admin/users-top")
 	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, w.Body.String())
-	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightComplete, nil, nil)
+	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightComplete, nil, nil, nil)
 	w = router("GET", "/api/admin/users-top")
 	require.JSONEq(t, `{"inflight_status":"complete","users":[],"other_concurrency":0}`, w.Body.String())
 	require.EqualValues(t, 1, cnt.emailCalls.Load(), "空榜不查邮箱")
@@ -563,7 +563,7 @@ func TestPGUsersTopSlowGeneration(t *testing.T) {
 		}
 	}}
 	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
-	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 4, 2: 3}, nil)
+	snap := domain.NewInflightSnapshot(1, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 4, 2: 3}, nil, nil)
 	reads := 0
 	h, get := overviewPGRouter(t, cnt, stubSched{}, OpsOptions{Inflight: func(context.Context) domain.InflightSnapshot {
 		reads++
@@ -579,7 +579,7 @@ func TestPGUsersTopSlowGeneration(t *testing.T) {
 		t.Fatal("old generation did not reach email lookup")
 	}
 	now = now.Add(9 * time.Second) // 旧请求仍在等邮箱，已超过 6s 报告 TTL + 2s 共享窗口。
-	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{2: 7}, nil)
+	snap = domain.NewInflightSnapshot(2, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{2: 7}, nil, nil)
 	current := get("GET", path)
 	require.NoError(t, barrier.Err(), "新代不等待旧代查询")
 	resume()
@@ -594,7 +594,7 @@ func TestPGUsersTopSlowGeneration(t *testing.T) {
 	// 新一轮读数到达时仅剩 500ms，即便没有其他请求换代，邮箱返回时也不能重新起算 TTL。
 	cached := maps.Clone(h.usersTopCache.items)
 	now = now.Add(2 * time.Second)
-	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{1: 5, 2: 4}, nil)
+	snap = domain.NewInflightSnapshot(3, now.Add(2*time.Second), domain.InflightPartial, map[int64]int64{1: 5, 2: 4}, nil, nil)
 	now = now.Add(1500 * time.Millisecond)
 	cnt.onEmail = func([]int64) { now = now.Add(500 * time.Millisecond) }
 	require.JSONEq(t, `{"inflight_status":"unavailable","users":[],"other_concurrency":0}`, get("GET", path).Body.String())
@@ -603,7 +603,7 @@ func TestPGUsersTopSlowGeneration(t *testing.T) {
 	require.EqualValues(t, 3, cnt.emailCalls.Load(), "不补查邮箱")
 
 	// 邮箱查询本身失败时，观测过期不能把原有服务错误吞成 200。
-	snap = domain.NewInflightSnapshot(4, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 1}, nil)
+	snap = domain.NewInflightSnapshot(4, now.Add(2*time.Second), domain.InflightComplete, map[int64]int64{1: 1}, nil, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cnt.onEmail = func([]int64) { now = now.Add(2 * time.Second); cancel() }

@@ -124,6 +124,7 @@ type AccountMutation struct {
 	appendadditional_proxy_ids     []int64
 	bps_auth_epoch                 *int64
 	addbps_auth_epoch              *int64
+	quota_unblocked_at_delete      *bool
 	clearedFields                  map[string]struct{}
 	template                       *int64
 	clearedtemplate                bool
@@ -1342,6 +1343,42 @@ func (m *AccountMutation) ResetBpsAuthEpoch() {
 	delete(m.clearedFields, account.FieldBpsAuthEpoch)
 }
 
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (m *AccountMutation) SetQuotaUnblockedAtDelete(b bool) {
+	m.quota_unblocked_at_delete = &b
+}
+
+// QuotaUnblockedAtDelete returns the value of the "quota_unblocked_at_delete" field in the mutation.
+func (m *AccountMutation) QuotaUnblockedAtDelete() (r bool, exists bool) {
+	v := m.quota_unblocked_at_delete
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldQuotaUnblockedAtDelete returns the old "quota_unblocked_at_delete" field's value of the Account entity.
+// If the Account object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *AccountMutation) OldQuotaUnblockedAtDelete(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldQuotaUnblockedAtDelete is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldQuotaUnblockedAtDelete requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldQuotaUnblockedAtDelete: %w", err)
+	}
+	return oldValue.QuotaUnblockedAtDelete, nil
+}
+
+// ResetQuotaUnblockedAtDelete resets all changes to the "quota_unblocked_at_delete" field.
+func (m *AccountMutation) ResetQuotaUnblockedAtDelete() {
+	m.quota_unblocked_at_delete = nil
+}
+
 // ClearTemplate clears the "template" edge to the Template entity.
 func (m *AccountMutation) ClearTemplate() {
 	m.clearedtemplate = true
@@ -1511,7 +1548,7 @@ func (m *AccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *AccountMutation) Fields() []string {
-	fields := make([]string, 0, 22)
+	fields := make([]string, 0, 23)
 	if m.name != nil {
 		fields = append(fields, account.FieldName)
 	}
@@ -1578,6 +1615,9 @@ func (m *AccountMutation) Fields() []string {
 	if m.bps_auth_epoch != nil {
 		fields = append(fields, account.FieldBpsAuthEpoch)
 	}
+	if m.quota_unblocked_at_delete != nil {
+		fields = append(fields, account.FieldQuotaUnblockedAtDelete)
+	}
 	return fields
 }
 
@@ -1630,6 +1670,8 @@ func (m *AccountMutation) Field(name string) (ent.Value, bool) {
 		return m.AdditionalProxyIds()
 	case account.FieldBpsAuthEpoch:
 		return m.BpsAuthEpoch()
+	case account.FieldQuotaUnblockedAtDelete:
+		return m.QuotaUnblockedAtDelete()
 	}
 	return nil, false
 }
@@ -1683,6 +1725,8 @@ func (m *AccountMutation) OldField(ctx context.Context, name string) (ent.Value,
 		return m.OldAdditionalProxyIds(ctx)
 	case account.FieldBpsAuthEpoch:
 		return m.OldBpsAuthEpoch(ctx)
+	case account.FieldQuotaUnblockedAtDelete:
+		return m.OldQuotaUnblockedAtDelete(ctx)
 	}
 	return nil, fmt.Errorf("unknown Account field %s", name)
 }
@@ -1845,6 +1889,13 @@ func (m *AccountMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetBpsAuthEpoch(v)
+		return nil
+	case account.FieldQuotaUnblockedAtDelete:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetQuotaUnblockedAtDelete(v)
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)
@@ -2122,6 +2173,9 @@ func (m *AccountMutation) ResetField(name string) error {
 		return nil
 	case account.FieldBpsAuthEpoch:
 		m.ResetBpsAuthEpoch()
+		return nil
+	case account.FieldQuotaUnblockedAtDelete:
+		m.ResetQuotaUnblockedAtDelete()
 		return nil
 	}
 	return fmt.Errorf("unknown Account field %s", name)

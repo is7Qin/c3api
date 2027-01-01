@@ -63,6 +63,8 @@ type Account struct {
 	AdditionalProxyIds []int64 `json:"additional_proxy_ids,omitempty"`
 	// BpsAuthEpoch holds the value of the "bps_auth_epoch" field.
 	BpsAuthEpoch *int64 `json:"bps_auth_epoch,omitempty"`
+	// QuotaUnblockedAtDelete holds the value of the "quota_unblocked_at_delete" field.
+	QuotaUnblockedAtDelete bool `json:"quota_unblocked_at_delete,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the AccountQuery when eager-loading is set.
 	Edges        AccountEdges `json:"edges"`
@@ -118,7 +120,7 @@ func (*Account) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case account.FieldAdditionalProxyIds:
 			values[i] = new([]byte)
-		case account.FieldEnabled:
+		case account.FieldEnabled, account.FieldQuotaUnblockedAtDelete:
 			values[i] = new(sql.NullBool)
 		case account.FieldID, account.FieldTemplateID, account.FieldMaxConcurrency, account.FieldFailureEpoch, account.FieldLifecycleRevision, account.FieldIdentityRevision, account.FieldUpstreamCostMultiplierBp, account.FieldSupplierUserID, account.FieldProxyID, account.FieldBpsAuthEpoch:
 			values[i] = new(sql.NullInt64)
@@ -291,6 +293,12 @@ func (_m *Account) assignValues(columns []string, values []any) error {
 				_m.BpsAuthEpoch = new(int64)
 				*_m.BpsAuthEpoch = value.Int64
 			}
+		case account.FieldQuotaUnblockedAtDelete:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field quota_unblocked_at_delete", values[i])
+			} else if value.Valid {
+				_m.QuotaUnblockedAtDelete = value.Bool
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -427,6 +435,9 @@ func (_m *Account) String() string {
 		builder.WriteString("bps_auth_epoch=")
 		builder.WriteString(fmt.Sprintf("%v", *v))
 	}
+	builder.WriteString(", ")
+	builder.WriteString("quota_unblocked_at_delete=")
+	builder.WriteString(fmt.Sprintf("%v", _m.QuotaUnblockedAtDelete))
 	builder.WriteByte(')')
 	return builder.String()
 }

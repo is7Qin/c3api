@@ -23,7 +23,8 @@ func TestSelect_TemplateBaseURLWithPathStillRoutes(t *testing.T) {
 
 	groups, byID, err := buildSnapshots(map[int64][]*domain.Account{1: {acc}}, nil, testEgressPool, nil)
 	require.NoError(t, err)
-	sv := &StaticView{groups: groups, byID: byID, facts: attachCompilerFacts(byID)}
+	facts, _ := freezeAccounts(byID, nil)
+	sv := &StaticView{groups: groups, byID: byID, facts: facts}
 	dec, err := NewRoutingCompiler().Compile(CompilerInputs{Static: sv})
 	require.NoError(t, err)
 

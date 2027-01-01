@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
 	"github.com/is7qin/c3api/internal/ent/account"
+	"github.com/is7qin/c3api/internal/ent/accountext"
 	"github.com/is7qin/c3api/internal/ent/group"
 	"github.com/is7qin/c3api/internal/ent/predicate"
 	"github.com/is7qin/c3api/internal/ent/proxy"
@@ -79,20 +81,10 @@ func (r *AccountRepo) FindMissingOwnedAccountID(ctx context.Context, ids []int64
 // 展开（`expandProxies`）；调用方看不见的代理不会出现，故 `ProxyID != nil` 而 `Proxy == nil`
 // 即「绑定缺失/不可见」。上层（handler）只投影这两个字段，不再重判可见性。
 func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*domain.Account, error) {
-	scope := domain.AccountScopeFrom(ctx)
-	if !scope.MatchesOwner(a.SupplierUserID) || (scope.Set && scope.OwnerUID <= 0) || a.SupplierUserID < 0 {
-		return nil, ErrInvalidInput
-	}
-	ids := a.ProxyIDs()
-	if _, err := domain.RequestedProxyIDs(nil, &ids); err != nil {
-		return nil, ErrInvalidInput
-	}
-	var row *ent.Account
+	var created *domain.Account
 	err := withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
-		if a.SupplierUserID > 0 {
-			if err := validateOwnershipTarget(ctx, driver, a.SupplierUserID); err != nil {
-				return err
-			}
+		if err := lockCreationOwner(ctx, driver, a.SupplierUserID); err != nil {
+			return err
 		}
 		if err := lockTemplateWrites(ctx, driver, []int64{a.TemplateID}); err != nil {
 			return err
@@ -101,7 +93,8 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 		if err != nil {
 			return err
 		}
-		if templates[a.TemplateID].CredentialType.IsBPS() {
+		tpl := templates[a.TemplateID]
+		if tpl.CredentialType.IsBPS() {
 			if _, inTx := r.driver.(*txDriver); !inTx {
 				return ErrProviderNotWired
 			}
@@ -109,63 +102,89 @@ func (r *AccountRepo) CreateAccount(ctx context.Context, a *domain.Account) (*do
 				return fmt.Errorf("%w: BPS accounts cannot use an upstream key", ErrInvalidInput)
 			}
 		}
-		if err := validateCodexAccountBaseURL(templates[a.TemplateID], a.BaseURL); err != nil {
-			return err
-		}
-		proxies, err := lockBindingProxies(ctx, client, ids)
-		if err != nil {
-			return err
-		}
-		if _, err := resolveProxyWrite(scope, a.SupplierUserID, nil, ids, false, proxies); err != nil {
-			return err
-		}
-		b := client.Account.Create().
-			SetName(a.Name).SetTemplateID(a.TemplateID).
-			SetNillableBaseURL(a.BaseURL).
-			SetUpstreamKey(a.UpstreamKey).
-			SetMaxConcurrency(a.MaxConcurrency).
-			SetEnabled(a.Enabled)
-		if a.FailureSource != nil {
-			b = b.SetFailureSource(*a.FailureSource)
-		}
-		if a.CacheDomain != nil {
-			b = b.SetCacheDomain(*a.CacheDomain)
-		}
-		// nil = 未显式提供 → 不写该列（落存储默认 ×1）；非 nil 精确落值——含 0（免费）。
-		if a.UpstreamCostMultiplierBp != nil {
-			b = b.SetUpstreamCostMultiplierBp(*a.UpstreamCostMultiplierBp)
-		}
-		if a.LifecycleRevision != 0 {
-			b = b.SetLifecycleRevision(a.LifecycleRevision)
-		}
-		// 归属（供应商面）：服务端钉死 JWT 本人（>0）；0/缺省 = 不写该列（落 NULL =
-		// 平台自有）。供应商面无法改写归属——字段不在 AccountConfigPatch 写面内。
-		if a.SupplierUserID > 0 {
-			b = b.SetSupplierUserID(a.SupplierUserID)
-		}
-		if len(ids) > 0 {
-			b.SetProxyID(ids[0]).SetAdditionalProxyIds(ids[1:])
-		}
-		// 身份纪元（K）按存在性写：缺省（0）= 不写 → 落 DB 默认 1（与
-		// LifecycleRevision 同款语义；§3.2 的创建默认由 service 收口显式给 1）。
-		if a.IdentityRevision != 0 {
-			b = b.SetIdentityRevision(a.IdentityRevision)
-		}
-		// 判决代际（E）**显式落 1**（不用存在性写）：新行初值恒 1 是本单的语义
-		// 前提（"从未判决"），靠列默认只是巧合——默认值一改、或某次迁移把
-		// DEFAULT 写成别的数，V5/V11 就会静默漂移而没有任何门禁红。
-		// 0 值入参（绝大多数调用方）同样落 1：E 是**系统生成**的只读事实，不是
-		// 可写声明表里的字段（domain.AccountFieldSpecs 没有它），调用方无权指定。
-		epoch := a.FailureEpoch
-		if epoch == 0 {
-			epoch = 1
-		}
-		b = b.SetFailureEpoch(epoch)
-		// Explicit enabled 落库：创建收口恒给出显式值（默认 true、显式 false
-		// 生效），零值不再静默转默认。
-		row, err = b.Save(ctx)
+		tr := AccountRepo{client: client, driver: driver}
+		created, err = tr.createAccountLocked(ctx, a, tpl)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func lockCreationOwner(ctx context.Context, driver dialect.Driver, uid int64) error {
+	scope := domain.AccountScopeFrom(ctx)
+	if !scope.MatchesOwner(uid) || (scope.Set && scope.OwnerUID <= 0) || uid < 0 {
+		return ErrInvalidInput
+	}
+	if uid > 0 {
+		return validateOwnershipTarget(ctx, driver, uid)
+	}
+	return nil
+}
+
+// The caller has already acquired the owner and template locks in this transaction.
+func (r *AccountRepo) createAccountLocked(ctx context.Context, a *domain.Account, tpl *domain.Template) (*domain.Account, error) {
+	scope := domain.AccountScopeFrom(ctx)
+	ids := a.ProxyIDs()
+	if _, err := domain.RequestedProxyIDs(nil, &ids); err != nil {
+		return nil, ErrInvalidInput
+	}
+	if err := validateCodexAccountBaseURL(tpl, a.BaseURL); err != nil {
+		return nil, err
+	}
+	proxies, err := lockBindingProxies(ctx, r.client, ids)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := resolveProxyWrite(scope, a.SupplierUserID, nil, ids, false, proxies); err != nil {
+		return nil, err
+	}
+	b := r.client.Account.Create().
+		SetName(a.Name).SetTemplateID(a.TemplateID).
+		SetNillableBaseURL(a.BaseURL).
+		SetUpstreamKey(a.UpstreamKey).
+		SetMaxConcurrency(a.MaxConcurrency).
+		SetEnabled(a.Enabled)
+	if a.FailureSource != nil {
+		b = b.SetFailureSource(*a.FailureSource)
+	}
+	if a.CacheDomain != nil {
+		b = b.SetCacheDomain(*a.CacheDomain)
+	}
+	// nil = 未显式提供 → 不写该列（落存储默认 ×1）；非 nil 精确落值——含 0（免费）。
+	if a.UpstreamCostMultiplierBp != nil {
+		b = b.SetUpstreamCostMultiplierBp(*a.UpstreamCostMultiplierBp)
+	}
+	if a.LifecycleRevision != 0 {
+		b = b.SetLifecycleRevision(a.LifecycleRevision)
+	}
+	// 归属（供应商面）：服务端钉死 JWT 本人（>0）；0/缺省 = 不写该列（落 NULL =
+	// 平台自有）。供应商面无法改写归属——字段不在 AccountConfigPatch 写面内。
+	if a.SupplierUserID > 0 {
+		b = b.SetSupplierUserID(a.SupplierUserID)
+	}
+	if len(ids) > 0 {
+		b.SetProxyID(ids[0]).SetAdditionalProxyIds(ids[1:])
+	}
+	// 身份纪元（K）按存在性写：缺省（0）= 不写 → 落 DB 默认 1（与
+	// LifecycleRevision 同款语义；§3.2 的创建默认由 service 收口显式给 1）。
+	if a.IdentityRevision != 0 {
+		b = b.SetIdentityRevision(a.IdentityRevision)
+	}
+	// 判决代际（E）**显式落 1**（不用存在性写）：新行初值恒 1 是本单的语义
+	// 前提（"从未判决"），靠列默认只是巧合——默认值一改、或某次迁移把
+	// DEFAULT 写成别的数，V5/V11 就会静默漂移而没有任何门禁红。
+	// 0 值入参（绝大多数调用方）同样落 1：E 是**系统生成**的只读事实，不是
+	// 可写声明表里的字段（domain.AccountFieldSpecs 没有它），调用方无权指定。
+	epoch := a.FailureEpoch
+	if epoch == 0 {
+		epoch = 1
+	}
+	b = b.SetFailureEpoch(epoch)
+	// Explicit enabled 落库：创建收口恒给出显式值（默认 true、显式 false
+	// 生效），零值不再静默转默认。
+	row, err := b.Save(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -191,16 +210,16 @@ func (r *AccountRepo) GetAccount(ctx context.Context, id int64) (*domain.Account
 	return r.accountWithProxy(ctx, toDomainAccount(row))
 }
 
-// 读契约（spec-proxy-pool §3.6，C2 之后由本层独占）：返回体的 `Proxy` 已按**调用方 scope**
-// 展开（`expandProxies`）；调用方看不见的代理不会出现，故 `ProxyID != nil` 而 `Proxy == nil`
-// 即「绑定缺失/不可见」。上层（handler）只投影这两个字段，不再重判可见性。
+// GetAccountWithTemplate 沿用 GetAccount 的出口展示契约。已删账号只返回历史和模板，
+// 不展开出口，不投影凭据。
 func (r *AccountRepo) GetAccountWithTemplate(ctx context.Context, id int64) (*domain.Account, error) {
-	row, err := r.client.Account.Query().
-		Where(account.IDEQ(id)).
-		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
+	owner := accountOwnerPred(domain.AccountScopeFrom(ctx))
+	// eager-load 是独立语句，取材料时再次核对存活与归属。
+	live := append(owner, account.DeletedAtIsNil())
+	row, err := r.client.Account.Query().Where(account.IDEQ(id)).Where(owner...).
 		WithTemplate(func(q *ent.TemplateQuery) {
 			q.WithExt(func(ext *ent.TemplateExtQuery) { ext.Select(templateext.FieldStripImageTools) })
-		}).WithExt().Only(ctx)
+		}).WithExt(func(q *ent.AccountExtQuery) { q.Where(accountext.HasAccountWith(live...)) }).Only(ctx)
 	if err != nil {
 		return nil, errMissingID(err, id)
 	}
@@ -221,7 +240,7 @@ func (r *AccountRepo) GetAccountWithTemplate(ctx context.Context, id int64) (*do
 // 失败）沿用旧 mapper 的语义——Ext = nil、不报错，让 rule_persist 之类的判决照常
 // 落库（spec 修正 4：错误面不许扩大）。
 func projectAccountExtEdge(d *domain.Account, row *ent.Account) (*domain.AccountExt, error) {
-	if row == nil || len(row.Edges.Ext) == 0 {
+	if row == nil || row.DeletedAt != nil || len(row.Edges.Ext) == 0 {
 		return nil, nil
 	}
 	e := row.Edges.Ext[0]
@@ -295,8 +314,67 @@ func (r *AccountRepo) ListAccounts(ctx context.Context, q ListQuery) ([]*domain.
 	return out, int64(total), nil
 }
 
+// AccountResource is a page-local proof, never an account or credential projection.
+type AccountResource struct {
+	TemplateID     int64
+	CredentialType credential.Type
+	BindingID      int64 `json:"-"` // zero for ordinary capacity, including legacy static extensions
+}
+
+// ListAccountResources rechecks the page's scope, liveness and template in
+// the same statement as ownership of the extension. Missing rows stay absent.
+func (r *Repository) ListAccountResources(ctx context.Context, ids []int64) (map[int64]AccountResource, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) > 200 { // one account page (httpface.ClampLimit)
+		return nil, ErrInvalidInput
+	}
+	query := `SELECT a.id, a.template_id, t.credential_type, t.deleted_at IS NOT NULL, e.id, COALESCE(e.credential_type,'')
+		FROM accounts a JOIN templates t ON t.id=a.template_id
+		LEFT JOIN account_exts e ON e.account_id=a.id
+		WHERE a.deleted_at IS NULL AND a.id=ANY($1::bigint[])`
+	args := []any{ids}
+	if scope := domain.AccountScopeFrom(ctx); scope.Set {
+		query += ` AND a.supplier_user_id = $2`
+		args = append(args, scope.OwnerUID)
+	}
+	rows := &entsql.Rows{}
+	if err := r.driver.Query(ctx, query, args, rows); err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]AccountResource, len(ids))
+	for rows.Next() {
+		var id int64
+		var resource AccountResource
+		var templateDeleted bool
+		var binding *int64
+		var extType credential.Type
+		if err := rows.Scan(&id, &resource.TemplateID, &resource.CredentialType, &templateDeleted, &binding, &extType); err != nil {
+			return nil, err
+		}
+		if _, duplicate := out[id]; duplicate || templateDeleted || !resource.CredentialType.Valid() {
+			return nil, ErrInvalidInput
+		}
+		if binding != nil && resource.CredentialType.ValidAccountExt() {
+			if *binding <= 0 || assertExtCredentialType(resource.CredentialType, extType) != nil {
+				return nil, ErrInvalidInput
+			}
+			resource.BindingID = *binding
+		}
+		out[id] = resource
+	}
+	return out, rows.Err()
+}
+
 // accountWithProxy 单读的出口展开包装（展开规则只有 expandProxies 一处）。
 func (r *AccountRepo) accountWithProxy(ctx context.Context, a *domain.Account) (*domain.Account, error) {
+	if a.DeletedAt != nil {
+		// 保留历史及原归属、代际，升级前残留的运行配置不再有效。
+		a.UpstreamKey = ""
+		return a, a.SetProxyIDs(nil)
+	}
 	if err := r.expandProxies(ctx, []*domain.Account{a}); err != nil {
 		return nil, err
 	}
@@ -360,48 +438,28 @@ func (r *AccountRepo) expandProxies(ctx context.Context, accs []*domain.Account)
 }
 
 func (r *AccountRepo) DeleteAccount(ctx context.Context, id int64) error {
-	// 作用域 AND 进 UPDATE 的 WHERE：越域 id ⇒ 0 行 ⇒ ErrNotFound/404。
-	n, err := r.client.Account.Update().Where(account.IDEQ(id)).Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).SetDeletedAt(time.Now()).Save(ctx)
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
-	}
-	return nil
+	return r.DeleteAccountsBatch(ctx, []int64{id})
 }
 
 // SetAccountGroups 替换账号的全部分组（替换语义：给定集合 = 账号全部分组；
-// 空数组 = 清空）。组 id 先做存在性校验（缺失 → ErrNotFound 含 id）；
-// 账号缺 id → ErrNotFound（errMissingID）。
+// 空数组 = 清空）。M2M 操作不一定更新父行，必须显式锁住同一存活且有权的账号，
+// 直至边变更提交。创建 / 导入经 txDriver 复用外层事务，不推进创建版本。
 func (r *AccountRepo) SetAccountGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
-	if len(groupIDs) > 0 {
-		if err := checkGroupExist(ctx, r.client.Group.Query, groupIDs); err != nil {
+	return withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
+		if err := lockLiveAccount(ctx, driver, accountID); err != nil {
 			return err
 		}
-	}
-	// 供应商面（作用域已注入）：作用域 AND 进 UPDATE 的 WHERE（越域 id ⇒ 0 行 ⇒
-	// ErrNotFound）；管理面（无作用域）保持既有 UpdateOneID 形态不变。
-	if sc := domain.AccountScopeFrom(ctx); sc.Set {
-		n, err := r.client.Account.Update().
-			Where(account.IDEQ(accountID)).
-			Where(account.SupplierUserID(sc.OwnerUID)).
-			ClearGroups().
-			AddGroupIDs(groupIDs...).
-			Save(ctx)
-		if err != nil {
-			return err
+		if len(groupIDs) > 0 {
+			if err := checkGroupExist(ctx, client.Group.Query, groupIDs); err != nil {
+				return err
+			}
 		}
-		if n == 0 {
-			return fmt.Errorf("%w: id=%d missing", ErrNotFound, accountID)
-		}
-		return nil
-	}
-	_, err := r.client.Account.UpdateOneID(accountID).
-		ClearGroups().
-		AddGroupIDs(groupIDs...).
-		Save(ctx)
-	return errMissingID(err, accountID)
+		return setAccountGroupsLocked(ctx, client, accountID, groupIDs)
+	})
+}
+
+func setAccountGroupsLocked(ctx context.Context, client *ent.Client, accountID int64, groupIDs []int64) error {
+	return client.Account.UpdateOneID(accountID).ClearGroups().AddGroupIDs(groupIDs...).Exec(ctx)
 }
 
 // GetAccountGroups 读取账号的全部分组 id（编辑回显专用端点数据源；
@@ -409,11 +467,15 @@ func (r *AccountRepo) SetAccountGroups(ctx context.Context, accountID int64, gro
 // 账号是否存在由调用方（service.GetAccountGroups 先 GetAccount）负责——
 // 本方法对不存在账号返回空集而非错误。
 func (r *AccountRepo) GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error) {
-	return r.client.Account.Query().
-		Where(account.ID(accountID)).
+	ids, err := r.client.Account.Query().
+		Where(account.ID(accountID), account.DeletedAtIsNil()).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		QueryGroups().
 		IDs(ctx)
+	if err == nil && ids == nil {
+		ids = []int64{}
+	}
+	return ids, err
 }
 
 // SetAccountFailed 幂等写账号失效（SDK 接入——统一失效回调处理链第一步）：
@@ -439,7 +501,7 @@ func (r *AccountRepo) GetAccountGroups(ctx context.Context, accountID int64) ([]
 // 同款审计性语义），只是不落任何字段。
 func (r *AccountRepo) SetAccountFailed(ctx context.Context, id int64, failedAt time.Time, reason string) error {
 	u := r.client.Account.Update().
-		Where(account.IDEQ(id), account.FailedAtIsNil()).
+		Where(account.IDEQ(id), account.DeletedAtIsNil(), account.FailedAtIsNil()).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		AddFailureEpoch(1).
 		SetFailedAt(failedAt)
@@ -466,7 +528,7 @@ var ErrStaleIdentityRevision = storeerr.ErrStaleIdentityRevision
 // FailAccountCAS 判决 fenced 失效：guard 判决身份 (K, E) 并原子推进 C 与 E，
 // 设置 failed_at/last_error/failure_source。
 //
-// **围栏有三个条件，职责不同**：
+// 只在作用域内存活父行上执行（含幂等回读），另有三个条件：
 //   - identity_revision = expectedIdentityRevision（K）：身份变了吗。只覆盖"换凭据"
 //     这一种作废；
 //   - failure_epoch = expectedFailureEpoch（E）：判决环境第几代。recover 成功会 +1，
@@ -490,7 +552,7 @@ var ErrStaleIdentityRevision = storeerr.ErrStaleIdentityRevision
 // 判决推过 / 跨来源顶替 / 缺行 / 回读故障——保守按 stale 处理）→ ErrStaleIdentityRevision。
 func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIdentityRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error {
 	u := r.client.Account.Update().
-		Where(account.IDEQ(id), account.IdentityRevisionEQ(expectedIdentityRevision),
+		Where(account.IDEQ(id), account.DeletedAtIsNil(), account.IdentityRevisionEQ(expectedIdentityRevision),
 			account.FailureEpochEQ(expectedFailureEpoch), account.FailedAtIsNil()).
 		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
 		AddLifecycleRevision(1).
@@ -507,11 +569,12 @@ func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIden
 	if n == 0 {
 		// 幂等守卫命中（同 K、同 E 落下的一格、同来源、已失效）→ 成功 no-op：
 		// 不推 C/E、不改写。其余一律 stale。
-		if fresh, gerr := r.GetAccount(ctx, id); gerr == nil && fresh != nil &&
-			fresh.FailedAt != nil &&
-			fresh.IdentityRevision == expectedIdentityRevision &&
-			fresh.FailureEpoch == expectedFailureEpoch+1 &&
-			fresh.FailureSource != nil && *fresh.FailureSource == source {
+		applied, err := r.client.Account.Query().
+			Where(account.IDEQ(id), account.DeletedAtIsNil(), account.FailedAtNotNil(),
+				account.IdentityRevisionEQ(expectedIdentityRevision), account.FailureEpochEQ(expectedFailureEpoch+1),
+				account.FailureSourceEQ(source)).
+			Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).Exist(ctx)
+		if err == nil && applied {
 			return nil
 		}
 		return fmt.Errorf("%w: id=%d expected identity revision %d failure epoch %d stale",
@@ -528,11 +591,11 @@ func (r *AccountRepo) FailAccountCAS(ctx context.Context, id int64, expectedIden
 // E 不进 guard：C 已是客户端 CAS 令牌（两个并发 recover 后者必然 stale）；E 是这里
 // **被推进**的量，把被写的量放进 guard 只会让语义更难读，没有额外保护。
 //
-// 0 行 → stale 或未失效（no-op 视为 stale）。
+// 0 行：同一存活与作用域谓词下仍存在才是 revision 冲突。
 func (r *AccountRepo) RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
-	n, err := r.client.Account.Update().
-		Where(account.IDEQ(id), account.LifecycleRevisionEQ(expectedRevision)).
-		Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).
+	live := append(accountOwnerPred(domain.AccountScopeFrom(ctx)), account.IDEQ(id), account.DeletedAtIsNil())
+	n, err := r.client.Account.Update().Where(live...).
+		Where(account.LifecycleRevisionEQ(expectedRevision)).
 		SetLifecycleRevision(expectedRevision + 1).
 		AddFailureEpoch(1).
 		ClearFailedAt().ClearLastError().ClearFailureSource().
@@ -541,6 +604,13 @@ func (r *AccountRepo) RecoverAccountCAS(ctx context.Context, id int64, expectedR
 		return err
 	}
 	if n == 0 {
+		present, err := r.client.Account.Query().Where(live...).Exist(ctx)
+		if err != nil {
+			return err
+		}
+		if !present {
+			return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
+		}
 		return fmt.Errorf("%w: id=%d expected revision %d stale", ErrStaleRevision, id, expectedRevision)
 	}
 	return nil

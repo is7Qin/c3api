@@ -6,6 +6,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -236,17 +237,24 @@ func (r *ProxyRepo) UpdateProxy(ctx context.Context, in ProxyUpdate) error {
 	return nil
 }
 
-type proxyReferences struct {
-	accounts, templates []int64
-	multi               bool
+type deletedProxyBinding struct {
+	owner int64
+	ids   []int64
 }
 
-// 包含软删账号和任一位置的引用。第二次扫描只能读，不能持代理锁补锁账号。
+type proxyReferences struct {
+	accounts, templates []int64
+	liveMulti           bool
+	deleted             []deletedProxyBinding
+}
+
+// 包含软删账号和任一位置的引用。第二次扫描只需复核 ID 集合，不能持代理锁补锁账号。
 func readProxyReferences(ctx context.Context, driver dialect.Driver, id int64, lock bool) (proxyReferences, error) {
-	query := `SELECT id, template_id, jsonb_array_length(additional_proxy_ids) > 0
-FROM accounts WHERE proxy_id = $1 OR additional_proxy_ids @> jsonb_build_array($1::bigint) ORDER BY id`
+	const from = ` FROM accounts WHERE proxy_id = $1 OR additional_proxy_ids @> jsonb_build_array($1::bigint) ORDER BY id`
+	query := `SELECT id` + from
 	if lock {
-		query += ` FOR UPDATE`
+		query = `SELECT id, template_id, deleted_at IS NULL AND jsonb_array_length(additional_proxy_ids) > 0,
+			COALESCE(supplier_user_id,0), CASE WHEN deleted_at IS NOT NULL THEN jsonb_build_array(proxy_id) || additional_proxy_ids END` + from + ` FOR UPDATE`
 	}
 	var refs proxyReferences
 	rows := &entsql.Rows{}
@@ -255,26 +263,44 @@ FROM accounts WHERE proxy_id = $1 OR additional_proxy_ids @> jsonb_build_array($
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var aid, tid int64
+		var aid, tid, owner int64
 		var multi bool
-		if err := rows.Scan(&aid, &tid, &multi); err != nil {
+		var old []byte
+		if !lock {
+			if err := rows.Scan(&aid); err != nil {
+				return refs, err
+			}
+			refs.accounts = append(refs.accounts, aid)
+			continue
+		}
+		if err := rows.Scan(&aid, &tid, &multi, &owner, &old); err != nil {
 			return refs, err
 		}
 		refs.accounts = append(refs.accounts, aid)
 		refs.templates = append(refs.templates, tid)
-		refs.multi = refs.multi || multi
+		refs.liveMulti = refs.liveMulti || multi
+		if old != nil {
+			var ids []int64
+			if err := json.Unmarshal(old, &ids); err != nil {
+				return refs, ErrConflict
+			}
+			if _, err := domain.RequestedProxyIDs(nil, &ids); err != nil {
+				return refs, ErrConflict
+			}
+			refs.deleted = append(refs.deleted, deletedProxyBinding{owner: owner, ids: ids})
+		}
 	}
 	return refs, rows.Err()
 }
 
 // DeleteProxy 与改绑同序锁账号、模板、代理。等待期间有新引用则回滚重算；
-// 多出口拒删，单出口仅解绑授权范围内的账号并推进 C/K，纯改线保留 BPS 持久代际。
+// 存活多出口拒删；旧账号必须能整组释放。纯改线推进 C/K，保留 BPS 持久代际。
 func (r *ProxyRepo) DeleteProxy(ctx context.Context, id int64) error {
 	scope := domain.AccountScopeFrom(ctx)
 	visible := func(client *ent.Client) *ent.ProxyQuery {
-		return client.Proxy.Query().Where(proxy.IDEQ(id), proxy.DeletedAtIsNil()).Where(proxyOwnerPred(scope)...)
+		return client.Proxy.Query().Where(proxy.DeletedAtIsNil()).Where(proxyOwnerPred(scope)...)
 	}
-	if _, err := visible(r.client).OnlyID(ctx); err != nil {
+	if _, err := visible(r.client).Where(proxy.IDEQ(id)).OnlyID(ctx); err != nil {
 		return errMissingID(err, id)
 	}
 	stale := errors.New("proxy references changed")
@@ -287,9 +313,25 @@ func (r *ProxyRepo) DeleteProxy(ctx context.Context, id int64) error {
 			if err := lockTemplateWrites(ctx, driver, locked.templates); err != nil {
 				return err
 			}
-			row, err := visible(client).Where(func(s *entsql.Selector) { s.ForUpdate() }).Only(ctx)
-			if err != nil {
-				return errMissingID(err, id)
+			// 只锁可见项并只取归属；任一旧绑定有不可见或缺失项，整笔拒绝。
+			ids := []int64{id}
+			for _, binding := range locked.deleted {
+				ids = append(ids, binding.ids...)
+			}
+			byID := make(map[int64]*ent.Proxy)
+			for _, chunk := range chunkIDs(sortedUniqueIDs(ids), inChunkSize) {
+				rows, err := visible(client).Where(proxy.IDIn(chunk...), func(s *entsql.Selector) { s.ForUpdate() }).
+					Order(ent.Asc(proxy.FieldID)).Select(proxy.FieldID, proxy.FieldOwnerUID).All(ctx)
+				if err != nil {
+					return err
+				}
+				for _, p := range rows {
+					byID[p.ID] = p
+				}
+			}
+			row := byID[id]
+			if row == nil {
+				return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
 			}
 			refs, err := readProxyReferences(ctx, driver, id, false)
 			if err != nil {
@@ -298,31 +340,39 @@ func (r *ProxyRepo) DeleteProxy(ctx context.Context, id int64) error {
 			if !slices.Equal(locked.accounts, refs.accounts) {
 				return stale
 			}
-			if refs.multi {
+			if locked.liveMulti {
 				return fmt.Errorf("%w: remove this proxy from multi-proxy accounts before deletion", ErrConflict)
+			}
+			for _, binding := range locked.deleted {
+				for _, pid := range binding.ids {
+					if p := byID[pid]; p == nil || !scope.CanBindProxy(p.OwnerUID, binding.owner) {
+						return fmt.Errorf("%w: proxy bindings cannot be released", ErrConflict)
+					}
+				}
 			}
 			now := time.Now()
 			if err := client.Proxy.UpdateOneID(id).SetDeletedAt(now).Exec(ctx); err != nil {
 				return errMissingID(err, id)
 			}
-			if len(refs.accounts) == 0 {
-				return nil
+			// 只更新第一轮已经锁定的账号；私池仍只解绑其主的账号。
+			for _, chunk := range chunkIDs(locked.accounts, inChunkSize) {
+				targets := entsql.Dialect(driver.Dialect()).Select().From(entsql.Table(account.Table))
+				account.IDIn(chunk...)(targets)
+				if row.OwnerUID != nil {
+					account.SupplierUserID(*row.OwnerUID)(targets)
+				}
+				u := entsql.Update(account.Table).FromSelect(targets).
+					SetNull(account.FieldProxyID).Set(account.FieldAdditionalProxyIds, "[]").Set(account.FieldUpdatedAt, now).
+					Add(account.FieldLifecycleRevision, 1).Add(account.FieldIdentityRevision, 1).
+					Set(account.FieldBpsAuthEpoch, entsql.ExprFunc(func(b *entsql.Builder) {
+						b.WriteString("CASE WHEN template_id IN (SELECT id FROM templates WHERE credential_type = ").
+							Arg(string(credential.TypeBPS)).WriteString(") THEN COALESCE(bps_auth_epoch, identity_revision) END")
+					}))
+				if _, err := execUpdate(ctx, driver, u); err != nil {
+					return err
+				}
 			}
-			// 私池只解绑其主的账号；平台池解绑全部。用单条更新避免逐账号往返。
-			targets := entsql.Dialect(driver.Dialect()).Select().From(entsql.Table(account.Table))
-			account.ProxyID(id)(targets)
-			if row.OwnerUID != nil {
-				account.SupplierUserID(*row.OwnerUID)(targets)
-			}
-			u := entsql.Update(account.Table).FromSelect(targets).
-				SetNull(account.FieldProxyID).Set(account.FieldUpdatedAt, now).
-				Add(account.FieldLifecycleRevision, 1).Add(account.FieldIdentityRevision, 1).
-				Set(account.FieldBpsAuthEpoch, entsql.ExprFunc(func(b *entsql.Builder) {
-					b.WriteString("CASE WHEN template_id IN (SELECT id FROM templates WHERE credential_type = ").
-						Arg(string(credential.TypeBPS)).WriteString(") THEN COALESCE(bps_auth_epoch, identity_revision) END")
-				}))
-			_, err = execUpdate(ctx, driver, u)
-			return err
+			return nil
 		})
 		if !errors.Is(err, stale) {
 			return err

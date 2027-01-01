@@ -64,24 +64,35 @@ func TestPGMultiProxySnapshotTransferRace(t *testing.T) {
 				_, err := r.UpdateAccountsBatch(ctx, []int64{id}, repository.AccountPatch{SupplierUserID: &owner, ProxyIDs: &[]int64{p, tail}})
 				require.NoError(t, err)
 			}
+			check := func(rows []*domain.Account, owner, tail, k int64) {
+				t.Helper()
+				require.Len(t, rows, 1)
+				got := rows[0]
+				require.Equal(t, owner, got.SupplierUserID)
+				require.Equal(t, []int64{p, tail}, got.ProxyIDs())
+				require.NotNil(t, got.Proxy)
+				require.Equal(t, p, got.Proxy.ID)
+				require.Nil(t, got.Proxy.OwnerUID)
+				require.Len(t, got.AdditionalProxies, 1)
+				require.NotNil(t, got.AdditionalProxies[0])
+				require.Equal(t, tail, got.AdditionalProxies[0].ID)
+				require.Equal(t, &owner, got.AdditionalProxies[0].OwnerUID)
+				require.Equal(t, k, got.IdentityRevision)
+				require.Equal(t, int64(7), got.BPSAuthEpoch)
+			}
+			// 转属在父行扫描后提交：本次仍是旧供应商与旧私池，下次才一起换新。
 			bind(a.ID, pa)
 			rows, err := loadAcrossProxyWrite(t, r, gid, mode == "full", func() { bind(b.ID, pb) })
-			require.ErrorIs(t, err, repository.ErrStaleRevision, "不能发布旧供应商与新私池的混合快照")
-			require.Nil(t, rows)
+			require.NoError(t, err)
+			check(rows, a.ID, pa, 8)
 			rows, err = loadProxySnapshot(ctx, r, gid, mode == "full")
 			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			require.Equal(t, b.ID, rows[0].SupplierUserID)
-			require.Equal(t, []int64{p, pb}, rows[0].ProxyIDs())
-			require.Len(t, rows[0].AdditionalProxies, 1)
-			require.NotNil(t, rows[0].AdditionalProxies[0])
-			require.Equal(t, &b.ID, rows[0].AdditionalProxies[0].OwnerUID)
-			require.Equal(t, int64(9), rows[0].IdentityRevision)
+			check(rows, b.ID, pb, 9)
 		})
 	}
 }
 
-// C 不变时仍须用凭据同一次扫描的出口和 K/E，不可丢弃同源投影。
+// 即使 C 不变，每次装载也只能得到同一版本的出口、K 与 BPS 凭据代际。
 func TestPGMultiProxyWriteSnapshotRace(t *testing.T) {
 	r := newPGReposShared(t)
 	ctx := t.Context()
@@ -91,20 +102,31 @@ func TestPGMultiProxyWriteSnapshotRace(t *testing.T) {
 	require.NoError(t, err)
 	c, err := r.Proxies.CreateProxy(ctx, createOf(domain.Proxy{Name: "c", Scheme: domain.ProxySchemeHTTP, Host: "c.example", Port: 3128, Enabled: true}))
 	require.NoError(t, err)
+	check := func(rows []*domain.Account, first, tail, k, epoch int64) {
+		t.Helper()
+		require.Len(t, rows, 1)
+		got := rows[0]
+		require.Equal(t, k, got.IdentityRevision)
+		require.Equal(t, epoch, got.BPSAuthEpoch)
+		require.Equal(t, []int64{first, tail}, got.ProxyIDs())
+		require.NotNil(t, got.Proxy)
+		require.Equal(t, first, got.Proxy.ID)
+		require.Nil(t, got.Proxy.OwnerUID)
+		require.Len(t, got.AdditionalProxies, 1)
+		require.NotNil(t, got.AdditionalProxies[0])
+		require.Equal(t, tail, got.AdditionalProxies[0].ID)
+		require.Nil(t, got.AdditionalProxies[0].OwnerUID)
+	}
 	for _, full := range []bool{true, false} {
 		require.NoError(t, r.Client.Account.UpdateOneID(id).SetProxyID(a).SetAdditionalProxyIds([]int64{b}).SetIdentityRevision(7).ClearBpsAuthEpoch().Exec(ctx))
 		rows, err := loadAcrossProxyWrite(t, r, gid, full, func() {
 			require.NoError(t, r.Client.Account.UpdateOneID(id).SetProxyID(b).SetAdditionalProxyIds([]int64{c}).SetIdentityRevision(8).SetBpsAuthEpoch(7).Exec(ctx))
 		})
 		require.NoError(t, err)
-		require.Len(t, rows, 1)
-		got := rows[0]
-		require.Equal(t, int64(8), got.IdentityRevision)
-		require.Equal(t, []int64{b, c}, got.ProxyIDs(), "old exits must never be paired with the new K")
-		require.Equal(t, int64(7), got.BPSAuthEpoch)
-		require.Equal(t, b, got.Proxy.ID)
-		require.Len(t, got.AdditionalProxies, 1)
-		require.Equal(t, c, got.AdditionalProxies[0].ID)
+		check(rows, a, b, 7, 0) // NULL 在装载投影中仍为 0。
+		rows, err = loadProxySnapshot(ctx, r, gid, full)
+		require.NoError(t, err)
+		check(rows, b, c, 8, 7)
 	}
 }
 

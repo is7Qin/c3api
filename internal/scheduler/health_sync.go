@@ -160,6 +160,18 @@ func (s *healthSweep) observeClear(accountID int64, raw any, quota bool) error {
 	return nil
 }
 
+func observedQuota(raw any, generation int64) (*quotaRecord, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	text, _ := raw.(string)
+	record, err := parseQuotaRecord(text)
+	if err != nil || record.Generation > generation {
+		return nil, errors.New("health: invalid quota record")
+	}
+	return &record, nil
+}
+
 func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 	f := &s.facts[i]
 	key := f.entry.Key
@@ -174,15 +186,12 @@ func (s *healthSweep) observe(i int, raw any, cleanup bool) error {
 		if err := s.observeClear(key.AccountID, row[9], true); err != nil {
 			return err
 		}
-		f.quotaObserved, f.quota, f.quotaRaw = s.cursor.gen, nil, ""
-		if row[8] != nil {
-			f.quotaRaw, _ = row[8].(string)
-			record, err := parseQuotaRecord(f.quotaRaw)
-			if err != nil || record.Generation > s.cursor.gen {
-				return errors.New("health: invalid quota record")
-			}
-			f.quota = &record
+		q, err := observedQuota(row[8], s.cursor.gen)
+		if err != nil {
+			return err
 		}
+		f.quotaObserved, f.quota = s.cursor.gen, q
+		f.quotaRaw, _ = row[8].(string)
 	} else if !ok || len(row) != 8 || key.Quality == "*" {
 		return errors.New("health: invalid batch row")
 	}
@@ -483,6 +492,18 @@ func (h *RuntimeHealth) clearHealthOrphans(ctx context.Context, s *healthSweep) 
 	return clears, nil
 }
 
+// A verified account clear strictly follows the quota it supersedes. The
+// same generation cannot describe both mutations.
+func (q *quotaRecord) clearedBy(generation int64) (bool, error) {
+	if q == nil {
+		return false, nil
+	}
+	if q.Generation == generation {
+		return false, errors.New("health: quota record conflicts with account clear")
+	}
+	return q.Generation < generation, nil
+}
+
 func (h *RuntimeHealth) clearQuotaOrphans(ctx context.Context, s *healthSweep) error {
 	if len(s.quotaClears) == 0 {
 		return nil
@@ -491,13 +512,14 @@ func (h *RuntimeHealth) clearQuotaOrphans(ctx context.Context, s *healthSweep) e
 	for i := range s.facts {
 		f := &s.facts[i]
 		clear := s.quotaClears[f.entry.Key.AccountID]
-		if f.quota == nil || clear.token != s.start.token || clear.gen > s.cursor.gen {
+		if clear.token != s.start.token || clear.gen > s.cursor.gen {
 			continue
 		}
-		if f.quota.Generation == clear.gen {
-			return errors.New("health: quota record conflicts with account clear")
+		cleared, err := f.quota.clearedBy(clear.gen)
+		if err != nil {
+			return err
 		}
-		if f.quota.Generation < clear.gen {
+		if cleared {
 			ids = append(ids, i)
 		}
 	}

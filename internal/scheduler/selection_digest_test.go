@@ -5,7 +5,6 @@
 package scheduler
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -99,6 +98,7 @@ func TestSelectionResourceGeneration(t *testing.T) {
 	cfg := testCfg()
 	table := newRecordingResources(99)
 	cfg.ClientResources = table
+	cfg.StalenessProbe = &fakeStalenessSource{snap: domain.CompileStaleness{Accounts: 1, Groups: 1, Templates: 1, Memberships: 1, Exts: 1}}
 	s := newSchedWithCfg(t, cfg, loader)
 	first := table.batch(0)
 	old := reserve(s)
@@ -107,8 +107,6 @@ func TestSelectionResourceGeneration(t *testing.T) {
 	pending := bindStalePlan(t, s, route, "before-resource-reload")
 
 	// 组更新已签发、路由未发布：旧视图仍旧。静默回收再取号，不得覆盖待发布的版本。
-	c := loader.probeCounts()
-	s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
 	rotateTokenKNeutral(loader, "at-new", "rt")
 	s.InvalidateAccount(1)
 	restored := table.batch(1)

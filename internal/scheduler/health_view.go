@@ -192,6 +192,13 @@ func (e *healthEdit) clearAccounts(clears map[int64]healthStamp) {
 	e.applyClears(clears, ordinaryClear)
 }
 
+// Only a marker verified against the current token and counter can bridge
+// runs. A late clear receipt cannot.
+func (stamp healthStamp) clearsQuota(prior healthStamp, current healthEpoch, source healthClearSource) bool {
+	ordered := stamp.healthEpoch == prior.healthEpoch || (source == quotaClearSweep && stamp.token == prior.token)
+	return (stamp.healthEpoch == current && prior.healthEpoch != current) || (ordered && stamp.gen > prior.gen)
+}
+
 // The durable quota watermark does not extend the ordinary 30s tombstone.
 func (e *healthEdit) applyClears(clears map[int64]healthStamp, source healthClearSource) {
 	var visited [256]bool
@@ -228,14 +235,8 @@ func (e *healthEdit) applyClears(clears map[int64]healthStamp, source healthClea
 					next.pending = nil
 				}
 			}
-			if source != ordinaryClear && row.quota != nil {
-				prior := row.origin.seen
-				// The sweep verified the marker against this token and counter;
-				// only that proof can bridge runs. A late receipt cannot.
-				ordered := stamp.healthEpoch == prior.healthEpoch || (source == quotaClearSweep && stamp.token == prior.token)
-				if (stamp.healthEpoch == e.epoch && prior.healthEpoch != e.epoch) || (ordered && stamp.gen > prior.gen) {
-					next = next.withoutQuota()
-				}
+			if source != ordinaryClear && row.quota != nil && stamp.clearsQuota(row.origin.seen, e.epoch, source) {
+				next = next.withoutQuota()
 			}
 			if next != row {
 				e.put(key, next)

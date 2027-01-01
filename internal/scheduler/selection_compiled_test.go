@@ -196,7 +196,7 @@ func TestReserveAttempt_rejectsPostReleaseReserveAfterDecisionRepublish(t *testi
 	require.Nil(t, sel2)
 	account, ok := s.View().Account(2)
 	require.True(t, ok)
-	require.Zero(t, account.runtime.concurrency.Load(), "rejected reserve leases nothing")
+	require.Zero(t, account.capacity.concurrency.Load(), "rejected reserve leases nothing")
 }
 
 // AbandonLastAttempt rewinds bookkeeping but never un-starts execution: a

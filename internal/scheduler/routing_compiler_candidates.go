@@ -90,7 +90,7 @@ type compilerCandidateFacts struct {
 }
 
 // deriveCompilerAccountFacts resolves the route-independent account facts
-// once per static root: identity, base URL precedence, and cost multiplier.
+// for one immutable leaf: identity, base URL precedence, and cost multiplier.
 // Only mapping and quality stay route-specific per buildCandidateFacts call.
 func deriveCompilerAccountFacts(account *accountSnapshot, st *snapshotStatic) compilerAccountFacts {
 	f := compilerAccountFacts{account: account, static: st}
@@ -113,24 +113,6 @@ func deriveCompilerAccountFacts(account *accountSnapshot, st *snapshotStatic) co
 	f.planKey = planKeyOf(st)
 	f.upstreamCostMultiplierBp = domain.MultBp(st.acc.UpstreamCostMultiplierBp)
 	return f
-}
-
-// attachCompilerFacts builds the static-root-owned facts map and links each
-// unpublished leaf to its entry. Published leaves already carry facts from
-// their first staging and are never rewritten here.
-func attachCompilerFacts(byID map[int64]*accountSnapshot) map[int64]compilerAccountFacts {
-	facts := make(map[int64]compilerAccountFacts, len(byID))
-	for id, account := range byID {
-		if account == nil {
-			continue
-		}
-		st := account.static.Load()
-		if st == nil {
-			continue
-		}
-		facts[id] = deriveCompilerAccountFacts(account, st)
-	}
-	return facts
 }
 
 func buildCandidateFacts(candidates []*accountSnapshot, rootFacts map[int64]compilerAccountFacts, rk routeKey, op domain.OperationTag) []compilerCandidateFacts {

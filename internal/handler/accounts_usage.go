@@ -99,7 +99,7 @@ func (h *AdminAPI) assembleUpstream(ctx context.Context, items []domain.AccountU
 				return nil // store 故障（service 侧已 Warn）→ null/null，不误标
 			}
 			if cred == nil {
-				return nil // 非 codex（api-key 无凭据）→ null 快照/null 标记
+				return nil // 已删除或无凭据：先于冻结判定短路，保留网关历史，快照和错误均为 null。
 			}
 			if h.usageSnap == nil {
 				return nil // 未装配 → null 快照（旧 nil-setter 降级语义）

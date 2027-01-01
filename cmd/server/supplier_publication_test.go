@@ -183,6 +183,8 @@ func TestSupplierPublication(t *testing.T) {
 		waitFlush(t, func() bool { _, ok := r.sched.ProbeAccount(acc.ID); return !ok })
 		_, owned := r.finance.Load().Owner(acc.ID)
 		require.False(t, owned)
+		require.Equal(t, int64(6), r.finance.Load().Revision())
+		waitFlush(t, func() bool { return r.clients.calls() == 2 }) // 已编组的终止也换代客户端。
 	}
 	// 无组也必须广播。批量删除两条未分组账号，只换代一次。
 	var ids []int64
@@ -194,7 +196,7 @@ func TestSupplierPublication(t *testing.T) {
 	}
 	require.NoError(t, b.svc.DeleteAccountsBatch(ctx, ids))
 	for _, r := range []replica{a, b} {
-		waitFlush(t, func() bool { return r.finance.Load().Revision() == 9 })
+		waitFlush(t, func() bool { return r.finance.Load().Revision() == 9 && r.clients.calls() == 3 })
 		for _, id := range ids {
 			_, owned := r.finance.Load().Owner(id)
 			require.False(t, owned)

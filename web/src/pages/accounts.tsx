@@ -1168,6 +1168,7 @@ export default function Accounts() {
 
       <BatchBar
         selected={selected}
+        confirmDesc={`${t('batch.confirmDelete', { count: selected.length })} ${t('accounts.reentryNotice')} ${t('accounts.deleteReentryNotice')}`}
         onClear={() => setSelected([])}
         onDelete={async () => {
           await batchDelete.mutateAsync(selected)
@@ -1631,7 +1632,9 @@ export default function Accounts() {
           <DialogHeader>
             <DialogTitle>{t('accounts.deleteTitle')}</DialogTitle>
             <DialogDescription>
-              {t('accounts.deleteDesc', { name: deleting?.Name ?? '' })}
+              {t('accounts.deleteDesc', { name: deleting?.Name ?? '' })}{' '}
+              {t('accounts.reentryNotice')}{' '}
+              {t('accounts.deleteReentryNotice')}
             </DialogDescription>
           </DialogHeader>
           {remove.isError && errMsg(remove.error) && (

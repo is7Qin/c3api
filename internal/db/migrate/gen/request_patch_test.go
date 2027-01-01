@@ -237,6 +237,7 @@ var postBaselineUpFiles = []string{
 	priceCacheTTLUpFile,
 	"0025_account_egress.up.sql",
 	"0027_order_checkout_expiry.up.sql",
+	"0028_account_reentry.up.sql",
 }
 
 // TestPostBaselineMigrationsMatchDeclaredColumns 是反向互锁：**全部** baseline 之后

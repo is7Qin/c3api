@@ -291,7 +291,7 @@ func TestQuotaWSRacedBinding(t *testing.T) {
 				tr.err = io.ErrClosedPipe
 			}
 			w := &wsGatedWrite{wsRelayTransport: tr, writes: 1, started: make(chan struct{}), release: make(chan struct{})}
-			origin, ok := s.p.sched.NextQuotaRound(sel)
+			origin, ok := s.p.sched.AdmitNextRound(sel)
 			require.True(t, ok)
 			done := make(chan error, 1)
 			go func() { done <- r.ws.creates.write(ctx, w, websocket.MessageText, []byte(wsRoundCreate), 0, origin) }()

@@ -148,7 +148,7 @@ func TestQuotaWSTicketAllocs(t *testing.T) {
 	require.NotNil(t, first)
 	ctx := t.Context()
 	require.NoError(t, hr.h.Sync(ctx))
-	second, ok := s.p.sched.NextQuotaRound(sel)
+	second, ok := s.p.sched.AdmitNextRound(sel)
 	require.True(t, ok)
 	require.NotNil(t, second)
 	up, c := &firstWriteFailTransport{}, &wsCreates{accountID: sel.AccountID}
@@ -176,7 +176,7 @@ func TestQuotaWSTicketAllocs(t *testing.T) {
 	for range 5 {
 		_, err := hr.h.ClearAccount(ctx, sel.AccountID)
 		require.NoError(t, err)
-		current, ok := s.p.sched.NextQuotaRound(sel)
+		current, ok := s.p.sched.AdmitNextRound(sel)
 		require.True(t, ok)
 		send(current)
 		ok, _, _, _ = c.claim()

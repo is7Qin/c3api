@@ -389,9 +389,7 @@ func (p *Proxy) waitFirst(in *firstRoute, d *firstDispatch, prefer bool, first s
 			immediate = true // even at total expiry grace permits one ordinary scan
 		}
 		first = p.scanFirst(in, d, prefer, nil, a.grant)
-		if first.Grant == nil { // matched lease or confirmed full retry
-			a.settle()
-		}
+		a.grant = first.Grant // the scheduler settled any matching retry; pass only what remains
 		if immediate && first.Busy {
 			// No further registration if grace used the entire budget.
 			if _, d.local = a.check(ctx, a.peer, time.Time{}, errTooMany); d.local != nil {

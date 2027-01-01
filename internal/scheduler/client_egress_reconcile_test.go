@@ -19,6 +19,40 @@ import (
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
 
+func TestMultiEgressReconcileBPSClients(t *testing.T) {
+	pool, table := newFakeEgressPool(), newRecordingResources()
+	cfg := testCfg()
+	cfg.Egress, cfg.ClientResources = pool, table
+	a := threeEgresses(bpsAcc(1, 4))
+	a.Proxy.Enabled = false
+	alias := *a.AdditionalProxies[0]
+	alias.ID = 10
+	a.AdditionalProxyIDs = append(a.AdditionalProxyIDs, alias.ID)
+	a.AdditionalProxies = append(a.AdditionalProxies, &alias)
+	ordinary := acc(2, tpl(2, domain.FormatOpenAIChat, []string{"m"}), 4)
+	ordinary.Ext = bpsAcc(2, 4).Ext // stale extension must not override the template
+	disabled := bpsAcc(3, 4)
+	disabled.Proxy, disabled.ProxyID = a.Proxy, a.ProxyID
+	loader := &universeLoader{memLoader: newMemLoader(map[int64][]*domain.Account{10: {a, ordinary}}),
+		ungrouped: []*domain.Account{disabled, bpsAcc(4, 4)}}
+	newSchedWithCfg(t, cfg, loader)
+	get := func(id int64) domain.AccountResourceDirective {
+		d, ok := retainedDirective(table.batch(0), id)
+		require.True(t, ok)
+		return d
+	}
+	d := get(1)
+	require.Len(t, d.Keep, 3, "auxiliary direct remains retained")
+	require.Len(t, d.BPSClients, 2, "exclude disabled, duplicate and auxiliary exits")
+	for i, p := range a.AdditionalProxies[:2] {
+		require.Same(t, pool.For(p.EgressSpec()), d.BPSClients[i])
+	}
+	require.Empty(t, get(2).BPSClients)
+	require.Empty(t, get(3).BPSClients)
+	require.Len(t, get(4).BPSClients, 1)
+	require.Same(t, pool.Direct(), get(4).BPSClients[0])
+}
+
 func TestMultiEgressReconcile(t *testing.T) {
 	pool, table := newFakeEgressPool(), newRecordingResources(1)
 	cfg := testCfg()
@@ -429,6 +463,8 @@ func TestMultiEgressLastMembershipRefresh(t *testing.T) {
 			pool, table := newFakeEgressPool(), newRecordingResources(a.ID)
 			cfg := testCfg()
 			cfg.Egress, cfg.ClientResources = pool, table
+			probe := &fakeStalenessSource{snap: domain.CompileStaleness{Accounts: 1, Groups: 1, Templates: 1, Memberships: 1}}
+			cfg.StalenessProbe = probe
 			s := newSchedWithCfg(t, cfg, loader)
 			first := table.batch(0).Directives[0]
 			loader.set(1, nil)
@@ -443,9 +479,16 @@ func TestMultiEgressLastMembershipRefresh(t *testing.T) {
 			if mode == "read-failure" {
 				loader.loadErr = context.DeadlineExceeded
 			}
-			c := loader.probeCounts()
-			s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
+			// No watermark gap at pre-read: only losing the last edge triggers the full scan.
+			probe.snap.Memberships = 0
+			// Full fallback bypasses the counting wrapper via LoadGroupsAccountsFull.
+			groups := &countingLoader{inner: loader}
+			s.loader = struct {
+				Loader
+				AccountUniverseLoader
+			}{groups, loader}
 			s.InvalidateGroups([]int64{1})
+			require.Equal(t, 1, groups.loadsN(), "the missing last membership must be discovered by a group read")
 			if mode == "read-failure" {
 				require.True(t, s.reloadRequired)
 				require.Equal(t, 1, table.count(), "no destructive partial resource batch")
@@ -621,8 +664,9 @@ type applyRecorder struct {
 
 func (r *applyRecorder) Accounts() []int64 { return nil }
 
-func (r *applyRecorder) ApplyBatch(batch domain.ResourceBatch) {
+func (r *applyRecorder) ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus {
 	if r.onApply != nil {
 		r.onApply(batch.Gen)
 	}
+	return domain.ResourceInstalled
 }

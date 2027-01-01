@@ -80,6 +80,10 @@ func init() {
 	accountDescAdditionalProxyIds := accountFields[21].Descriptor()
 	// account.DefaultAdditionalProxyIds holds the default value on creation for the additional_proxy_ids field.
 	account.DefaultAdditionalProxyIds = accountDescAdditionalProxyIds.Default.([]int64)
+	// accountDescQuotaUnblockedAtDelete is the schema descriptor for quota_unblocked_at_delete field.
+	accountDescQuotaUnblockedAtDelete := accountFields[23].Descriptor()
+	// account.DefaultQuotaUnblockedAtDelete holds the default value on creation for the quota_unblocked_at_delete field.
+	account.DefaultQuotaUnblockedAtDelete = accountDescQuotaUnblockedAtDelete.Default.(bool)
 	balancelogFields := schema.BalanceLog{}.Fields()
 	_ = balancelogFields
 	// balancelogDescOperatorID is the schema descriptor for operator_id field.

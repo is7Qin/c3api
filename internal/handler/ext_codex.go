@@ -64,13 +64,10 @@ func (h *AdminAPI) PutAccountsIdExt(w http.ResponseWriter, r *http.Request, id i
 	// account id 后置补全（可留空语义——保存后自动识别）：入参空才补；派生
 	// 失败不阻塞保存（留空落库 → 下次保存重试）。派生策略本身见
 	// codex_account_id.go 的 deriveAccountID（与两个批量导入共用一份）。
-	if e.CodexAccountID == nil || *e.CodexAccountID == "" {
-		if id := h.deriveAccountID(r.Context(), e.CredentialType,
-			httpface.Deref(e.CodexOAuthToken), httpface.Deref(e.CodexPATKey)); id != "" {
-			e.CodexAccountID = &id
-		}
-	}
-	saved, err := h.svc.UpsertAccountExt(r.Context(), e)
+	saved, err := h.svc.UpsertAccountExt(r.Context(), e, func() string {
+		return h.deriveAccountID(r.Context(), credential.Type(in.CredentialType),
+			httpface.Deref(in.CodexOauthToken), httpface.Deref(in.CodexPatKey))
+	})
 	if err != nil {
 		httpface.WriteServiceErr(w, err)
 		return

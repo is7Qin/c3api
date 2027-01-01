@@ -865,6 +865,169 @@ func TestInvalidateGroupsCanonicalBytesMatchFullRebuild(t *testing.T) {
 	require.Equal(t, accountIDSet(os.View().ByID()), accountIDSet(bs.View().ByID()), "topology must match")
 }
 
+// Check the actual group and its frozen index, not a fresh buildRoutes result.
+func requireBatchRouteGroup(t *testing.T, sv *StaticView, gid int64, ids []int64, models ...string) {
+	t.Helper()
+	gs := sv.groups[gid]
+	require.NotNil(t, gs)
+	require.Equal(t, ids, accountIDsOf(gs))
+	for _, a := range gs.accounts {
+		require.Same(t, sv.byID[a.accountID], a)
+	}
+	require.NotNil(t, gs.routes, "even an empty group must have a derived route set")
+	require.Len(t, gs.routes, len(models))
+	idx := sv.routeIndex
+	require.Len(t, idx.groupRoutes[gid], len(models))
+	for _, model := range models {
+		require.Contains(t, gs.routes, routeKey{domain.FormatOpenAIChat, model})
+		ref := RouteRefFor(gid, string(domain.FormatOpenAIChat), model)
+		require.Contains(t, idx.groupRoutes[gid], ref)
+		require.Contains(t, idx.modelRoutes[model], ref)
+		require.Equal(t, ref, idx.rcRoutes[routeClassHex(gid, ref.Format, model, domain.OperationTag(ref.OperationTag))])
+	}
+}
+
+// One initial load and one four-group batch. Keep the independent oracle out of
+// this fixture so atomic coverage measures just the two builds.
+func TestReentryBatchRouteWork(t *testing.T) {
+	gids := []int64{10, 20, 30, 40}
+	shared := acc(1, tpl(1, domain.FormatOpenAIChat, []string{"old"}), 4)
+	private := tpl(2, domain.FormatOpenAIChat, []string{"private"})
+	rows := make(map[int64][]*domain.Account)
+	for _, gid := range gids {
+		rows[gid] = []*domain.Account{shared, acc(gid, private, 4)}
+	}
+	ldr := newT1Loader(rows)
+	s := newSchedWithCfg(t, testCfg(), ldr)
+	require.True(t, s.publishedViewWhole())
+	require.Nil(t, s.publisher.pending)
+	before, full := s.View(), s.fallbackCount.Load()
+	for _, gid := range gids {
+		sel, err := s.Select(gid, domain.FormatOpenAIChat, "old")
+		require.NoError(t, err)
+		require.Equal(t, shared.ID, sel.AccountID)
+		sel.Handle.Release()
+	}
+
+	next := acc(shared.ID, tpl(1, domain.FormatOpenAIChat, []string{"new"}), 4)
+	ldr.mu.Lock()
+	for _, gid := range gids {
+		ldr.byGroup[gid] = []*domain.Account{next, rows[gid][1]}
+	}
+	ldr.mu.Unlock()
+	s.InvalidateGroups([]int64{40, 20, 10, 30, 20, 10})
+	require.Equal(t, gids, ldr.groupCallsCopy())
+	require.Equal(t, 1, ldr.fullCount())
+	require.False(t, s.reloadRequired)
+	require.Same(t, before, s.View())
+	pending := s.publisher.pending
+	require.NotNil(t, pending)
+	require.Len(t, pending.groups, len(gids))
+	require.Equal(t, 8, pending.routeIndex.totalRoutes)
+	require.NotContains(t, pending.routeIndex.modelRoutes, "old")
+	require.ElementsMatch(t, gids, pending.byID[shared.ID].static.Load().groupIDs)
+	scopes, overflow := s.drainCompileScopes()
+	require.False(t, overflow)
+	require.Len(t, scopes, 1)
+	require.Equal(t, scopeCauseGroup, scopes[0].cause)
+	require.ElementsMatch(t, gids, scopes[0].groups)
+	s.requeueCompileScopes(scopes, overflow)
+
+	s.compileOnce()
+	require.Same(t, pending, s.View().StaticView())
+	require.Nil(t, s.publisher.pending)
+	require.Equal(t, full, s.fallbackCount.Load())
+	for _, gid := range gids {
+		requireBatchRouteGroup(t, before.StaticView(), gid, []int64{1, gid}, "old", "private")
+		requireBatchRouteGroup(t, pending, gid, []int64{1, gid}, "new", "private")
+		sel, err := s.Select(gid, domain.FormatOpenAIChat, "new")
+		require.NoError(t, err)
+		require.Equal(t, shared.ID, sel.AccountID)
+		sel.Handle.Release()
+		sel, err = s.Select(gid, domain.FormatOpenAIChat, "old")
+		require.Error(t, err)
+		require.Nil(t, sel)
+	}
+}
+
+func TestReentryBatchRouteIsolation(t *testing.T) {
+	shared := func(models ...string) *domain.Account {
+		return acc(1, tpl(1, domain.FormatOpenAIChat, models), 4)
+	}
+	old, middle, final := shared("base"), shared("base", "middle"), shared("base", "final")
+	kept := acc(2, tpl(2, domain.FormatOpenAIChat, []string{"kept"}), 4)
+	outside := acc(3, tpl(3, domain.FormatOpenAIChat, []string{"outside"}), 4)
+	joined := acc(4, tpl(4, domain.FormatOpenAIChat, []string{"joined"}), 4)
+	ldr := newT1Loader(map[int64][]*domain.Account{
+		1: {old, kept}, 2: {old}, 3: {old}, 4: {old}, 5: {outside}, 6: {},
+	})
+	s := newSchedWithCfg(t, testCfg(), ldr)
+	before, full := s.View(), s.fallbackCount.Load()
+	require.True(t, s.publishedViewWhole())
+
+	// G1 fails, G4 is not requested. G2 patches G3 before its direct load;
+	// G3 then patches G2 back, and G6 replaces G3's newly joined leaf.
+	ldr.mu.Lock()
+	ldr.failGroup[1] = true
+	ldr.byGroup[2] = []*domain.Account{middle}
+	ldr.byGroup[3] = []*domain.Account{middle, joined}
+	ldr.byGroup[6] = []*domain.Account{joined}
+	ldr.mu.Unlock()
+	s.InvalidateGroups([]int64{1, 2, 3, 6})
+	first := s.publisher.pending
+	require.NotNil(t, first)
+	require.True(t, s.reloadRequired)
+	require.Same(t, before, s.View())
+	require.Equal(t, []int64{6, 3}, first.byID[4].static.Load().groupIDs)
+
+	// Supersede without compiling. G6 becomes empty: the last G3 patch is
+	// solely the retained-strip branch for the leaf that remains in G3.
+	ldr.mu.Lock()
+	ldr.byGroup[2] = []*domain.Account{final}
+	ldr.byGroup[6] = nil
+	ldr.mu.Unlock()
+	s.InvalidateGroups([]int64{2, 6})
+	second := s.publisher.pending
+	require.NotNil(t, second)
+	require.NotSame(t, first, second)
+	require.Same(t, before, s.View())
+	require.Equal(t, []int64{1, 2, 3, 6, 2, 6}, ldr.groupCallsCopy())
+	require.Equal(t, 1, ldr.fullCount())
+	require.True(t, s.reloadRequired)
+	require.Equal(t, []int64{3}, second.byID[4].static.Load().groupIDs)
+	require.Same(t, first.byID[4].runtime, second.byID[4].runtime)
+	require.Same(t, before.StaticView().groups[5], first.groups[5])
+	require.Same(t, first.groups[5], second.groups[5])
+	s.compileOnce()
+	require.Same(t, second, s.View().StaticView())
+	require.Equal(t, full, s.fallbackCount.Load())
+
+	// Both earlier roots must still describe their own memberships and routes.
+	for _, gid := range []int64{2, 3, 4} {
+		requireBatchRouteGroup(t, before.StaticView(), gid, []int64{1}, "base")
+	}
+	requireBatchRouteGroup(t, before.StaticView(), 1, []int64{1, 2}, "base", "kept")
+	requireBatchRouteGroup(t, before.StaticView(), 6, []int64{})
+	requireBatchRouteGroup(t, first, 1, []int64{1, 2}, "base", "middle", "kept")
+	requireBatchRouteGroup(t, first, 2, []int64{1}, "base", "middle")
+	requireBatchRouteGroup(t, first, 3, []int64{1, 4}, "base", "middle", "joined")
+	requireBatchRouteGroup(t, first, 4, []int64{1}, "base", "middle")
+	requireBatchRouteGroup(t, first, 6, []int64{4}, "joined")
+	requireBatchRouteGroup(t, second, 3, []int64{1, 4}, "base", "final", "joined")
+	requireBatchRouteGroup(t, second, 6, []int64{})
+
+	oracle := newSched(t, newMemLoader(map[int64][]*domain.Account{
+		1: {final, kept}, 2: {final}, 3: {final, joined}, 4: {final}, 5: {outside}, 6: {},
+	})).View()
+	require.Equal(t, decisionViewBytes(oracle.DecisionView()), decisionViewBytes(s.View().DecisionView()))
+	require.Equal(t, sortedGroupIDs(oracle.StaticView().groups), sortedGroupIDs(second.groups))
+	for gid, want := range oracle.StaticView().groups {
+		got := second.groups[gid]
+		require.Equal(t, accountIDsOf(want), accountIDsOf(got))
+		require.Equal(t, sortedRouteKeys(want.routes), sortedRouteKeys(got.routes))
+	}
+}
+
 func accountIDSet(byID map[int64]*accountSnapshot) []int64 {
 	ids := make([]int64, 0, len(byID))
 	for id := range byID {

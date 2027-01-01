@@ -22,26 +22,31 @@ func testSource(pairs ...[2]int64) Source {
 	}
 }
 
+func ordinary(source Source) AccountSource {
+	return func(emit, _ func(int64, int64)) bool { return source(emit) }
+}
+
 func TestReport(t *testing.T) {
-	require.Equal(t, "c3api:inflight:v1:node-a", reportKey("node-a"))
+	require.Equal(t, "c3api:inflight:v2:node-a", reportKey("node-a"))
 	empty := testSource()
-	raw, ok := encode(empty, empty)
+	raw, ok := encode(empty, ordinary(empty))
 	require.True(t, ok)
 	require.Equal(t, []byte{0, 0}, raw)
-	users, accounts, ok := decode(string(raw))
+	users, accounts, bindings, ok := decode(string(raw))
 	require.True(t, ok)
 	require.Empty(t, users)
 	require.Empty(t, accounts)
+	require.Empty(t, bindings)
 
-	raw, ok = encode(testSource([2]int64{1, 2}, [2]int64{math.MaxInt64, math.MaxInt64}), testSource([2]int64{1, 3}))
+	raw, ok = encode(testSource([2]int64{1, 2}, [2]int64{math.MaxInt64, math.MaxInt64}), ordinary(testSource([2]int64{1, 3})))
 	require.True(t, ok)
-	users, accounts, ok = decode(string(raw))
+	users, accounts, _, ok = decode(string(raw))
 	require.True(t, ok)
 	require.Equal(t, map[int64]int64{1: 2, math.MaxInt64: math.MaxInt64}, users)
 	require.Equal(t, map[int64]int64{1: 3}, accounts)
 
 	for _, pair := range [][2]int64{{0, 1}, {-1, 1}, {1, 0}, {1, -1}} {
-		raw, ok := encode(testSource(pair), empty)
+		raw, ok := encode(testSource(pair), ordinary(empty))
 		require.False(t, ok)
 		require.Nil(t, raw)
 	}
@@ -50,21 +55,22 @@ func TestReport(t *testing.T) {
 		{"missing users", ""},
 		{"missing accounts", "\x00"},
 		{"duplicate user", "\x01\x01\x01\x02\x00\x00"},
-		{"duplicate account", "\x00\x01\x01\x01\x02\x00"},
+		{"duplicate account", "\x00\x01\x01\x01\x01\x01\x02\x00"},
 		{"id overflow", overflow + "\x01\x00\x00"},
 		{"zero count", "\x01\x00\x00\x00"},
 		{"count overflow", "\x01" + overflow + "\x00\x00"},
-		{"truncated id", "\x01\x02\x00\x81"},
-		{"truncated count", "\x01\x02\x00\x03\x81"},
-		{"missing terminator", "\x01\x02\x00\x03\x04"},
+		{"truncated id", "\x01\x02\x00\x01\x81"},
+		{"truncated count", "\x01\x02\x00\x01\x03\x81"},
+		{"missing terminator", "\x01\x02\x00\x01\x03\x04"},
 		{"overlong terminator", "\x00\x80\x00"},
-		{"trailing bytes", "\x01\x02\x00\x03\x04\x00\x00"},
+		{"trailing bytes", "\x01\x02\x00\x01\x03\x04\x00\x00"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			u, a, ok := decode(tc.wire)
+			u, a, b, ok := decode(tc.wire)
 			require.False(t, ok)
 			require.Nil(t, u)
 			require.Nil(t, a)
+			require.Nil(t, b)
 		})
 	}
 }
@@ -79,19 +85,20 @@ func TestReportByteBudget(t *testing.T) {
 		emit(1<<28, math.MaxInt64)
 		return true
 	}
-	raw, ok := encode(full, testSource())
+	raw, ok := encode(full, ordinary(testSource()))
 	require.True(t, ok)
 	require.Len(t, raw, limit)
-	u, _, ok := decode(string(raw))
+	u, _, _, ok := decode(string(raw))
 	require.True(t, ok)
 	require.Len(t, u, (limit-2)/18+1)
 
 	// 超限的值仍是完整的两段，不能靠坏尾校验碰巧拒绝。
-	u, a, ok := decode(string(raw[:len(raw)-1]) + "\x01\x01\x00")
+	u, a, b, ok := decode(string(raw[:len(raw)-1]) + "\x01\x01\x01\x00")
 	require.False(t, ok)
 	require.Nil(t, u)
 	require.Nil(t, a)
-	raw, ok = encode(full, testSource([2]int64{1, 1}))
+	require.Nil(t, b)
+	raw, ok = encode(full, ordinary(testSource([2]int64{1, 1})))
 	require.False(t, ok)
 	require.Nil(t, raw)
 }
@@ -112,19 +119,20 @@ func BenchmarkInFlightReport(b *testing.B) {
 			}
 			return true
 		}
-		raw, ok := encode(source, source)
+		resources := ordinary(source)
+		raw, ok := encode(source, resources)
 		require.True(b, ok)
 		wire := string(raw)
 		b.Run("encode/"+strconv.Itoa(active), func(b *testing.B) {
 			for b.Loop() {
-				encode(source, source)
+				encode(source, resources)
 			}
 			b.ReportMetric(float64(len(wire)), "bytes/report")
 		})
 		b.Run("decode/"+strconv.Itoa(active), func(b *testing.B) {
 			var users, accounts map[int64]int64
 			for b.Loop() {
-				users, accounts, ok = decode(wire)
+				users, accounts, _, ok = decode(wire)
 			}
 			require.True(b, ok)
 			require.Len(b, users, active)

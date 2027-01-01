@@ -312,8 +312,8 @@ func newCodexFace(d codexDeps) *codexFace {
 	concSync := proxy.NewConcSyncWorker(auth, rdb, src, log)
 	f.concSync = concSync
 	// 账号并发份额+借用跨实例共识 worker（spec conc-share-borrow-account §2）：
-	// 协议孪生 conc-sync，命名空间 c3api:conc:a:*——500ms 一条 pipeline 双向同步
-	// 账号在途 → Scheduler.concView，选号热路径零 Redis。src 复用同源产物。
+	// 500ms 一条 pipeline 同步普通账号 c3api:conc:a:*、绑定 c3api:conc:b:*（含排空中的真实占用）
+	// → Scheduler.concView，选号热路径零 Redis。src 复用同源产物。
 	accConcSync := scheduler.NewConcSyncWorker(sched, rdb, src, log)
 	f.accConcSync = accConcSync
 	// litellm 价格同步 worker：启动异步拉取一次（不阻塞启动）+ price_sync_cron

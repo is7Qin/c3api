@@ -99,9 +99,12 @@ var cReadWhitelist = map[string]string{
 	"internal/handler/account.go#PostAccountsIdRecover":               "前置条件：recover body 的 expected_revision（对 C）",
 	"internal/handler/convert.go#toAPIAccount":                        "回显：账号响应携带 C",
 	"internal/handler/convert.go#toAPIAccountView":                    "回显：账号视图携带 C",
-	"internal/repository/account_repo.go#CreateAccount":               "写入：创建时把入参 C 投影到行",
+	"internal/repository/account_repo.go#createAccountLocked":         "写入：创建时把入参 C 投影到行",
+	"internal/repository/account_snapshot.go#snapshotParents":         "装载一致性：扫描账号父行 C，供合并时与 ext 同读的 C 比对",
 	"internal/repository/batch.go#updateAccountsBatch":                "前置条件与回显：锁内复核单账号 If-Match，写后回传新 C",
 	"internal/repository/codex_write.go#lockAccountsForUpdate":        "前置条件：FOR UPDATE 同读账号 C，供写入前复核 If-Match",
+	"internal/repository/ext_codex_repo.go#newAccountExtScanner":      "装载一致性：绑定快照 ext 同读的父行 C 扫描目标",
+	"internal/repository/ext_codex_repo.go#scanAccountExtRevision":    "装载一致性：将 ext 同读的父行 C 按值交给合并校验",
 	"internal/repository/group_repo.go#CompileStalenessSnapshot":      "水位：MAX(lifecycle_revision) 是重编译触发量",
 	"internal/repository/group_repo.go#mergeExtSnapshotRow":           "装载一致性：比对账号与 ext 两次读取的父行 C，拒绝拼接旧归属与新出口",
 	"internal/repository/mapping.go#toDomainAccountWithTemplateScope": "回显：行 → 域映射携带 C",
@@ -109,7 +112,13 @@ var cReadWhitelist = map[string]string{
 	"internal/service/account.go#PatchAccount":                        "前置条件：预检 If-Match 并传入仓储锁内复核（陈旧 → 412）",
 	"internal/service/account.go#UpdateAccountsBatch":                 "前置条件：批量写清空单账号 If-Match，不跨账号复用 C",
 	"internal/service/ext_codex.go#UpsertAccountExt":                  "前置条件：凭据写乐观重试环以 C 作活性守卫（幂等 PUT 不推进 K，故守卫不能用 K）",
-	"internal/service/ext_codex_import.go#updateCodexCredentials":     "前置条件：重导凭据及清软删共用首次读取的 C",
+
+	"internal/repository/account_binding.go#FindAccountExtByCodexKey":    "前置条件：首次绑定查询读取 C",
+	"internal/repository/account_binding.go#lockBindingAccount":          "前置条件：在同一作用域锁内比较首次观察的 C",
+	"internal/repository/account_binding.go#CreateBoundAccount":          "前置条件：新账号不携带旧 C",
+	"internal/repository/account_termination.go#ReadAccountTerminations": "前置条件：删除前后两次读取 C，以同一观察锁内复核",
+	"internal/repository/account_termination.go#retireAccountLinks":      "前置条件：交出绑定前仍须命中原 C",
+	"internal/repository/account_binding.go#AdminReimportAccountExtCAS":  "前置条件：存活重导使用首次绑定观察的 C",
 }
 
 // structFieldSpec 钉住承载身份/内容代际的结构体字段名：更名后的拼写必须在位，
@@ -185,6 +194,7 @@ var structFieldSpecs = []structFieldSpec{
 // 命名（见下），不与账号代际 C/K 共用 `Revision` 这条泛化目，避免一条词表承载两种含义。
 var revisionVocabulary = map[string]string{
 	"AccountRevision":            "C：批量更新响应条目（回显）",
+	"AccountSetRevision":         "删除和转交的账号集合水位：编译探针采样，非单账号 C/K/E 或传输批次号",
 	"ApprovedRevision":           "结算单审批的 CAS revision（风险评估核对绑定；非账号代际 C/K）",
 	"approvedRevision":           "结算单审批的 CAS revision 的形参写法（与 ApprovedRevision 同义：BuildRiskReview/ValidateRiskReview 的入参；非账号代际 C/K）",
 	"ConfigRevision":             "配置代际：payment_accounts.config_revision（spec 支付网关 v2 §3-1：每次 config 变更 +1，与 account_key 一起构成 service 配置缓存键；非账号代际 C/K）",
@@ -238,7 +248,7 @@ var revisionVocabulary = map[string]string{
 	"ownerRevision":            "BPS 凭据归属代际：优先用独立 auth epoch，未设置时沿用 K，不读 C",
 	"persistMissingRevision":   "K：RuleEngine 原子计数（缺乏期望 K 的 persist 失败）",
 	"persistStaleRevision":     "K：RuleEngine 原子计数（K 已陈旧的 persist 失败）",
-	"revision":                 "泛化名：候选事实、健康键、Codex 轮转与 bpsVersion 的 K；支付配置缓存的版本独立于账号",
+	"revision":                 "泛化名：候选事实、健康键、Codex 轮转与 bpsVersion 的 K；支付配置缓存版本与账号集合覆盖水位各自独立",
 	"scanAccountExtRevision":   "K：仓库层扫描器名（一条 SQL 读出凭据投影 + 父行 K；名字里的 Revision 指它读出的那个 K）",
 }
 

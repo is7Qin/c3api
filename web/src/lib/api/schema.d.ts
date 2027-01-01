@@ -155,7 +155,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一） */
+        /**
+         * 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一）
+         * @description 已删账号只返回原 ID 的网关历史，upstream 和 upstream_error 均为 null，不访问上游。
+         */
         get: operations["GetAccountsUsage"];
         put?: never;
         post?: never;
@@ -174,7 +177,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量删除账号（事务，全成或全败） */
+        /**
+         * 批量删除账号（事务，全成或全败）
+         * @description 解除分组和出口，旧 ID 只读。重新导入或登录会创建新 ID，须重选配置；指定旧 ID 的规则不会跟随。部分账号需核实后单独启用。
+         *     节点确认删除后，原生 Codex/BPS WebSocket 已获准的轮可结束，新轮在旧连接上被拒。请先关闭旧连接再重连；
+         *     旧连接仍占并发名额，不能保证立即可用或续接原会话。已删或越域 → 404；核验期间身份变化 → 409。
+         */
         post: operations["PostAccountsBatchDelete"];
         delete?: never;
         options?: never;
@@ -191,7 +199,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量更新账号（fields 为任意字段子集） */
+        /**
+         * 批量更新账号（fields 为任意字段子集）
+         * @description 仅更新存活账号。任一 ID 已删或越域 → 404，整批不写入。
+         */
         post: operations["PostAccountsBatchUpdate"];
         delete?: never;
         options?: never;
@@ -208,7 +219,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批） */
+        /**
+         * 批量导入 codex-oauth 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+         * @description 省略 supplier_user_id 或传 null 不转属。重新接入按本次配置创建，不继承旧配置；请刷新列表核实启用状态。
+         */
         post: operations["PostAccountsBatchImportCodexOauth"];
         delete?: never;
         options?: never;
@@ -225,7 +239,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批） */
+        /**
+         * 批量导入 codex-pat 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+         * @description 省略 supplier_user_id 或传 null 不转属。重新接入按本次配置创建，不继承旧配置；请刷新列表核实启用状态。
+         */
         post: operations["PostAccountsBatchImportCodexPat"];
         delete?: never;
         options?: never;
@@ -264,7 +281,10 @@ export interface paths {
         put?: never;
         /**
          * 完成 ChatGPT/BPS 设备码登录（单次轮询；pending 可再次调用）
-         * @description provider=codex 或 bps；模板/分组/归属和代理绑定校验先于上游轮询。授权成功后，BPS profile 由服务端直接调用 bps-sdk 生成并持久化。
+         * @description provider=codex 或 bps；先校验模板、分组、归属和代理再轮询。BPS profile 由服务端生成，不回显。
+         *     模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
+         *     授权后目标变化或绑定冲突 → 409；存储故障或提交未确认 → 500。请刷新列表核实，不要重放授权。
+         *     authorized 表示凭据已提交，不保证启用或可派发。删后重新接入返回新 ID，配置需重选；部分账号需核实后单独启用。
          */
         post: operations["PostAccountsCodexDeviceLoginComplete"];
         delete?: never;
@@ -286,7 +306,7 @@ export interface paths {
          * 发起 SIWC（Sign in with ChatGPT）登录（返回授权页 URL + 待授权状态）
          * @description 无服务端会话：响应里的 pending（含 PKCE verifier）由**浏览器**持有，用户在授权页
          *     完成授权后把地址栏的回调 URL 连同 pending 一起回传给 `/complete`。归属不写入 pending，完成时须重新提交。模板/分组/归属和代理绑定
-         *     在生成授权态**之前**校验（错配 → 400 / 越域 → 404，不产生授权态）。
+         *     在生成授权态**之前**校验。模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
          *     平台**不**在 127.0.0.1:1455 起监听：授权页跳转失败是预期行为，用户从地址栏复制
          *     回调 URL 粘贴回控制台（这是操作事实，不是缺陷）。
          */
@@ -312,6 +332,9 @@ export interface paths {
          *     不重试）。换码前重新校验模板/分组/归属和代理绑定，归属以本次提交为准。status = authorized 时凭据已落库；
          *     reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮
          *     （pending.client_id 已换成回调签发的 oaiapp_…，与下一轮 RT 必须同源）。
+         *     模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
+         *     授权后目标变化或绑定冲突 → 409；存储故障或提交未确认 → 500。请刷新列表核实，不要重放授权。
+         *     authorized 表示凭据已提交，不保证启用或可派发。删后重新接入返回新 ID，配置需重选；部分账号需核实后单独启用。
          */
         post: operations["PostAccountsCodexSiwcLoginComplete"];
         delete?: never;
@@ -329,15 +352,22 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description 可按原 ID 读取已删账号的只读历史，不返回上游密钥或当前出口，不跳转到新账号。 */
         get: operations["GetAccountsId"];
         put?: never;
         post?: never;
+        /**
+         * 删除账号
+         * @description 解除分组和出口，旧 ID 只读。重新导入或登录会创建新 ID，须重选配置；指定旧 ID 的规则不会跟随。部分账号需核实后单独启用。
+         *     节点确认删除后，原生 Codex/BPS WebSocket 已获准的轮可结束，新轮在旧连接上被拒。请先关闭旧连接再重连；
+         *     旧连接仍占并发名额，不能保证立即可用或续接原会话。已删或越域 → 404；核验期间身份变化 → 409。
+         */
         delete: operations["DeleteAccountsId"];
         options?: never;
         head?: never;
         /**
          * 部分更新账号（三态：缺省=不变；可空标量 null=清空、""=400；不可空标量 null=400；有值=落值）
-         * @description 账号写面唯一更新入口（一个端点覆盖倍率 + 缓存域 + 启停 + 普通字段 + 身份字段全部组合，一次调用）。 前置条件 If-Match 可选：缺席 = 不做检查；命中 = 生效；陈旧 → 412；语法非法（W/、多值、*、非整数）→ 400。
+         * @description 账号写面唯一更新入口（一个端点覆盖倍率 + 缓存域 + 启停 + 普通字段 + 身份字段全部组合，一次调用）。 前置条件 If-Match 可选：缺席 = 不做检查；命中 = 生效；陈旧 → 412；语法非法（W/、多值、*、非整数）→ 400。 已删账号不可编辑或转属，返回 404；只有存活账号的陈旧 If-Match 返回 412。
          */
         patch: operations["PatchAccountsId"];
         trace?: never;
@@ -351,7 +381,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 读取账号的全部分组 id（编辑回显；不随账号列表返回） */
+        /**
+         * 读取账号的全部分组 id（编辑回显；不随账号列表返回）
+         * @description 已删账号返回 group_ids 为空数组，不跟随新 ID。
+         */
         get: operations["GetAccountsIdGroups"];
         put?: never;
         post?: never;
@@ -373,16 +406,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 运行时恢复（fenced）：清 failed_at/last_error/failure_source 与运行冷却 + revision CAS +1 → 立即可选
-         * @description 运行时恢复入口：终态失效（rule 判死/SDK fatal）与运行冷却（health.state =
-         *     open/retry_after）共用。CAS expected_revision 命中才清失效三字段并 +1，
-         *     随后清除该账号全部健康记录（含 Redis 墓碑）、释放失效锁存。**成功后账号
-         *     立即可选**：健康面回到「无记录」，等价于 READY，不写任何新记录、不等待探针。
-         *     冷却的默认路径是到期自愈；本端点用于上游已恢复但记录仍压住账号时的强制干预
-         *     ——会立即重新探测上游，若是 429 限流可能再次被判冷却（那是新的一次真实判决）。
-         *     健康清除是尽力而为：Redis 失败只记日志、不影响 200（记录按 TTL/Sync 收敛，
-         *     必要时重试恢复）。expected_revision 过期 → 409（前端须重读账号后重试）；
-         *     本端点不启用被禁用的账号（enabled 独立，经 PATCH /accounts/{id} 修改）。
+         * 恢复存活账号的运行时状态（不改变启停）
+         * @description expected_revision 过期 → 409，已删或越域 → 404。成功清除 failed_at、last_error、failure_source，
+         *     推进 lifecycle_revision，释放失效锁存并尽力清除健康记录（失败记日志），通知刷新。
+         *     不写 PROBING、不主动探测，也不启用停用账号。能否派发还取决于发布、健康、额度和实时容量。
          */
         post: operations["PostAccountsIdRecover"];
         delete?: never;
@@ -400,9 +427,15 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 读取账号类型化鉴权扩展（编辑回显；Codex/BPS 账号有 ext 行，BPS profile 不回显） */
+        /**
+         * 读取账号类型化鉴权扩展（编辑回显；Codex/BPS 账号有 ext 行，BPS profile 不回显）
+         * @description 已删或越域账号返回 404。旧 ID 无法读取或写入凭据，不能用于重新接入。
+         */
         get: operations["GetAccountsIdExt"];
-        /** 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空） */
+        /**
+         * 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）
+         * @description 已删或越域账号返回 404。旧 ID 无法读取或写入凭据，不能用于重新接入。
+         */
         put: operations["PutAccountsIdExt"];
         post?: never;
         delete?: never;
@@ -454,7 +487,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 对单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费、不改账号状态） */
+        /**
+         * 对单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费、不改账号状态）
+         * @description 已删或越域账号返回 404，不调用上游，也不改投新 ID。
+         */
         post: operations["PostAccountsIdTest"];
         delete?: never;
         options?: never;
@@ -3326,7 +3362,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一） */
+        /**
+         * 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一）
+         * @description 已删账号只返回原 ID 的网关历史，upstream 和 upstream_error 均为 null，不访问上游。
+         */
         get: operations["GetSupplierAccountsUsage"];
         put?: never;
         post?: never;
@@ -3345,7 +3384,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量更新账号（fields 为任意字段子集；字段层与管理面零差异化） */
+        /**
+         * 批量更新账号（fields 为任意字段子集；字段层与管理面零差异化）
+         * @description 仅更新存活账号。任一 ID 已删或越域 → 404，整批不写入。
+         */
         post: operations["PostSupplierAccountsBatchUpdate"];
         delete?: never;
         options?: never;
@@ -3362,7 +3404,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 批量删除账号（事务，全成或全败；任一 id 越域 ⇒ 整事务失败） */
+        /**
+         * 批量删除账号（事务，全成或全败；任一 id 越域 ⇒ 整事务失败）
+         * @description 解除分组和出口，旧 ID 只读。重新导入或登录会创建新 ID，须重选配置；指定旧 ID 的规则不会跟随。部分账号需核实后单独启用。
+         *     节点确认删除后，原生 Codex/BPS WebSocket 已获准的轮可结束，新轮在旧连接上被拒。请先关闭旧连接再重连；
+         *     旧连接仍占并发名额，不能保证立即可用或续接原会话。已删或越域 → 404；核验期间身份变化 → 409。
+         */
         post: operations["PostSupplierAccountsBatchDelete"];
         delete?: never;
         options?: never;
@@ -3380,8 +3427,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
-         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         * 批量导入 codex-oauth 凭据（组合键 codex_email + codex_account_id；行级失败不毁整批）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。重新接入按本次配置创建，不继承旧配置；请刷新列表核实启用状态。
          */
         post: operations["PostSupplierAccountsBatchImportCodexOauth"];
         delete?: never;
@@ -3400,8 +3447,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；行级失败不毁整批）
-         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         * 批量导入 codex-pat 凭据（组合键 codex_email + codex_account_id；行级失败不毁整批）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。重新接入按本次配置创建，不继承旧配置；请刷新列表核实启用状态。
          */
         post: operations["PostSupplierAccountsBatchImportCodexPat"];
         delete?: never;
@@ -3437,8 +3484,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无跨用户会话可越权）
-         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         * 完成 ChatGPT/BPS 设备码登录（落库归属 = JWT 本人；无服务端会话）
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）→ 400。仅在校验模板、分组和代理后轮询一次。
+         *     模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
+         *     授权后目标变化或绑定冲突 → 409；存储故障或提交未确认 → 500。请刷新列表核实，不要重放授权。
+         *     authorized 表示凭据已提交，不保证启用或可派发。删后重新接入返回新 ID，配置需重选；部分账号需核实后单独启用。
          */
         post: operations["PostSupplierAccountsCodexDeviceLoginComplete"];
         delete?: never;
@@ -3460,6 +3510,7 @@ export interface paths {
          * 发起 SIWC 登录（归属恒为 JWT 本人；无服务端会话）
          * @description 与管理面同一条实现：模板/分组/代理校验后生成授权态；供应商面归属 **恒为 JWT 本人**
          *     （携带 supplier_user_id，包括 null，返回 400）。平台不起回调监听，用户复制地址栏回调 URL 回传。
+         *     模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
          */
         post: operations["PostSupplierAccountsCodexSiwcLogin"];
         delete?: never;
@@ -3479,7 +3530,10 @@ export interface paths {
         put?: never;
         /**
          * 完成 SIWC 登录（落库归属 = JWT 本人；单次换码，不重试同一 code）
-         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）⇒ 400。
+         * @description 归属恒为 JWT 本人；携带 supplier_user_id（含 null）→ 400。每次换码前重新校验模板、分组和代理。
+         *     模板 ID 非法或存活模板类型错配 → 400；模板或所选分组不存在或已删 → 404，不调用上游。
+         *     授权后目标变化或绑定冲突 → 409；存储故障或提交未确认 → 500。请刷新列表核实，不要重放授权。
+         *     authorized 表示凭据已提交，不保证启用或可派发。删后重新接入返回新 ID，配置需重选；部分账号需核实后单独启用。
          */
         post: operations["PostSupplierAccountsCodexSiwcLoginComplete"];
         delete?: never;
@@ -3497,17 +3551,25 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 账号（越域 id ⇒ 404，不泄漏存在性） */
+        /**
+         * 账号（越域 id ⇒ 404，不泄漏存在性）
+         * @description 可按原 ID 读取已删账号的只读历史，不返回上游密钥或当前出口，不跳转到新账号。
+         */
         get: operations["GetSupplierAccountsId"];
         put?: never;
         post?: never;
-        /** 删除账号（越域 id ⇒ 404） */
+        /**
+         * 删除账号（越域 id ⇒ 404）
+         * @description 解除分组和出口，旧 ID 只读。重新导入或登录会创建新 ID，须重选配置；指定旧 ID 的规则不会跟随。部分账号需核实后单独启用。
+         *     节点确认删除后，原生 Codex/BPS WebSocket 已获准的轮可结束，新轮在旧连接上被拒。请先关闭旧连接再重连；
+         *     旧连接仍占并发名额，不能保证立即可用或续接原会话。已删或越域 → 404；核验期间身份变化 → 409。
+         */
         delete: operations["DeleteSupplierAccountsId"];
         options?: never;
         head?: never;
         /**
          * 部分更新账号（三态语义与管理面一致：缺省=不变；可空标量 null=清空、""=400；不可空标量 null=400；有值=落值）
-         * @description 复用管理面账号写面唯一更新入口（同一 AccountConfigPatch/validateAccountPatch/ accountFieldSpecs——**无供应商专属字段清单**）。前置条件 If-Match 可选：缺席 = 不做检查；命中 = 生效；陈旧 → 412；语法非法 → 400。
+         * @description 复用管理面账号写面唯一更新入口（同一 AccountConfigPatch/validateAccountPatch/ accountFieldSpecs——**无供应商专属字段清单**）。前置条件 If-Match 可选：缺席 = 不做检查；命中 = 生效；陈旧 → 412；语法非法 → 400。 已删账号不可编辑或转属，返回 404；只有存活账号的陈旧 If-Match 返回 412。
          */
         patch: operations["PatchSupplierAccountsId"];
         trace?: never;
@@ -3521,9 +3583,15 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 读取账号类型化鉴权扩展（仅 codex-oauth/codex-pat 账号有 ext 行） */
+        /**
+         * 读取账号类型化鉴权扩展（Codex/BPS 账号有 ext 行，BPS profile 不回显）
+         * @description 已删或越域账号返回 404。旧 ID 无法读取或写入凭据，不能用于重新接入。
+         */
         get: operations["GetSupplierAccountsIdExt"];
-        /** 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空） */
+        /**
+         * 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）
+         * @description 已删或越域账号返回 404。旧 ID 无法读取或写入凭据，不能用于重新接入。
+         */
         put: operations["PutSupplierAccountsIdExt"];
         post?: never;
         delete?: never;
@@ -3543,7 +3611,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 对本人归属的单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费；越域 ⇒ 404） */
+        /**
+         * 对本人归属的单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费；越域 ⇒ 404）
+         * @description 已删或越域账号返回 404，不调用上游，也不改投新 ID。
+         */
         post: operations["PostSupplierAccountsIdTest"];
         delete?: never;
         options?: never;
@@ -3560,7 +3631,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 读取账号的全部分组 id（编辑回显；不随账号列表返回） */
+        /**
+         * 读取账号的全部分组 id（编辑回显；不随账号列表返回）
+         * @description 已删账号返回 group_ids 为空数组，不跟随新 ID。
+         */
         get: operations["GetSupplierAccountsIdGroups"];
         put?: never;
         post?: never;
@@ -3582,13 +3656,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 运行时恢复（fenced）：清 failed_at/last_error/failure_source 与运行冷却 + revision CAS +1 → 立即可选
-         * @description 复用管理面恢复入口：终态失效与运行冷却（health.state = open/retry_after）
-         *     共用。CAS expected_revision 命中才清失效三字段并 +1，随后清该账号全部健康
-         *     记录（尽力而为：失败只记日志）、释放失效锁存。**成功后账号立即可选**：健康面
-         *     回到「无记录」等价于 READY，不写新记录、不等待探针。冷却默认到期自愈；
-         *     强制恢复会立即重新探测上游。expected_revision 过期 → 409；本端点
-         *     不启用被禁用的账号（enabled 独立，经 PATCH /api/user/supplier/accounts/{id} 修改）。
+         * 恢复存活账号的运行时状态（不改变启停）
+         * @description expected_revision 过期 → 409，已删或越域 → 404。成功清除 failed_at、last_error、failure_source，
+         *     推进 lifecycle_revision，释放失效锁存并尽力清除健康记录（失败记日志），通知刷新。
+         *     不写 PROBING、不主动探测，也不启用停用账号。能否派发还取决于发布、健康、额度和实时容量。
          */
         post: operations["PostSupplierAccountsIdRecover"];
         delete?: never;
@@ -4414,12 +4485,15 @@ export interface components {
         };
         /** @description 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。 */
         AccountProxyIDs: number[];
-        /** @description 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。 */
+        /** @description 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。 */
         AccountProxyIDsInput: components["schemas"]["AccountProxyIDs"];
         /** @description 创建体 = 唯一字段模型 + 创建必填（name/template_id）；upstream_key 依模板凭据类型条件必填（service 校验）。 */
         AccountCreate: WithRequired<components["schemas"]["AccountConfigPatch"], "name" | "template_id">;
         Account: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 本地账号 ID。删后重新导入或登录创建新 ID，不迁移历史、钉选或指定 ID 的规则。
+             */
             ID?: number;
             Name?: string;
             /** Format: int64 */
@@ -4433,7 +4507,7 @@ export interface components {
             LastError?: string | null;
             /** Format: date-time */
             LastUsedAt?: string | null;
-            /** @description 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离） */
+            /** @description 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离；重新接入后可能停用，核实资格后单独启用；启用不保证可派发） */
             Enabled?: boolean;
             /**
              * Format: date-time
@@ -4481,11 +4555,11 @@ export interface components {
             UpdatedAt?: string;
             /**
              * Format: date-time
-             * @description 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查已删项）
+             * @description 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查只读历史，不可经旧 ID 编辑、恢复或访问上游）
              */
             DeletedAt?: string | null;
         };
-        /** @description 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志） */
+        /** @description 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。普通冷却由 Sync 处理到期；强制额度暂停到期仍需复核；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志） */
         AccountHealth: {
             /** @description 该账号所有健康键里最严重的一档：open | retry_after | probing | ready（严重度递减）。不用 enum：生成物里的包级常量名（open/ready…）会与本包既有标识符抢名字 */
             state: string;
@@ -4500,7 +4574,7 @@ export interface components {
         AccountView: components["schemas"]["Account"] & {
             /**
              * Format: int64
-             * @description 集群账号在途租约数；complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
+             * @description 集群账号在途租约数，按当前可见账号展示；重新接入后可能包含同一绑定下旧连接等仍占用的名额。complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
              */
             concurrency?: number;
             /** Format: double */
@@ -4633,14 +4707,14 @@ export interface components {
              */
             total_tokens: number;
         };
-        /** @description 账号 usage 视图 item（恒 = account_ids 去重后全量；upstream 为 codex 额度快照，api-key/无凭据账号恒 null） */
+        /** @description 账号 usage 视图 item（恒 = account_ids 去重后全量；upstream 为 codex 额度快照，已删账号只保留 gateway 历史，upstream 与 upstream_error 均为 null；api-key/无凭据账号的 upstream 恒 null） */
         AccountUsageItem: {
             /** Format: int64 */
             account_id: number;
             gateway: components["schemas"]["UsageGatewayStats"];
             upstream?: components["schemas"]["CodexUsageSnapshot"] | null;
             /**
-             * @description 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
+             * @description 上游快照失败分类。判定序（自上而下首中即定）：① 账号已删、没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
              * @enum {string|null}
              */
             upstream_error?: "auth_expired" | "upstream_unavailable" | "unsupported" | "account_ineligible" | null;
@@ -4750,12 +4824,16 @@ export interface components {
         CodexCreationOwner: {
             /**
              * Format: int64
-             * @description 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+             * @description 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
              */
             supplier_user_id?: number | null;
         };
         CodexOAuthImportBody: components["schemas"]["SupplierCodexOAuthImportBody"] & components["schemas"]["CodexCreationOwner"];
-        /** @description 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
+        /**
+         * @description 批量导入 codex-oauth。items 原始条数须为 1–100。整批先校验模板：ID 非法或存活模板类型不是 codex-oauth → 400，不存在或已删 → 404。
+         *     首次或删后同键重新接入都按本次配置新建（新 ID，邮箱为名，默认私有域、并发 25、倍率 ×1、直连）。
+         *     OAuth/PAT/SIWC 在同一身份组按完整组合键查重，BPS 独立。命中须精确匹配凭据类型和原归属；存活账号只更新凭据。
+         */
         SupplierCodexOAuthImportBody: {
             items: components["schemas"]["CodexOAuthImportItem"][];
             /**
@@ -4765,10 +4843,10 @@ export interface components {
             template_id: number;
             /**
              * Format: int64
-             * @description 可选：新建账号归组（缺省不归组；不存在 → 行级 failed——FK 违反归行级不整批 400）
+             * @description 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
              */
             group_id?: number | null;
-            /** @description 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效） */
+            /** @description 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。 */
             enabled?: boolean;
             /** @description 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝） */
             cache_domain?: string;
@@ -4785,7 +4863,11 @@ export interface components {
             proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         CodexPATImportBody: components["schemas"]["SupplierCodexPATImportBody"] & components["schemas"]["CodexCreationOwner"];
-        /** @description 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建）） */
+        /**
+         * @description 批量导入 codex-pat。items 原始条数须为 1–100。整批先校验模板：ID 非法或存活模板类型不是 codex-pat → 400，不存在或已删 → 404。
+         *     首次或删后同键重新接入都按本次配置新建（新 ID，邮箱为名，默认私有域、并发 25、倍率 ×1、直连）。
+         *     OAuth/PAT/SIWC 在同一身份组按完整组合键查重，BPS 独立。命中须精确匹配凭据类型和原归属；存活账号只更新凭据。
+         */
         SupplierCodexPATImportBody: {
             items: components["schemas"]["CodexPATImportItem"][];
             /**
@@ -4795,10 +4877,10 @@ export interface components {
             template_id: number;
             /**
              * Format: int64
-             * @description 可选：新建账号归组（不存在 → 行级 failed）
+             * @description 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
              */
             group_id?: number | null;
-            /** @description 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效） */
+            /** @description 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。 */
             enabled?: boolean;
             /** @description 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝） */
             cache_domain?: string;
@@ -4835,7 +4917,7 @@ export interface components {
             expires_in_seconds: number;
         };
         CodexDeviceLoginCompleteBody: components["schemas"]["SupplierCodexDeviceLoginCompleteBody"] & components["schemas"]["CodexCreationOwner"];
-        /** @description 手动完成设备码登录；发起阶段不产生服务端会话。 */
+        /** @description 手动完成设备码登录；无服务端会话。首次创建和重新接入仅使用本次开放的配置，其余按导入默认值；存活更新不改配置。 */
         SupplierCodexDeviceLoginCompleteBody: {
             provider?: components["schemas"]["DeviceLoginProvider"];
             /** @description 发起响应原样回传 */
@@ -4849,17 +4931,17 @@ export interface components {
             template_id: number;
             /**
              * Format: int64
-             * @description 可选：新建账号归组（不存在 → 404，且不消费上游授权码）
+             * @description 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费上游授权码）
              */
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+             * @description 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
             proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
-        /** @description 完成调用的结果；pending = 用户尚未授权（可再次调用），其余为终态 */
+        /** @description 完成调用的结果；pending = 用户尚未授权（可再次调用），其余为终态。authorized 不保证启用或可派发，请刷新账号列表核实。 */
         CodexDeviceLoginResult: {
             /**
              * @description pending = 再点一次；expired/denied = 重新发起；authorized = 已落库
@@ -4868,7 +4950,7 @@ export interface components {
             status: "pending" | "authorized" | "expired" | "denied";
             /**
              * Format: int64
-             * @description authorized：平台账号行 id（回读失败时缺省——刷新列表即可）
+             * @description authorized：已提交的本地账号 ID（重新接入为新 ID，存活更新为原 ID）
              */
             account_id?: number | null;
             /** @description authorized：账号名（新建 = 邮箱） */
@@ -4877,7 +4959,7 @@ export interface components {
             email?: string | null;
             /** @description authorized：上游账号/空间标识（组合幂等键②） */
             codex_account_id?: string | null;
-            /** @description authorized：true = 新建账号，false = 更新既有账号凭据 */
+            /** @description authorized：true = 首次创建或重新接入（新 ID），false = 仅更新存活账号凭据 */
             imported?: boolean;
         };
         SIWCLoginStart: components["schemas"]["SupplierSIWCLoginStart"] & components["schemas"]["CodexCreationOwner"];
@@ -4890,12 +4972,12 @@ export interface components {
             template_id: number;
             /**
              * Format: int64
-             * @description 可选：新建账号归组（不存在 → 404，且不产生授权态）
+             * @description 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不产生授权态）
              */
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+             * @description 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
             proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
@@ -4923,7 +5005,7 @@ export interface components {
             agent_name: string;
         };
         SIWCLoginCompleteBody: components["schemas"]["SupplierSIWCLoginCompleteBody"] & components["schemas"]["CodexCreationOwner"];
-        /** @description 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。 */
+        /** @description 每次完成 SIWC 登录时，首次创建或重新接入只用本次配置，其余按导入默认值；存活更新不改配置。模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。 */
         SupplierSIWCLoginCompleteBody: {
             /**
              * Format: int64
@@ -4935,19 +5017,19 @@ export interface components {
             callback_url: string;
             /**
              * Format: int64
-             * @description 可选：新建账号归组（不存在 → 404，且不消费授权码）
+             * @description 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费授权码）
              */
             group_id?: number | null;
             /**
              * Format: int64
-             * @description 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+             * @description 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
              */
             proxy_id?: number;
             proxy_ids?: components["schemas"]["AccountProxyIDsInput"];
         };
         /**
          * @description 发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
-         *     authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②）；
+         *     authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②），不保证启用或可派发；
          *     reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮；
          *     denied 是用户在授权页拒绝（正常结果，不是错误）。
          */
@@ -4962,7 +5044,7 @@ export interface components {
             pending?: components["schemas"]["SIWCLoginPending"];
             /**
              * Format: int64
-             * @description authorized：平台账号行 id
+             * @description authorized：已提交的本地账号 ID（重新接入为新 ID，存活更新为原 ID）
              */
             account_id?: number | null;
             /** @description authorized：账号名（新建 = 邮箱） */
@@ -4971,21 +5053,25 @@ export interface components {
             email?: string | null;
             /** @description authorized：上游账号标识（id_token sub，组合幂等键②） */
             codex_account_id?: string | null;
-            /** @description authorized：true = 新建账号，false = 更新既有账号凭据 */
+            /** @description authorized：true = 首次创建或重新接入（新 ID），false = 仅更新存活账号凭据 */
             imported?: boolean;
         };
-        /** @description 行级失败条目（index = items 原始下标——行级定位契约） */
+        /** @description 行级失败条目（index = 本次请求 items 的原始零基下标——行级定位契约） */
         ImportFailedItem: {
-            /** @description items 原始下标 */
+            /** @description 本次请求 items 的原始零基下标 */
             index: number;
             /** @description 该行失败原因文案 */
             error: string;
         };
-        /** @description 批量导入结果（单行失败不毁整批——整批不原子；有失败行也 200） */
+        /**
+         * @description 按原序逐行提交，不返回成功 ID 列表。重复键首次成功创建的行决定配置，最后成功的行决定凭据；
+         *     例如同键先重新接入后更新各计 1。已确认回滚不消耗绑定。部分或全部行失败仍为 200，failed 不保证排序。
+         *     提交未确认不代表未写入；本次请求内后续同键不再写入，请刷新列表核实。
+         */
         ImportResult: {
-            /** @description 新建账号数 */
+            /** @description 首次创建和删后重新接入的账号数（均为新 ID） */
             imported: number;
-            /** @description 键存在更新凭据数（含命中已软删账号：换凭据 + 复活，同样计这里） */
+            /** @description 仅更新存活账号凭据的行数（原 ID、配置及启停不变） */
             updated: number;
             failed: components["schemas"]["ImportFailedItem"][];
         };
@@ -4997,10 +5083,11 @@ export interface components {
         /**
          * @description 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
          *     partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
-         *     混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+         *     不支持混版运行。旧版响应缺少本字段时不能视为集群值；观测不可用时不回退到本机计数。
          * @enum {string}
          */
         InflightStatus: "complete" | "partial" | "unavailable";
+        /** @description 若无法核实本页账号与在途占用的对应关系，或观测在组装本页时过期，仅本页 inflight_status 为 unavailable，省略所有行的 concurrency，仍返回账号列表。 */
         AccountListResponse: {
             inflight_status: components["schemas"]["InflightStatus"];
             /** Format: int64 */
@@ -5584,6 +5671,7 @@ export interface components {
             SetPricePerImage?: number | null;
         };
         AccountGroupsResponse: {
+            /** @description 当前分组 ID；已删账号为 []，不指向重新接入的账号。 */
             group_ids: number[];
         };
         BatchDeleteBody: {
@@ -7163,15 +7251,15 @@ export interface components {
         /** @description 账号健康分布及并发上限取调度器快照；当前在途数取集群观测，不按分组筛选。 */
         OverviewAccounts: {
             inflight_status: components["schemas"]["InflightStatus"];
-            /** @description 正常服务（enabled 且未失效） */
+            /** @description 已启用且未失效，不保证实时可派发 */
             active: number;
             /** @description 运行时失效（enabled 且 failed_at 置位） */
             failed: number;
-            /** @description 手动停用（enabled=false） */
+            /** @description 停用（enabled=false，含重新接入后待核实的账号） */
             disabled: number;
             /**
              * Format: int64
-             * @description 集群账号在途租约数合计；partial 为部分合计，unavailable 时 0 仅作占位
+             * @description 集群账号在途租约数合计，含已删账号的凭据绑定尚未释放的名额，即使还没有新账号接手；不按副本倍增，不按当前上限截断。partial 为部分合计，unavailable 时 0 仅作占位
              */
             concurrency: number;
             /** @description 并发上限合计（水位 = concurrency / max_concurrency） */
@@ -9846,7 +9934,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
+            /** @description 首次创建和删后重新接入（新 ID）计 imported，存活账号只换凭据计 updated。部分或全部行失败仍返回 200，按 failed 中的零基 index 定位。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -9871,7 +9959,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
+            /** @description 首次创建和删后重新接入（新 ID）计 imported，存活账号只换凭据计 updated。部分或全部行失败仍返回 200，按 failed 中的零基 index 定位。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -15386,7 +15474,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
+            /** @description 首次创建和删后重新接入（新 ID）计 imported，存活账号只换凭据计 updated。部分或全部行失败仍返回 200，按 failed 中的零基 index 定位。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -15411,7 +15499,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 导入结果（imported 新建 / updated 键存在更新凭据——命中**已软删**账号时更新凭据并复活（清 deleted_at，失效字段不动）/ failed 行级 index+error——有失败行也 200） */
+            /** @description 首次创建和删后重新接入（新 ID）计 imported，存活账号只换凭据计 updated。部分或全部行失败仍返回 200，按 failed 中的零基 index 定位。 */
             200: {
                 headers: {
                     [name: string]: unknown;

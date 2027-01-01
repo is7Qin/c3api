@@ -236,7 +236,8 @@ func (p *selectSession) slotChoice() (uint64, slotPreference) {
 
 // A locator always indexes the original lane, including Explore.Ordered
 // (not its fallback permutation). A hard pin only overrides the public reason.
-func (p *selectSession) candidateAt(seg FirstRouteReason, pos int) (CompiledCandidate, bool) {
+// Borrow a read-only entry. Only the request-local copy may be projected.
+func (p *selectSession) candidateAt(seg FirstRouteReason, pos int) (*CompiledCandidate, bool) {
 	var lane []CompiledCandidate
 	switch seg {
 	case FirstRoutePrimaryAffinity, FirstRoutePrimaryRank, FirstRoutePrimarySpill:
@@ -247,9 +248,9 @@ func (p *selectSession) candidateAt(seg FirstRouteReason, pos int) (CompiledCand
 		lane = p.route.Degraded
 	}
 	if pos < 0 || pos >= len(lane) {
-		return CompiledCandidate{}, false
+		return nil, false
 	}
-	return lane[pos], true
+	return &lane[pos], true
 }
 
 const (
@@ -349,9 +350,9 @@ func (p *selectSession) nextPosition(stopBeforeSpill bool) (FirstRouteReason, in
 	}
 }
 
-func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, FirstRouteReason, int, bool) {
+func (p *selectSession) next(stopBeforeSpill bool) (*CompiledCandidate, FirstRouteReason, int, bool) {
 	if p == nil || p.route == nil {
-		return CompiledCandidate{}, FirstRouteNone, 0, false
+		return nil, FirstRouteNone, 0, false
 	}
 	seg, pos := p.nextPosition(stopBeforeSpill)
 	c, ok := p.candidateAt(seg, pos)
@@ -363,9 +364,15 @@ func (p *selectSession) next(stopBeforeSpill bool) (CompiledCandidate, FirstRout
 }
 
 func (p *selectSession) projectCandidate(c CompiledCandidate) CompiledCandidate {
-	if c.RequestedModel != "" || p.identity.RequestedModel == "" {
-		return c
+	if c.RequestedModel == "" && p.identity.RequestedModel != "" {
+		p.projectDefault(&c)
 	}
+	return c
+}
+
+// Only the default bucket needs request-specific fields. Work on the local
+// copy, never on the compiled route shared by other requests.
+func (p *selectSession) projectDefault(c *CompiledCandidate) {
 	c.RequestedModel = p.identity.RequestedModel
 	c.MappedModel = c.RequestedModel
 	c.MappingMode = domain.ModelMappingModeInvalid
@@ -379,7 +386,6 @@ func (p *selectSession) projectCandidate(c CompiledCandidate) CompiledCandidate 
 	if c.MappedModel != c.RequestedModel {
 		c.QualityRaw = qualityClassHexForWithOp(format, c.RequestedModel, op)
 	}
-	return c
 }
 
 func (p selectSession) Identity() AttemptPlanIdentity { return p.identity }
@@ -438,12 +444,12 @@ func (p selectSession) CurrentAttempt() (Attempt, bool) {
 	if p.attemptedCnt == 0 {
 		return Attempt{}, false
 	}
-	c, ok := p.previousCandidate()
+	entry, ok := p.previousCandidate()
 	if !ok {
 		// An abandoned reserve can leave history without a current attempt.
 		return Attempt{}, true
 	}
-	c = p.projectCandidate(c)
+	c := p.projectCandidate(*entry)
 	top := p.attemptedCnt - 1
 	var prevID string
 	var prevAcc int64
@@ -451,7 +457,7 @@ func (p selectSession) CurrentAttempt() (Attempt, bool) {
 	if hasPrev {
 		prevID, prevAcc = p.attemptIDs[top-1], p.attempted[top-1]
 	}
-	return p.buildAttempt(c, p.ordinal, p.attemptIDs[top], prevID, prevAcc, hasPrev), true
+	return p.buildAttempt(&c, p.ordinal, p.attemptIDs[top], prevID, prevAcc, hasPrev), true
 }
 
 // AbandonLastAttempt refunds the most recent reservation that was never
@@ -491,7 +497,7 @@ func deriveAttemptID(requestID string, ordinal uint8) string {
 // later AbandonLastAttempt cannot corrupt an outstanding Attempt. The
 // Validate contract holds by construction: nil PreviousAttemptID for ordinal
 // 1, required non-empty beyond.
-func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attemptID string, prevID string, prevAcc int64, hasPrev bool) Attempt {
+func (p *selectSession) buildAttempt(c *CompiledCandidate, ordinal uint8, attemptID string, prevID string, prevAcc int64, hasPrev bool) Attempt {
 	var prev *string
 	var prevAccount *int64
 	if hasPrev {
@@ -519,9 +525,9 @@ func (p *selectSession) buildAttempt(c CompiledCandidate, ordinal uint8, attempt
 
 // previousCandidate reads the last successful locator, independent of how many
 // candidates the ordinary walk has rejected since then.
-func (p *selectSession) previousCandidate() (CompiledCandidate, bool) {
+func (p *selectSession) previousCandidate() (*CompiledCandidate, bool) {
 	if p == nil || p.route == nil || !p.lastValid || p.attemptedCnt == 0 {
-		return CompiledCandidate{}, false
+		return nil, false
 	}
 	c, ok := p.candidateAt(p.lastSeg, p.lastPos)
 	return c, ok && c.AccountID == p.attempted[p.attemptedCnt-1]
@@ -546,19 +552,19 @@ func (p *selectSession) reserve(scan *reservationScan, reserve func(CompiledCand
 	}
 	previous := scan != nil && scan.previous
 	for {
-		var c CompiledCandidate
+		var entry *CompiledCandidate
 		var ok bool
 		seg, pos := p.lastSeg, p.lastPos
 		if previous {
-			c, ok = p.previousCandidate()
+			entry, ok = p.previousCandidate()
 		} else {
-			c, seg, pos, ok = p.next(scan != nil && scan.first != nil && scan.first.PreferredBusy)
+			entry, seg, pos, ok = p.next(scan != nil && scan.first != nil && scan.first.PreferredBusy)
 		}
 		if !ok {
 			return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
 		}
 		p.scanReason = seg
-		c, ok = reserve(c)
+		c, ok := reserve(*entry)
 		if !ok {
 			if previous {
 				return Attempt{}, CompiledCandidate{}, ErrAttemptsExhausted
@@ -586,6 +592,6 @@ func (p *selectSession) reserve(scan *reservationScan, reserve func(CompiledCand
 			}
 		}
 		p.reservationStarted = true
-		return p.buildAttempt(c, ordinal, attemptID, prevID, prevAcc, hasPrev), c, nil
+		return p.buildAttempt(&c, ordinal, attemptID, prevID, prevAcc, hasPrev), c, nil
 	}
 }

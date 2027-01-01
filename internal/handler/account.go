@@ -98,10 +98,18 @@ func (h *AdminAPI) GetAccounts(w http.ResponseWriter, r *http.Request, params Ge
 	out := make([]AccountView, 0, len(rows))
 	scope := domain.AccountScopeFrom(r.Context())
 	snap := h.inflight(r.Context())
+	status := h.svc.GetAccountInflight(r.Context(), rows, snap)
 	for _, v := range rows {
-		out = append(out, toAPIAccountView(scope, v, snap))
+		out = append(out, toAPIAccountView(scope, v))
 	}
-	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out, InflightStatus: InflightStatus(snap.Status())})
+	// 本页补读可能耗尽原观测的剩余有效期；只撤下本页并发，不重读或续期。
+	if status != domain.InflightUnavailable && !snap.FreshAt(h.now()) {
+		status = domain.InflightUnavailable
+		for i := range out {
+			out[i].Concurrency = nil
+		}
+	}
+	httpface.WriteJSON(w, http.StatusOK, AccountListResponse{Total: total, Rows: out, InflightStatus: InflightStatus(status)})
 }
 
 // GetAccountsId 账号详情（ServerInterface）。
@@ -116,6 +124,9 @@ func (h *AdminAPI) GetAccountsId(w http.ResponseWriter, r *http.Request, id int6
 		return
 	}
 	out := toAPIAccount(domain.AccountScopeFrom(r.Context()), acc)
+	if acc.DeletedAt != nil {
+		out.UpstreamKey = nil // 历史详情省略编辑字段，而非回显一个可写的空串。
+	}
 	out.Health = toAPIAccountHealth(h.svc.GetAccountHealth(id))
 	httpface.WriteJSON(w, http.StatusOK, out)
 }

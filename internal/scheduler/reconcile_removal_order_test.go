@@ -5,7 +5,9 @@
 package scheduler
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -98,21 +100,66 @@ func TestApplyBatchRemovalOverlappingPublication(t *testing.T) {
 				return b
 			}
 			first := issue([]*domain.Account{{ID: 7}}, nil)
-			resume := func() {
-				first.run()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			type result struct {
+				status domain.ResourceApplyStatus
+				err    error
+				entry  any // opaque SDK entry
+			}
+			install, receipt, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			installed := make(chan result, 1)
+			apply := first.apply
+			first.apply = func(batch domain.ResourceBatch) domain.ResourceApplyStatus {
+				select {
+				case <-install:
+				case <-ctx.Done():
+					return domain.ResourceFailed
+				}
+				status := apply(batch)
 				_, err := adapter.Prepare(&domain.AccountCredential{AccountID: 7, PATKey: "test"})
-				require.NoError(t, err)
-				require.NotNil(t, table.Get(7))
+				installed <- result{status: status, err: err, entry: table.Get(7)}
+				select {
+				case <-receipt:
+					return status
+				case <-ctx.Done():
+					return domain.ResourceFailed
+				}
 			}
+			go func() {
+				defer close(done)
+				first.run()
+			}()
+			// Only the physical install and late Prepare can run while the
+			// second publication holds mu. Its receipt needs that same lock.
+			var late result
+			resumeInstall := func() {
+				close(install)
+				select {
+				case late = <-installed:
+				case <-ctx.Done():
+					t.Fatal("timed out installing the first batch")
+				}
+			}
+			var second, third *poolReclaim
 			if order == "after_held_read" {
-				issue(nil, resume).run()
+				second = issue(nil, resumeInstall)
 			} else {
-				second := issue(nil, nil)
-				third := issue(nil, nil)
-				resume()
-				third.run()
-				second.run()
+				second, third = issue(nil, nil), issue(nil, nil)
+				resumeInstall()
 			}
+			close(receipt)
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("timed out acknowledging the first batch")
+			}
+			require.Equal(t, domain.ResourceInstalled, late.status)
+			require.NoError(t, late.err)
+			require.NotNil(t, late.entry)
+			require.Same(t, late.entry, table.Get(7))
+			third.run() // nil for after_held_read
+			second.run()
 			require.Empty(t, table.Accounts(), "a late resource must be removed by the winning batch")
 			require.Empty(t, issue(nil, nil).config.batch.Directives, "completed removals must stop repeating")
 		})

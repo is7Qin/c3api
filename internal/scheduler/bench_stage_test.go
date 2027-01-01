@@ -66,7 +66,7 @@ func BenchmarkInvalidateSingleGroupStage(b *testing.B) {
 func BenchmarkInvalidateGroupsStageCodex(b *testing.B) {
 	const m = 10
 	b.Run(fmt.Sprintf("M%d_codex", m), func(b *testing.B) {
-		s, ldr := codexBatchStageFixture(b, m)
+		s, ldr := codexBatchStageFixture(b, m, false)
 		prev := s.View().StaticView().identityPools
 		ids := make([]int64, 0, m)
 		for gid := 1; gid <= m; gid++ {
@@ -90,7 +90,7 @@ func BenchmarkInvalidateGroupsStageCodex(b *testing.B) {
 // codexBatchStageFixture builds `m` groups, each with perGroup=50 codex accounts
 // plus 10 codex accounts shared across every group, all with live identity
 // pools — so codex ratio > 0 and the step-wise pool conversion does real work.
-func codexBatchStageFixture(b *testing.B, m int) (*Scheduler, *t1Loader) {
+func codexBatchStageFixture(b *testing.B, m int, bound bool) (*Scheduler, *t1Loader) {
 	b.Helper()
 	const (
 		perGroup = 50
@@ -107,6 +107,19 @@ func codexBatchStageFixture(b *testing.B, m int) (*Scheduler, *t1Loader) {
 			accs = append(accs, codexAcc(int64(gid*1000+j), domain.FormatOpenAIResponses, "gpt-5", 2, fmt.Sprintf("inst-%d-%d", gid, j)))
 		}
 		byGroup[int64(gid)] = accs
+	}
+	if bound {
+		// Model the ext sequence independently of account IDs. Shared
+		// accounts retain the same row across all ten memberships.
+		id := reentryBinding
+		for _, rows := range byGroup {
+			for _, a := range rows {
+				if a.Ext.BindingID == 0 {
+					a.Ext.AccountID, a.Ext.BindingID = a.ID, id
+					id++
+				}
+			}
+		}
 	}
 	ldr := newT1Loader(byGroup)
 	s := New(testCfg(), ldr, newTestRuleEngine(b), nil, nil, nil, nil)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/repository"
 )
@@ -197,64 +198,64 @@ func TestPGAccountRevisionStaleReject(t *testing.T) {
 	require.Equal(t, gotK.IdentityRevision, got2.IdentityRevision, "恢复不改 K")
 }
 
-// 同值重导清 deleted_at、推进 C、不改 K；
-// 陈旧 C 拒绝、越域 0 行 ⇒ ErrStaleRevision（不复活他人账号）。复活与失效恢复是
-// 两条轴——本方法**不碰** failed_at/E。
+// A live reimport can never revive a deleted account, even with a current C.
 func TestPGReimportAccountCAS(t *testing.T) {
-	repos := newPGRepos(t)
-	ctx := context.Background()
-	a, ext := seedCodexAccountWithExt(t, repos, "undelete")
-	// 先判死再软删：复活只清删除标记，失效字段必须原样保留（恢复失效的唯一入口
-	// 仍是 RecoverAccountCAS）。
+	r := newPGRepos(t)
+	ctx := t.Context()
+	a, ext := seedCodexAccountWithExt(t, r, "deleted")
 	failedAt := time.Date(2026, 8, 28, 0, 0, 0, 0, time.UTC)
-	require.NoError(t, repos.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", failedAt, "boom"))
-	require.NoError(t, repos.Accounts.DeleteAccount(ctx, a.ID))
-	deleted, err := repos.Accounts.GetAccount(ctx, a.ID)
+	require.NoError(t, r.Accounts.FailAccountCAS(ctx, a.ID, a.IdentityRevision, a.FailureEpoch, "rule", failedAt, "boom"))
+	require.NoError(t, r.DeleteAccount(ctx, a.ID))
+	deleted, err := r.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
-	require.NotNil(t, deleted.DeletedAt, "软删后 deleted_at 置值")
-
-	// 陈旧 C 拒绝（删除不推进 C，这里用比当前更旧的 C 必然 stale）。
-	err = repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, deleted.LifecycleRevision-1, deleted.DeletedAt)
-	require.ErrorIs(t, err, repository.ErrStaleRevision, "陈旧 C 必须拒绝")
-	require.ErrorIs(t, err, repository.ErrConflict, "ErrStaleRevision 是 ErrConflict 的派生")
-
-	// 即使 C 正确，未观察到本次删除或查重后已换键、换类型，也不得改动。
-	reimport := func(next *domain.AccountExt, seen *time.Time) error {
-		return repos.AccountExts.AdminReimportAccountExtCAS(ctx, next, deleted.LifecycleRevision, seen)
+	require.NotNil(t, deleted.DeletedAt)
+	b, err := r.FindAccountExtByCodexKey(ctx, *ext.CodexEmail, *ext.CodexAccountID, ext.CredentialType)
+	require.NoError(t, err)
+	require.Equal(t, deleted.DeletedAt, b.DeletedAt)
+	require.ErrorIs(t, reimportLivePG(t, ctx, r, ext, b.LifecycleRevision), repository.ErrStaleRevision)
+	move := func(ctx context.Context, cur repository.AccountBinding, next domain.AccountExt) error {
+		next.AccountID = 0
+		return r.WithAccountTx(ctx, func(tx repository.TxStore) error {
+			_, err := tx.CreateBoundAccount(ctx, &domain.Account{Name: "new", TemplateID: a.TemplateID, MaxConcurrency: 25}, &next, nil, &cur)
+			return err
+		})
 	}
-	require.ErrorIs(t, reimport(ext, nil), repository.ErrStaleRevision)
-	require.ErrorIs(t, reimport(ext, new(deleted.DeletedAt.Add(-time.Hour))), repository.ErrStaleRevision)
-	moved := *ext
-	moved.CodexAccountID = new("other-key")
-	require.ErrorIs(t, reimport(&moved, deleted.DeletedAt), repository.ErrStaleRevision)
-	moved = *ext
-	moved.CodexEmail = new("moved@example.com")
-	require.ErrorIs(t, reimport(&moved, deleted.DeletedAt), repository.ErrStaleRevision)
-	moved = *ext
-	moved.CredentialType, moved.CodexPATKey = "codex-pat", new("fixture")
-	moved.CodexOAuthToken, moved.CodexOAuthRefreshToken = nil, nil
-	require.ErrorIs(t, reimport(&moved, deleted.DeletedAt), repository.ErrStaleRevision)
-
-	// 越域与缺失同一错误分支，不写他人行。
-	supplierCtx := domain.WithAccountScope(ctx, domain.SupplierAccountScope(42))
-	err = repos.AccountExts.AdminReimportAccountExtCAS(supplierCtx, ext, deleted.LifecycleRevision, deleted.DeletedAt)
-	require.ErrorIs(t, err, repository.ErrStaleRevision, "越域 id 不复活他人账号")
-	stillGone, err := repos.Accounts.GetAccount(ctx, a.ID)
+	for _, mutate := range []func(*repository.AccountBinding, *domain.AccountExt){
+		func(b *repository.AccountBinding, _ *domain.AccountExt) { b.LifecycleRevision-- },
+		func(b *repository.AccountBinding, _ *domain.AccountExt) { b.DeletedAt = nil },
+		func(b *repository.AccountBinding, _ *domain.AccountExt) {
+			b.DeletedAt = new(b.DeletedAt.Add(-time.Microsecond))
+		},
+		func(b *repository.AccountBinding, _ *domain.AccountExt) { b.BindingID++ },
+		func(_ *repository.AccountBinding, e *domain.AccountExt) { e.CodexAccountID = new("other-key") },
+		func(_ *repository.AccountBinding, e *domain.AccountExt) { e.CodexEmail = new("moved@example.com") },
+		func(_ *repository.AccountBinding, e *domain.AccountExt) {
+			e.CredentialType, e.CodexPATKey = credential.TypeCodexPAT, new("fixture")
+			e.CodexOAuthToken, e.CodexOAuthRefreshToken = nil, nil
+		},
+	} {
+		seen, next := *b, *ext
+		mutate(&seen, &next)
+		err = move(ctx, seen, next)
+		require.ErrorIs(t, err, repository.ErrStaleRevision)
+		require.ErrorIs(t, err, repository.ErrConflict)
+	}
+	require.ErrorIs(t, move(scopeCtx(42), *b, *ext), repository.ErrStaleRevision)
+	unchanged, err := r.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
-	require.NotNil(t, stillGone.DeletedAt, "越域调用零写入")
-
-	// 当前 C 复活成功：清 deleted_at、推进 C、不改 K/失效字段。
-	require.NoError(t, reimport(ext, deleted.DeletedAt))
-	after, err := repos.Accounts.GetAccount(ctx, a.ID)
+	require.Equal(t, deleted, unchanged)
+	require.NoError(t, move(ctx, *b, *ext))
+	after, err := r.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
-	require.Nil(t, after.DeletedAt, "复活：deleted_at 清空")
-	require.Equal(t, deleted.LifecycleRevision+1, after.LifecycleRevision, "复活推进 C")
-	require.Equal(t, a.IdentityRevision, after.IdentityRevision, "复活不是身份写入 ⇒ K 不变")
-	require.NotNil(t, after.FailedAt, "复活不清失效三列（那是 recover 的职责）")
+	require.Equal(t, deleted.DeletedAt, after.DeletedAt)
+	require.Equal(t, deleted.LifecycleRevision+1, after.LifecycleRevision)
+	require.Equal(t, deleted.IdentityRevision+1, after.IdentityRevision)
+	require.NotNil(t, after.FailedAt)
 	require.Equal(t, "rule", *after.FailureSource)
 	require.Equal(t, deleted.FailureEpoch, after.FailureEpoch)
 	require.Equal(t, deleted.LastError, after.LastError)
-	require.ErrorIs(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, after.LifecycleRevision, deleted.DeletedAt), repository.ErrStaleRevision)
+	b.LifecycleRevision = after.LifecycleRevision
+	require.ErrorIs(t, move(ctx, *b, *ext), repository.ErrStaleRevision)
 }
 
 func TestPGAccountOrdinaryWritesKeepDeleted(t *testing.T) {
@@ -265,15 +266,17 @@ func TestPGAccountOrdinaryWritesKeepDeleted(t *testing.T) {
 	gone, err := repos.Accounts.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
 	require.NotNil(t, gone.DeletedAt)
-	// 轮转回写只锁父行不改 accounts 行（CAS 谓词 = 软删行里那一版 AT）
-	rotateFromCurrent(t, repos, a.ID, gone.IdentityRevision, "sdk-a", "sdk-b", nil)
+	// 已在途的轮转持有删除前的 AT；普通 PUT 则无权覆盖轮转结果。
+	require.NoError(t, repos.AccountExts.WriteOAuthRotationCAS(ctx,
+		rotationWrite(a.ID, gone.IdentityRevision, *ext.CodexOAuthToken, "sdk-a", "sdk-b", nil)))
 	_, err = repos.AccountExts.AdminUpsertAccountExtCAS(ctx, ext, gone.LifecycleRevision)
-	require.NoError(t, err)
+	require.ErrorIs(t, err, repository.ErrNotFound)
+	require.True(t, currentAccessToken(t, repos, a.ID) == "sdk-a")
 	after, err := repos.Accounts.GetAccount(ctx, a.ID)
 	require.NoError(t, err)
 	require.Equal(t, gone.DeletedAt, after.DeletedAt)
-	require.Equal(t, gone.LifecycleRevision+1, after.LifecycleRevision)
-	require.Equal(t, gone.IdentityRevision+1, after.IdentityRevision)
+	require.Equal(t, gone.LifecycleRevision, after.LifecycleRevision)
+	require.Equal(t, gone.IdentityRevision, after.IdentityRevision)
 	require.Equal(t, gone.FailureEpoch, after.FailureEpoch)
 }
 

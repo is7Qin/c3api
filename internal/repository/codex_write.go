@@ -153,7 +153,7 @@ func lockAccountsForUpdate(ctx context.Context, driver dialect.Driver, ids []int
 		args = append(args, s.OwnerUID)
 		ownerFilter = fmt.Sprintf(" AND supplier_user_id = $%d", len(args))
 	}
-	query := `SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), proxy_id, additional_proxy_ids, lifecycle_revision, identity_revision, COALESCE(bps_auth_epoch, 0) FROM accounts WHERE id IN (` + strings.Join(placeholders, ",") + `)` + ownerFilter + ` ORDER BY id FOR UPDATE`
+	query := `SELECT id, template_id, base_url, upstream_key, name, max_concurrency, enabled, cache_domain, upstream_cost_multiplier_bp, COALESCE(supplier_user_id, 0), proxy_id, additional_proxy_ids, lifecycle_revision, identity_revision, COALESCE(bps_auth_epoch, 0) FROM accounts WHERE id IN (` + strings.Join(placeholders, ",") + `) AND deleted_at IS NULL` + ownerFilter + ` ORDER BY id FOR UPDATE`
 	rows := &entsql.Rows{}
 	if err := driver.Query(ctx, query, args, rows); err != nil {
 		return nil, err

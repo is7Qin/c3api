@@ -199,7 +199,7 @@ func TestReservePreviousGates(t *testing.T) {
 			case "cluster":
 				s.SetInstancesProvider(fixedN(2))
 				concSetCur(s, 1, 2)
-				s.concView.Store(&clusterView{accounts: map[int64]concSnap{1: {total: 4, selfLast: 2, at: time.Now()}}})
+				s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 1}: {total: 4, selfLast: 2, at: time.Now()}}})
 			case "stale locator":
 				plan.lastPos = 1
 			case "decision":
@@ -226,6 +226,165 @@ func TestReservePreviousGates(t *testing.T) {
 		// Freeze time across setup and reservation so the cluster sample stays fresh.
 		t.Run(gate, func(t *testing.T) { synctest.Test(t, check) })
 	}
+}
+
+func TestReentryCapacityRetryPermit(t *testing.T) {
+	for _, change := range []string{"same identity", "restored identity", "restored busy"} {
+		t.Run(change, func(t *testing.T) {
+			a, other := reentryAccount(1, 1), oauthAcc(2, 1)
+			u := &universeLoader{memLoader: newMemLoader(map[int64][]*domain.Account{10: {a, other}})}
+			s := newSchedWithCfg(t, testCfg(), u)
+			ref := RouteRefFor(10, string(domain.FormatOpenAIResponses), "m")
+			publishAttemptDecision(s, ref, &RouteDecision{Primary: ccPrimary(1, 2)})
+			plan := reentryPlan(t, s, 10)
+			sel, first, err := s.ReserveFirst(plan, &FirstReservation{})
+			require.NoError(t, err)
+			sel.Handle.Release()
+			require.EqualValues(t, 1, first.AccountID)
+			if change != "same identity" {
+				temporary := reentryAccount(1, 1)
+				temporary.Ext.CodexAccountID = new("different")
+				u.set(10, []*domain.Account{temporary, other})
+				require.NoError(t, s.reload(t.Context())) // accepted, never published
+			}
+			// A changed sibling opens the generation fence; A now has its old
+			// planKey again. That is not proof of continuous dispatch authority.
+			u.set(10, []*domain.Account{a, oauthAcc(2, 2)})
+			require.NoError(t, s.reload(t.Context()))
+			s.compileOnce()
+			require.True(t, plan.hasStaticChange(s.View()))
+			require.True(t, plan.previousStillRouted(s.View()))
+			require.Equal(t, admission.ResourceKey{ID: reentryBinding, Kind: admission.BindingResource}, PreviousTarget(plan).Key())
+			if change == "restored busy" {
+				pin := AdmissionPin{AccountID: 1, IdentityRevision: first.IdentityRevision, Fingerprint: first.CandidateFingerprint}
+				hold, _, err := s.ReserveFirst(reentryPlan(t, s, 10), &FirstReservation{Pin: &pin})
+				require.NoError(t, err)
+				defer hold.Handle.Release()
+			}
+			retry, got, err := s.ReservePrevious(plan)
+			if retry != nil {
+				retry.Handle.Release()
+			}
+			if change == "same identity" {
+				require.NoError(t, err)
+				require.EqualValues(t, 2, got.Ordinal)
+				require.Equal(t, first.AccountID, got.AccountID)
+			} else {
+				require.ErrorIs(t, err, RejectStale)
+				require.NotErrorIs(t, err, RejectBusy)
+				require.Nil(t, retry)
+				require.Zero(t, got)
+				current, ok := plan.CurrentAttempt()
+				require.True(t, ok)
+				require.Equal(t, first, current)
+			}
+			require.Equal(t, FirstRoutePrimaryRank, plan.FirstRouteReason())
+		})
+	}
+}
+
+func TestReentryCapacityRetryMiss(t *testing.T) {
+	u := &universeLoader{memLoader: newMemLoader(map[int64][]*domain.Account{10: {reentryAccount(1, 1)}})}
+	s := newSchedWithCfg(t, testCfg(), u)
+	plan := reentryPlan(t, s, 10)
+	sel, prior, err := s.ReserveFirst(plan, &FirstReservation{})
+	require.NoError(t, err)
+	old := sel.Handle.(*selection).lease.acc
+	watch := admissionTicket(t)
+	_, _, err = s.ReserveFirst(reentryPlan(t, s, 10), &FirstReservation{Watch: watch})
+	require.ErrorIs(t, err, RejectBusy)
+	sel.Handle.Release()
+	grant := watch.Close().Signal
+	require.Same(t, &old.capacity.availability.Signal, grant)
+	cold := reentryPlan(t, s, 10)
+	first := FirstReservation{Grant: grant, Watch: admissionTicket(t), Prefer: true}
+
+	// Freeze the two scans just after precheck, one either side of Load.
+	require.True(t, old.reservationOpen())
+	free := old.capacity.concurrency.Load()
+	require.Zero(t, free)
+	u.set(10, []*domain.Account{reentryAccount(3, 1)})
+	require.NoError(t, s.reload(t.Context()))
+	require.False(t, old.permit.open())
+	s.compileOnce()
+	hold, _, err := s.ReserveFirst(reentryPlan(t, s, 10), &FirstReservation{})
+	require.NoError(t, err)
+	defer hold.Handle.Release()
+	require.EqualValues(t, 3, hold.AccountID)
+	live := hold.Handle.(*selection).lease.acc
+	require.Same(t, old.capacity, live.capacity)
+	full := old.capacity.concurrency.Load()
+	require.EqualValues(t, 1, full)
+
+	// Resume the production loop with a full observation or a real losing CAS.
+	for _, tc := range []struct {
+		name string
+		cur  int64
+	}{{"before load", full}, {"before CAS", free}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, miss := old.tryCapacity(tc.cur, 1, 1, nil, plan, nil, nil)
+			require.Equal(t, RejectStale, miss)
+			current, ok := plan.CurrentAttempt()
+			require.True(t, ok)
+			require.Equal(t, prior, current)
+			_, miss = old.tryCapacity(tc.cur, 1, 1, nil, cold, &first, nil)
+			require.Equal(t, RejectStale, miss)
+			require.Zero(t, cold.ordinal)
+			require.False(t, first.Busy || first.PreferredBusy || first.Contended || first.Watch.Armed())
+			require.Same(t, grant, first.Grant)
+			require.True(t, grant.Pending())
+			require.Equal(t, full, live.capacity.concurrency.Load())
+		})
+	}
+	grant.Notify()
+	require.False(t, grant.Pending())
+}
+
+func TestReentryCapacityRetryClosedMember(t *testing.T) {
+	s, loader, _ := publicationFixture(t)
+	plan := reentryPlan(t, s, 10)
+	old := reuseByID(s, 1)
+	require.True(t, old.reservationOpen())
+	cur := old.capacity.concurrency.Load()
+	loader.set(10, []*domain.Account{threeEgresses(bpsAcc(1, 4))})
+	s.InvalidateGroup(10)
+	require.True(t, old.permit.open())
+	require.True(t, old.member.Closed())
+	s.compileOnce()
+	live := reuseByID(s, 1)
+	require.True(t, live.reservationOpen())
+	liveCur := live.capacity.concurrency.Load()
+	hold, err := s.Select(10, domain.FormatOpenAIResponses, "m")
+	require.NoError(t, err)
+	defer hold.Handle.Release()
+	require.EqualValues(t, 1, old.capacity.concurrency.Load())
+	_, miss := old.tryCapacity(cur, 4, 4, nil, plan, nil, nil)
+	require.Equal(t, RejectStale, miss)
+	// Losing a CAS while the member is still live remains an ordinary miss.
+	_, miss = live.tryCapacity(liveCur, 4, 4, nil, reentryPlan(t, s, 10), nil, nil)
+	require.Equal(t, RejectBusy, miss)
+}
+
+func TestReentryCapacityRetryDueReview(t *testing.T) {
+	s, sel, a, now, advance := quotaScheduler(t, credential.TypeCodexPAT, domain.RuleThen{})
+	for i := 1; i < a.MaxConcurrency; i++ {
+		hold, err := s.Select(20, domain.FormatOpenAIResponses, "m")
+		require.NoError(t, err)
+		defer hold.Handle.Release()
+	}
+	s.ReportQuota(t.Context(), sel, QuotaSource(sel), 20, "usage_limit_reached", time.Time{})
+	advance(10 * time.Minute)
+	plan := halfOpenPlan(t, s)
+	first := FirstReservation{Entered: *now, Watch: admissionTicket(t)}
+	_, _, err := s.ReserveFirst(&plan, &first)
+	require.Equal(t, RejectHealth, err)
+	require.False(t, first.Busy || first.Watch.Armed())
+	sel.Handle.Release()
+	plan = halfOpenPlan(t, s)
+	review, _, err := s.ReserveFirst(&plan, &first)
+	require.NoError(t, err)
+	defer review.Handle.Release()
+	require.True(t, QuotaSource(review).Due())
 }
 
 func TestReservePreviousRevalidatesRoute(t *testing.T) {
@@ -319,7 +478,7 @@ func TestSchedulerReserveAttemptUsesDynamicCandidateGates(t *testing.T) {
 
 	acc1, ok := s.View().Account(1)
 	require.True(t, ok)
-	acc1.runtime.concurrency.Store(1)
+	acc1.capacity.concurrency.Store(1)
 	acc2, ok := s.View().Account(2)
 	require.True(t, ok)
 	av2 := acc2.static.Load()
@@ -540,18 +699,26 @@ func TestSchedulerReserveAttemptUsesClusterBorrowSnapshotOnce(t *testing.T) {
 	publishAttemptDecision(s, route, &RouteDecision{Primary: ccPrimary(1)})
 	plan, err := s.NewAttemptPlan(AttemptPlanIdentity{RequestID: "req-3"}, route, Execution{}, Eligibility{})
 	require.NoError(t, err)
-	s.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: {total: 2, selfLast: 2, at: time.Now()},
+	s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: {total: 2, selfLast: 2, at: time.Now()},
 	}})
 	acc1, ok := s.View().Account(1)
 	require.True(t, ok)
-	acc1.runtime.concurrency.Store(1)
-
+	acc1.capacity.concurrency.Store(2) // the next attempt must borrow
+	s.SetSupplierAdmission(reentryPause(func() {
+		// The current scan already captured the old row; the next sees remote 1.
+		s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+			{ID: 1}: {total: 3, selfLast: 2, at: time.Now()},
+		}})
+	}))
+	next := plan
 	sel, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), attempt.AccountID)
 	require.Equal(t, int64(1), sel.AccountID)
 	sel.Handle.Release()
+	_, _, err = s.ReserveAttempt(&next)
+	require.ErrorIs(t, err, RejectBusy)
 }
 
 func TestSchedulerNewAttemptPlanRejectsMissingExactRoute(t *testing.T) {

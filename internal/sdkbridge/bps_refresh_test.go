@@ -55,8 +55,8 @@ func TestBPSRefreshPrimary(t *testing.T) {
 	require.Equal(t, []string{"A"}, refreshes)
 	require.Equal(t, []string{"B"}, calls)
 
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}})
-	adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{first}})
+	require.Equal(t, domain.ResourceInstalled, adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{bpsRetain(cred, egB)}}))
+	require.Equal(t, domain.ResourceSuperseded, adapter.table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{first}}))
 	require.ErrorIs(t, adapter.Probe(t.Context(), cred, egA), ErrBPSEgressRequired)
 	q := prepareBPS(t, adapter, cred, egB, domain.FormatOpenAIResponses)
 	require.Same(t, p.client, q.client)

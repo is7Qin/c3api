@@ -577,7 +577,7 @@ func TestChatCachePrefixHeld(t *testing.T) {
 					}
 					for i, sel := range held {
 						require.Equal(t, expected[i], sel.AccountID)
-						require.Zero(t, s.View().static.byID[sel.AccountID].runtime.concurrency.Load())
+						require.Zero(t, s.View().static.byID[sel.AccountID].capacity.concurrency.Load())
 					}
 					// Measured before promotion and quality reuse, per batch of 64 leases.
 					baseAllocs := 128

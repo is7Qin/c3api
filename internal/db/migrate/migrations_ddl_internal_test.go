@@ -770,6 +770,22 @@ func Test0024UpDownSQLPinned(t *testing.T) {
 	requireRollbackMarker(t, down, "orders_one_pending_subscription_per_user", "temp_balances")
 }
 
+// 按写序先锁住两个表，核验完成前连索引都不可拆。
+func TestAccountReentryMigrationDownLocksBeforeChecks(t *testing.T) {
+	down := migrationBody(t, 28, false)
+	requireRollbackMarker(t, down, "accounts_live_id", "account_set_watermark", "quota_unblocked_at_delete")
+	stmts := sqlStatements(t, down)
+	require.GreaterOrEqual(t, len(stmts), 6)
+	require.Equal(t, "SET search_path = public;", stmts[0])
+	require.Equal(t, "LOCK TABLE public.accounts, public.account_set_watermark IN ACCESS EXCLUSIVE MODE;", stmts[1])
+	require.Equal(t, []string{
+		"END $$;",
+		"DROP INDEX public.accounts_live_id;",
+		"DROP TABLE public.account_set_watermark;",
+		"ALTER TABLE public.accounts DROP COLUMN quota_unblocked_at_delete;",
+	}, stmts[len(stmts)-4:])
+}
+
 // TestOrgGroupHourlyTableIsPartitioned 组织小时桶表**按天分区**（P5 fix round1 F1
 // 的结构性修复：非分区 + 12 万行/天的有界 DELETE 吞吐在约 50 个满活跃组织处饱和，
 // 保留期配置再调大也挡不住无界增长）：

@@ -23,7 +23,7 @@ const healthEpochKey = "c3api:health:epoch"
 
 // Only miniredis lacks this section. Never turn an ACL/IO failure or a
 // malformed INFO response into an empty production run ID.
-const healthEpochLua = `
+const healthEpochReadLua = `
 local genKey, activeKey, tombHash, epochKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local recPrefix = '` + healthRecordPrefix + `'
 local tombPrefix = '` + healthTombstonePrefix + `'
@@ -43,7 +43,9 @@ local function generation()
   end
   return n
 end
-local function less(a, b)
+`
+
+const healthEpochLua = healthEpochReadLua + `local function less(a, b)
   return #a < #b or (#a == #b and a < b)
 end
 local function accountMarker(field)

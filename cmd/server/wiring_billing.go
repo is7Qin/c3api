@@ -375,6 +375,7 @@ func newBillingFace(d billingDeps) *billingFace {
 		ClearBalanceWarningCooldown:     bwCooldown,
 		RecoverLatch:                    latchStore,
 		RecoverHealthClear:              runtimeHealth,
+		DeletionQuota:                   runtimeHealth,
 		DefaultMaxConcurrency:           cfg.Scheduler.DefaultMaxConcurrency,
 		RoutingObservationRetentionDays: cfg.Routing.ObservationRetentionDays,
 		SupplierThawGranularity:         cfg.Supplier.ThawGranularity,

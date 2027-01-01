@@ -350,14 +350,12 @@ type TxStore interface {
 	ListAssignmentsByGroup(ctx context.Context, groupID int64) ([]*domain.GroupAssignment, error)
 	// ListAssignmentsByUser SetUserGroups 替换循环内读（撤销判定与写同一事务）。
 	ListAssignmentsByUser(ctx context.Context, userID int64) ([]*domain.GroupAssignment, error)
-	// 账号/扩展/归组（codex 批量导入 imported 行单行事务——第三领域；
-	// tx 版 Repository 天然实现（newRepository 完整构造），类型收窄延续：
-	// 闭包只能调清单内方法）。GetTemplate 不入事务面——模板存在性顶层已校验，
-	// credential_type 即端点类型（oauth 端点恒 codex-oauth）。
-	FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error)
+	// 普通建号与分组；绑定导入只接受首次查重的前置条件，不在事务中追随胜者。
 	CreateAccount(ctx context.Context, a *domain.Account) (*domain.Account, error)
 	SetAccountGroups(ctx context.Context, accountID int64, groupIDs []int64) error
-	UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error)
+	CreateBoundAccount(ctx context.Context, initial *domain.Account, material *domain.AccountExt, groupID *int64, previous *AccountBinding) (*domain.Account, error)
+	AdminReimportAccountExtCAS(ctx context.Context, material *domain.AccountExt, expected BindingVersion) error
+	TerminateAccounts(ctx context.Context, rows []AccountTermination, unblocked map[domain.DeletionQuotaKey]bool) error
 	// 价格条目删除级联（同事务先删变体后删条目；条目删除携带 manual 源
 	// 守卫，litellm 行 → ErrConflict，守卫触发整体回滚变体零损伤；冒烟发现 2026-08-24）。
 	DeletePriceEntryManual(ctx context.Context, model string) error
@@ -569,17 +567,22 @@ type SubscriptionTxStore interface {
 // 方法）都走 tx；fn 返回错误 → 整体回滚，nil → Commit。兑换编排用：
 // applier 必须只经 tx 面调资源更新，任一步失败（含 use 冲突/计数用尽）全部回滚。
 func (r *Repository) WithTx(ctx context.Context, fn func(TxStore) error) error {
+	_, err := r.withTx(ctx, fn)
+	return err
+}
+
+func (r *Repository) withTx(ctx context.Context, fn func(TxStore) error) (commitPhase bool, err error) {
 	tx, err := r.driver.Tx(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback() // nolint:errcheck // Commit 成功后 Rollback 返回 ErrTxDone，忽略
 	drv := &txDriver{tx: tx, drv: r.driver}
 	tr := newRepository(ent.NewClient(ent.Driver(drv)), drv, nil) // 事务内不挂 pgx 池：Upsert COPY 自 Acquire 独立连接，不进 tx 面
 	if err := fn(tr); err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit()
+	return true, tx.Commit()
 }
 
 // execUpdate 执行 UPDATE 构建器，返回受影响行数（raw SQL 统一入口；
@@ -778,12 +781,8 @@ func (r *Repository) GetOwnedAccountCredential(ctx context.Context, accountID in
 
 // FindAccountExtByCodexKey 组合幂等键查重（批量导入——(codex_email,
 // codex_account_id) 双条件；缺行 → ErrNotFound）。
-func (r *Repository) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
+func (r *Repository) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*AccountBinding, error) {
 	return r.AccountExts.FindAccountExtByCodexKey(ctx, codexEmail, codexAccountID, credType)
-}
-
-func (r *Repository) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
-	return r.AccountExts.AdminReimportAccountExtCAS(ctx, e, expectedRevision, deletedAt)
 }
 
 func (r *Repository) AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error) {

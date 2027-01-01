@@ -424,7 +424,7 @@ func wsConvSession(t *testing.T, p *Proxy, hdr http.Header, frames ...string) {
 		for {
 			b := readResponsesWSFrame(t, c)
 			typ := gjson.GetBytes(b, "type").String()
-			require.NotEqual(t, "error", typ, "frame=%s", b)
+			require.True(t, typ != "error", "unexpected WS error frame")
 			if typ == "response.completed" {
 				break
 			}

@@ -180,14 +180,14 @@ func TestAdminStaleDoesNotUpdateExt(t *testing.T) {
 	ext := &domain.AccountExt{AccountID: acc.ID, CredentialType: "codex-oauth", CodexIdentity: &domain.CodexIdentity{InstallationID: "inst-1"}, CodexOAuthToken: new("tok1"), CodexOAuthRefreshToken: new("rt1"), CodexEmail: new("e@example.com"), CodexAccountID: new("a1")}
 	_, _ = repos.AccountExts.UpsertAccountExt(ctx, ext)
 	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok2"), new("rt2")
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, ext, 1))
 	after, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), after.LifecycleRevision)
 	ext2, _ := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 	require.Equal(t, "tok2", *ext2.CodexOAuthToken)
 	// stale with expected 1 should fail and not change ext nor revision
 	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-stale"), new("rt-stale")
-	err := repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil)
+	err := reimportLivePG(t, ctx, repos, ext, 1)
 	require.ErrorIs(t, err, repository.ErrConflict)
 	afterStale, _ := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.Equal(t, int64(2), afterStale.LifecycleRevision, "stale must not increment")

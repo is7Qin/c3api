@@ -446,6 +446,20 @@ func (_u *AccountUpdate) ClearBpsAuthEpoch() *AccountUpdate {
 	return _u
 }
 
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (_u *AccountUpdate) SetQuotaUnblockedAtDelete(v bool) *AccountUpdate {
+	_u.mutation.SetQuotaUnblockedAtDelete(v)
+	return _u
+}
+
+// SetNillableQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field if the given value is not nil.
+func (_u *AccountUpdate) SetNillableQuotaUnblockedAtDelete(v *bool) *AccountUpdate {
+	if v != nil {
+		_u.SetQuotaUnblockedAtDelete(*v)
+	}
+	return _u
+}
+
 // SetTemplate sets the "template" edge to the Template entity.
 func (_u *AccountUpdate) SetTemplate(v *Template) *AccountUpdate {
 	return _u.SetTemplateID(v.ID)
@@ -711,6 +725,9 @@ func (_u *AccountUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.BpsAuthEpochCleared() {
 		_spec.ClearField(account.FieldBpsAuthEpoch, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.QuotaUnblockedAtDelete(); ok {
+		_spec.SetField(account.FieldQuotaUnblockedAtDelete, field.TypeBool, value)
 	}
 	if _u.mutation.TemplateCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1265,6 +1282,20 @@ func (_u *AccountUpdateOne) ClearBpsAuthEpoch() *AccountUpdateOne {
 	return _u
 }
 
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (_u *AccountUpdateOne) SetQuotaUnblockedAtDelete(v bool) *AccountUpdateOne {
+	_u.mutation.SetQuotaUnblockedAtDelete(v)
+	return _u
+}
+
+// SetNillableQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field if the given value is not nil.
+func (_u *AccountUpdateOne) SetNillableQuotaUnblockedAtDelete(v *bool) *AccountUpdateOne {
+	if v != nil {
+		_u.SetQuotaUnblockedAtDelete(*v)
+	}
+	return _u
+}
+
 // SetTemplate sets the "template" edge to the Template entity.
 func (_u *AccountUpdateOne) SetTemplate(v *Template) *AccountUpdateOne {
 	return _u.SetTemplateID(v.ID)
@@ -1560,6 +1591,9 @@ func (_u *AccountUpdateOne) sqlSave(ctx context.Context) (_node *Account, err er
 	}
 	if _u.mutation.BpsAuthEpochCleared() {
 		_spec.ClearField(account.FieldBpsAuthEpoch, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.QuotaUnblockedAtDelete(); ok {
+		_spec.SetField(account.FieldQuotaUnblockedAtDelete, field.TypeBool, value)
 	}
 	if _u.mutation.TemplateCleared() {
 		edge := &sqlgraph.EdgeSpec{

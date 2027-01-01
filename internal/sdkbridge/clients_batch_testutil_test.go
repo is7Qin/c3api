@@ -7,6 +7,7 @@ package sdkbridge
 import (
 	"testing"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/egress"
 )
@@ -16,6 +17,9 @@ func retainFrom(cred domain.AccountCredential, primarySince, othersSince uint64,
 	d := domain.AccountResourceDirective{AccountID: cred.AccountID, Action: domain.ResourceRetain,
 		IdentityRevision: cred.IdentityRevision, FailureEpoch: cred.FailureEpoch, BPSAuthEpoch: cred.BPSAuthEpoch,
 		PrimaryOK: len(members) > 0}
+	if cred.CredentialType == credential.TypeBPS {
+		d.BPSClients = members
+	}
 	for _, eg := range members {
 		if key := egressDigest(eg); key != (domain.EgressResourceKey{}) {
 			d.Keep = append(d.Keep, domain.RetainedEgress{Key: key, Since: othersSince})

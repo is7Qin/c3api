@@ -301,6 +301,20 @@ func (_c *AccountCreate) SetNillableBpsAuthEpoch(v *int64) *AccountCreate {
 	return _c
 }
 
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (_c *AccountCreate) SetQuotaUnblockedAtDelete(v bool) *AccountCreate {
+	_c.mutation.SetQuotaUnblockedAtDelete(v)
+	return _c
+}
+
+// SetNillableQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field if the given value is not nil.
+func (_c *AccountCreate) SetNillableQuotaUnblockedAtDelete(v *bool) *AccountCreate {
+	if v != nil {
+		_c.SetQuotaUnblockedAtDelete(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *AccountCreate) SetID(v int64) *AccountCreate {
 	_c.mutation.SetID(v)
@@ -413,6 +427,10 @@ func (_c *AccountCreate) defaults() {
 		v := account.DefaultAdditionalProxyIds
 		_c.mutation.SetAdditionalProxyIds(v)
 	}
+	if _, ok := _c.mutation.QuotaUnblockedAtDelete(); !ok {
+		v := account.DefaultQuotaUnblockedAtDelete
+		_c.mutation.SetQuotaUnblockedAtDelete(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -452,6 +470,9 @@ func (_c *AccountCreate) check() error {
 	}
 	if _, ok := _c.mutation.AdditionalProxyIds(); !ok {
 		return &ValidationError{Name: "additional_proxy_ids", err: errors.New(`ent: missing required field "Account.additional_proxy_ids"`)}
+	}
+	if _, ok := _c.mutation.QuotaUnblockedAtDelete(); !ok {
+		return &ValidationError{Name: "quota_unblocked_at_delete", err: errors.New(`ent: missing required field "Account.quota_unblocked_at_delete"`)}
 	}
 	if len(_c.mutation.TemplateIDs()) == 0 {
 		return &ValidationError{Name: "template", err: errors.New(`ent: missing required edge "Account.template"`)}
@@ -572,6 +593,10 @@ func (_c *AccountCreate) createSpec() (*Account, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.BpsAuthEpoch(); ok {
 		_spec.SetField(account.FieldBpsAuthEpoch, field.TypeInt64, value)
 		_node.BpsAuthEpoch = &value
+	}
+	if value, ok := _c.mutation.QuotaUnblockedAtDelete(); ok {
+		_spec.SetField(account.FieldQuotaUnblockedAtDelete, field.TypeBool, value)
+		_node.QuotaUnblockedAtDelete = value
 	}
 	if nodes := _c.mutation.TemplateIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -1043,6 +1068,18 @@ func (u *AccountUpsert) AddBpsAuthEpoch(v int64) *AccountUpsert {
 // ClearBpsAuthEpoch clears the value of the "bps_auth_epoch" field.
 func (u *AccountUpsert) ClearBpsAuthEpoch() *AccountUpsert {
 	u.SetNull(account.FieldBpsAuthEpoch)
+	return u
+}
+
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (u *AccountUpsert) SetQuotaUnblockedAtDelete(v bool) *AccountUpsert {
+	u.Set(account.FieldQuotaUnblockedAtDelete, v)
+	return u
+}
+
+// UpdateQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field to the value that was provided on create.
+func (u *AccountUpsert) UpdateQuotaUnblockedAtDelete() *AccountUpsert {
+	u.SetExcluded(account.FieldQuotaUnblockedAtDelete)
 	return u
 }
 
@@ -1525,6 +1562,20 @@ func (u *AccountUpsertOne) UpdateBpsAuthEpoch() *AccountUpsertOne {
 func (u *AccountUpsertOne) ClearBpsAuthEpoch() *AccountUpsertOne {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearBpsAuthEpoch()
+	})
+}
+
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (u *AccountUpsertOne) SetQuotaUnblockedAtDelete(v bool) *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetQuotaUnblockedAtDelete(v)
+	})
+}
+
+// UpdateQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field to the value that was provided on create.
+func (u *AccountUpsertOne) UpdateQuotaUnblockedAtDelete() *AccountUpsertOne {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateQuotaUnblockedAtDelete()
 	})
 }
 
@@ -2173,6 +2224,20 @@ func (u *AccountUpsertBulk) UpdateBpsAuthEpoch() *AccountUpsertBulk {
 func (u *AccountUpsertBulk) ClearBpsAuthEpoch() *AccountUpsertBulk {
 	return u.Update(func(s *AccountUpsert) {
 		s.ClearBpsAuthEpoch()
+	})
+}
+
+// SetQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field.
+func (u *AccountUpsertBulk) SetQuotaUnblockedAtDelete(v bool) *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.SetQuotaUnblockedAtDelete(v)
+	})
+}
+
+// UpdateQuotaUnblockedAtDelete sets the "quota_unblocked_at_delete" field to the value that was provided on create.
+func (u *AccountUpsertBulk) UpdateQuotaUnblockedAtDelete() *AccountUpsertBulk {
+	return u.Update(func(s *AccountUpsert) {
+		s.UpdateQuotaUnblockedAtDelete()
 	})
 }
 

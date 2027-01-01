@@ -28,16 +28,16 @@ import (
 //     列部分更新与单行事务落库。
 //   - 豁免动词（运行时语义，不推进配置或身份代际之外的收口义务）：
 //     RecoverAccount 是失效恢复的围栏恢复动词（清失效三字段）。
-//   - 软删除 DeleteAccount 与 DeleteAccountsBatch 只写删除标记，不推进代际，
-//     不是配置或身份写入。
+//   - DeleteAccount 与 DeleteAccountsBatch 共用 TerminateAccounts：终止运行边，
+//     逐号推进 C，解绑才推进 K，批末全量失效路由和供应商视图。
 //   - 代理条目写面（spec-proxy-pool M1b）：CreateProxy / UpdateProxy / DeleteProxy /
 //     ProbeProxy / ListProxies / GetProxy。它们写的是 proxy 条目本身，不触账号配置
 //     或身份代际——代理 CRUD 的失效走**全量 reload**（KindTemplates →
 //     Sched.InvalidateAll，与模板变更同一条 seam），不推进 C/K；账号侧的绑定变更
 //     仍只能经收口三动词（CreateAccount/PatchAccount/UpdateAccountsBatch）落到
 //     account.proxy_id。**新建行的初始绑定**是例外：ImportCodexOAuth|PATAccounts
-//     与 CompleteDeviceLogin 在 INSERT 时就把它写进去（它们只执行新建，已存在的
-//     幂等键命中只换凭据，不改绑定），谓词仍共用 resolveBindableProxy。
+//     与设备码、SIWC 登录在 INSERT 时就把它写进去（包括转交已删行的绑定）；
+//     命中存活账号只换凭据，不改代理，预检仍共用 resolveBindableProxies。
 //   - 代理批量导入（spec-proxy-import）：ImportProxies 逐行走**同一个** createProxyOnce
 //     （归一 + 私网判据 + 落库），唯一区别是失效收在循环之后（N 行一次重载）。它没有
 //     自己的写语义，因此也不推进任何代际。
@@ -137,6 +137,7 @@ var allowedServiceMethods = []string{
 	// GetAccountHealth 是调度器健康视图的只读投影（spec 2026-11-14 §3.2）：
 	// 不落库、不推进配置/身份代际——登记为读面。
 	"GetAccountHealth",
+	"GetAccountInflight", // 仅给已授权的当页视图投影计数，不改账号或共享观测。
 	"GetBalanceWarningThreshold",
 	"GetCode",
 	"GetCodeUses",

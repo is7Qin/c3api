@@ -104,32 +104,26 @@ func debounceWait(ctx context.Context, window time.Duration, ch <-chan struct{})
 // exact (see sameAffectedView). Only a full compile against an already-published
 // root — no pointer reuse to lean on — falls back to the whole-stream digest.
 func (s *Scheduler) compileOnce() {
-	scopes, scopeOverflow := s.drainCompileScopes()
-	// now is read ONCE per fire (single-M discipline): the fire-minute stamp
-	// below and the windowed provider share it, so a boundary straddle can
-	// never split one fire across two minutes.
-	fireNow := s.timeNow()
-	s.lastFireMinute.Store(fireNow.UTC().Truncate(time.Minute).Unix())
-	s.publisher.mu.Lock()
-	cur := s.view.Load()
-	pendingSnap := s.publisher.pending
-	target := pendingSnap
-	if target == nil && cur != nil {
-		target = cur.static
-	}
-	var baseGen uint64
-	var baseStatic *StaticView
-	var carry *DecisionView
-	if cur != nil {
-		baseGen = cur.generation
-		baseStatic = cur.static
-		carry = cur.decision
-	}
-	s.publisher.mu.Unlock()
-
-	if target == nil {
+	// Pair the scope with its target under the same lock as staging. An
+	// unready target keeps the entire queue, including the overflow bit.
+	p := s.publisher
+	p.mu.Lock()
+	target := p.targetLocked()
+	if !p.canCompileLocked(target) {
+		p.mu.Unlock()
 		return
 	}
+	cur := s.view.Load()
+	var carry *DecisionView
+	if cur != nil {
+		carry = cur.decision
+	}
+	scopes, overflow := s.drainCompileScopes()
+	whole, staged := p.requireWhole, p.pending != nil
+	p.mu.Unlock()
+
+	fireNow := s.timeNow()
+	s.lastFireMinute.Store(fireNow.UTC().Truncate(time.Minute).Unix())
 	// v5-§5.1A: compiled-health-free — Health/Latched DELETED from inputs
 	// (and from filterCandidates); serving gates live solely in reserveOnView.
 	// now is the fire's single clock read above, threaded through the
@@ -151,71 +145,29 @@ func (s *Scheduler) compileOnce() {
 	if src != nil && src.Prices != nil {
 		in.Prices = src.Prices()
 	}
-	fire := &compileFire{input: in, carry: carry, scopes: scopes, overflow: scopeOverflow}
+	fire := &compileFire{input: in, carry: carry, scopes: scopes, overflow: overflow, requireWhole: whole}
 	mode, fullCause := s.resolveCompileScope(fire)
-	if mode == fireSkip {
-		// No-op recheck (the M-advance wake with zero drift): inputs are
-		// identical to the last successful compile, so the compile is elided.
-		// Not a fallback and not a success: no decision is produced, so the
-		// compile-ok / incident-eval stamps stay untouched.
-		// An empty diff can retire keys outside this root's route index.
-		// It proves equality only for the pair we inspected.
-		s.publisher.mu.Lock()
-		unchanged := s.publisher.pending == pendingSnap && s.view.Load() == cur
-		s.publisher.mu.Unlock()
-		if unchanged {
-			s.acknowledgeCompileInputs(in)
-		}
-		s.skipCount.Add(1)
-		if s.log.DebugEnabled() {
-			total := 0
-			if target.routeIndex != nil {
-				total = target.routeIndex.totalRoutes
-			}
-			s.log.Debug("compile skipped: inputs identical to last successful compile",
-				logx.Int("total_routes", total))
-		}
-		return
-	}
 	tookFull := mode == fireFull
 	var dv *DecisionView
 	var err error
-	if mode == fireFull {
+	if mode != fireSkip && s.incidents != nil {
+		s.incidents.staged = []incidentUpdate{}
+		defer func() { s.incidents.staged = nil }()
+	}
+	if mode == fireScoped {
+		dv, err = s.compileScopedRoutes(fire)
+		if err == errScopedUnsupported {
+			tookFull, fullCause = true, fallbackCompilerSeam
+		}
+	}
+	if tookFull {
 		dv, err = s.compiler.Compile(in)
 		if err == nil {
 			s.markFullAndRecord(dv, fullCause, fire, target)
 		}
-	} else {
-		dv, err = s.compileScopedRoutes(fire)
-		if err == errScopedUnsupported {
-			dv, err = s.compiler.Compile(in)
-			tookFull = true
-			if err == nil {
-				s.markFullAndRecord(dv, fallbackCompilerSeam, fire, target)
-			}
-		}
 	}
-	if err != nil {
-		// Retain staged work for the next trigger; do not spin on a compile
-		// error. Dynamic drift alone could otherwise narrow the retry scope.
-		s.requeueCompileScopes(fire.scopes, fire.overflow)
-		s.compileErrMs.Store(s.timeNow().UnixMilli())
-		s.log.Warn("routing compile failed; retaining previous decision view", logx.Error(err))
-		return
-	}
-	s.compileOKMs.Store(s.timeNow().UnixMilli())
-	// A support-only fire inherited every incident without evaluating any.
-	if tookFull || !fire.onlySupportChanged() {
-		if tookFull && dv != nil {
-			s.incidents.pruneAlive(dv.routes)
-		}
-		s.incidentActive.Store(int64(s.incidents.activeCount()))
-		s.incidentEvalMs.Store(s.timeNow().UnixMilli())
-	}
-	// D1 arming: the skip guard below is only reachable when this fire compiles
-	// against the root that is already published. A staged fire (target is a
-	// freshly staged root) can never match the guard.
-	armed := s.lastCompiledStatic == target
+	// A staged root always requires a matching Store, irrespective of bytes.
+	armed := err == nil && mode != fireSkip && !staged && s.lastCompiledStatic == target
 	// guarded tracks whether `digest` describes the view this fire publishes.
 	// Only the whole-stream fallback computes one (D2), so a scoped publish must
 	// unload the guard instead of keeping a digest the new view no longer matches.
@@ -236,34 +188,56 @@ func (s *Scheduler) compileOnce() {
 		}
 	}
 
-	s.publisher.mu.Lock()
-	if s.publisher.pending != pendingSnap || s.view.Load() != cur {
-		// Equality against a superseded carry is not proof for the new base.
-		// Return the fire's drained scopes before re-arming the lane.
-		s.publisher.mu.Unlock()
-		s.requeueCompileScopes(fire.scopes, fire.overflow)
-		s.RequestCompile()
-		return
-	}
-	if same {
-		s.publisher.mu.Unlock()
-		s.acknowledgeCompileInputs(in)
-		return
-	}
-	if pendingSnap != nil {
-		target = s.publisher.publishPairLocked(target, dv)
-		s.publisher.mu.Unlock()
-	} else {
-		s.publisher.mu.Unlock()
-		if !s.publisher.publishWithBase(baseGen, baseStatic, func(*RoutingView) *DecisionView { return dv }) {
-			s.requeueCompileScopes(fire.scopes, fire.overflow)
-			return
+	// Publication, equality and a genuine skip all require the same proof.
+	p.mu.Lock()
+	if err != nil || !p.canCompileLocked(target) || s.view.Load() != cur {
+		s.requeueCompileScopes(scopes, overflow)
+		if err != nil {
+			p.retryCompile = true // retry on the next trigger, not necessarily in full
 		}
+		if next := p.targetLocked(); (next != target || s.view.Load() != cur) && p.canCompileLocked(next) {
+			s.RequestCompile() // a new base is ready; never spin on the same failure
+		}
+		p.mu.Unlock()
+		if err != nil {
+			s.compileErrMs.Store(s.timeNow().UnixMilli())
+			s.log.Warn("routing compile failed; retaining previous decision view", logx.Error(err))
+		}
+		return
 	}
-	s.lastDigest = digest
-	s.lastDigestSet = guarded
-	s.lastCompiledStatic = target
+	if mode != fireSkip && !same {
+		if staged {
+			target = p.publishPairLocked(target, dv)
+		} else {
+			p.publishDecisionLocked(cur, dv)
+		}
+		s.lastDigest = digest
+		s.lastDigestSet = guarded
+		s.lastCompiledStatic = target
+	}
+	p.retryCompile = false
+	p.mu.Unlock()
+
+	// Serial lane only. Never copy inputs or prune routes under publisher.mu.
 	s.acknowledgeCompileInputs(in)
+	if mode == fireSkip {
+		// An empty diff may retire unindexed keys, but is not an evaluation.
+		s.skipCount.Add(1)
+		if s.log.DebugEnabled() {
+			s.log.Debug("compile skipped: inputs identical to last successful compile",
+				logx.Int("total_routes", target.routeIndex.totalRoutes))
+		}
+		return
+	}
+	s.compileOKMs.Store(s.timeNow().UnixMilli())
+	if tookFull || !fire.onlySupportChanged() {
+		s.incidents.commitVotes()
+		if tookFull && dv != nil {
+			s.incidents.pruneAlive(dv.routes)
+		}
+		s.incidentActive.Store(int64(s.incidents.activeCount()))
+		s.incidentEvalMs.Store(s.timeNow().UnixMilli())
+	}
 }
 
 // markFullAndRecord finalizes a successful full-fidelity compile: it flags the

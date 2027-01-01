@@ -42,7 +42,7 @@ type varN struct{ v atomic.Int32 }
 func (d *varN) ClusterInstances() int { return int(d.v.Load()) }
 
 // newConcTestRedis miniredis 基座（proxy/concsync_test.go 同款）。
-func newConcTestRedis(t *testing.T) (*miniredis.Miniredis, *redis.Client) {
+func newConcTestRedis(t testing.TB) (*miniredis.Miniredis, *redis.Client) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	c, err := redisx.Open(redisx.Options{Addr: mr.Addr()})
@@ -63,12 +63,12 @@ func concSelect(s *Scheduler) (*Selection, error) {
 
 // concSetCur 直写账号在途计数（模拟在途，绕开 Select）。
 func concSetCur(s *Scheduler, accID int64, v int64) {
-	s.View().ByID()[accID].runtime.concurrency.Store(v)
+	s.View().ByID()[accID].capacity.concurrency.Store(v)
 }
 
 // concCur 读账号在途计数。
 func concCur(s *Scheduler, accID int64) int64 {
-	return s.View().ByID()[accID].runtime.concurrency.Load()
+	return s.View().ByID()[accID].capacity.concurrency.Load()
 }
 
 // releaseByID 直接按账号 ID 归还在途计数（对称于 concSetCur 的"绕开 Select"
@@ -80,7 +80,7 @@ func releaseByID(s *Scheduler, accID int64) {
 		return
 	}
 	if a, ok := v.Account(accID); ok {
-		a.runtime.concurrency.Add(-1)
+		a.capacity.concurrency.Add(-1)
 	}
 }
 
@@ -102,8 +102,8 @@ func TestAccConcN1StructuralShortCircuit(t *testing.T) {
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "N=1 第 5 笔超限拒绝（与 main 分支同点）")
 
 	// 视图在场（新鲜）：判定走内存读，超份额分支依旧数学不可达、同点拒绝
-	s.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: {total: 4, selfLast: 4, at: time.Now()},
+	s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: {total: 4, selfLast: 4, at: time.Now()},
 	}})
 	_, err = concSelect(s)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "N=1 视图路径同样同点拒绝")
@@ -131,7 +131,7 @@ func TestAdmissionConcAccountRemoteHeadroom(t *testing.T) {
 	watch := func(id int64) *admission.Ticket {
 		ticket := q.Begin(7, 7, 0, 0, 0)
 		require.NotNil(t, ticket)
-		ticket.Watch(admission.Target{ID: id, Limit: 6, Signal: &reuseByID(b, id).runtime.availability})
+		ticket.Watch(admission.Target{ID: id, Limit: 6, Signal: &reuseByID(b, id).capacity.availability.Signal})
 		t.Cleanup(func() { ticket.Close() })
 		return ticket
 	}
@@ -178,6 +178,12 @@ func setConcAccountLimit(t *testing.T, s *Scheduler, limit int) {
 func watchBusyAccount(t *testing.T, s *Scheduler) *admission.Ticket {
 	t.Helper()
 	ticket := admissionTicket(t)
+	armBusyAccount(t, s, ticket)
+	return ticket
+}
+
+func armBusyAccount(t *testing.T, s *Scheduler, ticket *admission.Ticket) {
+	t.Helper()
 	check := func() {
 		plan := bindStalePlan(t, s, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), "wake")
 		first := FirstReservation{Watch: ticket}
@@ -188,7 +194,265 @@ func watchBusyAccount(t *testing.T, s *Scheduler) *admission.Ticket {
 	check()
 	ticket.Recheck()
 	check()
-	return ticket
+}
+
+// No second tick: the same report applies to both the receiving limit and
+// the live instance count, including when a grant predates either change.
+func TestAdmissionConcAccountLiveBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		limit, next, held       int
+		n, nextN                int32
+		remote                  int64
+		earlyGrant, takeOpening bool
+	}{
+		{"LowerLimit", 9, 8, 4, 2, 2, 4, false, true},
+		{"SameLimit", 9, 9, 4, 2, 2, 4, false, true},
+		{"Join", 7, 7, 7, 1, 2, 0, false, false},
+		{"JoinAfterGrant", 7, 7, 7, 1, 2, 0, true, false},
+		{"Leave", 7, 7, 7, 2, 1, 0, false, false},
+		{"RaiseLimit", 7, 8, 7, 2, 2, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newConcTestRedis(t)
+			s := newTestScheduler(t, []*domain.Account{concChatAcc(1, tc.limit)})
+			n := new(varN)
+			n.v.Store(tc.n)
+			s.SetInstancesProvider(n)
+			var held []*Selection
+			take := func() {
+				sel, err := concSelect(s)
+				require.NoError(t, err)
+				held = append(held, sel)
+				t.Cleanup(sel.Handle.Release)
+			}
+			for range tc.held {
+				take()
+			}
+			require.NoError(t, c.HSet(t.Context(), concAccountPrefix+"1", "b", strconv.FormatInt(tc.remote, 10)+" "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
+			NewConcSyncWorker(s, c, "a", nil).tick(t.Context())
+			view := s.concView.Load()
+			require.NotNil(t, view)
+			row := view.accounts[admission.ResourceKey{ID: 1}]
+			require.EqualValues(t, tc.held, row.selfLast)
+			require.Equal(t, tc.remote, row.total-row.selfLast)
+			one, two := watchBusyAccount(t, s), watchBusyAccount(t, s)
+			signal := &reuseByID(s, 1).capacity.availability.Signal
+			retry := func(grant *admission.Signal, busy bool) {
+				require.Same(t, signal, grant, "an available return did not wake its waiter")
+				plan := bindStalePlan(t, s, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), "retry")
+				first := FirstReservation{Grant: grant}
+				sel, _, err := s.ReserveFirst(&plan, &first)
+				require.Nil(t, first.Grant)
+				require.Equal(t, busy, first.Busy)
+				if busy {
+					require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+					require.Nil(t, sel)
+					return
+				}
+				require.NoError(t, err)
+				held = append(held, sel)
+				t.Cleanup(sel.Handle.Release)
+			}
+			var grant *admission.Signal
+			if tc.earlyGrant {
+				held[0].Handle.Release()
+				grant = one.Close().Signal
+				require.Same(t, signal, grant)
+			}
+			n.v.Store(tc.nextN)
+			if tc.limit != tc.next {
+				setConcAccountLimit(t, s, tc.next)
+			}
+			if !tc.earlyGrant {
+				held[0].Handle.Release()
+				if tc.n < tc.nextN {
+					_, err := concSelect(s)
+					require.ErrorIs(t, err, api.ErrAttemptsExhausted)
+					require.False(t, one.Won(signal), "six in use is still full after join")
+					held[1].Handle.Release()
+				}
+				grant = one.Close().Signal
+			}
+			if tc.takeOpening {
+				take() // ordinary request took the offered position
+			}
+			busy := tc.earlyGrant || tc.takeOpening
+			retry(grant, busy)
+			require.Same(t, view, s.concView.Load())
+			require.Less(t, time.Since(row.at), concViewStale)
+			select {
+			case <-two.Ready():
+				two.Close()
+				t.Fatal("a full account reissued a grant without a new opening")
+			default:
+			}
+			if busy {
+				held[1].Handle.Release()
+				retry(two.Close().Signal, false)
+			} else {
+				require.Zero(t, two.Close())
+			}
+			require.False(t, signal.Pending())
+			for _, sel := range held {
+				sel.Handle.Release()
+			}
+			require.Zero(t, concCur(s, 1))
+		})
+	}
+}
+
+func TestAdmissionConcAccountGrantDuringPublication(t *testing.T) {
+	_, c := newConcTestRedis(t)
+	s := newTestScheduler(t, []*domain.Account{concChatAcc(1, 7)})
+	s.SetInstancesProvider(fixedN(2))
+	w := NewConcSyncWorker(s, c, "a", nil)
+	var held [6]*Selection
+	for i := range held {
+		sel, err := concSelect(s)
+		require.NoError(t, err)
+		held[i] = sel
+		t.Cleanup(sel.Handle.Release)
+	}
+	w.tick(t.Context()) // remote 0: six fit
+	prev := s.concView.Load()
+	one, two := watchBusyAccount(t, s), watchBusyAccount(t, s)
+	held[0].Handle.Release()
+	grant := one.Close().Signal
+	require.NotNil(t, grant)
+	// Pause between the worker's Store and per-account reconciliation.
+	// The grant already retries against the new row: remote 1, only five fit.
+	view := &clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 1}: {total: 6, selfLast: 5, at: time.Now()}}}
+	s.concView.Store(view)
+	plan := bindStalePlan(t, s, RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o"), "publication")
+	first := FirstReservation{Grant: grant}
+	_, _, err := s.ReserveFirst(&plan, &first)
+	require.ErrorIs(t, err, RejectBusy)
+	require.Nil(t, first.Grant)
+	w.reconcileAccounts(prev, view)
+	require.False(t, two.Won(grant), "old report leaked a hint after the new one was published")
+	held[1].Handle.Release()
+	require.Same(t, grant, two.Close().Signal)
+	grant.Settled()
+	require.False(t, grant.Pending())
+}
+
+type sampledN struct {
+	varN
+	afterRead func()
+}
+
+func (n *sampledN) ClusterInstances() int {
+	v := n.varN.ClusterInstances()
+	if n.afterRead != nil {
+		n.afterRead()
+	}
+	return v
+}
+
+func TestAdmissionConcAccountGrantAcrossRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after int32
+		duringMiss    bool
+	}{
+		{"LeaveDuringMiss", 2, 1, true},
+		{"JoinDuringMiss", 1, 2, true},
+		{"LeaveAfterMiss", 2, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c := newConcTestRedis(t)
+			s := newTestScheduler(t, []*domain.Account{concChatAcc(1, 7)})
+			n := new(sampledN)
+			n.v.Store(1)
+			s.SetInstancesProvider(n)
+			var held [7]*Selection
+			take := func() *Selection {
+				sel, err := concSelect(s)
+				require.NoError(t, err)
+				t.Cleanup(sel.Handle.Release)
+				return sel
+			}
+			for i := range held {
+				held[i] = take()
+			}
+			NewConcSyncWorker(s, c, "a", nil).tick(t.Context())
+			view := s.concView.Load()
+			require.NotNil(t, view)
+			row := view.accounts[admission.ResourceKey{ID: 1}]
+			require.EqualValues(t, 7, row.selfLast)
+			require.Equal(t, row.selfLast, row.total)
+			q := admission.New(3)
+			watch := func() *admission.Ticket {
+				w := q.Begin(1, 1, 0, 0, 10)
+				require.NotNil(t, w)
+				armBusyAccount(t, s, w)
+				return w
+			}
+			one, two, last := watch(), watch(), watch()
+			held[0].Handle.Release()
+			grant := one.Close().Signal
+			require.Same(t, &reuseByID(s, 1).capacity.availability.Signal, grant)
+			held[0] = take() // Ordinary acquisition takes the advertised slot.
+			release := func() {
+				n.v.Store(tc.after)
+				held[1].Handle.Release()
+			}
+			route := RouteRefFor(10, string(domain.FormatOpenAIChat), "gpt-4o")
+			plan := bindStalePlan(t, s, route, "lost")
+			first := FirstReservation{Grant: grant}
+			n.v.Store(tc.before)
+			if tc.duringMiss {
+				reads := 0
+				n.afterRead = func() {
+					reads++
+					if reads != 2 { // First sample: reserveOnView; second: Missed.
+						return
+					}
+					n.afterRead = nil
+					done := make(chan struct{})
+					go func() { release(); close(done) }()
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Fatal("release blocked behind the live instance read")
+					}
+				}
+			}
+			sel, _, err := s.ReserveFirst(&plan, &first)
+			require.ErrorIs(t, err, RejectBusy)
+			require.Nil(t, sel)
+			require.True(t, first.Busy)
+			require.Nil(t, first.Grant)
+			if !tc.duringMiss {
+				require.False(t, two.Won(grant))
+				release()
+			}
+			require.EqualValues(t, 6, concCur(s, 1))
+			require.Same(t, view, s.concView.Load())
+			require.Less(t, time.Since(row.at), concViewStale)
+			require.Equal(t, tc.after == 1, two.Won(grant), "stale instance count crossed a completed release")
+			if tc.after == 2 {
+				held[2].Handle.Release() // The sixth slot is the last usable one.
+			}
+			first = FirstReservation{Grant: two.Close().Signal}
+			require.Same(t, grant, first.Grant)
+			plan = bindStalePlan(t, s, route, "next")
+			sel, _, err = s.ReserveFirst(&plan, &first)
+			require.NoError(t, err)
+			require.Nil(t, first.Grant)
+			require.Zero(t, last.Close(), "only one usable slot opened")
+			require.False(t, grant.Pending())
+			waiting, bytes := q.Depth()
+			require.Zero(t, waiting)
+			require.Zero(t, bytes)
+			sel.Handle.Release()
+			for _, h := range held {
+				h.Handle.Release()
+			}
+			require.Zero(t, concCur(s, 1))
+		})
+	}
 }
 
 func TestAdmissionConcAccountReceiver(t *testing.T) {
@@ -235,7 +499,7 @@ func TestAdmissionConcAccountReceiver(t *testing.T) {
 			}
 			_, err := concSelect(s)
 			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-			signal := &reuseByID(s, 1).runtime.availability
+			signal := &reuseByID(s, 1).capacity.availability.Signal
 			var tickets []*admission.Ticket
 			for range tc.opened + 1 {
 				ticket := admissionTicket(t)
@@ -314,7 +578,7 @@ func TestAdmissionConcAccountWake(t *testing.T) {
 			setConcAccountLimit(t, s, tc.blocked)
 			_, err := concSelect(s)
 			require.ErrorIs(t, err, api.ErrAttemptsExhausted)
-			signal := &reuseByID(s, 1).runtime.availability
+			signal := &reuseByID(s, 1).capacity.availability.Signal
 			ticket := watchBusyAccount(t, s)
 			if tc.name == "lower_then_shrink" {
 				s.SetInstancesProvider(fixedN(1))
@@ -384,7 +648,7 @@ func testAccountReactivated(t *testing.T, afterZero bool, remote int64) {
 	}
 	if afterZero {
 		wb.tick(t.Context())
-		last := b.concView.Load().accounts[1]
+		last := b.concView.Load().accounts[admission.ResourceKey{ID: 1}]
 		require.Zero(t, last.selfLast)
 		require.Equal(t, remote, last.total)
 	} else {
@@ -396,7 +660,7 @@ func testAccountReactivated(t *testing.T, afterZero bool, remote int64) {
 		local = 4
 	}
 	var ticket *admission.Ticket
-	signal := &reuseByID(b, 1).runtime.availability
+	signal := &reuseByID(b, 1).capacity.availability.Signal
 	c.AddHook(onAccConcPipeline(func() {
 		if ticket != nil {
 			return
@@ -416,7 +680,7 @@ func testAccountReactivated(t *testing.T, afterZero bool, remote int64) {
 	require.NotNil(t, ticket)
 	if afterZero {
 		require.Equal(t, 3, mr.CommandCount()-base, "only Y reported; no replay of X's zero")
-		require.NotContains(t, b.concView.Load().accounts, int64(1))
+		require.NotContains(t, b.concView.Load().accounts, admission.ResourceKey{ID: 1})
 	}
 	require.Same(t, signal, ticket.Close().Signal)
 	if afterZero && remote == 1 {
@@ -489,7 +753,7 @@ func TestAdmissionConcAccountRemovedRetry(t *testing.T) {
 	require.Same(t, before, s.concView.Load())
 	w.tick(t.Context())
 	require.Zero(t, w.errs.Load())
-	require.Equal(t, int64(1), before.accounts[1].selfLast, "published view is immutable")
+	require.Equal(t, int64(1), before.accounts[admission.ResourceKey{ID: 1}].selfLast, "published view is immutable")
 	raw, err := c.HGet(t.Context(), concAccountPrefix+"1", "a").Result()
 	require.NoError(t, err)
 	require.Regexp(t, `^0 \d+$`, raw)
@@ -548,8 +812,8 @@ func TestConcShareDynamicNInflightInheritance(t *testing.T) {
 	for range 6 {
 		releaseByID(s, 1)
 	}
-	s.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: {total: 3, selfLast: 3, at: time.Now()},
+	s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: {total: 3, selfLast: 3, at: time.Now()},
 	}})
 	sel, err := concSelect(s)
 	require.NoError(t, err, "超份额借位：effective=3−3+4=4 < 9")
@@ -573,7 +837,7 @@ func TestClusterViewScanSemantics(t *testing.T) {
 	s1 := newTestScheduler(t, []*domain.Account{concChatAcc(1, 4)})
 	s1.SetInstancesProvider(fixedN(2)) // share 2
 	concSetCur(s1, 1, 2)
-	s1.concView.Store(&clusterView{accounts: map[int64]concSnap{1: fresh(2, 2)}})
+	s1.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 1}: fresh(2, 2)}})
 	sel, err := concSelect(s1)
 	require.NoError(t, err, "借位放行：effective=2−2+3=3 < 4")
 	require.Equal(t, int64(1), sel.AccountID)
@@ -585,7 +849,7 @@ func TestClusterViewScanSemantics(t *testing.T) {
 	s2.SetInstancesProvider(fixedN(2))
 	concSetCur(s2, 1, 2)
 	concSetCur(s2, 2, 1)
-	s2.concView.Store(&clusterView{accounts: map[int64]concSnap{1: fresh(4, 2)}})
+	s2.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 1}: fresh(4, 2)}})
 	sel, err = concSelect(s2)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), sel.AccountID, "视图满候选被跳过换下一候选")
@@ -597,7 +861,7 @@ func TestClusterViewScanSemantics(t *testing.T) {
 	s3.SetInstancesProvider(fixedN(2))
 	concSetCur(s3, 1, 4)
 	concSetCur(s3, 2, 2)
-	s3.concView.Store(&clusterView{accounts: map[int64]concSnap{2: fresh(4, 2)}})
+	s3.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 2}: fresh(4, 2)}})
 	_, err = concSelect(s3)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted)
 
@@ -608,13 +872,13 @@ func TestClusterViewScanSemantics(t *testing.T) {
 	s4.SetInstancesProvider(fixedN(2))
 	concSetCur(s4, 1, 2)
 	concSetCur(s4, 2, 4)
-	s4.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: fresh(4, 2), 2: fresh(4, 4),
+	s4.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: fresh(4, 2), {ID: 2}: fresh(4, 4),
 	}})
 	_, err = concSelect(s4)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "新鲜视图：账号 1 借位被拒、账号 2 达真上限")
-	s4.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: staled(4, 2), 2: staled(4, 4),
+	s4.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: staled(4, 2), {ID: 2}: staled(4, 4),
 	}})
 	sel, err = concSelect(s4)
 	require.NoError(t, err, "陈旧视图 fail-open：账号 1 全额本地可选（3 ≤ 4）")
@@ -625,24 +889,25 @@ func TestClusterViewScanSemantics(t *testing.T) {
 // A3 补充——concAllows 判定边界：公式两侧、无视图/条目缺失/陈旧 fail-open。
 func TestClusterViewJudgmentBoundaries(t *testing.T) {
 	// 无视图：fail-open 全额本地（lnow ≤ limit 放行 / > limit 拒绝）
-	require.True(t, concAllows(nil, 1, 6, 6))
-	require.False(t, concAllows(nil, 1, 6, 7))
+	key := admission.ResourceKey{ID: 1}
+	require.True(t, concAllows(nil, key, 6, 6))
+	require.False(t, concAllows(nil, key, 6, 7))
 
 	stale := time.Now().Add(-concViewStale - time.Second)
-	view := &clusterView{accounts: map[int64]concSnap{
-		1: {total: 7, selfLast: 3, at: time.Now()},
-		9: {total: 7, selfLast: 3, at: stale},
+	view := &clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: {total: 7, selfLast: 3, at: time.Now()},
+		{ID: 9}: {total: 7, selfLast: 3, at: stale},
 	}}
 	// 新鲜条目：effective = 7−3+L_now
-	require.True(t, concAllows(view, 1, 6, 1), "effective=5 < 6 放行")
-	require.True(t, concAllows(view, 1, 6, 0), "effective=4 < 6 放行")
-	require.False(t, concAllows(view, 1, 6, 2), "effective=6 ≥ 6 拒绝")
+	require.True(t, concAllows(view, key, 6, 1), "effective=5 < 6 放行")
+	require.True(t, concAllows(view, key, 6, 0), "effective=4 < 6 放行")
+	require.False(t, concAllows(view, key, 6, 2), "effective=6 ≥ 6 拒绝")
 	// 条目缺失（他账号有视图、本账号无）→ fail-open
-	require.True(t, concAllows(view, 99, 6, 6), "缺失条目全额本地")
-	require.False(t, concAllows(view, 99, 6, 7))
+	require.True(t, concAllows(view, admission.ResourceKey{ID: 99}, 6, 6), "缺失条目全额本地")
+	require.False(t, concAllows(view, admission.ResourceKey{ID: 99}, 6, 7))
 	// 条目陈旧 → fail-open（不采信旧聚合）
-	require.True(t, concAllows(view, 9, 6, 6), "陈旧条目全额本地（非对账判定）")
-	require.False(t, concAllows(view, 9, 6, 7))
+	require.True(t, concAllows(view, admission.ResourceKey{ID: 9}, 6, 6), "陈旧条目全额本地（非对账判定）")
+	require.False(t, concAllows(view, admission.ResourceKey{ID: 9}, 6, 7))
 }
 
 // A4 对账收敛：占用 ≤1 tick 出现在视图；绝对值覆盖写杀漂移；EXPIRE 续期/TTL 自灭。
@@ -658,8 +923,8 @@ func TestAccConcReconciliationConverges(t *testing.T) {
 	w.tick(ctx) // 同步一 tick：占用即出现在视图（≤1 tick 收敛）
 	cv := s.concView.Load()
 	require.NotNil(t, cv)
-	require.Equal(t, int64(1), cv.accounts[1].selfLast, "在途 1 上报")
-	require.GreaterOrEqual(t, cv.accounts[1].total, int64(1))
+	require.Equal(t, int64(1), cv.accounts[admission.ResourceKey{ID: 1}].selfLast, "在途 1 上报")
+	require.GreaterOrEqual(t, cv.accounts[admission.ResourceKey{ID: 1}].total, int64(1))
 
 	// 绝对值覆盖写：再占 3 笔 → 下个 tick selfLast=4（非增量累加 1+3）
 	for range 3 {
@@ -668,7 +933,7 @@ func TestAccConcReconciliationConverges(t *testing.T) {
 	}
 	w.tick(ctx)
 	cv = s.concView.Load()
-	require.Equal(t, int64(4), cv.accounts[1].selfLast, "每 tick 绝对值覆盖写（杀漂移）")
+	require.Equal(t, int64(4), cv.accounts[admission.ResourceKey{ID: 1}].selfLast, "每 tick 绝对值覆盖写（杀漂移）")
 
 	// EXPIRE 续期：键带 TTL；worker 停摆 + FastForward 过期窗 → 键自灭（防遗弃累积）
 	ttl, err := c.TTL(ctx, concAccountPrefix+"1").Result()
@@ -702,7 +967,7 @@ func TestAccConcAggregationFreshnessAndSelfLast(t *testing.T) {
 
 	cv := s.concView.Load()
 	require.NotNil(t, cv, "tick 后视图换入")
-	snap, ok := cv.accounts[7]
+	snap, ok := cv.accounts[admission.ResourceKey{ID: 7}]
 	require.True(t, ok)
 	require.Equal(t, int64(3+2), snap.total, "新鲜字段求和（自身 2 + 他实例 3），幽灵 9 陈旧剔除")
 	require.Equal(t, int64(2), snap.selfLast, "selfLast = 本次上报值（精化基准）")
@@ -742,7 +1007,7 @@ func TestAccConcFailOpenOnRedisOutageAndRecover(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { // ≤1 tick：视图建立
 		cv := s.concView.Load()
-		return cv != nil && time.Since(cv.accounts[1].at) < concViewStale
+		return cv != nil && time.Since(cv.accounts[admission.ResourceKey{ID: 1}].at) < concViewStale
 	}, 3*time.Second, 10*time.Millisecond, "视图建立")
 
 	sel, err := concSelect(s)
@@ -761,7 +1026,7 @@ func TestAccConcFailOpenOnRedisOutageAndRecover(t *testing.T) {
 	require.Same(t, vFrozen, s.concView.Load(), "故障期视图冻结（不换入新快照）")
 
 	// 手工老化冻结视图（模拟 4s 真实时钟流逝——不 sleep）
-	aged := &clusterView{accounts: make(map[int64]concSnap, len(vFrozen.accounts))}
+	aged := &clusterView{accounts: make(map[admission.ResourceKey]concSnap, len(vFrozen.accounts))}
 	for id, sn := range vFrozen.accounts {
 		sn.at = time.Now().Add(-concViewStale - time.Second)
 		aged.accounts[id] = sn
@@ -787,17 +1052,17 @@ func TestAccConcFailOpenOnRedisOutageAndRecover(t *testing.T) {
 	t.Cleanup(func() { restarted.Close() })
 	require.Eventually(t, func() bool {
 		cv := s.concView.Load()
-		return cv != nil && cv != aged && time.Since(cv.accounts[1].at) < concViewStale
+		return cv != nil && cv != aged && time.Since(cv.accounts[admission.ResourceKey{ID: 1}].at) < concViewStale
 	}, 8*time.Second, 10*time.Millisecond, "恢复后新视图换入")
 	require.Eventually(t, func() bool { // 绝对值覆盖写收敛到当前在途 3
-		return s.concView.Load().accounts[1].selfLast == 3
+		return s.concView.Load().accounts[admission.ResourceKey{ID: 1}].selfLast == 3
 	}, 3*time.Second, 10*time.Millisecond)
 	require.Equal(t, int64(0), w.errs.Load(), "成功 tick 清错误态")
 
 	// 共识回归实证：他实例报 3 → 聚合 6 → 第 4 笔借位被拒（不再 fail-open 放行）
 	require.NoError(t, c.HSet(context.Background(), concAccountPrefix+"1",
 		"inst-b", "3 "+strconv.FormatInt(time.Now().UnixMilli(), 10)).Err())
-	require.Eventually(t, func() bool { return s.concView.Load().accounts[1].total == 6 },
+	require.Eventually(t, func() bool { return s.concView.Load().accounts[admission.ResourceKey{ID: 1}].total == 6 },
 		3*time.Second, 10*time.Millisecond, "他实例字段进聚合")
 	_, err = concSelect(s)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "effective=6−3+4=7 ≥ 6 借位被拒（共识恢复）")
@@ -884,7 +1149,7 @@ func TestAccConcInheritedCounterReporting(t *testing.T) {
 	w.tick(ctx)
 	cv := s.concView.Load()
 	require.NotNil(t, cv)
-	require.Equal(t, int64(3), cv.accounts[1].selfLast, "上报值 = 当前在途")
+	require.Equal(t, int64(3), cv.accounts[admission.ResourceKey{ID: 1}].selfLast, "上报值 = 当前在途")
 
 	// reload 重建 继承——实例指针不变计数连续，Runtime 可见
 	require.NoError(t, s.InvalidateAllSync())
@@ -895,15 +1160,15 @@ func TestAccConcInheritedCounterReporting(t *testing.T) {
 	// 继承后上报判定正确：tick 读重建后的 byID，仍报 3；借位判定按其工作
 	w.tick(ctx)
 	cv = s.concView.Load()
-	require.Equal(t, int64(3), cv.accounts[1].selfLast, "重建后上报继承值")
+	require.Equal(t, int64(3), cv.accounts[admission.ResourceKey{ID: 1}].selfLast, "重建后上报继承值")
 	sel, err := concSelect(s)
 	require.NoError(t, err, "借位放行：effective=3−3+4=4 < 6（判定基于继承计数）")
 	require.Equal(t, int64(1), sel.AccountID)
 
 	// 视图聚合推满 → 借位被拒（继承计数 + 新鲜对账联合判定）
 	concSetCur(s, 1, 4)
-	s.concView.Store(&clusterView{accounts: map[int64]concSnap{
-		1: {total: 6, selfLast: 4, at: time.Now()},
+	s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{
+		{ID: 1}: {total: 6, selfLast: 4, at: time.Now()},
 	}})
 	_, err = concSelect(s)
 	require.ErrorIs(t, err, api.ErrAttemptsExhausted, "effective=6−4+5=7 ≥ 6 拒绝")
@@ -932,7 +1197,7 @@ func TestAccConcWorkerLifecycle(t *testing.T) {
 	concSetCur(s, 1, 1)
 	require.Eventually(t, func() bool {
 		cv := s.concView.Load()
-		return cv != nil && cv.accounts[1].selfLast == 1
+		return cv != nil && cv.accounts[admission.ResourceKey{ID: 1}].selfLast == 1
 	}, 3*time.Second, 10*time.Millisecond, "循环在跑（≤数 tick 出视图）")
 	require.NoError(t, w.Close(context.Background()))
 	require.NoError(t, w.Close(context.Background()), "Close 幂等")

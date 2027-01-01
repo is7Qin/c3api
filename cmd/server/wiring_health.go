@@ -91,9 +91,11 @@ func (r clientResources) Accounts() []int64 {
 	return slices.Compact(ids)
 }
 
-func (r clientResources) ApplyBatch(batch domain.ResourceBatch) {
-	r.bps.ApplyBatch(batch)
-	r.codex.ApplyBatch(batch)
+func (r clientResources) ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus {
+	if status := r.bps.ApplyBatch(batch); status != domain.ResourceInstalled {
+		return status
+	}
+	return r.codex.ApplyBatch(batch)
 }
 
 // newHealthFace 装配阶段 2（只依赖 healthDeps）。

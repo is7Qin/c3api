@@ -97,8 +97,14 @@ func (s *snapshotStatic) eventGID() int64 {
 	return minGID(s.groupIDs)
 }
 
+// Only capacity can move from one account instance to another.
+type accountCapacity struct {
+	key          admission.ResourceKey
+	concurrency  atomic.Int64
+	availability admission.AccountSignal
+}
+
 type sharedRuntime struct {
-	concurrency    atomic.Int64
 	egressCursor   atomic.Uint64                   // 同账号跨组、跨静态叶共享；仅最终匿名交付取号。
 	egressFailures atomic.Pointer[egressDeadlines] // 仅明确的多出口一跳故障才建表。
 	errRate        atomic.Uint64                   // 定点
@@ -109,7 +115,6 @@ type sharedRuntime struct {
 	// 逃逸 = 1 alloc/写），也把「两处写互不覆盖」变成结构事实——预留在写使用
 	// 时刻，FailAccount 在写 disabled，两者碰不到同一个字，无需对账。
 	lastUsedNano atomic.Int64
-	availability admission.Signal // 与并发计数同寿命，跨静态叶替换共享。
 }
 
 // markUsed 是 lastUsedNano 的**唯一**写点（预留守卫 + FailAccount 共用）：
@@ -137,14 +142,18 @@ type accountSnapshot struct {
 	// 热路径 Load 一次取用（评审 Critical 修复：静态字段读全部经视图，杜绝
 	// 与重建写并发的数据竞态）。发布后永不原地突变；变更账号分配全新 leaf，
 	// 旧 leaf 保持稳定（immutable leaf discipline）。
-	static  atomic.Pointer[snapshotStatic]
-	runtime *sharedRuntime
+	static   atomic.Pointer[snapshotStatic]
+	runtime  *sharedRuntime
+	capacity *accountCapacity
+	permit   *dispatchPermit // immutable reference; independent of the capacity owner
+	member   *bpsMember      // managed BPS transport only; not a WS dispatch permit
 }
 
 func newAccountSnapshot(av *snapshotStatic, st *accState) *accountSnapshot {
 	rt := &sharedRuntime{}
 	rt.state.Store(st)
-	as := &accountSnapshot{accountID: av.acc.ID, runtime: rt}
+	key := accountResource(av.acc.ID, av.tpl, av.acc.Ext)
+	as := &accountSnapshot{accountID: av.acc.ID, runtime: rt, capacity: &accountCapacity{key: key}, permit: new(dispatchPermit)}
 	as.static.Store(av)
 	return as
 }

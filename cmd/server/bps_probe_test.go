@@ -65,9 +65,11 @@ func TestBPSProberMapsPrepareFatalToInvalidInput(t *testing.T) {
 	mr := miniredis.RunT(t)
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), ContextTimeoutEnabled: true})
 	t.Cleanup(func() { _ = rdb.Close() })
-	table := sdkbridge.NewBPSClientTable(egress.NewPool(&http.Client{Transport: http.DefaultTransport}))
+	pool := egress.NewPool(&http.Client{Transport: http.DefaultTransport})
+	table := sdkbridge.NewBPSClientTable(pool)
 	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{{
 		AccountID: 1, IdentityRevision: 1, Action: domain.ResourceRetain, PrimaryOK: true, Keep: []domain.RetainedEgress{{Since: 1}},
+		BPSClients: []*egress.Client{pool.Direct()},
 	}}})
 	adapter := sdkbridge.NewBPSWithTable(rdb, table, nil)
 	t.Cleanup(func() { _ = adapter.Close() })

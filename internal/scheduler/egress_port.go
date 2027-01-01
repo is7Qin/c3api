@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/pkg/egressapi"
 )
@@ -62,7 +63,9 @@ var unwiredDirectEgress = egressapi.NewClient(egressapi.Spec{}, [egressapi.NumFl
 type accountEgress struct {
 	client    *egressapi.Client
 	set       *egressSet // 直连和单项不分配集合
+	member    *bpsMember
 	primaryOK bool
+	bps       bool                    // frozen from the template, never from leftover extension data
 	keep      []domain.RetainedEgress // 只在账号全集中签发；非 nil 即不可变，至少含辅助直连。
 
 	identityRevision, failureEpoch, bpsAuthEpoch int64
@@ -84,7 +87,44 @@ type egressMember struct {
 
 func versionedEgress(a *domain.Account, client *egressapi.Client, set *egressSet, ok bool) accountEgress {
 	return accountEgress{client: client, set: set, primaryOK: ok,
+		bps:              a.Template != nil && credential.ChannelOf(a.Template.CredentialType) == credential.ChannelBPS,
 		identityRevision: a.IdentityRevision, failureEpoch: a.FailureEpoch, bpsAuthEpoch: a.BPSAuthEpoch}
+}
+
+// Only the ordered business exits confer BPS membership. Active already
+// collapses aliases, and does not include the auxiliary direct retention key.
+func (eg *accountEgress) bpsClients() []*egressapi.Client {
+	if !eg.bps || !eg.primaryOK {
+		return nil
+	}
+	if eg.set == nil {
+		return []*egressapi.Client{eg.client}
+	}
+	clients := make([]*egressapi.Client, len(eg.set.active))
+	for i, j := range eg.set.active {
+		clients[i] = eg.set.members[j].client
+	}
+	return clients
+}
+
+// Equal static keys already prove the same ordered specs, not the same
+// objects: retrying an installation can rebuild even just one backup.
+func (eg *accountEgress) sameClients(old accountEgress) bool {
+	if eg.client != old.client {
+		return false
+	}
+	if eg.set == nil || old.set == nil {
+		return (eg.set == nil || len(eg.set.active) == 1) && (old.set == nil || len(old.set.active) == 1)
+	}
+	if len(eg.set.active) != len(old.set.active) {
+		return false
+	}
+	for i, j := range eg.set.active {
+		if old.set.members[old.set.active[i]].client != eg.set.members[j].client {
+			return false
+		}
+	}
+	return true
 }
 
 // 重派生组成员或构造资源批次时，只投影同一片不可变叶，不重新查池。

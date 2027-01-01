@@ -41,6 +41,7 @@ const (
 // Run real dispatch and SDK paths, with separate, synchronously drained stores.
 type retryFixture struct {
 	admissionFixture
+	universe   bool // only reentry fixtures certify the complete account set
 	errs       captureLogStore
 	failures   fakeFailureStore
 	health     retryHealthSink
@@ -56,9 +57,11 @@ func (f *retryFixture) Accounts() []int64 {
 	return slices.Compact(ids)
 }
 
-func (f *retryFixture) ApplyBatch(batch domain.ResourceBatch) {
-	f.bpsTable.ApplyBatch(batch)
-	f.codexTable.ApplyBatch(batch)
+func (f *retryFixture) ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus {
+	if status := f.bpsTable.ApplyBatch(batch); status != domain.ResourceInstalled {
+		return status
+	}
+	return f.codexTable.ApplyBatch(batch)
 }
 
 type retryHealthSink struct {
@@ -130,7 +133,15 @@ func (f *retryFixture) setupRetry(t testing.TB, rt http.RoundTripper, transport 
 			a.ProxyID, a.Proxy = &proxy.ID, proxy
 		}
 	}
-	s := scheduler.New(scfg, noopLoader{accs: map[int64][]*domain.Account{10: f.accounts}}, re, nil, nil, nil, nil)
+	group := noopLoader{accs: map[int64][]*domain.Account{10: f.accounts}}
+	var loader scheduler.Loader = group
+	if f.universe {
+		for _, a := range f.accounts {
+			a.Ext.BindingID = a.ID + 100
+		}
+		loader = wsUniverse{group}
+	}
+	s := scheduler.New(scfg, loader, re, nil, nil, nil, nil)
 	auth := NewAuth(noopKeyLoader{keys: map[string]domain.KeyMeta{"ck-1": activeKey(1, 1, 10)}}, noopUserLoader{}, nil, nil, true)
 	require.NoError(t, auth.Reload(t.Context()))
 	cfg := Config{MaxBodySize: 1 << 20, FailoverAttempts: 3, UpstreamTimeout: 15 * time.Second, UpstreamStreamTimeout: 20 * time.Second, UsageCapture: true, ConcurrencyWaitTimeout: time.Second, MaxWaiting: 4}

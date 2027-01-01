@@ -58,20 +58,26 @@ func siwcReviewPin(id *int64, c *egressapi.Client) (domain.EgressPin, bool) {
 // a new line, or claiming a quota review. Nil means the worker must stop.
 func (s *Scheduler) SIWCReviewEgress(t domain.SIWCReviewTicket) *egressapi.Client {
 	key := HealthKey{t.AccountID, "*", t.Fingerprint, t.IdentityRevision}
-	typ, current, rt := s.currentCandidate(key, t.FailureEpoch, t.TemplateID)
-	if current == nil || rt == nil || typ.UpstreamFace() != credential.FaceSIWCPlatform {
+	typ, current, leaf := s.currentCandidate(key, t.FailureEpoch, t.TemplateID)
+	if current == nil || leaf == nil || leaf.runtime == nil || typ.UpstreamFace() != credential.FaceSIWCPlatform {
 		return nil
 	}
 	if _, ok := s.admitSupplier(t.AccountID, current.acc.SupplierUserID); !ok {
 		return nil
 	}
 	if s.health != nil {
-		// As in NextQuotaRound, only quota barriers withhold the origin.
+		// As in AdmitNextRound, only quota barriers withhold the origin.
 		if _, origin := s.health.reservationHealth(key, t.FailureEpoch, time.Time{}); origin == nil {
 			return nil
 		}
 	}
-	return current.siwcReviewClient(rt, t.Egress)
+	client := current.siwcReviewClient(leaf.runtime, t.Egress)
+	// Both worker lookups must recheck the original permit last: an accepted
+	// deletion can retire a quota barrier before its replacement is published.
+	if !leaf.permit.open() {
+		return nil
+	}
+	return client
 }
 
 func (av *snapshotStatic) siwcReviewClient(rt *sharedRuntime, pin domain.EgressPin) *egressapi.Client {

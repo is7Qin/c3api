@@ -43,7 +43,7 @@ const egressMarkerHeader = "X-Egress-Proxy"
 
 // specOfProxyURL 把替身的监听地址转成出口规格（测试只走小写 scheme 这一条写面
 // 归一后的形态）。用户名/密码留空 ⇒ URL 里没有 userinfo。
-func specOfProxyURL(t *testing.T, scheme, rawURL, user, pass string) egress.Spec {
+func specOfProxyURL(t testing.TB, scheme, rawURL, user, pass string) egress.Spec {
 	t.Helper()
 	u, err := url.Parse(rawURL)
 	require.NoError(t, err)
@@ -76,7 +76,7 @@ type egressForwardProxy struct {
 	seen []string
 }
 
-func newEgressForwardProxy(t *testing.T) *egressForwardProxy {
+func newEgressForwardProxy(t testing.TB) *egressForwardProxy {
 	t.Helper()
 	p := &egressForwardProxy{}
 	// 单跳反向代理承载转发：绝对 URI 已由 Transport 写在 r.URL 上，Director 只做

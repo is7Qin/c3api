@@ -85,17 +85,21 @@ var staticReaderFuncs = map[string]string{
 	"Classify":                   "事件分类：按账号的 template_id 归质量键",
 	"InvalidateTargets":          "取账号所属组集合做定向重载",
 	"invalidateOneIntoLocked":    "单组折叠：复用/替换叶子并登记引用集",
+	"AdmitNextRound":             "原租约的模板凭据类型",
+	"MatchesBPS":                 "仅核对原租约材料，不参与选号或生成摘要",
+	"identityRevision":           "原租约冻结的 K",
+	"failureEpoch":               "原租约冻结的 E",
 	"IsLatched":                  "latch 谓词按 (指纹, K) 判定",
 	"MarkResult":                 "普通规则事件的唯一构造点：状态、K、template_id、事件组",
 	"ProbeAccount":               "探针：把整个账号交给候选指纹权威",
 	"Runtimes":                   "运行时视图：并发上限与名字",
-	"attachCompilerFacts":        "把逐账号编译事实挂到静态根",
 	"buildIdentityPools":         "按静态叶重建 codex 槽位池：凭据类型、K、installation",
 	"buildRoutes":                "路由索引：模板的格式集/模型集（按模板事实去重）",
 	"buildSnapshots":             "构造快照：复用判定需读旧叶子",
 	"deriveCompilerAccountFacts": "编译事实派生（决策输入）",
 	"eventGID":                   "事件组 ID（group_ids 的确定性派生）",
 	"failureEvent":               "失效事件构造：K、template_id、事件组",
+	"freezeAccounts":             "冻结逐账号编译事实，复用前核对静态对象身份",
 	"accountEgress":              "从同一叶投影首个出口、完整集合、可用位及 K/E/凭据代际",
 	"indexRoutesForAccount":      "账号的组引用集登记",
 	"mergeGroupedEgress":         "全量及组级重载共用：用工作根叶子覆盖账号配置基线",
@@ -192,18 +196,15 @@ var staticReadPaths = map[string]staticReadSpec{
 	//     这一条同时解释了容器路径为什么消失——它的唯一读者就是被删掉的那次下钻。
 	"$S.acc.Ext.CodexAccountID": {staticPathField, "factsDigest"}, // factsDigest 的 codexAccountID 段
 	"$S.acc.Ext.CodexPATKey":    {staticPathField, "factsDigest"}, // pat 原文：factsDigest 的 pat 段（BPS 分支不读 ⇒ 不进 BPS 的键）
-	// $S.acc.Ext.BPSProfile 不再出现：S3a 把这条派生收口进 domain.BPSProfileDigest，
-	// scheduler 只读冻结后的 $S.bpsProfileDigest（上一段）。若谁在控制面重新直接读
-	// profile，本表与实际读路径集的**相等**判据会立刻红——删行不是放宽，是把声明
-	// 收紧到"实际没有这条读"。
+	"$S.acc.Ext.BPSProfile":     {staticPathField, "factsDigest"}, // 原租约核对字节，不重新派生摘要
+	"$S.acc.Ext.CredentialType": {staticPathField, "credentialType"},
 
 	// --- 账号凭据面（载荷：只影响叶子内容是否新鲜） ---
 	//
 	// 三枚明文字段在 P3a 折叠成一枚 payloadDigest（与 U40 对 provider 事实做的同一件
 	// 事）。`field` 类的 detail 因此从三个名字收敛成一个——这**不是放宽**：③ 的
 	// 「键字段集 ≡ 消费字段集」仍是双向相等断言，只是把"哪条读点落哪枚字段"重新算了
-	// 一遍。读者同时也收紧了：这三条路径如今唯一的读者是唯一构造函数（见
-	// payloadProjectionFuncs 的双向相等断言）——payloadKeyOf 已不再读原文。
+	// 一遍。仅构造期折叠及已确认 BPS 租约复核允许读原文（见 payloadProjectionFuncs）。
 	"$S.acc.Ext.CodexOAuthToken":        {staticPathField, "payloadDigest"},
 	"$S.acc.Ext.CodexOAuthRefreshToken": {staticPathField, "payloadDigest"},
 	"$S.acc.Ext.CodexOAuthExpiresAt":    {staticPathField, "payloadDigest"},
@@ -235,7 +236,7 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.payload":   {staticPathDerived, "载荷摘要缓存位点（与 $S.key 同款，P3a）：newSnapshotStatic 单次 av.payload=… 写入、payloadKeyOf 读回；源字段读经 $S.acc.Ext.CodexOAuth* 完整登记（三条都是 field 行，落在 payloadDigest 上）"},
 	// 单字段读回（spec credential-rotation-propagation §N2）：reserveOnView 在装配
 	// selection 时把摘要**随租借冻结**（`payloadDigest: curAv.payload.payloadDigest`）。
-	// 它是派生位（不是凭据原文），所以归 derived：④ 的"原文只许构造函数读"仍成立，
+	// 它是派生位（不是凭据原文），所以归 derived：预约只读摘要，
 	// 消费期读的是已经折叠好的摘要。为什么必须登记而不是放宽扫描：不登记时 ② 的
 	// 「路径集相等」会红——这正是"新增一个静态读点必须说明它读的是哪一枚派生位"。
 	"$S.payload.payloadDigest": {staticPathDerived, "冻结的载荷摘要单字段读回（selection 包装随租借持有）：消费期只读摘要，不读凭据原文"},
@@ -258,12 +259,11 @@ var staticReadPaths = map[string]staticReadSpec{
 	"$S.key.modelMappingKey":          {staticPathField, "modelMappingKey"},
 }
 
-// payloadProjectionFuncs 是允许读**凭据原文**的函数全集：载荷只用于上游鉴权，任何
-// 决策/装配路径读它都意味着"token 刷新会 churn 计划"。P3a 之后读取面收在**唯一构造
-// 函数**一处——原文在构造期折叠成摘要（$S.payload），此后全包只剩摘要。
+// payloadProjectionFuncs 只准构造期派生摘要、Prepare 复核原租约两处读原文。
+// 决策、复用判据与预留仍只许读摘要。
 //
 // 判据是**相等**（双向，照抄 proxyMaterialPathFuncs 的 violation 形态）：
-//   - 多一个读者 ⇒ 红（"只有构造函数读凭据原文"就不再是机械事实）；
+//   - 多一个读者 ⇒ 红；
 //   - 少一个读者 ⇒ 红（登记表腐化成"曾经读过"，下一个人会以为缓存路径还在）。
 //
 // 为什么不能只靠行为用例（payload_key_test.go 的 H3/H4）：一个"payloadKeyOf 仍读
@@ -272,6 +272,7 @@ var staticReadPaths = map[string]staticReadSpec{
 // 零 $S.acc 路径）是同一条不变式的两个方向：一个钉读者集合，一个钉函数体形状。
 var payloadProjectionFuncs = map[string]string{
 	"newSnapshotStatic": "唯一构造函数：三条凭据原文读点在这里一次折叠成 payloadDigest（$S.payload）",
+	"MatchesBPS":        "唯一原租约复核：Prepare 在用原材料前必须逐值比对，不能只信摘要",
 }
 
 // payloadReadPaths 返回"落在载荷字段上的读路径"全集：staticReadPaths 的 field 行
@@ -297,7 +298,7 @@ func payloadReaderUnregistered(pathFuncs map[string]map[string]bool, payloadFiel
 		for fn := range pathFuncs[p] {
 			if _, ok := payloadProjectionFuncs[fn]; !ok {
 				out = append(out, fmt.Sprintf(
-					"未登记的凭据原文读者：%s 读 %s——原文只在 newSnapshotStatic 读一次并折叠成 $S.payload；消费期请读摘要，别读原文", fn, p))
+					"未登记的凭据原文读者：%s 读 %s——原文仅供构造和 BPS 原租约复核；决策和预留请读 $S.payload", fn, p))
 			}
 		}
 	}
@@ -313,14 +314,11 @@ func payloadReaderStale(pathFuncs map[string]map[string]bool, payloadFields map[
 		if strings.TrimSpace(why) == "" {
 			out = append(out, fmt.Sprintf("白名单缺理由：%s", fn))
 		}
-		reads := false
 		for p := range paths {
-			if pathFuncs[p][fn] {
-				reads = true
+			if !pathFuncs[p][fn] {
+				out = append(out, fmt.Sprintf("陈旧条目：%s 不再完整读取冻结凭据三元组", fn))
+				break
 			}
-		}
-		if !reads {
-			out = append(out, fmt.Sprintf("陈旧条目：白名单声称 %s 读凭据原文，但扫描面上它已不再读", fn))
 		}
 	}
 	sort.Strings(out)
@@ -373,7 +371,10 @@ var proxyMaterialPathFuncs = map[string]map[string]string{
 	},
 	"$S.acc.AdditionalProxyIDs": {}, // 原始尾项仅由解析器读取，不得在静态叶重新解析。
 	"$S.acc.AdditionalProxies":  {},
+	"$S.acc.Ext.BPSProfile":     {"MatchesBPS": "Prepare 比对冻结原字节"},
+	"$S.acc.Ext.CredentialType": {"MatchesBPS": "Prepare 比对冻结凭据类型"},
 	"$S.acc.Ext.BPSAuthEpoch": {
+		"MatchesBPS":        "Prepare 比对冻结授权代际",
 		"newSnapshotStatic": "构造期：仅在本叶的 Ext 副本上写入持久代际",
 	},
 	"$S.acc.BPSAuthEpoch": {
@@ -519,6 +520,9 @@ func snapChain(e ast.Expr) (root string, parts []string, ok bool) {
 	for {
 		switch v := e.(type) {
 		case *ast.SelectorExpr:
+			if lease, ok := v.X.(*ast.SelectorExpr); ok && lease.Sel.Name == "lease" && v.Sel.Name == "frozen" {
+				return snapRootAlias, parts, true
+			}
 			parts = append([]string{v.Sel.Name}, parts...)
 			e = v.X
 		case *ast.ParenExpr:
@@ -544,8 +548,8 @@ func snapChain(e ast.Expr) (root string, parts []string, ok bool) {
 //
 // 登记面（缺一个就是一条绕过）：
 //   - 具名参数/接收者：`*snapshotStatic`、`snapshotStatic`；
-//   - `X := <recv>.static.Load()`、`X := &snapshotStatic{…}`；
-//   - **整拷贝**：`x := av`、`m := *av`（选择器链为空且右值解析到某个根）。
+//   - `<recv>.static.Load()`、`&snapshotStatic{…}` 的直接绑定（等长赋值逐位识别，不猜多返回）；
+//   - **单赋值整拷贝**：`x := av`、`m := *av`（选择器链为空且右值解析到某个根）。
 //
 // 局部闭包的形参**不在这里**登记：它不是函数级事实而是**作用域级**事实（内层同名形参
 // 会遮蔽外层变量），放在这里会让整段函数体按内层类型解释。闭包形参见 snapPaths 的
@@ -573,21 +577,23 @@ func snapRoots(fn *ast.FuncDecl) map[string]string {
 	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		if !ok || len(as.Lhs) != len(as.Rhs) {
 			return true
 		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		if snapStaticLoadCall(as.Rhs[0]) || snapComposite(as.Rhs[0]) {
-			roots[lhs.Name] = snapRootAlias
-			return true
-		}
-		// 整拷贝：`x := av` / `m := *av` —— 链为空但右值就是某个根。
-		if r, parts, ok := snapChain(as.Rhs[0]); ok && len(parts) == 0 {
-			if prefix := roots[r]; prefix != "" {
-				roots[lhs.Name] = prefix
+		for i, rhs := range as.Rhs {
+			lhs, ok := as.Lhs[i].(*ast.Ident)
+			if !ok || lhs.Name == "_" {
+				continue
+			}
+			if snapStaticLoadCall(rhs) || snapComposite(rhs) {
+				roots[lhs.Name] = snapRootAlias
+				continue
+			}
+			// 多赋值不追整拷贝：右值不能引用同句刚登记的左值根。
+			if len(as.Rhs) == 1 {
+				if r, parts, ok := snapChain(rhs); ok && len(parts) == 0 && roots[r] != "" {
+					roots[lhs.Name] = roots[r]
+				}
 			}
 		}
 		return true
@@ -848,9 +854,7 @@ func TestStaticReadClosureCoversEveryConsumerPath(t *testing.T) {
 	require.Equal(t, wantConsumed, gotConsumed,
 		"键字段集与消费到的字段集必须相等：键里不得有消费者读不到的字段，消费面也不得读到键外的字段")
 
-	// ④ 凭据原文只允许被**唯一构造函数**读到——决策/装配路径读到 token 意味着
-	// "SDK 刷新 token 会 churn 计划"，而比较期读原文会让"构造期缓存"退化成本地投影。
-	// 判据是相等（双向）：这条同时钉住"缓存写了有人读"与"没有第二个读者"。
+	// ④ 构造与 BPS 租约复核必须各读完整三元组；决策、预留与缓存比较不得读原文。
 	require.Empty(t, payloadReaderViolations(pathFuncs, payloadFields),
 		"凭据原文的读者必须与 payloadProjectionFuncs **相等**：新增读者要说明它为什么必须在消费期读明文（正常答案是：不需要）")
 
@@ -921,6 +925,37 @@ func TestProxyMaterialGateRejectsConsumptionTimeRead(t *testing.T) {
 	m := av
 	_ = m.acc.Proxy
 	_ = m.acc.Enabled`)
+	})
+
+	t.Run("多赋值的两个静态根分别拦截", func(t *testing.T) {
+		rejects(t, `
+	var a, b accountSnapshot
+	left, right := a.static.Load(), b.static.Load()
+	_ = left.acc.ProxyID
+	_ = right.acc.Enabled`, "$S.acc.ProxyID", "$S.acc.Enabled")
+	})
+
+	t.Run("多赋值右侧的 left 仍是外层普通值", func(t *testing.T) {
+		reads := proxyMaterialReadsOf(t, `
+	var a accountSnapshot
+	var left struct{ acc domain.Account }
+	{
+		left, right := a.static.Load(), left
+		_ = left.acc.ProxyID
+		_ = right.acc.Enabled
+	}`)
+		require.False(t, reads["$S.acc.Enabled"]["injected"])
+		got := proxyMaterialUnregisteredReaders(reads)
+		require.Len(t, got, 1)
+		require.Contains(t, got[0], "$S.acc.ProxyID")
+	})
+
+	t.Run("跳过空标识符和下标不漏同句构造根", func(t *testing.T) {
+		rejects(t, `
+	var slots [1]*snapshotStatic
+	var right *snapshotStatic
+	_, slots[0], right = 0, nil, &snapshotStatic{}
+	_ = right.acc.Enabled`, "$S.acc.Enabled")
 	})
 
 	t.Run("对照：读非原料字段不报", func(t *testing.T) {
@@ -1070,6 +1105,15 @@ func TestPayloadReaderGateRejectsConsumptionTimeRead(t *testing.T) {
 
 	t.Run("消费期读明文（M3 的可编译形态）", func(t *testing.T) {
 		rejects(t, `_ = derefString(av.acc.Ext.CodexOAuthToken)`, "$S.acc.Ext.CodexOAuthToken")
+	})
+	t.Run("frozen lease aliases", func(t *testing.T) {
+		rejects(t, `f := s.lease.frozen; ext := f.acc.Ext; _ = ext.CodexOAuthRefreshToken`, "$S.acc.Ext.CodexOAuthRefreshToken")
+		got := proxyMaterialUnregisteredReaders(proxyMaterialReadsOf(t, `_ = s.lease.frozen.acc.Ext.BPSProfile`))
+		require.Len(t, got, 1)
+		require.Contains(t, got[0], "$S.acc.Ext.BPSProfile")
+		pathFuncs := clonePathFuncs(scan.pathFuncs)
+		delete(pathFuncs["$S.acc.Ext.CodexOAuthExpiresAt"], "MatchesBPS")
+		require.Len(t, payloadReaderStale(pathFuncs, payloadFields), 1)
 	})
 	t.Run("消费期读 expires", func(t *testing.T) {
 		rejects(t, `_ = av.acc.Ext.CodexOAuthExpiresAt`, "$S.acc.Ext.CodexOAuthExpiresAt")

@@ -188,7 +188,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 	wg.Go(func() { // 客户端 → 上游（客户端帧中继；codex 面由传输适配层按 codex 形状归一；写失败 = 上游侧问题）
 		defer relayRecover("client-loop", &upErr) // panic 按身份入槽：本 goroutine 故障归上游侧
 		siwc := sel.CredentialType.UpstreamFace() == credential.FaceSIWCPlatform
-		codex := credential.ChannelOf(sel.CredentialType) == credential.ChannelCodex
+		channel := credential.ChannelOf(sel.CredentialType)
 		// 已停泊的连接先接管已有的 Reader；其余消息同步取头再读载荷。
 		pending := pendingWSRead(r.Context())
 		for {
@@ -230,29 +230,45 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 				if create {
 					f = wsFirstFrameForSel(f, sel, reqModel)
 				}
-			} else if codex {
-				// OAuth/PAT 的 Send 除 interrupt 外，一切成功写出均被整形成 create。
-				create = !modelStringEquals(wsClientType(f), "response.interrupt")
-			} else {
-				create = modelStringEquals(wsClientType(f), "response.create")
+			} else if channel == credential.ChannelCodex {
+				// OAuth/PAT can shape anything but an interrupt into a create.
+				// Only a possible exemption needs the full uniqueness check.
+				const interrupt = "response.interrupt"
+				create = !modelStringEquals(wsClientType(f), interrupt) || !wsUniqueControl(f, interrupt)
 			}
-			if create {
-				var origin *scheduler.QuotaOrigin
-				if codex {
-					var allowed bool
-					origin, allowed = p.sched.NextQuotaRound(sel)
-					if !allowed {
-						// Like creates.write, distinguish our own pending terminal
-						// refusal from a suspension reported on another socket.
-						endMu.Lock()
-						stopping := creates.refusal != nil
-						endMu.Unlock()
-						if !stopping {
-							_ = client.Write(relayCtx, websocket.MessageText, wsErrorFrame(selectErrorMessage(api.ErrNoAvailable)))
-						}
+			// BPS can reuse its Session for any data message. Check before
+			// classifying, so a closed lease admits only an unambiguous cancel.
+			var origin *scheduler.QuotaOrigin
+			allowed := true
+			if create || channel == credential.ChannelBPS {
+				origin, allowed = p.sched.AdmitNextRound(sel)
+			}
+			if allowed && channel != credential.ChannelCodex {
+				clientType := wsClientType(f)
+				create = modelStringEquals(clientType, "response.create")
+				// A later BPS selector can turn an apparent control into an unticketed create.
+				if !create && channel == credential.ChannelBPS && clientType != nil &&
+					scanUniqueTopLevelKeys(f, []string{"type"}, nil) != "" {
+					_ = writeWSLocalErrorFrame(relayCtx, client, http.StatusBadRequest, nil)
+					continue
+				}
+			} else if channel == credential.ChannelBPS {
+				allowed = wsUniqueControl(f, "response.cancel")
+			}
+			if !allowed {
+				// Only Codex can already own a pending terminal refusal.
+				if channel == credential.ChannelCodex {
+					endMu.Lock()
+					stopping := creates.refusal != nil
+					endMu.Unlock()
+					if stopping {
 						continue
 					}
 				}
+				_ = client.Write(relayCtx, websocket.MessageText, wsErrorFrame(selectErrorMessage(api.ErrNoAvailable)))
+				continue
+			}
+			if create {
 				err = creates.write(relayCtx, up, typ, f, started, origin)
 			} else {
 				err = up.Write(relayCtx, typ, f)
@@ -265,7 +281,7 @@ func (p *Proxy) relayWS(client *websocket.Conn, up wsRelayTransport, clientFrame
 					_ = writeCodexInvalidBodyFrame(relayCtx, client, codexRejectDetail(err))
 					continue
 				}
-				if credential.ChannelOf(sel.CredentialType) == credential.ChannelBPS && isBPSLocalReject(err) {
+				if channel == credential.ChannelBPS && isBPSLocalReject(err) {
 					_ = writeBPSInvalidBodyFrame(relayCtx, client, err)
 					continue
 				}
@@ -624,6 +640,13 @@ func endsWithBlankLine(raw []byte) bool {
 	// 两个区分性后缀，顺序判定、最多看 3 字节。
 	return n >= 2 && raw[n-2] == '\n' && raw[n-1] == '\n' ||
 		n >= 3 && raw[n-3] == '\n' && raw[n-2] == '\r' && raw[n-1] == '\n'
+}
+
+// The SDK still validates the complete message. A first literal type alone
+// cannot grant a control exemption: escaped names count as duplicates too.
+func wsUniqueControl(frame []byte, control string) bool {
+	var field [1][]byte
+	return scanUniqueTopLevelKeys(frame, []string{"type"}, field[:]) == "" && modelStringEquals(field[0], control)
 }
 
 // siwcClientCreate 同连接只允许原客户端模型；仅显式/省略 type 的 create 复用首帧映射。

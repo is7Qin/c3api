@@ -78,7 +78,7 @@ func TestPGBPSAuthEpoch(t *testing.T) {
 	require.NoError(t, err)
 	c = check(9, 7) // 幂等凭据写只动 C，不能丢掉此前冻结的代际。
 	ext.CodexOAuthRefreshToken = new("rt2")
-	require.NoError(t, r.AdminReimportAccountExtCAS(ctx, ext, c, nil))
+	require.NoError(t, reimportLivePG(t, ctx, r, ext, c))
 	check(10, 0)
 	patch(repository.AccountPatch{ProxyIDs: &[]int64{a}})
 	c = check(11, 10)

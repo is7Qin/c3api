@@ -84,6 +84,10 @@ var templateWrites = templateWriteWhitelist{
 			reason: "载入工厂：Account.Template 在此首次绑定；允许整视图重绑，但禁止字段写——scope 非 nil 时这里拿到的是作用域共享对象",
 		},
 		{
+			file: "internal/repository/group_repo.go", fn: "snapshotAccounts",
+			reason: "全量与单组共用：为事务内新投影的账号首次绑定作用域模板，不允许写共享模板字段",
+		},
+		{
 			file: "internal/repository/group_repo.go", fn: "loadGroupsAccounts",
 			reason: "全量载入入口：作用域由调用方持有，账号模板可能是共享对象；只允许整视图重绑，禁止字段写",
 		},

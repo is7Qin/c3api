@@ -23,7 +23,6 @@ package scheduler
 
 import (
 	"maps"
-	"sync/atomic"
 
 	"github.com/is7qin/c3api/internal/domain"
 	// 出口的值类型与端口都在中立侧：本包只认 egressapi.Client 与 EgressPool。
@@ -38,27 +37,67 @@ type accountConfig struct {
 	// batch 交给传输资源表的指令（账号动作 + 保留键 + 批次代号）。表不认识账号
 	// 全集与"直连必须保留"——那些判断已经在本文件里做完。
 	batch   domain.ResourceBatch
-	applied *atomic.Uint64
+	install *resourceInstall
 }
 
-// 锁外完成可能乱序。较新的批次已覆盖所有未确认删除，旧回执不能倒退水位。
-func (c *accountConfig) markApplied() {
-	for prev := c.applied.Load(); prev < c.gen; prev = c.applied.Load() {
-		if c.applied.CompareAndSwap(prev, c.gen) {
-			return
-		}
-	}
-}
+// A fresh stage gets its own readiness token. Only a quiet reissue of the
+// exact same universe shares it. No credentials or prior roots are retained.
+type resourceInstall struct{ ready bool } // guarded by publisher.mu
 
 // accountRuntime 账号配置权威（guarded by publisher.mu）。
 type accountRuntime struct {
 	gen uint64
+	// Current dispatch authorities, including ungrouped accounts and those
+	// without usable egress. Only leaves (never this map) reach request code.
+	dispatch map[int64]dispatchAccount
 	// universe 上一批的账号全集（id → 当前 responses 出口）。issue 之后归快照
 	// 所有、调用方只读；mergedLocked 每次克隆后覆盖，绝不原地改写——上一批的 map
 	// 可能仍在锁外的 reclaim/ApplyBatch 手里。
 	universe       map[int64]accountEgress
 	pendingDeletes map[int64]uint64 // 等待锁外应用确认的显式删除：账号 → 发出代号
-	applied        atomic.Uint64
+	applied        uint64
+	install        *resourceInstall // current managed BPS configuration only
+	managedBPS     bool
+	draining       map[*bpsMember][]domain.RetainedEgress // only exit keys; nil after retirement is issued
+}
+
+// The newest batch carries all outstanding deletions. Older completions can
+// neither clear those obligations nor wake or invalidate the current stage.
+func (s *Scheduler) finishResourceApply(cfg *accountConfig, status domain.ResourceApplyStatus) {
+	var detached []*egressapi.Client
+	p := s.publisher
+	p.mu.Lock()
+	defer func() {
+		p.mu.Unlock()
+		for _, c := range detached {
+			c.CloseIdle()
+		}
+	}()
+	if cfg.gen != s.accounts.gen || cfg.install != s.accounts.install {
+		return
+	}
+	if status != domain.ResourceInstalled {
+		s.reloadRequired = true
+		if cfg.install != nil {
+			cfg.install.ready = false
+		}
+		return
+	}
+	s.accounts.applied = cfg.gen
+	if len(s.accounts.draining) != 0 {
+		// A shared Auth may still refresh via the departing current primary.
+		// Install its surviving route before detaching the old pool object.
+		for _, m := range cfg.batch.RetireMembers {
+			delete(s.accounts.draining, m.(*bpsMember))
+		}
+		detached = s.pruneEgress(cfg.batch)
+	}
+	if cfg.install != nil && !cfg.install.ready {
+		cfg.install.ready = true
+		if p.pending != nil && p.install == cfg.install {
+			s.RequestCompile()
+		}
+	}
 }
 
 // fullLocked 全量装载的批次。`all` 是账号全集（含未编组、`MaxConcurrency=0`、
@@ -81,11 +120,12 @@ func (r *accountRuntime) fullLocked(byID map[int64]*accountSnapshot, all []*doma
 			return accountConfig{}, err
 		}
 		if !egressConfigSkip(acc) {
+			eg.member = r.memberFor(acc.ID, &eg)
 			universe[acc.ID] = eg
 		}
 	}
 	mergeGroupedEgress(universe, byID)
-	return r.issue(universe, held), nil
+	return r.issue(universe, held, nil), nil
 }
 
 // mergedLocked 组级增量批次：组级路径不重扫账号表，所以以上一批的账号全集为基线，
@@ -96,7 +136,7 @@ func (r *accountRuntime) mergedLocked(byID map[int64]*accountSnapshot, held []in
 	universe := make(map[int64]accountEgress, max(len(r.universe), len(byID)))
 	maps.Copy(universe, r.universe)
 	mergeGroupedEgress(universe, byID)
-	return r.issue(universe, held)
+	return r.issue(universe, held, nil)
 }
 
 func mergeGroupedEgress(universe map[int64]accountEgress, byID map[int64]*accountSnapshot) {
@@ -106,19 +146,20 @@ func mergeGroupedEgress(universe map[int64]accountEgress, byID map[int64]*accoun
 			delete(universe, id) // 组级重载不能遗留上批已失效的绑定。
 			continue
 		}
-		universe[id] = av.accountEgress()
+		eg := av.accountEgress()
+		eg.member = as.member
+		universe[id] = eg
 	}
 }
 
 // issue 取号并把快照定型为当前配置。调用方持 publisher.mu —— 代号因此按锁内顺序
 // 单调，传输资源表用"只接受更新的号"拒绝迟到的旧批次。
-func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) accountConfig {
+func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64, install *resourceInstall) accountConfig {
 	r.gen++
-	// 旧批可能在本批采样 held 之后才建立成员。即使此刻已收到旧批回执，
-	// 上一份全集刚消失的账号仍须点名；后续批次重复携带，直到有删除回执或账号恢复。
-	applied := r.applied.Load()
+	// 旧批可能在本批采样 held 之后才建立成员。上一份全集刚消失的账号
+	// 仍须点名；后续批次重复携带，直到有删除回执或账号恢复。
 	for id, gen := range r.pendingDeletes {
-		if _, restored := universe[id]; restored || gen <= applied {
+		if _, restored := universe[id]; restored || gen <= r.applied {
 			delete(r.pendingDeletes, id)
 		}
 	}
@@ -130,15 +171,22 @@ func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) a
 			r.pendingDeletes[id] = r.gen
 		}
 	}
-	for id := range r.universe {
+	for id, old := range r.universe {
+		if old.member != nil && old.member != universe[id].member {
+			r.closeMember(old)
+		}
 		removeIfMissing(id)
 	}
 	for _, id := range held {
 		removeIfMissing(id)
 	}
-	batch := resourceBatch(r.gen, universe, r.universe, r.pendingDeletes)
-	r.universe = universe
-	return accountConfig{gen: r.gen, egress: universe, applied: &r.applied, batch: batch}
+	batch, managed := resourceBatch(r.gen, universe, r.universe, r.pendingDeletes)
+	r.retireDrained(&batch)
+	if managed && install == nil {
+		install = new(resourceInstall)
+	}
+	r.universe, r.install = universe, install
+	return accountConfig{gen: r.gen, egress: universe, batch: batch, install: install}
 }
 
 // resourceBatch 把「账号全集 → 当前出口」翻译成**资源指令**（策略的唯一定义点）：
@@ -151,16 +199,24 @@ func (r *accountRuntime) issue(universe map[int64]accountEgress, held []int64) a
 //     账号全集差分，在这里落实成点名删除；传输表不做任何"没被提到就删"的推断）。
 //
 // 没有会话池的账号同样在全集里（池注册表差分看不见它们）。
-func resourceBatch(gen uint64, universe, previous map[int64]accountEgress, removed map[int64]uint64) domain.ResourceBatch {
+func resourceBatch(gen uint64, universe, previous map[int64]accountEgress, removed map[int64]uint64) (domain.ResourceBatch, bool) {
 	directives := make([]domain.AccountResourceDirective, 0, len(universe)+len(removed))
+	managed := false
 	for id, eg := range universe {
 		// 只写新装载的项。组级沿用的项和静默轮重发的整个 universe 都已签发。
 		if eg.keep == nil {
 			eg.keep = eg.signKeep(gen, previous[id].keep)
 			universe[id] = eg
 		}
+		clients := eg.bpsClients()
+		var member domain.BPSMember
+		if eg.member != nil {
+			member = eg.member // never publish a typed nil
+			managed = true
+		}
 		directives = append(directives, domain.AccountResourceDirective{
 			AccountID: id, Action: domain.ResourceRetain, Keep: eg.keep, Primary: eg.keep[0].Key, PrimaryOK: eg.primaryOK,
+			BPSClients: clients, Member: member,
 			IdentityRevision: eg.identityRevision, FailureEpoch: eg.failureEpoch, BPSAuthEpoch: eg.bpsAuthEpoch,
 		})
 	}
@@ -169,7 +225,7 @@ func resourceBatch(gen uint64, universe, previous map[int64]accountEgress, remov
 			AccountID: id, Action: domain.ResourceDelete,
 		})
 	}
-	return domain.ResourceBatch{Gen: gen, Directives: directives}
+	return domain.ResourceBatch{Gen: gen, Directives: directives}, managed
 }
 
 // signKeep 只与上批签发的同账号规格比较，不等锁外应用。顺序不变时直接复用；
@@ -243,12 +299,18 @@ func (s *Scheduler) pruneEgress(batch domain.ResourceBatch) []*egressapi.Client 
 		return nil
 	}
 	active := make(map[[16]byte]struct{}, pool.Size())
-	for _, d := range batch.Directives {
-		for _, r := range d.Keep {
+	retain := func(keep []domain.RetainedEgress) {
+		for _, r := range keep {
 			if r.Key != (domain.EgressResourceKey{}) {
 				active[r.Key] = struct{}{}
 			}
 		}
+	}
+	for _, d := range batch.Directives {
+		retain(d.Keep)
+	}
+	for _, keep := range s.accounts.draining {
+		retain(keep)
 	}
 	return pool.Detach(active)
 }

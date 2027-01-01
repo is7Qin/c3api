@@ -216,12 +216,13 @@ func EqualResolvedPrices(a, b domain.ResolvedPrices) bool {
 // inputs, and the resolved affected set. Owner: compile lane. Lifecycle:
 // single-fire (born in compileOnce, dies at return).
 type compileFire struct {
-	input       CompilerInputs // Static is the target root
-	carry       *DecisionView
-	scopes      []scopedCompileReq
-	overflow    bool
-	affected    map[RouteRef]struct{}
-	supportOnly map[RouteRef]struct{} // affected solely by support; freeze the published incident
+	input        CompilerInputs // Static is the target root
+	carry        *DecisionView
+	scopes       []scopedCompileReq
+	overflow     bool
+	requireWhole bool // full-load obligation survives draining the full-stage marker
+	affected     map[RouteRef]struct{}
+	supportOnly  map[RouteRef]struct{} // affected solely by support; freeze the published incident
 }
 
 func (f *compileFire) onlySupportChanged() bool {
@@ -346,6 +347,11 @@ func (s *Scheduler) resolveCompileScope(f *compileFire) (compileFireMode, string
 	// still recompile in full even if support happens to name some routes.
 	if len(affected) == 0 && target != s.lastCompiledStatic {
 		return fireFull, fallbackUnscoped
+	}
+	// A group stage can inherit an outstanding full load even if the only
+	// remaining queued scope names an unrelated group.
+	if f.requireWhole {
+		return fireFull, fallbackFullStage
 	}
 	// Only additional refs from support inherit their incident.
 	if len(f.input.Support) != 0 || len(s.lastSupport) != 0 {

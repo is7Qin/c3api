@@ -198,20 +198,6 @@ func templateRow() *pgxmock.Rows {
 			time.Time{}, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 }
 
-func accountRow() *pgxmock.Rows {
-	// NULL 列必须用类型化 sql.Null* 零值表达：pgxmock 的 Scan 对裸 nil 直接
-	// 把 dest 槽位覆写成 nil，ent 生成码按 *sql.NullX 断言读取即炸
-	// （"unexpected type <nil>"）。
-	return pgxmock.NewRows([]string{"id", "name", "template_id", "base_url", "upstream_key",
-		"max_concurrency", "last_error", "last_used_at", "failed_at", "failure_source",
-		"failure_epoch", "enabled", "lifecycle_revision", "identity_revision", "upstream_cost_multiplier_bp", "cache_domain",
-		"updated_at", "deleted_at", "created_at"}).
-		AddRow(int64(2), "acc1", int64(1), sql.NullString{}, "sk-x",
-			int64(4), sql.NullString{}, sql.NullTime{}, sql.NullTime{}, sql.NullString{},
-			int64(1), true, int64(1), int64(1), int64(10000), sql.NullString{},
-			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), sql.NullTime{}, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-}
-
 func TestTemplateCRUD(t *testing.T) {
 	tr := newRepos(t)
 
@@ -284,173 +270,45 @@ func TestTemplateCRUD(t *testing.T) {
 }
 
 func TestAccountAndGroup(t *testing.T) {
-	tr := newRepos(t)
-
-	// Template create（repo 全字段 Set：credential_type 空串原样写入——默认值兜底在 service 层）
-	tr.pool.ExpectQuery(q(`INSERT INTO "templates"`)).
-		WithArgs("t", "https://u/v1", "", json.RawMessage(`["anthropic"]`),
-			json.RawMessage(`null`), json.RawMessage(`{}`), json.RawMessage(`{}`),
-			pgxmock.AnyArg(), pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(1)))
-
-	// Account create（账号级无 credential_type 字段）
-	tr.pool.ExpectBegin()
-	tr.pool.ExpectExec(q(`SELECT pg_advisory_xact_lock`)).WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	tr.pool.ExpectQuery(q(`FROM "templates" WHERE`)).WithArgs(int64(1)).WillReturnRows(templateRow())
-	tr.pool.ExpectQuery(q(`INSERT INTO "accounts"`)).
-		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			json.RawMessage(`[]`), pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(2)))
-	tr.pool.ExpectCommit()
-
-	// Group create（无 key 字段，visibility 默认 public；
-	// price_multiplier 恒写入：service 归一缺省为 10000，显式 0 = 免费组；
-	// protocol_convert 恒写入——JSON 数组列：空数组 = off（service 归一缺省）；
-	// description 恒写入（空串 = 无描述）
-	tr.pool.ExpectQuery(q(`INSERT INTO "groups"`)).
-		WithArgs("g1", "", group.VisibilityPublic, pgxmock.AnyArg(), json.RawMessage(`[]`), pgxmock.AnyArg(), pgxmock.AnyArg()).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-
-	// SetAccountGroups -> checkGroupExist 预校验（SELECT groups）+ 自动 Tx（M2M
-	// 边变更）：update updated_at + clear M2M + add M2M + re-SELECT + Commit
-	//（账号侧绑定，替代已删的 SetGroupAccounts）
-	tr.pool.ExpectQuery(q(`SELECT "groups"."id" FROM "groups" WHERE`)).
-		WithArgs(int64(3)).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectBegin()
-	tr.pool.ExpectExec(q(`UPDATE "accounts" SET`)).
-		WithArgs(pgxmock.AnyArg(), int64(2)).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-	tr.pool.ExpectExec(q(`DELETE FROM "account_groups"`)).
-		WithArgs(int64(2)).
-		WillReturnResult(pgxmock.NewResult("DELETE", 1))
-	tr.pool.ExpectExec(q(`INSERT INTO "account_groups"`)).
-		WithArgs(int64(2), int64(3)).
-		WillReturnResult(pgxmock.NewResult("INSERT", 1))
-	tr.pool.ExpectQuery(q(`FROM "accounts" WHERE`)).
-		WithArgs(int64(2)).
-		WillReturnRows(accountRow())
-	tr.pool.ExpectCommit()
-
-	// GetAccountGroups -> JOIN (SELECT ... FROM "account_groups" ...) 读分组 id
-	tr.pool.ExpectQuery(q(`FROM "account_groups"`)).
-		WithArgs(int64(2)).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-
-	// LoadGroupsAccounts -> accounts 全表 + templates(eager) + groups id 全表
-	// + account_groups 全表成员关系（零 IN 参数全扫描，替代 ent
-	// eager-load 的 `WHERE group_id IN (全部组 id)`——组数 >65,535 超 PG
-	// 参数上限）
-	tr.pool.ExpectQuery(q(`FROM "accounts"`)).
-		WillReturnRows(accountRow())
-	tr.pool.ExpectQuery(q(`FROM "templates"`)).
-		WithArgs(int64(1)).
-		WillReturnRows(templateRow())
-	// 模板侧嵌套 WithExt（template_ext 1:1）——快照合并 StripImageTools；
-	// 空结果 → Ext 边 nil → 快照 false（未配置 = 关闭）
-	tr.pool.ExpectQuery(q(`FROM "template_exts"`)).
-		WithArgs(int64(1)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "credential_type", "strip_image_tools"}))
-	// 账号侧 ext 不 eager-load（FK=account_id 的 IN 参数数受账号规模驱动——
-	// >65,535 触顶）→ 全表扫描 + 父行 (K, E) 的**同一次**读 + 内存 join（零参数，与
-	// 成员关系扫描同构）；api_key 账号无 ext 行 → 空结果 → Ext 保持 nil（语义与真实
-	// 导入路径一致）
-	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
-		WillReturnRows(pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
-			"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}))
-	// 出口代理全表扫描（spec-proxy-pool §4.1：`Account.ProxyID` → `Account.Proxy`
-	// 展开）。代理是小表，零参数全扫描；空结果 ⇒ 全部直连（Proxy 留 nil）。
-	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "scheme", "host", "port",
-			"username", "password", "enabled", "remark", "last_probe_at", "last_probe_ok",
-			"last_probe_error"}))
-	tr.pool.ExpectQuery(q(`FROM "groups"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectQuery(q(`SELECT account_id, group_id FROM account_groups`)).
-		WillReturnRows(pgxmock.NewRows([]string{"account_id", "group_id"}).
-			AddRow(int64(2), int64(3)))
-
-	// Account Get -> round-trip
-	tr.pool.ExpectQuery(q(`FROM "accounts" WHERE`)).
-		WithArgs(int64(2)).
-		WillReturnRows(accountRow())
-
-	tpl, err := tr.repos.Templates.CreateTemplate(ctx(), &domain.Template{
+	repos := newPGReposShared(t)
+	ctx := t.Context()
+	tpl, err := repos.Templates.CreateTemplate(ctx, &domain.Template{
 		Name: "t", BaseURL: "https://u/v1", SupportedFormats: []domain.RequestFormat{domain.FormatAnthropic}, ModelMapping: domain.ModelMapping{},
 	})
 	require.NoError(t, err)
-	acc, err := tr.repos.Accounts.CreateAccount(ctx(), &domain.Account{
+	acc, err := repos.Accounts.CreateAccount(ctx, &domain.Account{
 		Name: "acc1", TemplateID: tpl.ID, UpstreamKey: "sk-x", MaxConcurrency: 4, Enabled: true,
 	})
 	require.NoError(t, err)
-	g, err := tr.repos.Groups.CreateGroup(ctx(), &domain.Group{Name: "g1", Visibility: domain.GroupVisibilityPublic})
+	created := repos.Client.Account.GetX(ctx, acc.ID)
+	require.False(t, created.QuotaUnblockedAtDelete)
+	require.Equal(t, []int64{}, created.AdditionalProxyIds)
+	g, err := repos.Groups.CreateGroup(ctx, &domain.Group{Name: "g1", Visibility: domain.GroupVisibilityPublic})
 	require.NoError(t, err)
-	require.NoError(t, tr.repos.Accounts.SetAccountGroups(ctx(), acc.ID, []int64{g.ID}))
-	gIDs, err := tr.repos.Accounts.GetAccountGroups(ctx(), acc.ID)
+	storedGroup := repos.Client.Group.GetX(ctx, g.ID)
+	require.Equal(t, group.VisibilityPublic, storedGroup.Visibility)
+	require.Empty(t, storedGroup.Description)
+	require.Zero(t, storedGroup.PriceMultiplier)
+	require.Equal(t, []string{}, storedGroup.ProtocolConvert)
+	require.NoError(t, repos.Accounts.SetAccountGroups(ctx, acc.ID, []int64{g.ID}))
+	gIDs, err := repos.Accounts.GetAccountGroups(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, []int64{g.ID}, gIDs, "GetAccountGroups round-trip")
-	m, err := tr.repos.Groups.LoadGroupsAccounts(ctx())
+	m, err := repos.Groups.LoadGroupsAccounts(ctx)
 	require.NoError(t, err)
 	got := m[g.ID]
 	require.Len(t, got, 1)
 	require.Equal(t, acc.ID, got[0].ID)
 	require.NotNil(t, got[0].Template)
-	a2, err := tr.repos.Accounts.GetAccount(ctx(), acc.ID)
+	require.Equal(t, tpl.ID, got[0].Template.ID)
+	require.Empty(t, got[0].Template.CredentialType)
+	require.Equal(t, []domain.RequestFormat{domain.FormatAnthropic}, got[0].Template.SupportedFormats)
+	require.Nil(t, got[0].Ext)
+	require.Nil(t, got[0].Proxy)
+	a2, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, acc.ID, a2.ID, "account round-trip")
-	tr.expectDone(t)
-}
-
-// accountExtRowFixture 与首次扫描的配置代际 C=1 一致，K/E 取凭据扫描时的值。
-// revision / epoch 刻意与 accounts 行的 identity_revision / failure_epoch 取不同值：
-// 快照里"凭据 + (K, E)"必须成对来自同一条语句。
-func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
-	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
-		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}).
-		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, nil, int64(1), nil, []byte(`[]`), int64(47))
-}
-
-// TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
-// 必须来自**同一条**语句：凭据列（account_exts）与父行 identity_revision 在一条
-// JOIN SQL 里读出。分两次读时，"先读 ext 再读 accounts"之间的管理面凭据替换会让
-// 快照拿到"旧内容 + 新 K"，那条凭据的轮转/判死于是能通过新身份的围栏。
-//
-// 判据：accounts 行给 K=1，ext 行给 K=9 ⇒ 快照必须取 9（与凭据内容同源），且 ext
-// 读只发生一次（多一次读就会撞上 pgxmock 的未预期查询）。
-func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
-	tr := newRepos(t)
-
-	tr.pool.ExpectQuery(q(`FROM "accounts"`)).WillReturnRows(accountRow()) // identity_revision = 1
-	tr.pool.ExpectQuery(q(`FROM "templates"`)).WithArgs(int64(1)).WillReturnRows(templateRow())
-	tr.pool.ExpectQuery(q(`FROM "template_exts"`)).WithArgs(int64(1)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "credential_type", "strip_image_tools"}))
-	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
-		WillReturnRows(accountExtRowFixture(2, 9, 11)) // 与 accounts 行的 K/E 不同 ⇒ 只有成对读才取到 9/11
-	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "scheme", "host", "port",
-			"username", "password", "enabled", "remark", "last_probe_at", "last_probe_ok",
-			"last_probe_error"}))
-	tr.pool.ExpectQuery(q(`FROM "groups"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectQuery(q(`SELECT account_id, group_id FROM account_groups`)).
-		WillReturnRows(pgxmock.NewRows([]string{"account_id", "group_id"}).AddRow(int64(2), int64(3)))
-
-	m, err := tr.repos.Groups.LoadGroupsAccounts(ctx())
-	require.NoError(t, err)
-	got := m[3]
-	require.Len(t, got, 1)
-	require.NotNil(t, got[0].Ext, "ext 行合并进快照（凭据投影来源）")
-	require.NotNil(t, got[0].Ext.CodexOAuthRefreshToken)
-	require.Equal(t, "rt-1", *got[0].Ext.CodexOAuthRefreshToken, "凭据内容来自 ext 投影")
-	require.Equal(t, int64(9), got[0].IdentityRevision,
-		"K 必须与凭据内容同一次读出（分两次读会拿到 accounts 行的 1 = 旧内容+新 K 的反向错配）")
-	require.Equal(t, int64(11), got[0].FailureEpoch,
-		"E 与 K 同一处成对赋值：事件以 (K, E) 围栏，读出旧 E 会让 recover 作废的判决继续生效")
-	tr.expectDone(t)
+	require.Equal(t, acc.LifecycleRevision, a2.LifecycleRevision, "setting creation groups must not advance C")
 }
 
 // TestGetXxxMissing 单资源 Get 缺 id：空结果集走真实 ent Only 路径 →
@@ -506,14 +364,11 @@ func TestDeleteTemplateMissing(t *testing.T) {
 }
 
 func TestDeleteAccountMissing(t *testing.T) {
-	tr := newRepos(t)
-	tr.pool.ExpectExec(q(`UPDATE "accounts" SET`)).
-		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(999)).
-		WillReturnResult(pgxmock.NewResult("UPDATE", 0))
-	err := tr.repos.Accounts.DeleteAccount(ctx(), 999)
+	r := newPGReposShared(t)
+	err := r.Accounts.DeleteAccount(t.Context(), 999)
 	require.ErrorIs(t, err, repository.ErrNotFound)
 	require.Contains(t, err.Error(), "id=999 missing")
-	tr.expectDone(t)
+	require.Zero(t, pgCount(t, pgSharedPool(t), setMarkSQL))
 }
 
 func TestDeleteGroupMissing(t *testing.T) {
@@ -743,42 +598,48 @@ func TestLogsAndStats(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestDeleteTemplatesBatchRollback(t *testing.T) {
-	// 场景 1：存在性检查缺失 id → ErrNotFound（含缺失 id），且无任何 UPDATE 执行。
-	t.Run("missing id returns ErrNotFound without UPDATE", func(t *testing.T) {
-		tr := newRepos(t)
-		tr.pool.ExpectBegin()
-		// 存在性检查：SELECT id WHERE id IN (1,2,3) 只返回 2 行（id=3 缺失）
-		tr.pool.ExpectQuery(q(`SELECT "templates"."id" FROM "templates" WHERE`)).
-			WithArgs(int64(1), int64(2), int64(3)).
-			WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(1)).AddRow(int64(2)))
-		tr.pool.ExpectRollback()
-
-		err := tr.repos.Templates.DeleteTemplatesBatch(ctx(), []int64{1, 2, 3})
-		require.ErrorIs(t, err, repository.ErrNotFound)
-		require.Contains(t, err.Error(), "id=3 missing")
-		tr.expectDone(t)
-	})
-
-	// 场景 2：存在性通过 → 逐个软删 UPDATE → 中途 DB 错误 → 整体回滚（无 Commit）。
-	t.Run("midway db error rolls back without commit", func(t *testing.T) {
-		tr := newRepos(t)
-		tr.pool.ExpectBegin()
-		tr.pool.ExpectQuery(q(`SELECT "templates"."id" FROM "templates" WHERE`)).
-			WithArgs(int64(1), int64(2)).
-			WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(1)).AddRow(int64(2)))
-		tr.pool.ExpectExec(q(`UPDATE "templates" SET`)).
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(1)).
-			WillReturnResult(pgxmock.NewResult("UPDATE", 1))
-		tr.pool.ExpectExec(q(`UPDATE "templates" SET`)).
-			WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(2)).
-			WillReturnError(errors.New("midway db error"))
-		tr.pool.ExpectRollback()
-
-		err := tr.repos.Templates.DeleteTemplatesBatch(ctx(), []int64{1, 2})
-		require.Error(t, err)
-		require.NotErrorIs(t, err, repository.ErrNotFound, "DB 错误不应伪装成 not found")
-		tr.expectDone(t)
-	})
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{
+		{"missing id returns ErrNotFound without UPDATE", true},
+		{"midway db error rolls back without commit", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, db := newPGReposShared(t), pgSharedPool(t)
+			a := seedPGTemplateOfType(t, r, "first", credential.TypeAPIKey)
+			b := seedPGTemplateOfType(t, r, "second", credential.TypeAPIKey)
+			// 序列不回滚：能区分从未尝试 UPDATE 和写入后回滚。第二次尝试
+			// 只有在同事务内确实看到第一行已删除时才注入指定错误。
+			pgExec(t, db, `CREATE SEQUENCE template_attempts;
+				CREATE FUNCTION fail_second_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+				BEGIN
+					IF nextval('template_attempts')=2 AND (SELECT count(*) FROM templates WHERE deleted_at IS NOT NULL)=1 THEN
+						RAISE EXCEPTION 'second template write after first delete';
+					END IF;
+					RETURN NULL;
+				END $$;
+				CREATE TRIGGER fail_second BEFORE UPDATE ON templates FOR EACH STATEMENT EXECUTE FUNCTION fail_second_delete()`)
+			ids := []int64{a.ID, b.ID}
+			if tc.missing {
+				ids = append(ids, b.ID+1)
+			}
+			err := r.Templates.DeleteTemplatesBatch(t.Context(), ids)
+			attempts := pgCount(t, db, `SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM template_attempts`)
+			if tc.missing {
+				require.ErrorIs(t, err, repository.ErrNotFound)
+				require.Contains(t, err.Error(), fmt.Sprintf("id=%d missing", b.ID+1))
+				require.Zero(t, attempts)
+			} else {
+				var pg *pgconn.PgError
+				require.ErrorAs(t, err, &pg)
+				require.Equal(t, "second template write after first delete", pg.Message)
+				require.NotErrorIs(t, err, repository.ErrNotFound)
+				require.Equal(t, int64(2), attempts)
+			}
+			require.Equal(t, int64(2), pgCount(t, db, `SELECT count(*) FROM templates WHERE deleted_at IS NULL`))
+		})
+	}
 }
 
 func TestUpdateAccountsBatch(t *testing.T) {

@@ -101,9 +101,9 @@ func TestLeaseSameIDReaddExactObject(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int64(0), ri.Concurrency, "readded account starts 0")
 
-	require.Equal(t, int64(1), oldLeaseAcc.runtime.concurrency.Load())
+	require.Equal(t, int64(1), oldLeaseAcc.capacity.concurrency.Load())
 	sel.Handle.Release()
-	require.Equal(t, int64(0), oldLeaseAcc.runtime.concurrency.Load(), "release must return the old account's slot")
+	require.Equal(t, int64(0), oldLeaseAcc.capacity.concurrency.Load(), "release must return the old account's slot")
 	ri, _ = s.Runtime(1)
 	require.Equal(t, int64(0), ri.Concurrency, "old lease release must not affect readded object")
 

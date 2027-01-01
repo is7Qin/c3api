@@ -160,6 +160,11 @@ func BpsAuthEpoch(v int64) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldBpsAuthEpoch, v))
 }
 
+// QuotaUnblockedAtDelete applies equality check predicate on the "quota_unblocked_at_delete" field. It's identical to QuotaUnblockedAtDeleteEQ.
+func QuotaUnblockedAtDelete(v bool) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldQuotaUnblockedAtDelete, v))
+}
+
 // NameEQ applies the EQ predicate on the "name" field.
 func NameEQ(v string) predicate.Account {
 	return predicate.Account(sql.FieldEQ(FieldName, v))
@@ -1198,6 +1203,16 @@ func BpsAuthEpochIsNil() predicate.Account {
 // BpsAuthEpochNotNil applies the NotNil predicate on the "bps_auth_epoch" field.
 func BpsAuthEpochNotNil() predicate.Account {
 	return predicate.Account(sql.FieldNotNull(FieldBpsAuthEpoch))
+}
+
+// QuotaUnblockedAtDeleteEQ applies the EQ predicate on the "quota_unblocked_at_delete" field.
+func QuotaUnblockedAtDeleteEQ(v bool) predicate.Account {
+	return predicate.Account(sql.FieldEQ(FieldQuotaUnblockedAtDelete, v))
+}
+
+// QuotaUnblockedAtDeleteNEQ applies the NEQ predicate on the "quota_unblocked_at_delete" field.
+func QuotaUnblockedAtDeleteNEQ(v bool) predicate.Account {
+	return predicate.Account(sql.FieldNEQ(FieldQuotaUnblockedAtDelete, v))
 }
 
 // HasTemplate applies the HasEdge predicate on the "template" edge.

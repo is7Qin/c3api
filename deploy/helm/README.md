@@ -25,8 +25,9 @@ helm install c3api ./deploy/helm \
 
 ## Upgrading
 
-**Crossing schema 0025 requires downtime.** Follow the [account egress steps](#account-egress-0025)
-before running the upgrade. Do not use automatic rollback across that boundary.
+**Crossing schema 0028 requires downtime.** Follow the [account re-entry steps](#account-re-entry-0028)
+before running the upgrade, including when crossing [0025](#account-egress-0025)
+in the same window. Neither boundary permits a rolling upgrade or automatic rollback.
 
 ```bash
 helm upgrade c3api ./deploy/helm -f my-values.yaml
@@ -52,20 +53,77 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
-This image requires schema **0027**. `-migrate up -target N` stops at N (0 =
+This image requires schema **0028**. `-migrate up -target N` stops at N (0 =
 image head); it never downgrades a newer database. Even when nothing is applied,
 the CLI provisions daily partitions for the version **actually reached**: six
 parents from 0001, `attempt_logs` from 0003 and `usage_org_group_hourly` from
 0021. A missing required parent is an error. Check `-migrate status` before
 retrying: completed migrations have already committed.
 
+### Account re-entry (0028)
+
+`0028_account_reentry` keeps the contract at 0024. An older instance can
+still appear ready, revive a deleted account in place and use a different
+concurrency key. **Never run old and new instances together.**
+
+1. Verify a restorable backup including the migration ledger. Budget time
+   for the account constraint check and the `accounts_live_id` index build:
+   the migration scans existing accounts, including deleted rows, while
+   holding the table lock. If GMPay is enabled, disable sales and keep
+   processing signed notifications until outstanding hosted orders settle.
+2. Block new traffic and management writes. Drain in-flight requests,
+   WebSockets and background writes. Scale every deployment sharing the
+   database to zero, stop all other old processes and prevent restarts.
+3. Wait at least **20 seconds** after the last process stops. Confirm the
+   discovery heartbeats (`c3api:cluster:members`, 20s key TTL) and old
+   concurrency reports (`c3api:conc:*`, 16s key TTL) have expired. Do not
+   clear Redis or delete history to simulate a drain. The `-migrate up`
+   preflight checks discovery, not concurrency or actual process shutdown.
+   If it reports live members or Redis is unavailable, keep the window
+   closed and resolve the cause; do not bypass the check.
+4. Run `-migrate up` with the new image, or use the Helm migration Job
+   with replicas still at zero. For pending contract steps, follow their
+   prerequisites below and run `-migrate up -allow-contract` manually.
+   Check `-migrate status` and `-migrate verify`: expect head **0028**,
+   contract **0024**, no pending or mismatched migrations and serve mode.
+   If migration fails, keep all instances stopped and inspect the ledger.
+5. Cold-start all replicas with **only the 0028 image**. Check `/healthz`,
+   `/readyz`, the initial route load, account IDs, enabled states and
+   bindings before reopening traffic, management writes and sales. Existing
+   accounts keep their IDs and status. Deleted Codex accounts have no
+   historical quota evidence: on re-entry the new account starts disabled.
+   Verify eligibility and enable each one explicitly; this quota rule does
+   not apply to BPS.
+
+Codex accounts in a shared cache domain can keep the same thread and turn
+IDs, but a replacement account does not inherit the previous account's
+`turn-state` hint, even with identical credentials. Older hints cannot be
+attributed to a gateway account. After upgrade, even unchanged accounts in
+private domains may miss hints until they receive valid new ones. This can
+happen more than once and does not mean every `previous_response_id` will
+fail. Do not migrate or delete conversation records.
+
+**Rollback to 0027 is only for the same maintenance window.** Confirm no
+writes or traffic have resumed, drain and stop all processes again, then
+run `-migrate down -allow-destructive` once with the 0028 image. The runner
+locks both tables and refuses if `quota_unblocked_at_delete` is true on any
+row or the `account_set_watermark` row is missing or nonzero. A refusal
+preserves the index, data and ledger. All-false evidence and revision zero
+do **not** prove the system stayed idle. Confirm head **0027** with
+`-migrate status` and run `-migrate verify` with the 0027 image before
+starting it. After writes or traffic resume, **fix forward only**. An image
+rollback cannot undo new IDs, restore old bindings or merge billing history.
+Do not move bindings back by hand, backfill evidence or overwrite financial
+records.
+
 ### Hosted checkout (0027)
 
-**From 0026**, run `-migrate up` before rolling out the pods. The additive
-`0027_order_checkout_expiry` migration adds nullable `orders.checkout_expires_at`
-without a backfill. It does not change `orders.expires_at` or the contract
-watermark. This image stays NotReady at 0026. Wait until **every replica** is
-updated before enabling GMPay.
+**Only for a 0026 → 0027 rollout**, run `-migrate up -target 27` before
+rolling out the 0027 pods. The additive `0027_order_checkout_expiry`
+migration adds nullable `orders.checkout_expires_at` without a backfill.
+It does not change `orders.expires_at` or the contract watermark. The 0027
+image stays NotReady at 0026. Wait until **every replica** is updated before
+enabling GMPay.
 
 **Application rollback:** Disable GMPay sales first. Keep the new pods serving
 signed notifications until all outstanding orders settle. Only then roll back
@@ -74,9 +132,9 @@ cannot verify GMPay callbacks. Do not run [the down migration](#rollback).
 
 ### Stream observations (0026)
 
-**From 0025**, check the lock budget for `err_logs` and its partitions, then
-apply `0026_stream_observation` with `-migrate up` before rolling out the new
-pods. At head 0025 the new pods stay NotReady. The migration adds three
+**Only for a 0025 → 0026 rollout**, check the lock budget for `err_logs` and
+its partitions, then apply `0026_stream_observation` with `-migrate up -target 26`
+before rolling out the 0026 pods. At head 0025 they stay NotReady. The migration adds three
 nullable columns without a backfill. Existing rows and writes from 0025 pods
 leave them `NULL`. Finish the backend rollout before using the new console.
 
@@ -89,6 +147,7 @@ leave them `NULL`. Finish the backend rollout before using the new console.
 image can appear ready while ignoring all but the first proxy and looking up
 BPS credentials by identity revision instead of the independent auth epoch.
 **Never mix versions across 0025 or run a pre-0025 image on schema 0025 or later.**
+The steps below target 0025. For 0028 follow the [account re-entry procedure](#account-re-entry-0028).
 
 1. Verify a restorable backup. Drain traffic, scale **all** gateway deployments
    sharing the database to zero (`kubectl scale deploy/<name> --replicas=0`)
@@ -177,7 +236,7 @@ A later release carries `0024_subscription_contract` — the tree's **third**
 
 For the **0024 binary only**, `migrate.RequiredVersion` stayed 23 while
 `DBContract` moved from 13 to 24. The following comparison describes that
-release, not the current image, which requires 0027:
+release, not the current image, which requires 0028:
 
 | binary \ database | head 23, contract 13 | head 24, contract 24 |
 |---|---|---|
@@ -300,9 +359,11 @@ rather than assuming silence means a stuck lock.
 
 #### Rollback prohibition (data migrations)
 
-**Prefer a forward fix or restore a verified backup**, especially after money,
-organization or subscription writes. `-migrate down -allow-destructive` removes
-**one** applied version. There is no `down -target`. From 0027 it reaches only
+**After reopening 0028, fix forward only.** For earlier releases prefer a
+forward fix or restore a verified backup, especially after money, organization
+or subscription writes. `-migrate down -allow-destructive` removes **one**
+applied version. There is no `down -target`. From 0028 it reaches only
+[0027, before reopening traffic or writes](#account-re-entry-0028); from 0027 only
 0026, from 0026 only 0025, from 0025 only [0024](#account-egress-0025), from
 0024 only 0023, from 0023 only 0022, and from 0021 only 0020. **None of them
 permits starting a head-15 image.**

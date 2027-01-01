@@ -287,6 +287,8 @@ func Head() (version int64, phase string) {
 //     head<26 会报 42703。旧写者三列均为 NULL，不变更 contract 或停机清单。
 //   - 27 = `0027_order_checkout_expiry`（expand）：ent 与订阅订单查询都读取
 //     orders.checkout_expires_at，head<27 会报 42703。既有订单仍为 NULL。
+//   - 28 = `0028_account_reentry`（expand）：账号读取需要 quota_unblocked_at_delete，
+//     全集装载需要 account_set_watermark。旧实例仍会原地复活账号，不能混跑。
 //
 // 「保留期要删 attempt_logs 的分区」**不算**依赖新结构：少删一张不存在的表只是
 // 清理少一项，请求路径不会崩。水位只跟着**请求路径**真正读写的表/列走——所以
@@ -295,7 +297,7 @@ func Head() (version int64, phase string) {
 //
 // 将来某个二进制读了新迁移建的列，它必须把这行改成那一版，否则
 // `db_head < RequiredVersion` 的库会被误判成「可服务」，然后在查询里报 42703。
-const RequiredVersion int64 = 27
+const RequiredVersion int64 = 28
 
 // LegacyFixture 是「老路径建出来的 schema」冻结快照的文件名（testdata/legacy 下）。
 // 它不是内嵌资源：只在 PG 用例里由 database/sql 直接执行，不进二进制。
@@ -344,7 +346,8 @@ const LegacyFixture = "aba8042e.sql"
 //     落地」的机械证据。
 //   - "0025" 是历史 shape：accounts 新增出口尾项与 BPS 凭据代际列和约束。
 //   - "0026" 是历史 shape：err_logs 新增三列可空流式观测。
-//   - "0027" 是当前 head：orders 新增可空的 checkout_expires_at。
+//   - "0027" 是历史 shape：orders 新增可空的 checkout_expires_at。
+//   - "0028" 是当前 head：账号删除时额度证明、账号集合水位与活号 id 部分索引。
 func Snapshot(tag string) (catalog.Manifest, error) {
 	body, err := snapshotFS.ReadFile(path.Join("testdata", tag+".catalog.txt"))
 	if err != nil {
@@ -516,7 +519,7 @@ func Decide(v Verdict) Decision {
 // AdoptOptions 是 baseline 收养的参数（spec §2.8）。
 type AdoptOptions struct {
 	// Snapshot 是已知发布版本的指纹 tag（"0001" 老库基线、"0002" 0002 head、
-	// "0003" … "0026" 历史冻结、"0027" 当前 head；停机清单里的版本不可收养；"0012"/"0014" 与
+	// "0003" … "0027" 历史冻结、"0028" 当前 head；停机清单里的版本不可收养；"0012"/"0014" 与
 	// "0017"…"0020" 不冻结快照文件，中间形状由 runner_pg_test 的
 	// `Up(Target:…)` 捕获）：账本空 + 有 schema 时，当前 catalog
 	// 必须与该快照逐对象相等。
@@ -622,7 +625,7 @@ func Verify(ctx context.Context, db *sql.DB) (Verdict, error) {
 //
 // 新增一条这样的迁移 = 在这里加一行 + 在 cmd/server/migrate_preflight.go 写明理由；
 // TestNeedsZeroInstances 会钉住「清单里的版本真的存在、且不高于 head」。
-func needsZeroInstances() []int64 { return []int64{16, 25} }
+func needsZeroInstances() []int64 { return []int64{16, 25, 28} }
 
 // NeedsZeroInstances 返回「必须先把实例缩到 0 才能应用」的版本清单（拷贝，防调用方
 // 改到内部清单）。给 `-migrate up` 的 preflight 用（cmd/server）。

@@ -272,7 +272,7 @@ func TestPGCodexKeyScopeIsolation(t *testing.T) {
 	accA, err := repos.Accounts.GetAccount(context.Background(), a.ID)
 	require.NoError(t, err)
 	cur.CodexPATKey = new("other-pat")
-	err = repos.AccountExts.AdminReimportAccountExtCAS(otherCtx, cur, accA.LifecycleRevision, nil)
+	err = reimportLivePG(t, otherCtx, repos, cur, accA.LifecycleRevision)
 	require.ErrorIs(t, err, repository.ErrStaleRevision, "越域 CAS 必须 0 行拒绝")
 	cur, err = repos.AccountExts.GetAccountExt(context.Background(), a.ID)
 	require.NoError(t, err)

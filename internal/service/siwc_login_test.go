@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -265,6 +267,65 @@ func TestSIWCLoginCreationOwnerRecheckedAtCompletion(t *testing.T) {
 	require.Equal(t, "rt-client", *store.accExts[res.AccountID].CodexOAuthRefreshToken)
 }
 
+func TestReentryLoginPreflightSIWCReauth(t *testing.T) {
+	deleted := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	for _, actor := range preflightScopes(t, 17) {
+		for _, tc := range []struct {
+			name       string
+			invalidate func(*fakeStore)
+		}{
+			{"deleted template", func(s *fakeStore) { s.tpls[11].DeletedAt = &deleted }},
+			{"missing template", func(s *fakeStore) { delete(s.tpls, 11) }},
+			{"deleted group", func(s *fakeStore) { s.groups[7].DeletedAt = &deleted }},
+			{"missing group", func(s *fakeStore) { delete(s.groups, 7) }},
+		} {
+			t.Run(actor.name+"/"+tc.name, func(t *testing.T) {
+				svc, store, provider := siwcLoginFixture(t)
+				next := provider.pending
+				next.ClientID = "second"
+				provider.status, provider.next = domain.SIWCLoginReauthRequired, &next
+				gid := int64(7)
+				first, err := svc.CompleteSIWCLogin(actor.ctx, provider.pending, "first", 11, &gid, nil)
+				require.NoError(t, err)
+				require.Equal(t, domain.SIWCLoginReauthRequired, first.Status)
+				require.NotNil(t, first.Pending)
+				require.Equal(t, 1, provider.completeHits)
+
+				// 浏览器带回第二轮 pending，期间目标已失效，不得再换码。
+				tc.invalidate(store)
+				_, err = svc.CompleteSIWCLogin(actor.ctx, *first.Pending, "second", 11, &gid, nil)
+				require.Equal(t, 1, provider.completeHits)
+				require.ErrorIs(t, err, ErrNotFound)
+				require.Empty(t, store.accs)
+				require.Empty(t, store.accExts)
+			})
+		}
+	}
+}
+
+func TestSIWCLoginProviderFailurePrivacy(t *testing.T) {
+	ctx := t.Context()
+	_, store, provider := siwcLoginFixture(t)
+	logger, path := newWarnFileLogger(t)
+	svc := New(Deps{Store: store, Log: logger, Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes, SIWCLogin: provider})
+	const marker = "provider-error-marker"
+	provider.startErr = fmt.Errorf("%s", marker)
+	_, err := svc.StartSIWCLogin(ctx, 11, nil, nil)
+	require.ErrorIs(t, err, ErrUpstream)
+	require.NotContains(t, err.Error(), marker)
+	for _, failure := range []error{provider.startErr, fmt.Errorf("%w: %s", domain.ErrSIWCCallbackInvalid, marker)} {
+		provider.completeErr = failure
+		_, err = svc.CompleteSIWCLogin(ctx, provider.pending, "http://127.0.0.1/", 11, nil, nil)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), marker)
+	}
+	require.NoError(t, logger.Sync())
+	logged, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 3, strings.Count(string(logged), "siwc login:"))
+	require.False(t, strings.Contains(string(logged), marker), "provider errors cannot enter logs")
+}
+
 // TestSIWCLoginCompleteStatusMapping 三种终态与四类错误的映射（spec §5.3）。
 func TestSIWCLoginCompleteStatusMapping(t *testing.T) {
 	ctx := context.Background()
@@ -417,8 +478,8 @@ func TestSIWCLoginCompleteAuthorizedUpdatesExisting(t *testing.T) {
 	require.NoError(t, json.Unmarshal(ext.SIWCProfile, &sub))
 	require.Equal(t, "oaiapp_second", sub["client_id"],
 		"client_id 必须与新 RT 同源替换（旧 client_id + 新 RT 刷新会 invalid_grant）")
-	require.Equal(t, int64(1), store.accs[accountID].LifecycleRevision,
-		"创建不推进 C；重登走一次 fenced CAS ⇒ C 恰 +1（并发写会被这条谓词挡住）")
+	require.Equal(t, int64(2), store.accs[accountID].LifecycleRevision,
+		"创建初值为 1；重登走一次 fenced CAS ⇒ C 恰 +1（并发写会被这条谓词挡住）")
 }
 
 // TestSIWCLoginCompleteCrossTypeConflict 同键跨类型（同身份组内的 codex-oauth 行）

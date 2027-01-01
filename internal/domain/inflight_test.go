@@ -23,9 +23,16 @@ func TestInflightSnapshot(t *testing.T) {
 	n, ok := zero.AccountCount(7)
 	require.Zero(t, n)
 	require.False(t, ok)
+	require.False(t, zero.HasBindings())
+	for _, invalid := range []map[int64]int64{{0: 1}, {-1: 1}, {7: 0}, {7: -1}} {
+		s := NewInflightSnapshot(41, until, InflightComplete, nil, map[int64]int64{7: 3}, invalid)
+		require.Equal(t, InflightUnavailable, s.Status())
+		require.False(t, s.HasBindings())
+		require.Zero(t, s.AccountTotal())
+	}
 
 	for _, status := range []InflightStatus{InflightComplete, InflightPartial, InflightUnavailable} {
-		s := NewInflightSnapshot(42, until, status, map[int64]int64{7: 10, 8: 12}, map[int64]int64{7: 3, 9: 2})
+		s := NewInflightSnapshot(42, until, status, map[int64]int64{7: 10, 8: 12}, map[int64]int64{7: 3, 9: 2}, nil)
 		require.True(t, s.FreshAt(until.Add(-time.Nanosecond)))
 		require.False(t, s.FreshAt(until))
 		require.Equal(t, uint64(42), s.Generation())

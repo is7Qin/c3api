@@ -52,7 +52,7 @@ type FirstReservation struct {
 	Prefer  bool
 	Pin     *AdmissionPin
 	Watch   *admission.Ticket
-	Grant   *admission.Signal // Cleared on matching reservation or confirmed full retry.
+	Grant   *admission.Signal // Owned offer from Close. Matching retries settle and clear it.
 
 	Reserved      *admission.Signal // Watched success; a ticket may have won during the recheck.
 	Busy          bool
@@ -75,12 +75,6 @@ func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*S
 	v := s.view.Load()
 	sel, attempt, err := s.reserveOnView(plan, v, &reservationScan{first: first})
 	if first != nil && err == nil {
-		if first.Grant != nil || first.Watch != nil {
-			first.Reserved = &v.static.byID[sel.AccountID].runtime.availability
-			if first.Grant == first.Reserved {
-				first.Grant = nil
-			}
-		}
 		first.Busy, first.PreferredBusy = false, false
 		first.Preferred = plan.FirstRouteReason().Preferred()
 	}
@@ -91,10 +85,12 @@ func (s *Scheduler) ReserveFirst(plan *AttemptPlan, first *FirstReservation) (*S
 // BeginDelay. An absent or abandoned reservation has no chargeable target.
 func PreviousTarget(plan *AttemptPlan) admission.Target {
 	c, ok := plan.previousCandidate()
-	if !ok {
+	if !ok || plan.reserved == nil || plan.reserved.lease.acc.accountID != c.AccountID {
 		return admission.Target{}
 	}
-	return admission.Target{ID: c.AccountID, Limit: c.PlanKey.maxConcurrency}
+	// The locator belongs to the original plan, but a later leaf may have won.
+	key := plan.reserved.lease.acc.capacity.key
+	return admission.Target{ID: key.ID, Kind: key.Kind, Limit: c.PlanKey.maxConcurrency}
 }
 
 // CanonicalClass is the matched route's class, including default-bucket fallback.
@@ -124,8 +120,19 @@ func ExcludeUnboundStatic(plan *AttemptPlan) {
 	plan.excludeUnboundStatic = true
 }
 
+func (f *FirstReservation) finishRetry(c *accountCapacity, hinted, accepted bool) {
+	watch := f.Watch
+	if f.Grant == &c.availability.Signal {
+		watch = nil
+		if accepted {
+			f.Grant = nil
+		}
+	}
+	c.availability.FinishRetry(&c.concurrency, watch, hinted, accepted)
+}
+
 // Only a positive cap denial after all the other gates can arm a watch.
-func (f *FirstReservation) noteMiss(plan *AttemptPlan, rt *sharedRuntime, id int64, limit int, full bool) {
+func (f *FirstReservation) noteMiss(plan *AttemptPlan, resource *accountCapacity, limit int, full bool) {
 	if !full {
 		f.Contended = f.Pin != nil
 		return
@@ -133,7 +140,8 @@ func (f *FirstReservation) noteMiss(plan *AttemptPlan, rt *sharedRuntime, id int
 	if limit <= 0 {
 		return
 	}
-	if f.Grant == &rt.availability {
+	if f.Grant == &resource.availability.Signal {
+		resource.availability.Missed(&resource.concurrency)
 		f.Grant = nil
 	}
 	f.Busy = true
@@ -141,6 +149,6 @@ func (f *FirstReservation) noteMiss(plan *AttemptPlan, rt *sharedRuntime, id int
 		f.PreferredBusy = true
 	}
 	if f.Watch != nil {
-		f.Watch.Watch(admission.Target{ID: id, Signal: &rt.availability, Limit: limit})
+		f.Watch.Watch(admission.Target{ID: resource.key.ID, Kind: resource.key.Kind, Signal: &resource.availability.Signal, Limit: limit})
 	}
 }

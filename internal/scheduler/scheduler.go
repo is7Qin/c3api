@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
@@ -95,7 +96,7 @@ type ClientResources interface {
 	// Accounts 表当前持有的账号 id 快照（控制面读；请求路径不用）。
 	Accounts() []int64
 	// ApplyBatch 执行一个配置批次的资源指令（批次代号内含单调准入）。
-	ApplyBatch(batch domain.ResourceBatch)
+	ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus
 }
 
 // Loader 是调度器的数据源（由 repository 实现）。
@@ -159,20 +160,12 @@ type Scheduler struct {
 	// 只持 pending/发布状态，不再保存不参与路由的账号影子配置。
 	accounts accountRuntime
 	// reloadRequired is the sticky retry obligation guarded by publisher.mu:
-	// any group load / full load failure sets it true; no local success or
-	// probe hit clears it; only a successful full loader + full stage clears
-	// it. The backstop tick reads it under the same lock to decide a forced
-	// full reload. Replaces the old "roll lastProbe back to prev" heuristic,
-	// which could not prove retry (probe-invisible membership swaps /
-	// superseding local successes / a failing full load again).
+	// load and probe failures force the next full reload. Only a successful
+	// full stage (including the probe, if wired) can clear it. Publishing an
+	// older pending stage must not erase a later failure.
 	reloadRequired bool
-	// concView 集群账号并发视图（concsync.go worker 换入的第二 atomic 快照，
-	// spec conc-share-borrow-account）：超份额借位判定的对账聚合。nil / 陈旧 =
-	// 无共识 = fail-open 全额本地语义（结构性质，非错误分支）。
-	concView atomic.Pointer[clusterView]
-	// instN 集群实例数 N 提供者（装配期 SetInstancesProvider 注入；nil → N=1，
-	// 见 concsync.go instancesN）。与 proxy.InstancesProvider 同名异包自持。
-	instN     atomic.Pointer[InstancesProvider]
+	// Separate numeric inputs: a draining signal must not keep Scheduler alive.
+	*clusterInputs
 	timeNow   func() time.Time
 	startOnce atomic.Bool
 	latch     *latch.LatchStore
@@ -214,7 +207,7 @@ type Scheduler struct {
 	lastSupport   map[CandidateQualityKey]CandidateQualityInput // immutable projection last applied by the compile lane
 	lastBaseline  map[CandidateQualityKey]Counts                // compile-lane-owned incident baseline
 	lastPrices    map[string]domain.ResolvedPrices
-	lastProbe     atomic.Pointer[compileProbeCounts] // tick-lane staleness baseline (refresh-first)
+	lastHints     compileHints // latest successful stage, guarded by publisher.mu; not coverage
 	// stalenessProbe supplies the O(1) §4 counter tuple for the backstop;
 	// nil = unwired → fail-safe full reload preserves the SLO by construction.
 	stalenessProbe func(context.Context) (compileProbeCounts, error)
@@ -290,17 +283,19 @@ func New(cfg Config, loader Loader, ruleEngine *rule.RuleEngine, h *RuntimeHealt
 		latchStore = latch.NewLatchStore()
 	}
 	s := &Scheduler{
-		cfg:       cfg,
-		loader:    loader,
-		rule:      ruleEngine,
-		health:    h,
-		log:       log,
-		timeNow:   time.Now,
-		latch:     latchStore,
-		compiler:  NewRoutingCompiler(),
-		compileCh: make(chan struct{}, 1),
-		scopeCh:   make(chan scopedCompileReq, scopeChCap),
-		incidents: newIncidentTracker(),
+		clusterInputs: new(clusterInputs),
+		accounts:      accountRuntime{managedBPS: cfg.ClientResources != nil},
+		cfg:           cfg,
+		loader:        loader,
+		rule:          ruleEngine,
+		health:        h,
+		log:           log,
+		timeNow:       time.Now,
+		latch:         latchStore,
+		compiler:      NewRoutingCompiler(),
+		compileCh:     make(chan struct{}, 1),
+		scopeCh:       make(chan scopedCompileReq, scopeChCap),
+		incidents:     newIncidentTracker(),
 	}
 	if hub != nil {
 		hub.Subscribe(s.onRuleFailure)
@@ -393,7 +388,9 @@ func (s *Scheduler) fireOnMinuteAdvance() {
 // 会 terminate SDK 的 WS 连接，可能在写闸上等待，不能把 publisher.mu 拖进去。
 func (s *Scheduler) reload(ctx context.Context) error {
 	var err error
-	s.withPublisherLock(func(reclaim *poolReclaim) { err = s.reloadLocked(ctx, reclaim) })
+	s.withPublisherLock(func(reclaim *poolReclaim) {
+		err = s.reloadLocked(ctx, reclaim, s.sampleCompileProbe(ctx))
+	})
 	return err
 }
 
@@ -413,7 +410,7 @@ func (s *Scheduler) withPublisherLock(fn func(*poolReclaim)) {
 // newReclaim 本次重载的锁外副作用批次（出口取自构造期注入的两个能力）。账号删除
 // 没有独立出口：它随账号资源指令（accountConfig.batch）一起应用（共享同一 gen 准入）。
 func (s *Scheduler) newReclaim() *poolReclaim {
-	r := &poolReclaim{retire: s.cfg.RetireThread}
+	r := &poolReclaim{retire: s.cfg.RetireThread, sched: s}
 	if s.cfg.ClientResources != nil {
 		r.apply = s.cfg.ClientResources.ApplyBatch
 	}
@@ -451,10 +448,8 @@ func (s *Scheduler) loadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 // HERE, at the single error source: a full-loader failure sets the sticky
 // reloadRequired before returning, so every caller (public reload / backstop
 // tick) is naturally closed and no caller has to re-mark. A successful full
-// loader + full stage clears the obligation.
-func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) error {
-	// refresh-first baseline (never after — see refreshProbeBaseline).
-	s.refreshProbeBaseline(ctx)
+// loader + full stage clears the obligation unless its pre-load probe failed.
+func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim, sample *compileProbeCounts) error {
 	// A full account scan can retire only quota identities already observed
 	// before that scan. A peer's subsequent record must win the Redis CAS.
 	var quotaBefore *healthView
@@ -469,12 +464,14 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 		s.reloadRequired = true
 		return err
 	}
-	cur := s.view.Load()
+	if !s.consistentAccountInputs(nil, m, all) {
+		s.reloadRequired = true
+		return errors.New("inconsistent scheduler account snapshot")
+	}
 	var oldByID map[int64]*accountSnapshot
-	if s.publisher.pending != nil {
-		oldByID = s.publisher.pending.byID
-	} else if cur != nil && cur.static != nil {
-		oldByID = cur.static.byID
+	var prevReg *identitypool.Registry
+	if base := s.publisher.targetLocked(); base != nil {
+		oldByID, prevReg = base.byID, base.identityPools
 	}
 	// 装载侧审计：非法传输值在这里留 WARN（每模板一条），值本身原样带进快照，
 	// 归一留给 domain 的 Key()/Name()。必须在装配前跑，且不在热路径上。
@@ -486,7 +483,8 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	// 下一次重载从 DB 读回的是新 ent 行 → 新 domain 模板对象 → 新表项，故模板
 	// 内容的改动必然重算（跨 reload 复用同一张表会让摘要陈旧，见类型注释）。
 	digests := newTemplateDigestCache()
-	groups, byID, err := buildSnapshots(m, oldByID, s.cfg.Egress, digests)
+	statuses := pendingRuntimeStatuses(m, oldByID)
+	groups, byID, err := s.accounts.buildSnapshots(m, oldByID, s.cfg.Egress, digests)
 	if err != nil {
 		// 出口解析失败 = 装配违例（见 resolveAccountEgress）：此时快照只能给出直连出口，
 		// 等于静默改道。直接报错并保留旧快照；**不**置 reloadRequired（重试不会让
@@ -507,37 +505,34 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	// codex 槽位池：与静态叶**同一发布点**（sv.identityPools）——门禁读的
 	// MaxConcurrency（byID 叶）与 request 认领的池 K 恒同源，杜绝「门禁上限
 	// 已变、池仍旧」的双发布路径。按当前账号集与容量重建注册表
-	// （copy-modify-store）：未变（容量/安装 ID/策略）复用旧池——保留在途
+	// （copy-modify-store）：同一资源内未变（容量/安装 ID/策略）复用旧池——保留在途
 	// busy 与槽身份，无关重载不重置会话；容量变化才按位次迁移旧槽状态；
 	// 删除的账号其池随注册表替换自然 GC。仅 codex 凭据建池。
-	prevReg := s.prevIdentityPoolsLocked()
 	// 池构建的 store 预算：**一个 publisher.mu 临界区只派生一个**（§2.1）。本函数的
 	// ctx 来自调用方（公共 reload / backstop 都可能是 Background），无期限时在这里派生
 	// 一次 batchStageTimeout：一次 Redis 停摆最多把锁占满一个阶段预算，而不是无界。
 	poolCtx, cancelPool := slotBuildCtx(ctx)
-	pools := s.buildIdentityPools(poolCtx, byID, prevReg, reclaim)
+	pools := s.buildIdentityPools(poolCtx, byID, oldByID, prevReg, reclaim)
 	cancelPool()
 	identitypool.CollectRetiredPools(prevReg, pools, reclaim.retireSink())
-	sv := newStaticView(groups, byID, pools)
+	dispatch := s.beginDispatch(all)
+	sv := newStaticView(groups, byID, pools, &dispatch)
+	receivers := s.acceptDispatch(sv, all, quotaBefore, dispatch)
+	statuses.apply(byID)
 	if s.latch != nil {
-		for id, as := range byID {
-			av := as.static.Load()
-			if av == nil {
-				continue
-			}
-			fp, err := candidateFingerprint(&av.acc)
-			if err != nil {
+		for id, f := range sv.facts {
+			if f.fingerprint == "" || !f.account.permit.open() {
 				continue
 			}
 			// 指纹变更 = 新候选人 ⇒ 清旧锁存。K 变更**无需**写侧动作：读侧
 			// IsLatched 比 (指纹, K)，旧代际条目天然不匹配。
-			s.latch.ClearIfFingerprintChanged(id, fp)
+			s.latch.ClearIfFingerprintChanged(id, f.fingerprint)
 		}
-		if oldByID != nil {
-			for id := range oldByID {
-				if _, ok := byID[id]; !ok {
-					s.latch.Clear(id)
-				}
+		// Bound accounts are cleared on actual departure in acceptDispatch,
+		// not on losing the last route or a partial loader's missing row.
+		for id, old := range oldByID {
+			if byID[id] == nil && old.permit.open() && s.accounts.dispatch[id].permit == nil {
+				s.latch.Clear(id)
 			}
 		}
 	}
@@ -547,7 +542,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 		var oldRows []healthEntry
 		for key, row := range quotaBefore.entries {
 			as, old := byID[key.AccountID], oldByID[key.AccountID]
-			if row.State == StateReady || row.epoch != quotaBefore.epoch || as == nil || old == nil {
+			if row.State == StateReady || row.epoch != quotaBefore.epoch || as == nil || old == nil || !as.permit.open() {
 				continue
 			}
 			av, oldAv := as.static.Load(), old.static.Load()
@@ -567,13 +562,19 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 			}
 		}
 	}
-	s.stageQuotaRetirement(quotaBefore, all, sv)
-	s.publisher.stageLocked(sv, cfg.gen)
+	if sample != nil {
+		sv.coverage = accountSetCoverage{revision: sample.setRev, valid: true}
+		s.lastHints = sample.compileHints
+	}
+	s.publisher.requireWhole = true
+	s.publisher.stageLocked(sv, &cfg, receivers)
 	// 出口 client 回收（spec §8 失效矩阵）：新快照成为唯一活跃根之后，池里不再被
 	// **账号配置**引用的规格 client 摘出注册表。输入与传输资源表的配置批次是同一份
 	// 快照（账号全集）——两级资源同口径。关闭动作进 reclaim（**锁外**执行）：
 	// CloseIdleConnections 会等在途连接收尾，留在 publisher.mu 里会拖住整条控制面。
-	reclaim.egress = s.pruneEgress(cfg.batch)
+	if len(s.accounts.draining) == 0 {
+		reclaim.egress = s.pruneEgress(cfg.batch)
+	}
 	// 传输资源（条目 + client 桶）的配置面回收：同一份快照（账号全集 → 当前出口）
 	// 交给 ClientTable；执行在锁外（reclaim.run）——terminate 可能在 socket 写闸上等待。
 	reclaim.config = &cfg
@@ -581,7 +582,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim) erro
 	// full-fidelity fallback. Scope-first, then wake.
 	s.enqueueCompileScope(nil, nil, scopeCauseFullStage)
 	s.RequestCompile()
-	s.reloadRequired = false
+	s.reloadRequired = s.stalenessProbe != nil && sample == nil
 	return nil
 }
 
@@ -633,6 +634,49 @@ func runtimeStatusFor(a *domain.Account) domain.AccountStatus {
 		return domain.StatusDisabled
 	}
 	return domain.StatusActive
+}
+
+type statusUpdate struct {
+	before *accState
+	status domain.AccountStatus
+}
+
+type runtimeStatuses map[int64]statusUpdate
+
+// Only newly loaded rows may update a shared runtime. A reused leaf can still
+// carry the old FailedAt; an untouched leaf may have a local failure. Capture
+// transitions before assembly, but apply none until the whole batch is valid.
+func pendingRuntimeStatuses(groups map[int64][]*domain.Account, oldByID map[int64]*accountSnapshot) runtimeStatuses {
+	var changes runtimeStatuses
+	for _, rows := range groups {
+		for _, row := range rows {
+			old := oldByID[row.ID]
+			if old == nil {
+				continue // fresh runtime initialized by buildSnapshots
+			}
+			before, status := old.runtime.state.Load(), runtimeStatusFor(row)
+			if before != nil && before.status != status {
+				if changes == nil {
+					changes = make(runtimeStatuses)
+				}
+				changes[row.ID] = statusUpdate{before, status}
+			}
+		}
+	}
+	return changes
+}
+
+func (changes runtimeStatuses) apply(byID map[int64]*accountSnapshot) {
+	for id, update := range changes {
+		a := byID[id]
+		if a == nil || update.status == domain.StatusActive && !a.permit.open() {
+			continue // a weaker identity cannot recover the shared runtime
+		}
+		next := *update.before
+		next.status = update.status
+		// A newer in-memory FailAccount during assembly wins.
+		a.runtime.state.CompareAndSwap(update.before, &next)
+	}
 }
 
 // 叶复用的判据 = staticKeyOf(old) == staticKeyOf(new)，即「叶上被消费的事实是否变了」。
@@ -731,7 +775,7 @@ func (s *Scheduler) warnDirtyCodexTransports(accounts map[int64][]*domain.Accoun
 // 一次重载建一张，invalidateGroupsLocked 一个批次建一张并贯穿该批所有组——
 // 缓存生命周期由调用方决定，本函数既不建也不清（在函数内建等于"每组一次"，
 // 批量路径上同一个模板会被重复派生 G 次）。
-func buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSnapshot, pool EgressPool, digests *templateDigestCache) (map[int64]*groupSnapshot, map[int64]*accountSnapshot, error) {
+func (r *accountRuntime) buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSnapshot, pool EgressPool, digests *templateDigestCache) (map[int64]*groupSnapshot, map[int64]*accountSnapshot, error) {
 	// First pass: collect per-account group membership and latest Account object.
 	type accInfo struct {
 		acc      *domain.Account
@@ -748,6 +792,7 @@ func buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSna
 		}
 	}
 	byID := make(map[int64]*accountSnapshot, len(infoMap))
+	templates := make(templateComparisons)
 	for id, inf := range infoMap {
 		a := inf.acc
 		// gid 必须是**确定性**派生：它随快照进入事件投递归组与规则事件
@@ -771,6 +816,7 @@ func buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSna
 		if err != nil {
 			return nil, nil, err
 		}
+		member := r.memberFor(id, &eg)
 		av := newSnapshotStatic(acc, a.Template, inf.groupIDs, eg, digests)
 		if old, exists := oldByID[id]; exists {
 			oldAv := old.static.Load()
@@ -781,34 +827,26 @@ func buildSnapshots(m map[int64][]*domain.Account, oldByID map[int64]*accountSna
 			// 装饰。staticKeyOf 把切片/映射/指针事实一律折叠为规范序摘要，
 			// 结构上杜绝该缺陷（守卫见 static_key_test.go）。
 			//
-			sameStatic := oldAv != nil && staticKeyOf(oldAv) == staticKeyOf(av)
-			if sameStatic {
-				// 静态未变：runtime 整体保留（errRate/errCount/并发跨重载连续，
-				// ；status 唯一例外——failed_at 是持久事实，重载按
-				// failed_at 收敛，未失效账号的内存 disabled 不复活）。
-				rt := old.runtime
-				if curSt := rt.state.Load(); curSt != nil {
-					next := *curSt
-					next.status = runtimeStatusFor(a)
-					rt.state.Store(&next)
-				}
+			// The resource key is deliberately outside planKey and payloadKey.
+			capacity := old.capacity
+			if key := accountResource(av.acc.ID, av.tpl, av.acc.Ext); capacity.key != key {
+				capacity = &accountCapacity{key: key}
+			}
+			// Retained groups are checked against their source template. Even
+			// metadata-only changes must settle on an authoritative refresh.
+			sameStatic := capacity == old.capacity && oldAv != nil && staticKeyOf(oldAv) == staticKeyOf(av) && templates.equal(oldAv.tpl, av.tpl)
+			if sameStatic && old.member == member && (!eg.bps || member != nil || eg.sameClients(oldAv.accountEgress())) {
 				byID[id] = old
 				continue
 			}
-			rt := old.runtime
-			curSt := rt.state.Load()
-			var next accState
-			if curSt != nil {
-				next = *curSt
-			}
-			next.status = runtimeStatusFor(a)
-			rt.state.Store(&next)
-			as := &accountSnapshot{accountID: av.acc.ID, runtime: rt}
+			as := &accountSnapshot{accountID: av.acc.ID, runtime: old.runtime, capacity: capacity, permit: old.permit, member: member}
 			as.static.Store(av)
 			byID[id] = as
 		} else {
 			st := &accState{status: runtimeStatusFor(a)}
-			byID[id] = newAccountSnapshot(av, st)
+			as := newAccountSnapshot(av, st)
+			as.member = member
+			byID[id] = as
 		}
 	}
 	groups := make(map[int64]*groupSnapshot, len(m))
@@ -1048,19 +1086,16 @@ func (s *Scheduler) InvalidateAllSyncCtx(ctx context.Context) error {
 	return s.reload(ctx)
 }
 
-// RangeInFlightAccounts 只读已发布的本机账号正计数。按 ID 采样，跨组、跨出口不重复。
+// RangeInFlightAccounts 在同一已发布根分别采样普通账号与绑定的本机正计数，含排空中绑定。
 // 未发布静态视图返回 false；成功空载时 byID 是非 nil 空表。
-func (s *Scheduler) RangeInFlightAccounts(emit func(id, n int64)) bool {
-	byID := s.view.Load().byIDReadOnly()
-	if byID == nil {
-		return false
-	}
-	for id, a := range byID {
-		if n := a.runtime.concurrency.Load(); n > 0 {
-			emit(id, n)
+func (s *Scheduler) RangeInFlightAccounts(account, binding func(id, n int64)) bool {
+	return s.view.Load().rangeInFlight(func(key admission.ResourceKey, n int64) {
+		if key.Kind == admission.BindingResource {
+			binding(key.ID, n)
+		} else {
+			account(key.ID, n)
 		}
-	}
-	return true
+	})
 }
 
 // Runtime 供管理端展示本机运行时视图。快照未加载（启动中/首刷失败）→ 返回
@@ -1078,7 +1113,7 @@ func (s *Scheduler) Runtime(accountID int64) (RuntimeInfo, bool) {
 	st := a.statePtr()
 	return RuntimeInfo{
 		Status:      st.status,
-		Concurrency: a.runtime.concurrency.Load(),
+		Concurrency: a.capacity.concurrency.Load(),
 		ErrRate:     float64(a.runtime.errRate.Load()) / errRateScale,
 		ErrCount:    st.errCount,
 		// 使用时刻来自 sharedRuntime 的独立原子字（与 accState 的 CAS 链无关），
@@ -1129,7 +1164,7 @@ func (s *Scheduler) Runtimes() []AccountRuntime {
 			Status:         st.status,
 			Enabled:        av.acc.Enabled,
 			MaxConcurrency: av.acc.MaxConcurrency,
-			Concurrency:    a.runtime.concurrency.Load(),
+			Concurrency:    a.capacity.concurrency.Load(),
 			ErrRate:        float64(a.runtime.errRate.Load()) / errRateScale,
 			ErrCount:       st.errCount,
 		})

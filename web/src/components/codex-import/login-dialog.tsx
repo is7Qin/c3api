@@ -23,6 +23,7 @@ import {
   checkSIWCCallbackUrl,
   initialSiwcState,
   isSIWCCredentialType,
+  loginSaveErrorKey,
   siwcCompleted,
   siwcFailed,
   siwcResultAction,
@@ -219,12 +220,12 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
       setPhase(res.status)
     } catch (e) {
       if (gen !== genRef.current) return
-      // 账号写入冲突发生在授权已经消费之后，不能再提交同一设备码。
-      if (e instanceof ApiError && e.status === 409) {
+      const saveError = e instanceof ApiError ? loginSaveErrorKey(e.status) : null
+      if (saveError) {
         setDeadline(null)
         setChallenge(null)
         setPhase('error')
-        setError(t('accounts.login.errorConflict'))
+        setError(t(saveError))
         return
       }
       // 网络/上游故障：一次性码通常仍有效，保留现场让用户重试一次。
@@ -448,7 +449,8 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
           <Alert>
             <CheckCircle2 />
             <AlertDescription className="text-sm">
-              {siwc.result?.email ? t('accounts.siwc.doneEmail', { email: siwc.result.email }) : t('accounts.siwc.done')}
+              <p>{siwc.result?.email ? t('accounts.siwc.doneEmail', { email: siwc.result.email }) : t('accounts.siwc.done')}</p>
+              <p>{t('accounts.reentryNotice')}</p>
             </AlertDescription>
           </Alert>
         )}
@@ -519,7 +521,10 @@ export function CodexLoginDialog({ open, onOpenChange, onDone }: { open: boolean
         {!siwcMode && phase === 'done' && (
           <Alert>
             <CheckCircle2 />
-            <AlertDescription className="text-sm">{t('accounts.login.done')}</AlertDescription>
+            <AlertDescription className="text-sm">
+              <p>{t('accounts.login.done')}</p>
+              <p>{t('accounts.reentryNotice')}</p>
+            </AlertDescription>
           </Alert>
         )}
 

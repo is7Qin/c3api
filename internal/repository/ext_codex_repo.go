@@ -161,8 +161,8 @@ func bumpAccountGeneration(ctx context.Context, u *ent.AccountUpdate, accountID,
 	return u.Save(ctx)
 }
 
-// UpsertAccountExt is the existing transaction import entry point. For BPS it
-// is insert-only and inside WithTx; replacement requires a fenced write.
+// UpsertAccountExt is not an import port. For BPS it is insert-only and
+// inside WithTx; replacement requires a fenced write.
 func (r *AccountExtRepo) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error) {
 	if e == nil {
 		return nil, ErrInvalidInput
@@ -174,7 +174,7 @@ func (r *AccountExtRepo) UpsertAccountExt(ctx context.Context, e *domain.Account
 	}
 	var saved *domain.AccountExt
 	err := withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
-		if err := lockOwnedAccountForUpdate(ctx, driver, e.AccountID); err != nil {
+		if err := lockLiveAccount(ctx, driver, e.AccountID); err != nil {
 			return err
 		}
 		if err := validateAccountExtTemplate(ctx, client, e); err != nil {
@@ -281,7 +281,7 @@ func (r *AccountExtRepo) TryInsertAccountExt(ctx context.Context, e *domain.Acco
 	}
 	var inserted bool
 	err := withWriteTx(ctx, r.driver, func(client *ent.Client, txDrv dialect.Driver) error {
-		if err := lockOwnedAccountForUpdate(ctx, txDrv, e.AccountID); err != nil {
+		if err := lockLiveAccount(ctx, txDrv, e.AccountID); err != nil {
 			return err
 		}
 		if err := validateAccountExtTemplate(ctx, client, e); err != nil {
@@ -307,12 +307,10 @@ func (r *AccountExtRepo) TryInsertAccountExt(ctx context.Context, e *domain.Acco
 	return inserted, nil
 }
 
-// lockOwnedAccountForUpdate 在**写事务内**以 owner 谓词加 `FOR UPDATE` 锁账号行
-// （spec §2.5）：越域/缺失 ⇒ ErrNotFound（行数 0）。作用域未注入（管理面）时仅锁
-// 账号存在。持锁期间并发转属（UPDATE accounts ... supplier_user_id）会阻塞在行锁
-// 上，直到本事务结束——故「owner 复核」与「ext 写/读」之间无转属窗口。
-func lockOwnedAccountForUpdate(ctx context.Context, driver dialect.Driver, accountID int64) error {
-	query := `SELECT id FROM accounts WHERE id = $1`
+// lockLiveAccount 在普通 ext 写入和成员替换前锁住存活的父行，
+// 与删除、转属互斥。越域、已删、缺失一律 ErrNotFound。
+func lockLiveAccount(ctx context.Context, driver dialect.Driver, accountID int64) error {
+	query := `SELECT id FROM accounts WHERE id = $1 AND deleted_at IS NULL`
 	args := []any{accountID}
 	if s := domain.AccountScopeFrom(ctx); s.Set {
 		args = append(args, s.OwnerUID)
@@ -365,9 +363,9 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 //     自己那一版。AT 是"这一版凭据是否已被换掉"的证据；RT 每轮都换，不能作谓词
 //     （见下方"为什么围栏维度不是旧 RT"）。
 //
-// 命中 0 行 ⇒ **作用域内窄读** `readRotationState`（spec credential-rotation-propagation
-// §D6：只取 `accounts.identity_revision`，**不 JOIN templates**）区分：
-//   - 行缺失/越域 ⇒ ErrNotFound（配置损坏：codex 账号必有 ext 行，选号前提；
+// 命中 0 行 ⇒ **作用域内窄读** `readRotationState`，不 JOIN templates：
+//   - 内部可见的已删账号缺 ext ⇒ ErrStaleIdentityRevision（绑定已移走）；
+//   - 无父行、越域或存活账号缺 ext ⇒ ErrNotFound（codex 账号必有 ext 行，选号前提；
 //     fail-closed——错误 → SDK 回调重试 → 连续达阈值 CallbackDeliveryError fatal，
 //     管理员重新导入后恢复。不做 INSERT 路径：回调无身份/类型材料）；
 //   - `identity_revision != ExpectedIdentityRevision` ⇒ ErrStaleIdentityRevision；
@@ -376,8 +374,7 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 // **为什么回读面必须窄**：`GetOwnedAccountCredential` 为投影凭据类型会 `LEFT JOIN
 // templates`（模板行缺失即报错）。把它放在 0 行分支上，就把"模板配置损坏"翻译成
 // "轮转回写失败" ——SDK 侧会 panic/重试并把账号判死，而真相只是"这次轮转已陈旧"。
-// 轮转分类只依赖**身份代际 K**（CAS 谓词的另一半，与写面同源），所以窄读既够用也
-// 免疫模板面（N4 的采纳读面另走 `GetOwnedAccountCredential`，两条读面刻意分开）。
+// 持绑定时分类只依赖 K；N4 的采纳读面另走 `GetOwnedAccountCredential`。
 //
 // 两枚陈旧哨兵对调用方的行为一致（丢弃陈旧事件、不判死、不改账号状态），但语义
 // 必须分开：一个说"身份被管理面替换"，另一个说"同一身份下凭据被别的实例换代"——
@@ -397,12 +394,17 @@ var ErrStaleCredential = storeerr.ErrStaleCredential
 // ——`sdkbridge` 的每条目一次裁决比对 DB 的 (K, AT, RT)，任一异于本地就采纳 DB、
 // 不判死。CAS 侧只保证"不会把新 RT 覆盖成旧 RT"，不负责让后到者发现自己落后。
 func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.RotationWrite) error {
+	// 只有内部在途回写允许命中仍持原绑定的墓碑。带作用域的调用与 0 行窄读同样限活。
+	scope := domain.AccountScopeFrom(ctx)
+	parent := accountOwnerPred(scope)
+	if scope.Set {
+		parent = append(parent, account.DeletedAtIsNil())
+	}
 	// 与重导同序：只锁这个账号，等并发写提交后 PG 会在最新父行上复核 K，再写 ext。
+	parent = append(parent, account.IDEQ(w.AccountID), account.IdentityRevisionEQ(w.ExpectedIdentityRevision),
+		func(s *entsql.Selector) { s.ForUpdate() })
 	u := r.client.AccountExt.Update().
-		Where(accountext.AccountIDEQ(w.AccountID), accountext.HasAccountWith(
-			account.IDEQ(w.AccountID), account.IdentityRevisionEQ(w.ExpectedIdentityRevision),
-			func(s *entsql.Selector) { s.ForUpdate() },
-		)).
+		Where(accountext.AccountIDEQ(w.AccountID), accountext.HasAccountWith(parent...)).
 		SetCodexOauthToken(w.AccessToken).
 		SetCodexOauthRefreshToken(w.RefreshToken)
 	// COALESCE(codex_oauth_token,'') = $oldAT 的 ent 拼写：非空 ⇒ 等值；
@@ -422,16 +424,15 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 		return err
 	}
 	if n == 0 {
-		// 0 行 ⇒ 单次**窄读**区分"身份被换"与"凭据被换"（§D6：只取
-		// `identity_revision`，不 JOIN templates——模板行缺失不得把陈旧分类升级成
-		// DB 故障）。缺行/越域 ⇒ ErrNotFound（**不是**任何一枚陈旧哨兵：作用域外
-		// 的行对供应商面不可见）；其它读取错误原样返回（fail-closed，由调用方按
-		// DB 故障处理）。
+		// 只在旧父已删且绑定已移走时把缺 ext 分类为身份陈旧。
 		st, rerr := r.readRotationState(ctx, w.AccountID)
 		if rerr != nil {
 			return rerr
 		}
-		if st.identityRevision != w.ExpectedIdentityRevision {
+		if !st.hasExt && !st.deleted {
+			return fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, w.AccountID)
+		}
+		if !st.hasExt || st.identityRevision != w.ExpectedIdentityRevision {
 			return fmt.Errorf("%w: account_id=%d rotation from stale identity revision %d",
 				ErrStaleIdentityRevision, w.AccountID, w.ExpectedIdentityRevision)
 		}
@@ -441,16 +442,10 @@ func (r *AccountExtRepo) WriteOAuthRotationCAS(ctx context.Context, w domain.Rot
 	return nil
 }
 
-// rotationState 是轮转 CAS 命中 0 行时**唯一**需要的回读事实（spec
-// credential-rotation-propagation §D6）：父行身份代际 K。
-//
-// 分类判据**只有 K**（`identity_revision`，与 CAS 谓词同源）。回读面刻意不取
-// AT/RT（CAS 已经用旧 AT 作谓词，两列在分类上没有读者——取了也没人用，反而会被
-// 后来者当成"可以据此判陈旧"的第二个真相来源），也不取模板/凭据类型的任何字段
-// ——那条依赖会让"模板行缺失"变成"轮转回写失败"、从而把一次陈旧轮转升级成 SDK
-// 侧的 panic/重试/判死链。
+// rotationState 只含父行 K、删除事实与绑定是否在场。分类不依赖模板或令牌。
 type rotationState struct {
 	identityRevision int64
+	deleted, hasExt  bool
 }
 
 // readRotationState 读取轮转分类需要的最小事实（0 行回读；缺行/越域 ⇒ ErrNotFound）。
@@ -463,12 +458,10 @@ type rotationState struct {
 // 语句一旦外提，owner 谓词就脱离了门禁的见证面——站点登记会静默失明，删掉作用域
 // 谓词也不会红。对应站点：`ext_codex_repo.readRotationState/sql`。
 func (r *AccountExtRepo) readRotationState(ctx context.Context, accountID int64) (rotationState, error) {
-	// 语句形状：`account_exts JOIN accounts`，**不 JOIN templates**。作用域（供应商面）
-	// 与 `GetOwnedAccountCredential` 逐字同谓词（owner + 软删），所以越域/已删账号在
-	// 这里同样落 ErrNotFound，分类语义与旧实现一致。
-	query := `SELECT a.identity_revision
-FROM account_exts e JOIN accounts a ON a.id = e.account_id
-WHERE e.account_id = $1`
+	// 从原账号出发，不跟随迁移后的绑定。只有内部回写能看到墓碑。
+	query := `SELECT a.identity_revision, a.deleted_at IS NOT NULL, e.account_id IS NOT NULL
+FROM accounts a LEFT JOIN account_exts e ON e.account_id = a.id
+WHERE a.id = $1`
 	args := []any{accountID}
 	if s := domain.AccountScopeFrom(ctx); s.Set {
 		args = append(args, s.OwnerUID)
@@ -486,57 +479,13 @@ WHERE e.account_id = $1`
 		return rotationState{}, fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, accountID)
 	}
 	var st rotationState
-	if err := rows.Scan(&st.identityRevision); err != nil {
+	if err := rows.Scan(&st.identityRevision, &st.deleted, &st.hasExt); err != nil {
 		return rotationState{}, err
 	}
-	return st, nil
-}
-
-// FindAccountExtByCodexKey 组合幂等键查重（批量导入专用——(codex_email,
-// codex_account_id) 双条件 + 凭据身份组定位；GetAccountExt 仅按 account_id，
-// 查重面不存在）。命中返回行（含 credential_type——跨类型判定用）；缺行 →
-// ErrNotFound。
-//
-// **身份组（§2.5）**：同一个 ChatGPT 账号可以在 Codex 与 BPS 两个独立 provider
-// 下各存在一行（不同 endpoint / 配额 / profile），故查重必须按
-// credential.IdentityGroup() 收窄：BPS 只与 BPS 去重，Codex 仍在 oauth/pat
-// 之间互斥（0002 的两条部分唯一索引在同一层面兜底）。组内优先返回与本次凭据
-// 同类型的行；否则返回组内最早行，由调用方按 `cur.CredentialType != credType`
-// 判跨类型冲突。
-//
-// **作用域（§2.5）**：供应商面（ctx 带作用域）时 owner 谓词经子查询 AND 进**同
-// 一条 SQL**——他人归属的同键行查不到，于是不会走「先全局命中、再应用层比归属」
-// 的 TOCTOU 路径（那正是 spec 明令禁止的形状）。跨归属同键随后撞全局唯一索引
-// （23505）⇒ 行级 failed，不改他人行（调用方把它翻成不透出他人 id 的文案）。
-func (r *AccountExtRepo) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
-	group := credType.IdentityGroup()
-	types := make([]string, 0, len(group))
-	for _, t := range group {
-		types = append(types, string(t))
+	if err := rows.Close(); err != nil {
+		return rotationState{}, err
 	}
-	rows, err := r.accountExtQuery(ctx).
-		Where(
-			accountext.CodexEmailEQ(codexEmail),
-			accountext.CodexAccountIDEQ(codexAccountID),
-			accountext.CredentialTypeIn(types...),
-		).
-		// 模板类型与 ext 行在同一次 Query 的一致性边界里带出（eager-load 的
-		// 账号→模板边）：身份投影分支只许由模板决定（spec J4）。
-		WithAccount(func(q *ent.AccountQuery) { q.WithTemplate() }).
-		Order(ent.Asc(accountext.FieldID)).
-		All(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("%w: codex key not found in scope", ErrNotFound)
-	}
-	for _, row := range rows {
-		if credential.Type(row.CredentialType) == credType {
-			return toDomainAccountExtWithTemplate(row)
-		}
-	}
-	return toDomainAccountExtWithTemplate(rows[0])
+	return st, rows.Err()
 }
 
 var errInvalidBPSAccountExt = errors.New("repository: invalid stored BPS credentials")
@@ -670,25 +619,6 @@ func validateAccountExtTemplate(ctx context.Context, client *ent.Client, ext *do
 	return nil
 }
 
-// accountExtQuery ext 查询基座：作用域未注入（管理面全量）⇒ 不附加谓词；供应商面
-// ⇒ 限定在「本归属账号」内——owner 谓词经**关联子查询（EXISTS）AND 进同一条 SQL**，
-// 在 ext 查询**执行时**参与 WHERE。**不得**先执行 `accounts.IDs(ctx)` 再以物化旧
-// id 集独立查 ext（那会把 service 的 TOCTOU 搬到 repository：两条语句之间转属即读
-// 到他人 ext，违反 spec S:139/S:826）。
-//
-// **与账号单读同谓词**：不额外过滤软删——软删判据由调用方按行内 `deleted_at` 自行
-// 决定（导入路径据 hit 行决定「换凭据 + 复活」，而不是把已删行伪装成键冲突）。
-func (r *AccountExtRepo) accountExtQuery(ctx context.Context) *ent.AccountExtQuery {
-	q := r.client.AccountExt.Query()
-	s := domain.AccountScopeFrom(ctx)
-	if !s.Set {
-		return q
-	}
-	// 归属集由子查询判定：命中 0 行（无归属账号）自然看不到任何 ext（fail-closed，
-	// 与旧「空 id 集」同义，但不再有两次查询之间的转属窗口）。
-	return q.Where(accountext.HasAccountWith(accountOwnerPred(s)...))
-}
-
 // accountOwnerFilter 把归属谓词 AND 进 accounts 上的 UPDATE（`WHERE id = $1 AND
 // supplier_user_id = $2`）：影响行数 0 即代表「账号越域或 revision 陈旧」，两种
 // 情形在调用方同一错误分支（不区分，避免泄漏他人行状态）。
@@ -726,16 +656,10 @@ func (r *AccountExtRepo) GetAccountExt(ctx context.Context, accountID int64) (*d
 // 无 ext 行（api-key）同样 ErrNotFound（调用方按「无上游能力」处理，与
 // GetAccountExt 同族错误，不区分缺失原因以免泄漏归属）。
 //
-// 子查询带 `deleted_at IS NULL`：软删账号不可见（与账号读面同谓词）。
+// 管理面也不能读取已删除父行的授权材料。
 func (r *AccountExtRepo) GetOwnedAccountExt(ctx context.Context, accountID int64) (*domain.AccountExt, error) {
-	q := r.client.AccountExt.Query().Where(accountext.AccountIDEQ(accountID))
-	if s := domain.AccountScopeFrom(ctx); s.Set {
-		q = q.Where(accountext.HasAccountWith(
-			account.ID(accountID),
-			account.SupplierUserID(s.OwnerUID),
-			account.DeletedAtIsNil(),
-		))
-	}
+	live := append(accountOwnerPred(domain.AccountScopeFrom(ctx)), account.DeletedAtIsNil())
+	q := r.client.AccountExt.Query().Where(accountext.AccountIDEQ(accountID), accountext.HasAccountWith(live...))
 	row, err := q.WithAccount(func(q *ent.AccountQuery) { q.WithTemplate() }).Only(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
@@ -771,7 +695,7 @@ func toDomainAccountExtWithTemplate(e *ent.AccountExt) (*domain.AccountExt, erro
 }
 
 // accountExtProjectionColumns ext 投影的列清单：额度面凭据投影与调度器快照共用
-// 一份（表别名固定为 `e`，顺序即扫描顺序——改动必须同步 scanAccountExt）。
+// 一份（表别名固定为 `e`，顺序即扫描顺序——改动必须同步 newAccountExtScanner）。
 const accountExtProjectionColumns = `e.account_id, e.credential_type, e.codex_identity,
        e.codex_oauth_token, e.codex_oauth_refresh_token, e.codex_oauth_expires_at,
        e.codex_pat_key, e.codex_email, e.codex_account_id`
@@ -785,86 +709,84 @@ func nullStrPtr(v sql.NullString) *string {
 	return &raw
 }
 
-// scanAccountExtRevision 按 accountExtProjectionColumns 的列序读一行 ext 投影，
-// 两个使用方都在同一行带出父行的 K、E、BPS 持久凭据代际；仅快照还读 C 和完整出口集合。
-// codex_identity 是 jsonb：NULL → nil，坏 json → 报错原样上抛（与 ent 生成层扫描器
-// 同语义）。
-//
-// **不做身份投影**：投影分支要模板类型（spec J1），扫描器手上只有 ext 列值；投影
-// 统一由 projectExtIdentity 在拿到模板上下文后完成。
-//
-// extra 是投影列与父行 (K, E, bps_auth_epoch) 之后的额外扫描目标（额度面同源读
-// 模板类型）。快照路径不传 extra，改读完整出口集合与 ext 行 xmin，不另建 dest 切片。
-func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
-	var (
-		ext                domain.AccountExt
-		credentialType     string
-		identity           []byte
-		oauthToken         sql.NullString
-		oauthRefresh       sql.NullString
-		oauthExpires       sql.NullTime
-		patKey             sql.NullString
-		email              sql.NullString
-		codexAccountID     sql.NullString
-		identityRevision   int64
-		failureEpoch       int64
-		authEpoch          sql.NullInt64
-		lifecycleRevision  int64
-		proxyID            *int64
-		additionalProxyIDs []int64
-	)
-	if len(extra) == 0 {
-		var tail []byte
-		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch,
-			&lifecycleRevision, &proxyID, &tail, &ext.SnapshotRowXID); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(tail, &additionalProxyIDs); err != nil {
+// accountExtScanner 只属于一个结果集。dest 指向本对象的字段，不可复制扫描器。
+type accountExtScanner struct {
+	dest                           []any
+	snapshot                       bool
+	accountID                      int64
+	credentialType                 string
+	identity                       []byte
+	oauthToken, oauthRefresh       sql.NullString
+	oauthExpires                   sql.NullTime
+	patKey, email, codexAccountID  sql.NullString
+	identityRevision, failureEpoch int64
+	authEpoch                      sql.NullInt64
+	lifecycleRevision              int64
+	proxyID                        *int64
+	tail                           []byte
+	snapshotRowXID, bindingID      int64
+}
+
+// 两面都按 accountExtProjectionColumns 和父行 (K, E, bps_auth_epoch) 的列序绑定。
+// 额度面追加同源模板类型；快照面读 C、完整出口集合与 ext 行 xmin、id。
+func newAccountExtScanner(extra ...any) *accountExtScanner {
+	s := &accountExtScanner{snapshot: len(extra) == 0}
+	if s.snapshot {
+		extra = []any{&s.lifecycleRevision, &s.proxyID, &s.tail, &s.snapshotRowXID, &s.bindingID}
+	}
+	s.dest = make([]any, 0, 12+len(extra))
+	s.dest = append(s.dest, &s.accountID, &s.credentialType, &s.identity, &s.oauthToken, &s.oauthRefresh,
+		&s.oauthExpires, &s.patKey, &s.email, &s.codexAccountID, &s.identityRevision, &s.failureEpoch, &s.authEpoch)
+	s.dest = append(s.dest, extra...)
+	return s
+}
+
+// 每行只保留绑定，交付给调用方的值不引用扫描暂存。身份投影仍由拿到模板
+// 上下文的 projectExtIdentity 完成，扫描器只解码信封。
+func (s *accountExtScanner) scanAccountExtRevision(rows *entsql.Rows) (*accountExtSnapshotRow, error) {
+	*s = accountExtScanner{dest: s.dest, snapshot: s.snapshot}
+	if err := rows.Scan(s.dest...); err != nil {
+		return nil, err
+	}
+	var additionalProxyIDs []int64
+	if s.snapshot {
+		if err := json.Unmarshal(s.tail, &additionalProxyIDs); err != nil {
 			return nil, fmt.Errorf("read account proxy bindings: %w", err)
 		}
-	} else {
-		dest := make([]any, 0, 12+len(extra))
-		dest = append(dest, &ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch)
-		dest = append(dest, extra...)
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
 	}
-	if authEpoch.Valid && (authEpoch.Int64 <= 0 || authEpoch.Int64 > identityRevision) {
+	if s.authEpoch.Valid && (s.authEpoch.Int64 <= 0 || s.authEpoch.Int64 > s.identityRevision) {
 		return nil, fmt.Errorf("invalid BPS auth epoch")
 	}
-	ext.CredentialType = credential.Type(credentialType)
-	ext.CodexOAuthToken = nullStrPtr(oauthToken)
-	ext.CodexOAuthRefreshToken = nullStrPtr(oauthRefresh)
-	ext.CodexPATKey = nullStrPtr(patKey)
-	ext.CodexEmail = nullStrPtr(email)
-	ext.CodexAccountID = nullStrPtr(codexAccountID)
-	if oauthExpires.Valid {
-		t := oauthExpires.Time
+	ext := &domain.AccountExt{
+		AccountID: s.accountID, CredentialType: credential.Type(s.credentialType),
+		CodexOAuthToken: nullStrPtr(s.oauthToken), CodexOAuthRefreshToken: nullStrPtr(s.oauthRefresh),
+		CodexPATKey: nullStrPtr(s.patKey), CodexEmail: nullStrPtr(s.email), CodexAccountID: nullStrPtr(s.codexAccountID),
+		SnapshotRowXID: s.snapshotRowXID, BindingID: s.bindingID,
+	}
+	if s.oauthExpires.Valid {
+		t := s.oauthExpires.Time
 		ext.CodexOAuthExpiresAt = &t
 	}
 	var env *domain.IdentityEnvelope
-	if raw := bytes.TrimSpace(identity); len(raw) != 0 {
+	if raw := bytes.TrimSpace(s.identity); len(raw) != 0 {
 		if err := json.Unmarshal(raw, &env); err != nil {
 			// 坏 jsonb 仍让装载失败（既有语义）。分类只看**被读的这一行**的类型：
 			// 扫描器没有模板上下文，这不是投影分支的选择。
-			if credential.Type(credentialType).IsBPS() {
+			if credential.Type(s.credentialType).IsBPS() {
 				return nil, fmt.Errorf("%w: account_id=%d: invalid identity envelope", errInvalidBPSAccountExt, ext.AccountID)
 			}
 			return nil, fmt.Errorf("account_id=%d codex_identity decode: %w", ext.AccountID, err)
 		}
 	}
 	return &accountExtSnapshotRow{
-		ext:                &ext,
-		extCredentialType:  credential.Type(credentialType),
+		ext:                ext,
+		extCredentialType:  ext.CredentialType,
 		env:                env,
-		identityRevision:   identityRevision,
-		failureEpoch:       failureEpoch,
-		bpsAuthEpoch:       authEpoch.Int64,
-		lifecycleRevision:  lifecycleRevision,
-		proxyID:            proxyID,
+		identityRevision:   s.identityRevision,
+		failureEpoch:       s.failureEpoch,
+		bpsAuthEpoch:       s.authEpoch.Int64,
+		lifecycleRevision:  s.lifecycleRevision,
+		proxyID:            s.proxyID,
 		additionalProxyIDs: additionalProxyIDs,
 	}, nil
 }
@@ -878,7 +800,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 // 上的轮转/判死就能通过新身份的围栏（覆盖管理员刚换上的凭据、或让旧判决禁用新
 // 身份）。JOIN 读出的两半来自同一快照，结构上没有这个窗口。
 //
-// 越域 / 账号缺失 / 无 ext 行 ⇒ ErrNotFound（调用方按"无上游能力"处理，不区分
+// 越域 / 账号缺失或已删 / 无 ext 行 ⇒ ErrNotFound（调用方按"无上游能力"处理，不区分
 // 缺失原因以免泄漏归属）。
 //
 // 模板类型由 **PK LEFT JOIN** 在同一语句里带出（spec J4）：投影分支只许由模板
@@ -888,11 +810,11 @@ func (r *AccountExtRepo) GetOwnedAccountCredential(ctx context.Context, accountI
 	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, a.bps_auth_epoch, t.credential_type
 FROM account_exts e JOIN accounts a ON a.id = e.account_id
 LEFT JOIN templates t ON t.id = a.template_id
-WHERE e.account_id = $1`
+WHERE e.account_id = $1 AND a.deleted_at IS NULL`
 	args := []any{accountID}
 	if s := domain.AccountScopeFrom(ctx); s.Set {
 		args = append(args, s.OwnerUID)
-		query += fmt.Sprintf(" AND a.supplier_user_id = $%d AND a.deleted_at IS NULL", len(args))
+		query += fmt.Sprintf(" AND a.supplier_user_id = $%d", len(args))
 	}
 	rows := &entsql.Rows{}
 	if err := r.driver.Query(ctx, query, args, rows); err != nil {
@@ -906,7 +828,7 @@ WHERE e.account_id = $1`
 		return nil, fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, accountID)
 	}
 	var templateType sql.NullString
-	row, err := scanAccountExtRevision(rows, &templateType)
+	row, err := newAccountExtScanner(&templateType).scanAccountExtRevision(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -925,95 +847,76 @@ WHERE e.account_id = $1`
 	return &cred, nil
 }
 
-// AdminReimportAccountExtCAS 只更新同键同类型的既有行。删除不推进 C，故同时
-// 校验原 deleted_at（包括再次删除）；清标记不等于恢复失效，不触碰 E 或失效列。
-func (r *AccountExtRepo) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
-	if e == nil || derefString(e.CodexEmail) == "" || derefString(e.CodexAccountID) == "" {
-		return ErrInvalidInput
+func validBindingMaterial(e *domain.AccountExt) bool {
+	if e == nil || !e.CredentialType.ValidAccountExt() || derefString(e.CodexEmail) == "" || derefString(e.CodexAccountID) == "" {
+		return false
 	}
-	return withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
-		if err := lockOwnedAccountForUpdate(ctx, driver, e.AccountID); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return ErrStaleRevision
-			}
-			return err
-		}
-		if err := validateAccountExtTemplate(ctx, client, e); err != nil {
-			return err
-		}
-		// 与轮转同为先锁账号再锁 ext，按值判 K 与本次改写使用同一版 ext。
-		cur, err := client.AccountExt.Query().Where(
-			accountext.AccountIDEQ(e.AccountID), accountext.CredentialTypeEQ(string(e.CredentialType)),
-			accountext.CodexEmailEQ(*e.CodexEmail), accountext.CodexAccountIDEQ(*e.CodexAccountID),
-			func(s *entsql.Selector) { s.ForUpdate() },
-		).Only(ctx)
-		if ent.IsNotFound(err) {
-			return ErrStaleRevision
-		}
-		if err != nil {
-			return err
-		}
-		old := accountExtColumns(cur)
-		next := *e
-		update := client.AccountExt.Update().Where(accountext.IDEQ(cur.ID))
-		var changed bool
-		switch {
-		case next.CredentialType.UsesOAuthColumns():
-			if next.CodexOAuthToken == nil || next.CodexOAuthRefreshToken == nil {
-				return ErrInvalidInput
-			}
-			update.SetCodexOauthToken(*next.CodexOAuthToken).SetCodexOauthRefreshToken(*next.CodexOAuthRefreshToken)
-			if next.CodexOAuthExpiresAt != nil {
-				// pgx 写 timestamptz 截至微秒；判 K 与写入用同一个可持久化值。
-				next.CodexOAuthExpiresAt = new(next.CodexOAuthExpiresAt.Truncate(time.Microsecond))
-				update.SetCodexOauthExpiresAt(*next.CodexOAuthExpiresAt)
-			} else {
-				update.ClearCodexOauthExpiresAt()
-			}
-			changed = extIdentityChanged(old, &next, extOAuthToken, extOAuthRefresh, extOAuthExpires)
-		case next.CredentialType == credential.TypeCodexPAT && next.CodexPATKey != nil:
-			changed = extIdentityChanged(old, &next, extPATKey)
-			update.SetCodexPatKey(*next.CodexPATKey)
-		default:
-			return ErrInvalidInput
-		}
-		// 登录资料与新 RT 同源替换；安装位及其它子树从锁内读到的信封沿用。
-		switch next.CredentialType {
-		case credential.TypeBPS, credential.TypeSIWC:
-			next.CodexIdentity = nil
-			identity, err := mergeIdentityForWrite(cur, &next)
-			if err != nil {
-				return err
-			}
-			profileChanged, err := identityEnvelopeChanged(cur, identity)
-			if err != nil {
-				return err
-			}
-			changed = changed || profileChanged
-			update.SetCodexIdentity(identity)
-		}
-		accountUpdate := client.Account.Update()
-		if deletedAt == nil {
-			accountUpdate.Where(account.DeletedAtIsNil())
+	if !e.CredentialType.UsesOAuthColumns() {
+		return derefString(e.CodexPATKey) != "" && e.CodexOAuthToken == nil && e.CodexOAuthRefreshToken == nil && e.CodexOAuthExpiresAt == nil
+	}
+	return derefString(e.CodexOAuthToken) != "" && derefString(e.CodexOAuthRefreshToken) != "" && e.CodexPATKey == nil &&
+		(e.CredentialType != credential.TypeSIWC || len(e.SIWCProfile) > 0) && (e.CredentialType != credential.TypeBPS || len(e.BPSProfile) > 0)
+}
+
+// The old parent is already locked. Fence the binding itself twice: a stale
+// caller may neither follow it to a successor nor overwrite a replacement.
+func writeBindingMaterial(ctx context.Context, client *ent.Client, e *domain.AccountExt, expected BindingVersion) (bool, error) {
+	match := accountext.And(accountext.IDEQ(expected.BindingID), accountext.AccountIDEQ(expected.AccountID),
+		accountext.CredentialTypeEQ(string(e.CredentialType)), accountext.CodexEmailEQ(*e.CodexEmail), accountext.CodexAccountIDEQ(*e.CodexAccountID))
+	cur, err := client.AccountExt.Query().Where(match, func(s *entsql.Selector) { s.ForUpdate() }).Only(ctx)
+	if ent.IsNotFound(err) {
+		return false, ErrStaleRevision
+	}
+	if err != nil {
+		return false, err
+	}
+	old := accountExtColumns(cur)
+	next := *e
+	update := client.AccountExt.Update().Where(match)
+	if next.AccountID != expected.AccountID {
+		update.SetAccountID(next.AccountID)
+	}
+	var changed bool
+	switch {
+	case next.CredentialType.UsesOAuthColumns():
+		update.SetCodexOauthToken(*next.CodexOAuthToken).SetCodexOauthRefreshToken(*next.CodexOAuthRefreshToken)
+		if next.CodexOAuthExpiresAt != nil {
+			// pgx 写 timestamptz 截至微秒；判 K 与写入用同一个可持久化值。
+			next.CodexOAuthExpiresAt = new(next.CodexOAuthExpiresAt.Truncate(time.Microsecond))
+			update.SetCodexOauthExpiresAt(*next.CodexOAuthExpiresAt)
 		} else {
-			accountUpdate.Where(account.DeletedAtEQ(*deletedAt)).ClearDeletedAt()
+			update.ClearCodexOauthExpiresAt()
 		}
-		n, err := bumpAccountGeneration(ctx, accountUpdate, e.AccountID, expectedRevision, changed)
+		changed = extIdentityChanged(old, &next, extOAuthToken, extOAuthRefresh, extOAuthExpires)
+	case next.CredentialType == credential.TypeCodexPAT && next.CodexPATKey != nil:
+		changed = extIdentityChanged(old, &next, extPATKey)
+		update.SetCodexPatKey(*next.CodexPATKey)
+	default:
+		return false, ErrInvalidInput
+	}
+	// 登录资料与新 RT 同源替换；安装位及其它子树从锁内读到的信封沿用。
+	switch next.CredentialType {
+	case credential.TypeBPS, credential.TypeSIWC:
+		next.CodexIdentity = nil
+		identity, err := mergeIdentityForWrite(cur, &next)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if n != 1 {
-			return ErrStaleRevision
-		}
-		n, err = update.Save(ctx)
+		profileChanged, err := identityEnvelopeChanged(cur, identity)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if n != 1 {
-			return ErrNotFound
-		}
-		return nil
-	})
+		changed = changed || profileChanged
+		update.SetCodexIdentity(identity)
+	}
+	n, err := update.Save(ctx)
+	if err != nil {
+		return false, err
+	}
+	if n != 1 {
+		return false, ErrStaleRevision
+	}
+	return changed, nil
 }
 
 // AdminUpsertAccountExtCAS 管理员 PUT /ext（fenced）：CAS revision，无条件推进 C，
@@ -1031,7 +934,7 @@ func (r *AccountExtRepo) AdminUpsertAccountExtCAS(ctx context.Context, e *domain
 	}
 	var saved *domain.AccountExt
 	err := withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
-		if err := lockOwnedAccountForUpdate(ctx, driver, e.AccountID); err != nil {
+		if err := lockLiveAccount(ctx, driver, e.AccountID); err != nil {
 			return err
 		}
 		if err := validateAccountExtTemplate(ctx, client, e); err != nil {

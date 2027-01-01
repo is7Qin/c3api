@@ -270,15 +270,15 @@ func (t *ClientTable) Accounts() []int64 {
 // 可见性回退到旧配置（连带删掉新配置刚建出来的条目）。准入对**每个**非零批次生效，
 // 包括**没有指令**的批次：空指令 = "这一版配置没有要摘的东西"，它同样占号，否则
 // 之后迟到的旧批次仍会以更旧配置的指令作用到更新的表状态上。摘表在锁内、Close 在锁外。
-func (t *ClientTable) ApplyBatch(batch domain.ResourceBatch) {
-	if t == nil || batch.Gen == 0 {
-		return
+func (t *ClientTable) ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus {
+	if t == nil {
+		return domain.ResourceClosed
 	}
 	var dropped []*codexsdk.HTTPClient
 	t.mu.Lock()
 	if batch.Gen <= t.appliedGen.Load() {
 		t.mu.Unlock()
-		return
+		return domain.ResourceSuperseded
 	}
 	// 先推进围栏再做动作：动作本身可能耗时（桶摘除），而围栏是"这一版已生效"的
 	// 唯一判据——迟到的旧批次必须在看到新号的第一时间就被拒。
@@ -302,6 +302,7 @@ func (t *ClientTable) ApplyBatch(batch domain.ResourceBatch) {
 	}
 	t.mu.Unlock()
 	closeWSIdleConns(dropped)
+	return domain.ResourceInstalled
 }
 
 // isCurrent 报告 e 是否仍是该账号的**当前条目**（表锁内比较指针）。版本句柄的

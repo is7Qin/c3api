@@ -29,11 +29,20 @@ func TestPGMultiProxyDeviceLogin(t *testing.T) {
 	b := seedPrivateProxy(t, seed, owner.ID, "device-b")
 	gone := seedPrivateProxy(t, seed, owner.ID, "device-gone")
 	cfg := &domain.CodexImportConfig{SupplierUserID: &owner.ID, ProxyIDs: &[]int64{a, gone}}
-	// 授权期间尾项被删除。登录事务必须复核并按绑定缺失返回 404，不留孤儿。
-	changing := &ownerChangeLogin{disable: func() { require.NoError(t, r.DeleteProxy(ctx, gone)) }}
+	// 预检通过后才失去尾项：授权已消费，写入冲突且不留孤儿。下一次预检仍为 404。
+	calls := 0
+	changing := &ownerChangeLogin{disable: func() {
+		calls++
+		require.NoError(t, r.DeleteProxy(ctx, gone))
+	}}
 	svc := New(Deps{Store: r, Invalidate: NopInvalidator{}, BPSLogin: changing, EmailCodeStore: testEmailCodes})
 	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "grant", "code", tpl.ID, nil, cfg)
+	require.ErrorIs(t, err, ErrConflict)
+	require.Contains(t, err.Error(), "登录成功但账号写入失败——请在账号列表确认或重新登录")
+	require.Equal(t, 1, calls)
+	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "another", "new-code", tpl.ID, nil, cfg)
 	require.ErrorIs(t, err, ErrNotFound)
+	require.Equal(t, 1, calls)
 	_, count, err := r.ListAccounts(ctx, repository.ListQuery{})
 	require.NoError(t, err)
 	require.Zero(t, count)
@@ -55,10 +64,16 @@ func TestPGMultiProxyDeviceLogin(t *testing.T) {
 	got, err = svc.PatchAccount(ctx, first.AccountID, repository.AccountPatch{ProxyIDs: &[]int64{a, b}}, nil)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), got.BPSAuthEpoch)
+	// Reauthorization ignores a proposed group: the live account stays ungrouped.
+	_, _, gid := seedCodexImportTemplates(t, r)
 	provider.tokens.RefreshToken = "new-rt"
-	second, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "second", "code", tpl.ID, nil, cfg)
+	second, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "second", "code", tpl.ID, &gid, cfg)
 	require.NoError(t, err)
 	require.False(t, second.Imported)
+	require.Equal(t, first.AccountID, second.AccountID)
+	groups, err := r.GetAccountGroups(ctx, second.AccountID)
+	require.NoError(t, err)
+	require.Empty(t, groups)
 	got, err = svc.GetAccount(ctx, first.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, []int64{a, b}, got.ProxyIDs())
@@ -75,7 +90,6 @@ func TestPGMultiProxyDeviceLogin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, inv.countKind("templates"), "idempotent binding")
 	require.Len(t, pub.changes, 3)
-	_, _, gid := seedCodexImportTemplates(t, r)
 	provider.tokens.Email, provider.tokens.AccountID = "other@example.com", "other"
 	grouped, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "grouped", "code", tpl.ID, &gid, cfg)
 	require.NoError(t, err)
@@ -90,15 +104,22 @@ func TestPGMultiProxyDeviceLogin(t *testing.T) {
 	require.Equal(t, 5, inv.countKind("templates"))
 	require.True(t, pub.changes[5].Templates)
 	provider.tokens.Email, provider.tokens.AccountID = "device@example.com", "account"
-	// Reauthorization ignores a proposed group: an existing account stays ungrouped.
-	_, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "restore", "code", tpl.ID, &gid, cfg)
+	// Reentry creates a new, ungrouped account. Recovery cannot revive its predecessor.
+	fresh, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginBPS, "reentry", "code", tpl.ID, nil, cfg)
 	require.NoError(t, err)
+	require.True(t, fresh.Imported)
+	require.NotEqual(t, first.AccountID, fresh.AccountID)
 	got, err = svc.GetAccount(ctx, first.AccountID)
 	require.NoError(t, err)
-	recovered, err := svc.RecoverAccount(ctx, first.AccountID, got.LifecycleRevision)
+	require.NotNil(t, got.DeletedAt)
+	_, err = svc.RecoverAccount(ctx, first.AccountID, got.LifecycleRevision)
+	require.ErrorIs(t, err, ErrNotFound)
+	got, err = svc.GetAccount(ctx, fresh.AccountID)
+	require.NoError(t, err)
+	recovered, err := svc.RecoverAccount(ctx, fresh.AccountID, got.LifecycleRevision)
 	require.NoError(t, err)
 	require.Greater(t, recovered.FailureEpoch, got.FailureEpoch)
-	require.NoError(t, svc.DeleteAccount(ctx, first.AccountID))
+	require.NoError(t, svc.DeleteAccount(ctx, fresh.AccountID))
 	require.Equal(t, 8, inv.countKind("templates"))
 	require.Len(t, pub.changes, 9)
 	for _, ch := range pub.changes[6:] {
@@ -175,7 +196,9 @@ func TestImportCodexOAuthAccountsIdempotent(t *testing.T) {
 		require.Equal(t, 0, res.Updated)
 		require.Empty(t, res.Failed)
 
-		ext, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err)
 		require.Equal(t, credential.TypeCodexOAuth, ext.CredentialType)
 		require.Equal(t, "at-1", *ext.CodexOAuthToken)
@@ -203,7 +226,9 @@ func TestImportCodexOAuthAccountsIdempotent(t *testing.T) {
 		require.Equal(t, 1, res.Updated)
 		require.Empty(t, res.Failed)
 
-		ext, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err)
 		require.Equal(t, "at-2", *ext.CodexOAuthToken, "凭据更新")
 		require.Equal(t, "rt-2", *ext.CodexOAuthRefreshToken)
@@ -244,7 +269,9 @@ func TestImportCodexOAuthAccountsIdempotent(t *testing.T) {
 		require.Equal(t, 1, res.Imported)
 		require.Equal(t, 1, res.Updated)
 		require.Empty(t, res.Failed)
-		ext, err := store.FindAccountExtByCodexKey(ctx, "c@example.com", "acc-9", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "c@example.com", "acc-9", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err)
 		require.Equal(t, "at-last", *ext.CodexOAuthToken, "批内同键逐行顺序应用后者胜")
 		require.Equal(t, "rt-last", *ext.CodexOAuthRefreshToken)
@@ -266,7 +293,9 @@ func TestImportCodexPATAccountsIdempotent(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, res.Imported)
 	require.Empty(t, res.Failed)
-	ext, err := store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	binding, err := store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext, err := store.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeCodexPAT, ext.CredentialType)
 	require.Equal(t, "pat-1", *ext.CodexPATKey)
@@ -281,7 +310,9 @@ func TestImportCodexPATAccountsIdempotent(t *testing.T) {
 	require.Equal(t, 0, res.Imported)
 	require.Equal(t, 1, res.Updated)
 	require.Empty(t, res.Failed)
-	ext, err = store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	binding, err = store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext, err = store.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, "pat-2", *ext.CodexPATKey, "pat_key 更新")
 	require.Equal(t, identity, ext.CodexIdentity, "身份沿用（部分更新零触碰）")
@@ -302,7 +333,9 @@ func TestImportCodexPATAccountsIdempotent(t *testing.T) {
 	require.Len(t, res.Failed, 1)
 	require.Equal(t, 0, res.Failed[0].Index, "failed index = items 原始下标")
 	require.Contains(t, res.Failed[0].Error, "凭据类型不匹配")
-	ext, err = store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	binding, err = store.FindAccountExtByCodexKey(ctx, "p@example.com", "p-1", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext, err = store.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeCodexPAT, ext.CredentialType, "跨类型不混写（oauth 列零写入）")
 	require.Nil(t, ext.CodexOAuthToken)
@@ -369,7 +402,9 @@ func TestImportCodexRowLevelFailures(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, res.Imported)
 		require.Empty(t, res.Failed)
-		ext, err := store.FindAccountExtByCodexKey(ctx, "v5@example.com", "v5", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "v5@example.com", "v5", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err)
 		require.NotNil(t, ext.CodexOAuthExpiresAt)
 		require.Equal(t, exp, ext.CodexOAuthExpiresAt.UTC().Format(time.RFC3339))
@@ -384,7 +419,7 @@ func TestImportCodexRowLevelFailures(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 0, res.Imported)
 		require.Len(t, res.Failed, 1)
-		require.Contains(t, res.Failed[0].Error, "missing")
+		require.Equal(t, "账号或绑定条件已变化，本行未写入", res.Failed[0].Error)
 		// 单行事务整体回滚：无 account 行无 ext 行（无孤儿）
 		_, err = store.FindAccountExtByCodexKey(ctx, "g1@example.com", "g1", credential.TypeCodexOAuth)
 		require.ErrorIs(t, err, repository.ErrNotFound, "ext 无残留")
@@ -409,7 +444,7 @@ func TestImportCodexTxRollback(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, res.Imported)
 	require.Len(t, res.Failed, 1)
-	require.Contains(t, res.Failed[0].Error, "injected")
+	require.Equal(t, "账号写入失败", res.Failed[0].Error)
 	_, err = store.FindAccountExtByCodexKey(ctx, "rb@example.com", "rb", credential.TypeCodexOAuth)
 	require.ErrorIs(t, err, repository.ErrNotFound, "ext 回滚")
 	for _, a := range store.accs {
@@ -455,9 +490,7 @@ func TestImportCodexTemplateTypeMismatch(t *testing.T) {
 	})
 }
 
-// TestImportCodexSoftDeletedAccount 软删账号重导入 → 更新凭据 + 复活（清
-// deleted_at，计入 updated）：重新导入 = 重新接管的明确意图，删除标记不再是否决
-// 凭据更新的权威。
+// 软删后创建新账号，旧账号保留删除标记。
 func TestImportCodexSoftDeletedAccount(t *testing.T) {
 	ctx := context.Background()
 	svc, store, _ := importFixture(t)
@@ -474,37 +507,63 @@ func TestImportCodexSoftDeletedAccount(t *testing.T) {
 	require.NoError(t, err)
 
 	// 软删（fake 硬删——直接置 DeletedAt 模拟真实 repo 软删形态）
-	now := time.Now()
+	now := getFixedTime()
 	store.mu.Lock()
 	store.accs[ext.AccountID].DeletedAt = &now
 	revBefore := store.accs[ext.AccountID].LifecycleRevision
 	store.mu.Unlock()
 
-	// 重导 → updated + 复活 + 凭据换新
+	// 重导只转交绑定，不复活旧账号。
 	res, err = svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
 		{CodexEmail: "del@example.com", CodexAccountID: "del",
 			CodexOAuthToken: "at-2", CodexOAuthRefreshToken: "rt-2"},
 	}, &tplID, nil, domain.CodexImportConfig{})
 	require.NoError(t, err)
-	require.Equal(t, 0, res.Imported, "软删命中不是新建")
-	require.Equal(t, 1, res.Updated, "软删命中计入 updated")
+	require.Equal(t, 1, res.Imported)
+	require.Zero(t, res.Updated)
 	require.Empty(t, res.Failed)
 
 	acc, err := store.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
-	require.Nil(t, acc.DeletedAt, "账号已复活（deleted_at 清空）")
-	require.Equal(t, revBefore+1, acc.LifecycleRevision, "凭据写与复活是一次命令")
-	ext2, err := store.FindAccountExtByCodexKey(ctx, "del@example.com", "del", credential.TypeCodexOAuth)
+	require.Equal(t, &now, acc.DeletedAt)
+	require.Equal(t, revBefore+1, acc.LifecycleRevision, "旧账号撤销仅推进一次")
+	bindingExt2, err := store.FindAccountExtByCodexKey(ctx, "del@example.com", "del", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	require.NotEqual(t, ext.AccountID, bindingExt2.AccountID)
+	require.Equal(t, ext.BindingID, bindingExt2.BindingID)
+	ext2, err := store.GetAccountExt(ctx, bindingExt2.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
 	require.Equal(t, "rt-2", *ext2.CodexOAuthRefreshToken, "refresh 同步换新")
 }
 
 // failCredentialWriteStore 凭据写入故障注入（其余方法沿用 fakeStore）。
-type failCredentialWriteStore struct{ *fakeStore }
+type failCredentialWriteStore struct {
+	*fakeStore
+	calls int
+}
+type failCredentialTx struct {
+	repository.TxStore
+	store *failCredentialWriteStore
+}
 
-func (failCredentialWriteStore) AdminReimportAccountExtCAS(context.Context, *domain.AccountExt, int64, *time.Time) error {
-	return errors.New("credentials write failed")
+func (s *failCredentialWriteStore) WithAccountTx(ctx context.Context, fn func(repository.TxStore) error) error {
+	return s.fakeStore.WithAccountTx(ctx, func(tx repository.TxStore) error { return fn(failCredentialTx{tx, s}) })
+}
+func (tx failCredentialTx) CreateBoundAccount(ctx context.Context, a *domain.Account, e *domain.AccountExt, g *int64, prev *repository.AccountBinding) (*domain.Account, error) {
+	if prev == nil {
+		return tx.TxStore.CreateBoundAccount(ctx, a, e, g, prev)
+	}
+	private := tx.TxStore.(*fakeTx)
+	id := private.nextID
+	failure := errors.New("credentials write failed")
+	private.upsertErr = failure
+	out, err := tx.TxStore.CreateBoundAccount(ctx, a, e, g, prev)
+	// Count only a failure at the intended seam, not a rejection before creation.
+	if errors.Is(err, failure) && private.accs[id] != nil && private.accExts[id] == nil {
+		tx.store.calls++
+	}
+	return out, err
 }
 
 // TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted 凭据写失败 ⇒
@@ -513,7 +572,8 @@ func TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted(t *testing.T
 	ctx := context.Background()
 	store := newFakeStore()
 	store.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
-	svc := New(Deps{Store: failCredentialWriteStore{store}, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes})
+	broken := &failCredentialWriteStore{fakeStore: store}
+	svc := New(Deps{Store: broken, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes})
 	tplID := int64(1)
 
 	res, err := svc.ImportCodexOAuthAccounts(ctx, []domain.CodexOAuthImportItem{
@@ -525,7 +585,7 @@ func TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted(t *testing.T
 	ext, err := store.FindAccountExtByCodexKey(ctx, "keep@example.com", "keep", credential.TypeCodexOAuth)
 	require.NoError(t, err)
 
-	now := time.Now()
+	now := getFixedTime()
 	store.mu.Lock()
 	store.accs[ext.AccountID].DeletedAt = &now
 	revBefore := store.accs[ext.AccountID].LifecycleRevision
@@ -537,12 +597,90 @@ func TestImportCodexSoftDeletedAccountCredentialFailureKeepsDeleted(t *testing.T
 	}, &tplID, nil, domain.CodexImportConfig{})
 	require.NoError(t, err)
 	require.Equal(t, 0, res.Updated)
+	require.Equal(t, 1, broken.calls)
+	require.Zero(t, res.Imported)
 	require.Len(t, res.Failed, 1)
+	require.Equal(t, "账号写入失败", res.Failed[0].Error)
+	require.Equal(t, 1, len(store.accs))
+	require.Equal(t, 1, len(store.accExts))
+	kept, err := store.GetAccountExt(ctx, ext.AccountID)
+	require.NoError(t, err)
+	require.Equal(t, ext.BindingID, kept.BindingID)
+	require.True(t, *kept.CodexOAuthToken == "at-1" && *kept.CodexOAuthRefreshToken == "rt-1")
 
 	acc, err := store.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
 	require.NotNil(t, acc.DeletedAt, "凭据写失败 ⇒ 不复活（不可路由，不回到选号面）")
 	require.Equal(t, revBefore, acc.LifecycleRevision, "失败行零推进")
+}
+
+func TestReentryImportPreflight(t *testing.T) {
+	ctx := t.Context()
+	svc, repos := newCodexImportPG(t)
+	oauth, pat, gid := seedCodexImportTemplates(t, repos)
+	owner := seedSupplierUserSvc(t, repos, "owner@example.com")
+	private := seedPrivateProxy(t, svc, owner.ID, "private")
+	oauthRows := []domain.CodexOAuthImportItem{{CodexEmail: "oauth@example.com", CodexAccountID: "oauth", CodexOAuthToken: "at", CodexOAuthRefreshToken: "rt"}}
+	patRows := []domain.CodexPATImportItem{{CodexEmail: "pat@example.com", CodexAccountID: "pat", CodexPATKey: "pat"}}
+	cfg := domain.CodexImportConfig{ProxyID: &private}
+	_, err := svc.ImportCodexOAuthAccounts(ctx, oauthRows, &oauth, nil, cfg)
+	require.ErrorIs(t, err, ErrNotFound, "未指定 owner 不能用私池")
+	_, err = svc.ImportCodexPATAccounts(ctx, patRows, &pat, nil, cfg)
+	require.ErrorIs(t, err, ErrNotFound)
+
+	// 未使用的组不属于批导预检；存活账号只更新凭据。
+	res, err := svc.ImportCodexPATAccounts(ctx, patRows, &pat, nil, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Imported)
+	require.NoError(t, svc.DeleteGroup(ctx, gid))
+	patRows[0].CodexPATKey = "updated"
+	res, err = svc.ImportCodexPATAccounts(ctx, patRows, &pat, &gid, domain.CodexImportConfig{})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Updated)
+
+	require.NoError(t, svc.DeleteTemplate(ctx, oauth))
+	require.NoError(t, svc.DeleteTemplate(ctx, pat))
+	t.Run("history and rule references", func(t *testing.T) {
+		tpl, err := svc.GetTemplate(ctx, oauth)
+		require.NoError(t, err)
+		require.NotNil(t, tpl.DeletedAt)
+		group, err := svc.GetGroup(ctx, gid)
+		require.NoError(t, err)
+		require.NotNil(t, group.DeletedAt)
+		targets := domain.ProbeTargets{Groups: []int64{gid}, Templates: []int64{oauth}}
+		created, err := svc.CreateProbeRule(ctx, ProbeRuleInput{Name: "historical", Model: "m", Prompt: "hi", Targets: targets})
+		require.NoError(t, err)
+		got, err := svc.GetProbeRule(ctx, created.Rule.ID)
+		require.NoError(t, err)
+		require.Equal(t, targets, got.Rule.Targets)
+		require.Equal(t, targets.Groups, got.Summary.Unmatched.Groups)
+		require.Equal(t, targets.Templates, got.Summary.Unmatched.Templates)
+	})
+
+	for _, actor := range preflightScopes(t, owner.ID) {
+		for _, tc := range []struct {
+			name string
+			tpl  *int64
+			want error
+		}{
+			{"absent ID", nil, ErrInvalidInput},
+			{"negative ID", new(int64(-1)), ErrInvalidInput},
+			{"missing template", new(int64(999)), ErrNotFound},
+			{"deleted OAuth", &oauth, ErrNotFound},
+			{"deleted PAT", &pat, ErrNotFound},
+		} {
+			t.Run(actor.name+"/oauth/"+tc.name, func(t *testing.T) {
+				res, err := svc.ImportCodexOAuthAccounts(actor.ctx, oauthRows, tc.tpl, nil, domain.CodexImportConfig{})
+				require.ErrorIs(t, err, tc.want)
+				require.Nil(t, res)
+			})
+			t.Run(actor.name+"/pat/"+tc.name, func(t *testing.T) {
+				res, err := svc.ImportCodexPATAccounts(actor.ctx, patRows, tc.tpl, nil, domain.CodexImportConfig{})
+				require.ErrorIs(t, err, tc.want)
+				require.Nil(t, res)
+			})
+		}
+	}
 }
 
 // TestImportCodexTopLevelValidation template_id 缺/不存在 → 400/404；invalidate/
@@ -788,7 +926,9 @@ func TestImportCodexConfigOnCreate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, res.Updated)
 
-		ext, err := store.FindAccountExtByCodexKey(ctx, "upd@example.com", "upd-1", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "upd@example.com", "upd-1", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err)
 		require.Equal(t, "at-2", *ext.CodexOAuthToken, "凭据更新")
 		acc, err := store.GetAccount(ctx, ext.AccountID)

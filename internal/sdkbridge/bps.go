@@ -34,6 +34,9 @@ var ErrBPSProfileRequired = errors.New("sdkbridge: BPS device profile required")
 // ErrBPSIdentityMismatch means the selected credential has an incomplete identity or OAuth pair.
 var ErrBPSIdentityMismatch = errors.New("sdkbridge: BPS upstream account identity mismatch")
 
+// ErrBPSLoanMismatch is a local handoff failure, never an upstream verdict.
+var ErrBPSLoanMismatch = errors.New("sdkbridge: invalid BPS loan")
+
 // ErrBPSStoreUnavailable means the adapter was constructed without the
 // persistence seam required by refresh-token rotation.
 var ErrBPSStoreUnavailable = errors.New("sdkbridge: BPS token store unavailable")
@@ -92,6 +95,7 @@ type BPSRequestSource struct {
 	Credential domain.AccountCredential
 	Format     domain.RequestFormat
 	Egress     *egress.Client
+	Loan       domain.BPSLoan // borrowed only until Prepare returns
 	// Transport is the template-level Responses egress (""/"http"/"ws"), the same
 	// knob Codex uses. It only matters for the HTTP client lane: the WS client
 	// lane already speaks WebSocket to the upstream. "ws" here means "dial BPS
@@ -121,6 +125,7 @@ type BPSPrepared struct {
 	adapter          *BPS
 	entry            *bpsEntry
 	bucket           *bpsBucket
+	member           domain.BPSMember // independent of the original selection
 	failureEpoch     int64
 	probe            bool
 	closed           atomic.Bool
@@ -192,7 +197,7 @@ func (a *BPS) Prepare(ctx context.Context, source BPSRequestSource) (*BPSPrepare
 	if !source.Probe && source.Format == domain.FormatOpenAIResponses && transport == BPSTransportWS {
 		p.reuseKey = source.ReuseKey
 	}
-	if err := a.borrow(p, cred, domain.BPSProfileHash(p.profile)); err != nil {
+	if err := a.borrow(p, cred, domain.BPSProfileHash(p.profile), source.Loan); err != nil {
 		p.report(err)
 		return nil, err
 	}
@@ -389,7 +394,7 @@ type BPSResult struct {
 }
 
 func (p *BPSPrepared) Responses(ctx context.Context, payload []byte) (BPSResult, error) {
-	if p == nil || p.client == nil {
+	if p == nil || p.client == nil || p.closed.Load() {
 		return BPSResult{}, ErrBPSStoreUnavailable
 	}
 	response, err := p.client.ResponsesWithKey(ctx, payload, p.reuseKey)
@@ -408,7 +413,7 @@ func (p *BPSPrepared) Responses(ctx context.Context, payload []byte) (BPSResult,
 }
 
 func (p *BPSPrepared) Models(ctx context.Context) (*bpssdk.Catalog, error) {
-	if p == nil || p.client == nil {
+	if p == nil || p.client == nil || p.closed.Load() {
 		return nil, ErrBPSStoreUnavailable
 	}
 	catalog, err := p.client.Models(ctx)
@@ -419,7 +424,7 @@ func (p *BPSPrepared) Models(ctx context.Context) (*bpssdk.Catalog, error) {
 }
 
 func (p *BPSPrepared) StreamBody(ctx context.Context, payload []byte) (*http.Response, error) {
-	if p == nil || p.client == nil {
+	if p == nil || p.client == nil || p.closed.Load() {
 		return nil, ErrBPSStoreUnavailable
 	}
 	resp, err := p.client.StreamBodyWithKey(ctx, payload, p.reuseKey)
@@ -477,7 +482,7 @@ func (s *BPSStream) CloseNow() {
 }
 
 func (p *BPSPrepared) DialFrame(ctx context.Context, frame []byte) (*BPSStream, error) {
-	if p == nil || p.client == nil {
+	if p == nil || p.client == nil || p.closed.Load() {
 		return nil, ErrBPSStoreUnavailable
 	}
 	if p.transport != BPSTransportWS {

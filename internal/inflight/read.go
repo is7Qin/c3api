@@ -54,7 +54,7 @@ func (o *Observer) Read(parent context.Context) domain.InflightSnapshot {
 		return domain.InflightSnapshot{}
 	}
 	if readExpired(ctx) { // 观测自身超时也共享，避免故障时一请求一轮。
-		snapshot = domain.NewInflightSnapshot(generation, until, domain.InflightUnavailable, nil, nil)
+		snapshot = domain.NewInflightSnapshot(generation, until, domain.InflightUnavailable, nil, nil, nil)
 	}
 	if readExpired(parent) { // 请求取消或自身期限已到，不占用代号。
 		return domain.InflightSnapshot{}
@@ -64,7 +64,7 @@ func (o *Observer) Read(parent context.Context) domain.InflightSnapshot {
 }
 
 func (o *Observer) collect(ctx context.Context, start, until time.Time, generation uint64) domain.InflightSnapshot {
-	unavailable := domain.NewInflightSnapshot(generation, until, domain.InflightUnavailable, nil, nil)
+	unavailable := domain.NewInflightSnapshot(generation, until, domain.InflightUnavailable, nil, nil, nil)
 	ids, err := o.members(ctx, o.rdb, start)
 	if err != nil || len(ids) == 0 || readExpired(ctx) {
 		return unavailable
@@ -78,9 +78,9 @@ func (o *Observer) collect(ctx context.Context, start, until time.Time, generati
 		}
 	}
 
-	var users, accounts map[int64]int64
+	var users, accounts, bindings map[int64]int64
 	valid := 0
-	for batch := range slices.Chunk(keys, 4) { // v1 每批至多 4 × 4 MiB。
+	for batch := range slices.Chunk(keys, 4) { // 每批至多 4 × 4 MiB。
 		if readExpired(ctx) {
 			return unavailable
 		}
@@ -96,13 +96,13 @@ func (o *Observer) collect(ctx context.Context, start, until time.Time, generati
 			if !ok {
 				continue
 			}
-			u, a, ok := decode(raw)
+			u, a, b, ok := decode(raw)
 			if !ok {
 				continue
 			}
 			if valid == 0 {
-				users, accounts = u, a // 首份已是本轮私有表，不再复制。
-			} else if !addCounts(users, u) || !addCounts(accounts, a) {
+				users, accounts, bindings = u, a, b // 首份已是本轮私有表，不再复制。
+			} else if !addCounts(users, u) || !addCounts(accounts, a) || !addCounts(bindings, b) {
 				return unavailable
 			}
 			valid++
@@ -115,7 +115,7 @@ func (o *Observer) collect(ctx context.Context, start, until time.Time, generati
 	if _, self := seen[o.src]; self && valid == len(keys) {
 		status = domain.InflightComplete
 	}
-	return domain.NewInflightSnapshot(generation, until, status, users, accounts)
+	return domain.NewInflightSnapshot(generation, until, status, users, accounts, bindings)
 }
 
 func addCounts(dst, src map[int64]int64) bool {

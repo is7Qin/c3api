@@ -212,9 +212,15 @@ func TestBatchDeleteAccounts(t *testing.T) {
 	a2 := seedAccount(t, svc, tpl.ID, "a2")
 	before := rec.total()
 	require.NoError(t, svc.DeleteAccountsBatch(ctx, []int64{a1.ID, a2.ID}))
-	require.Greater(t, rec.total(), before, "批量删除成功后必须 invalidate")
-	_, err := svc.GetAccount(ctx, a1.ID)
-	require.ErrorIs(t, err, ErrNotFound, "批量删除后账号必须消失")
+	require.Equal(t, before+1, rec.total())
+	for _, id := range []int64{a1.ID, a2.ID} {
+		history, err := svc.GetAccount(ctx, id)
+		require.NoError(t, err)
+		require.NotNil(t, history.DeletedAt)
+		require.Empty(t, history.UpstreamKey)
+		require.ErrorIs(t, svc.DeleteAccount(ctx, id), ErrNotFound)
+	}
+	require.Equal(t, before+1, rec.total())
 }
 
 // TestCreateAccountGroups 账号侧分组：创建带分组 / 更新替换/清空/不变 /

@@ -477,9 +477,9 @@ export default {
       "max": "TTFT 最大"
     },
     "statusCards": {
-      "active": "正常服务",
+      "active": "已启用且未失效",
       "failed": "运行时失效",
-      "disabled": "手动停用"
+      "disabled": "已停用账号"
     },
     "totalCards": {
       "templates": "模板总数",
@@ -765,9 +765,10 @@ export default {
       "checking": "正在确认授权…",
       "unknownError": "登录失败，请重新发起",
       "errorConflict": "账号保存冲突。请核对账号列表后重新发起登录。",
+      "errorSaveUnconfirmed": "账号保存结果未确认。请先刷新账号列表核实，不要再次提交本次授权。",
       "expired": "设备码已过期，请重新发起登录",
       "denied": "你拒绝了授权，请重新发起登录",
-      "done": "登录成功，账号已写入号池",
+      "done": "登录成功，凭据已保存。请在列表核实启用状态，登录不保证可派发。",
       "start": "开始登录",
       "retry": "重新发起"
     },
@@ -785,8 +786,8 @@ export default {
       "completeAction": "完成登录",
       "checking": "正在换码…",
       "reauth": "上一条授权链接已被上游拒绝，这是正常的第二次授权：请在新窗口再授权一次，然后把新的回调链接粘贴回来。",
-      "done": "登录成功，账号已写入号池",
-      "doneEmail": "登录成功：{{email}} 已写入号池",
+      "done": "登录成功，凭据已保存。请在列表核实启用状态，登录不保证可派发。",
+      "doneEmail": "{{email}} 登录成功，凭据已保存。请在列表核实启用状态，登录不保证可派发。",
       "denied": "你在授权页拒绝了本次登录",
       "errorStart": "无法发起登录。请核对模板、账号归属、分组和代理后重试。",
       "errorInvalidCallback": "请核对回调链接和登录设置。链接有误时，可在这里修正后重试。如需更改账号归属或模板，请点「取消」后重新发起登录。",
@@ -836,8 +837,8 @@ export default {
       "groupLabel": "归属分组（可选）",
       "groupNone": "不分组",
       "configTitle": "账号配置（可选）",
-      "configHint": "仅作用于本次新建账号；已存在的账号只更新凭据，配置保持原值。",
-      "configDefault": "默认（启用）",
+      "configHint": "配置用于首次创建和删除后重新添加的账号。仍在列表中的账号只更新凭据。",
+      "configDefault": "默认（首次导入时启用）",
       "preview": {
         "title": "预览",
         "valid": "可导入 {{n}} / 无效 {{m}} / 总计 {{t}}",
@@ -853,9 +854,9 @@ export default {
       "sending": "导入中… ({{done}}/{{total}} 批)",
       "result": {
         "title": "导入结果",
-        "summary": "新建 {{imported}} · 更新 {{updated}} · 失败 {{failed}}",
+        "summary": "新建（含重新添加）{{imported}} · 更新凭据 {{updated}} · 失败 {{failed}}",
         "failedTitle": "失败明细",
-        "retryHint": "可修正后重新导入失败行"
+        "retryHint": "提交结果未确认时，请先刷新列表核实，再决定哪些行需要重新导入。"
       },
       "noValidRows": "无可导入行",
       "step": {
@@ -938,7 +939,9 @@ export default {
     "maxRequired": "最大并发必须是 ≥ 1 的整数（新建时留空 = 取服务端缺省）",
     "batchMaxInvalid": "批量最大并发必须是 ≥ 1 的整数（留空 = 不改）",
     "deleteTitle": "删除账号",
-    "deleteDesc": "确认删除账号「{{name}}」？删除后该账号从所有分组解绑。",
+    "deleteDesc": "确认删除账号「{{name}}」？删除后将解除分组和出口绑定。",
+    "reentryNotice": "重新添加会获得新 ID，需重选配置。指定旧 ID 的规则不会跟随。部分账号会停用，请核实资格后单独启用。",
+    "deleteReentryNotice": "节点确认删除后，原 Codex/BPS WebSocket 上已获准的轮次可结束，但新轮次会被拒绝。请先关闭旧连接再重连；旧连接仍占并发名额，重连不一定立即成功。",
     "saveSuccess": "账号已保存",
     "createMultFailed": "账号已创建，但倍率设置失败：{{message}}",
     "editMultFailed": "账号已保存，但倍率设置失败：{{message}}",
@@ -966,7 +969,7 @@ export default {
       "cooldownTip": "冷却至 {{time}} · {{routes}} 条路由 · 剩余 {{left}}"
     },
     "recover": "恢复",
-    "recoverSuccess": "已发起恢复——账号重新进入探测中",
+    "recoverSuccess": "恢复操作已完成，启停状态不变。",
     "enableSuccess": "账号已启用",
     "disableSuccess": "账号已禁用",
     "conflict": "账号已在别处变更——列表已刷新，请重试该操作",
@@ -1079,7 +1082,7 @@ export default {
     "owner": {
       "label": "归属供应商（按邮箱搜索）",
       "placeholder": "按邮箱搜索供应商",
-      "creationHint": "新账号留空则归平台，切换归属后需重新选择代理。已有账号归属不符时不会更新凭据。",
+      "creationHint": "首次创建时留空则归平台；已有绑定留空保留原归属，指定不同归属会被拒绝。切换归属后需重选代理。",
       "hint": "按邮箱搜索活跃供应商或平台管理员。留空不改归属，切换归属后需重新选择代理。",
       "clear": "清空归属（回平台自有）"
     },

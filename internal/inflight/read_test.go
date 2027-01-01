@@ -22,7 +22,7 @@ import (
 )
 
 func testReader(rdb *redis.Client, ids ...string) *Observer {
-	return New(rdb, "a", testSource(), testSource(), func(context.Context, *redis.Client, time.Time) ([]string, error) {
+	return New(rdb, "a", testSource(), ordinary(testSource()), func(context.Context, *redis.Client, time.Time) ([]string, error) {
 		return ids, nil
 	}, nil)
 }
@@ -38,7 +38,7 @@ func TestObserverRead(t *testing.T) {
 	ctx := t.Context()
 	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
 	ids := []string{"a"}
-	a := New(rdb, "a", testSource([2]int64{7, 2}), testSource([2]int64{7, 3}), func(_ context.Context, client *redis.Client, at time.Time) ([]string, error) {
+	a := New(rdb, "a", testSource([2]int64{7, 2}), ordinary(testSource([2]int64{7, 3})), func(_ context.Context, client *redis.Client, at time.Time) ([]string, error) {
 		require.Same(t, rdb, client)
 		require.Equal(t, now, at)
 		return ids, nil
@@ -53,9 +53,9 @@ func TestObserverRead(t *testing.T) {
 	mr.FastForward(2 * time.Second)
 	now = now.Add(2 * time.Second)
 	ids = []string{"a", "b", "c", "a"}
-	b := New(rdb, "b", testSource([2]int64{7, 5}, [2]int64{8, 1}), testSource([2]int64{7, 9}, [2]int64{9, 4}), nil, nil)
+	b := New(rdb, "b", testSource([2]int64{7, 5}, [2]int64{8, 1}), ordinary(testSource([2]int64{7, 9}, [2]int64{9, 4})), nil, nil)
 	b.publish(ctx)
-	idle := New(rdb, "c", testSource(), testSource(), a.members, nil)
+	idle := New(rdb, "c", testSource(), ordinary(testSource()), a.members, nil)
 	idle.now = a.now
 	idle.publish(ctx)
 	for _, reader := range []*Observer{a, idle} {
@@ -71,7 +71,7 @@ func TestObserverRead(t *testing.T) {
 	mr.FastForward(2 * time.Second)
 	now = now.Add(2 * time.Second)
 	for _, src := range []string{"a", "b"} {
-		New(rdb, src, testSource(), testSource(), nil, nil).publish(ctx)
+		New(rdb, src, testSource(), ordinary(testSource()), nil, nil).publish(ctx)
 	}
 	zero := a.Read(ctx)
 	require.Equal(t, domain.InflightComplete, zero.Status())
@@ -92,7 +92,7 @@ func TestObserverCoverage(t *testing.T) {
 	var memberErr error
 	node := func(src string, n int64) *Observer {
 		source := testSource([2]int64{7, n})
-		return New(rdb, src, source, source, func(context.Context, *redis.Client, time.Time) ([]string, error) {
+		return New(rdb, src, source, ordinary(source), func(context.Context, *redis.Client, time.Time) ([]string, error) {
 			return ids, memberErr
 		}, nil)
 	}
@@ -130,7 +130,7 @@ func TestObserverCoverage(t *testing.T) {
 	restarted := node("b-new", 4)
 	restarted.publish(ctx)
 	readAndAdvance(domain.InflightComplete, 6)
-	require.NoError(t, mr.Set(reportKey("b-new"), "\x07\x09\x00\x07\x01")) // 坏尾连用户段一起丢。
+	require.NoError(t, mr.Set(reportKey("b-new"), "\x07\x09\x00\x01\x07\x01")) // 坏尾连用户段一起丢。
 	readAndAdvance(domain.InflightPartial, 2)
 	ids = []string{"b-new"}
 	readAndAdvance(domain.InflightUnavailable, 0)
@@ -152,14 +152,14 @@ func TestObserverReadOverflow(t *testing.T) {
 	_, rdb := testRedis(t)
 	ctx := t.Context()
 	high := testSource([2]int64{1, math.MaxInt64})
-	New(rdb, "a", high, high, nil, nil).publish(ctx)
+	New(rdb, "a", high, ordinary(high), nil, nil).publish(ctx)
 	s := testReader(rdb, "a").Read(ctx)
 	require.Equal(t, domain.InflightComplete, s.Status())
 	require.Equal(t, int64(math.MaxInt64), s.AccountTotal())
 	for _, id := range []int64{1, 2} { // 同一 ID 和不同 ID 的域合计都不得溢出。
 		one := testSource([2]int64{id, 1})
 		for _, pair := range [][2]Source{{one, testSource()}, {testSource(), one}} {
-			New(rdb, "b", pair[0], pair[1], nil, nil).publish(ctx)
+			New(rdb, "b", pair[0], ordinary(pair[1]), nil, nil).publish(ctx)
 			s := testReader(rdb, "a", "b").Read(ctx)
 			require.Equal(t, domain.InflightUnavailable, s.Status())
 			require.Zero(t, s.AccountTotal())
@@ -172,7 +172,7 @@ func TestObserverReadOverflow(t *testing.T) {
 func replyReports(cmd redis.Cmder) {
 	values := make([]any, len(cmd.Args())-1)
 	for i := range values {
-		values[i] = "\x00\x07\x01\x00"
+		values[i] = "\x00\x01\x07\x01\x00"
 	}
 	cmd.(*redis.SliceCmd).SetVal(values)
 }
@@ -394,7 +394,7 @@ func BenchmarkInFlightAggregate(b *testing.B) {
 			}
 			return true
 		}
-		raw, ok := encode(source, source)
+		raw, ok := encode(source, ordinary(source))
 		require.True(b, ok)
 		wire := string(raw)
 		values := []any{wire, wire, wire, wire}

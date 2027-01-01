@@ -33,6 +33,7 @@ var (
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "additional_proxy_ids", Type: field.TypeJSON},
 		{Name: "bps_auth_epoch", Type: field.TypeInt64, Nullable: true},
+		{Name: "quota_unblocked_at_delete", Type: field.TypeBool, Default: false},
 		{Name: "template_id", Type: field.TypeInt64},
 	}
 	// AccountsTable holds the schema information for the "accounts" table.
@@ -43,7 +44,7 @@ var (
 		ForeignKeys: []*schema.ForeignKey{
 			{
 				Symbol:     "accounts_templates_accounts",
-				Columns:    []*schema.Column{AccountsColumns[22]},
+				Columns:    []*schema.Column{AccountsColumns[23]},
 				RefColumns: []*schema.Column{TemplatesColumns[0]},
 				OnDelete:   schema.NoAction,
 			},
