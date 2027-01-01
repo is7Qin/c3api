@@ -90,6 +90,19 @@ func (r *invRecorder) countKind(kind string) int {
 
 func TestInvalidatorMatrix(t *testing.T) {
 	ctx := context.Background()
+	checkDelete := func(t *testing.T, rec *invRecorder, remove func() error) {
+		t.Helper()
+		beforeTotal, beforeTemplates, beforeAccounts := rec.total(), rec.countKind("templates"), rec.countKind("accounts")
+		require.NoError(t, remove())
+		require.Equal(t, beforeTotal+1, rec.total())
+		require.Equal(t, beforeTemplates+1, rec.countKind("templates"))
+		require.Equal(t, beforeAccounts, rec.countKind("accounts"))
+		require.Zero(t, rec.countKind("users"))
+		got := rec.last()
+		require.Equal(t, "templates", got.kind)
+		require.Empty(t, got.gids)
+		require.True(t, got.key)
+	}
 
 	t.Run("用户创建/更新 → Users()", func(t *testing.T) {
 		fs := newFakeStore()
@@ -163,15 +176,9 @@ func TestInvalidatorMatrix(t *testing.T) {
 		require.ElementsMatch(t, []int64{g1.ID, g2.ID, g2.ID}, got.gids, "移组 A→B：旧组+新组都重载")
 		require.True(t, got.key, "upstream_key 变更 → keyChanged")
 
-		// 删除：删除前查组 → 组级定向（账号当前在 g2）
-		require.NoError(t, svc.DeleteAccount(ctx, acc.ID))
-		got = rec.last()
-		require.Equal(t, "accounts", got.kind)
-		require.ElementsMatch(t, []int64{g2.ID}, got.gids, "删除 → 原分组定向")
-		require.False(t, got.key)
-
-		require.Zero(t, rec.countKind("users"), "账号变更不得触发用户全量")
-		require.Equal(t, 1, rec.countKind("templates"), "模板仅 setup 创建触发一次，账号变更不得触发模板全量")
+		// 已编组也须全量；创建和移组则只有 setup 创建模板时全量。
+		require.Equal(t, 1, rec.countKind("templates"))
+		checkDelete(t, rec, func() error { return svc.DeleteAccount(ctx, acc.ID) })
 	})
 
 	t.Run("批量账号 → 旧组并集 + 目标组；keyChanged 按 patch", func(t *testing.T) {
@@ -209,11 +216,8 @@ func TestInvalidatorMatrix(t *testing.T) {
 		require.ElementsMatch(t, []int64{g1.ID, g1.ID, g2.ID}, got.gids)
 		require.True(t, got.key, "批量 upstream_key → keyChanged")
 
-		// 批量删除：旧组并集（两账号同组 → gids 含重复，去抖器内按 map 去重）
-		require.NoError(t, svc.DeleteAccountsBatch(ctx, []int64{a1.ID, a2.ID}))
-		got = rec.last()
-		require.ElementsMatch(t, []int64{g2.ID, g2.ID}, got.gids, "删除后账号已在 g2")
-		require.False(t, got.key)
+		// 两账号现同在 g2，整批只发一次全量。
+		checkDelete(t, rec, func() error { return svc.DeleteAccountsBatch(ctx, []int64{a1.ID, a2.ID}) })
 	})
 
 	t.Run("组倍率 → Multipliers()", func(t *testing.T) {

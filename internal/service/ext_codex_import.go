@@ -17,26 +17,13 @@ import (
 	"github.com/is7qin/c3api/internal/identityenv"
 	"github.com/is7qin/c3api/internal/notify"
 	"github.com/is7qin/c3api/internal/repository"
-	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // —— codex 凭据批量导入（batch-import-codex-oauth / batch-import-codex-pat
-// 共享 upsert 核心） ——
+// 共享逐行事务） ——
 //
-// 解耦的是 API/校验面（oauth/pat 各端点类型特定校验），底层单实现
-// importCodexAccounts：逐行 键查重（组合键 codex_email + codex_account_id）→
-//   - 不存在 → imported：**单行事务**（txRepo.CreateAccount + txRepo.
-//     UpsertAccountExt（NewCodexIdentity 生成 installation_id）+ txRepo.
-//     SetAccountGroups 可选——任一步失败整体回滚，无孤儿）；
-//   - 存在且类型匹配 → updated：一次 CAS 更新对应凭据及登录资料，并且只清除
-//     本次读到的软删标记；安装位、失效状态、配置与分组不动；
-//   - 存在但类型不匹配 → 行级 failed（不跨类型混写；软删行同样不复活——凭据
-//     组都不同，复活一个装不上本次凭据的账号没有意义）。
-//
-// 不调 service.CreateAccount（带 invalidate/publish 副作用面——事务回滚时副作用
-// 已发）——直调 tx 版 repo 原始方法；invalidate/publish 事务提交后批末一次。
-// 批内同键重复行逐行顺序应用后者胜；跨请求并发同键 → (codex_email,
-// codex_account_id) 唯一索引兜底（后到者行级 failed）。
+// 首次查询只取绑定与父行的命令前提。没有绑定、绑定指向已删账号均走
+// 同一建号命令；存活账号仅更新凭据。只在确认提交后合并整批发布。
 
 // codexImportRow 共享核心行形态（oauth/pat 两端点归一——类型特定校验后仅凭据
 // 字段差异；index = items 原始下标——行级 failed 定位契约）。
@@ -107,11 +94,8 @@ func importCodexBatch[T any](s *Service, ctx context.Context, items []T, rowFn f
 	return res, nil
 }
 
-// checkCodexImportTemplate 导入模板顶层校验（task review Important 1）：
-// 缺/非法 id → 400；不存在 → 404；**credential_type 必须 == 端点类型**
-// （oauth 端点要求 codex-oauth 模板、pat 端点要求 codex-pat）——错配 → 400
-// 整批拒绝（"模板类型不匹配"）——否则 ext 行类型与父模板类型不一致，违反
-// service.UpsertAccountExt 的硬不变量（ext_codex.go:238 不一致 → 400）。
+// checkCodexImportTemplate 登录和批导共用预检。详情读取包含软删记录，先按
+// 不存在处理（404），只对存活模板检查凭据类型是否与端点完全一致（错配 400）。
 func (s *Service) checkCodexImportTemplate(ctx context.Context, tplID *int64, endpointType credential.Type) error {
 	if tplID == nil || *tplID <= 0 {
 		return ErrInvalidInput
@@ -119,6 +103,9 @@ func (s *Service) checkCodexImportTemplate(ctx context.Context, tplID *int64, en
 	tpl, err := s.store.GetTemplate(ctx, *tplID)
 	if err != nil {
 		return mapRepoErr(err) // 模板缺 id → 404
+	}
+	if tpl.DeletedAt != nil {
+		return ErrNotFound
 	}
 	if tpl.CredentialType != endpointType {
 		return fmt.Errorf("%w: 模板类型不匹配：%s 端点要求 %s 模板（实际 %s）", ErrInvalidInput, endpointType, endpointType, tpl.CredentialType)
@@ -275,12 +262,15 @@ func validateCodexImportConfig(cfg domain.CodexImportConfig) error {
 	return nil
 }
 
-// codexImportEnabled 新建账号启停：缺省 true（与创建面默认一致）。
-func codexImportEnabled(cfg domain.CodexImportConfig) bool {
-	if cfg.Enabled != nil {
-		return *cfg.Enabled
+func codexCreationEnabled(cfg domain.CodexImportConfig, previous *repository.AccountBinding) bool {
+	if cfg.Enabled != nil && !*cfg.Enabled {
+		return false
 	}
-	return true
+	if previous == nil {
+		return true
+	}
+	return domain.CanAutoEnable(previous.Enabled, previous.Failed, previous.FailureSource) &&
+		(credential.ChannelOf(previous.CredentialType) == credential.ChannelBPS || previous.QuotaUnblockedAtDelete)
 }
 
 // codexImportMultiplierBp 新建账号采购成本倍率（万分数）：缺省 ×1（10000）；
@@ -324,7 +314,8 @@ type codexImportOutcome struct {
 	AccountID           int64
 	AccountName         string
 	Imported            bool
-	supplierViewChanged bool // 带归属的新行或成功恢复的软删行
+	transferred         bool // 已确认转交，原组已不可查
+	supplierViewChanged bool
 	Err                 error
 }
 
@@ -336,41 +327,59 @@ type conflictErr string
 func (e conflictErr) Error() string { return string(e) }
 func (e conflictErr) Unwrap() error { return ErrConflict }
 
-// importCodexAccounts 共享落库核心：逐行 查重 → imported（单行事务）/ updated
-// （换凭据与清软删同事务）/ 跨类型行级 failed；返回**逐行结果**（成功行
-// 带账号定位）。批末一次 invalidate + publish；供应商面的财务视图换代（§4.6.3
-// 发布屏障）同属写核心——放在这里，新增入口（设备码登录）不可能漏掉；放在某个
-// 入口之后则必然漏。
+// Preserve original order and indices. Only an uncertain COMMIT poisons a key
+// for this batch; confirmed failures may be retried by a subsequent row.
 func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow, tplID int64, groupID *int64, credType credential.Type, cfg domain.CodexImportConfig) []codexImportOutcome {
-	outcomes := make([]codexImportOutcome, 0, len(rows))
+	outcomes := make([]codexImportOutcome, len(rows))
+	type key struct{ email, accountID string }
+	var uncertain map[key]*repository.UnconfirmedAccountCommit
 	var change notify.Change
-	for _, row := range rows {
-		out, err := s.importCodexRow(ctx, row, tplID, groupID, credType, cfg)
-		out.Index = row.index
-		if err != nil {
-			out.Err = err
-			outcomes = append(outcomes, out)
+	for i, row := range rows {
+		k := key{row.email, row.accountID}
+		if lost := uncertain[k]; lost != nil {
+			outcomes[i] = codexImportOutcome{Index: row.index, Err: lost}
 			continue
 		}
-		outcomes = append(outcomes, out)
-		// 已提交的归属变更不依赖组查询成功，也不依赖调用者是否来自供应商面。
+		if ctx.Err() != nil {
+			outcomes[i] = codexImportOutcome{Index: row.index, Err: errors.New("请求已取消，本行未写入")}
+			continue
+		}
+		out, err := s.importCodexRow(ctx, row, tplID, groupID, credType, cfg)
+		out.Index, out.Err = row.index, err
+		outcomes[i] = out
+		if err != nil {
+			var lost *repository.UnconfirmedAccountCommit
+			if errors.As(err, &lost) {
+				if uncertain == nil {
+					uncertain = make(map[key]*repository.UnconfirmedAccountCommit)
+				}
+				uncertain[k] = lost
+				change.Templates, change.SupplierView = true, true
+			}
+			continue
+		}
 		change.SupplierView = change.SupplierView || out.supplierViewChanged
-		var gs []int64
+		if out.transferred {
+			change.Templates = true
+			continue
+		}
+		var groups []int64
 		if out.Imported {
 			if groupID != nil {
-				gs = []int64{*groupID}
+				groups = []int64{*groupID}
 			}
 		} else {
-			gs, err = s.store.GetAccountGroups(ctx, out.AccountID)
+			groups, err = s.store.GetAccountGroups(ctx, out.AccountID)
 			if err != nil {
-				s.log.Warn("codex import: account groups query failed", logx.Int64("account_id", out.AccountID), logx.Error(err))
+				s.log.Warn("codex import: account groups query failed")
+				change.Templates = true
+				continue
 			}
 		}
-		// BPS 探测即使无路由也必须拿到当前身份和主出口，重登只认实际分组。
-		if credType == credential.TypeBPS && len(gs) == 0 {
+		if credType == credential.TypeBPS && len(groups) == 0 {
 			change.Templates = true
 		}
-		change.Groups = append(change.Groups, gs...)
+		change.Groups = append(change.Groups, groups...)
 	}
 	if !change.IsEmpty() {
 		s.publishAccountChange(ctx, change, false)
@@ -378,82 +387,48 @@ func (s *Service) importCodexAccounts(ctx context.Context, rows []codexImportRow
 	return outcomes
 }
 
-// importCodexRow 单行导入（组合键查重 → imported/updated/跨类型行级 failed）。
-// 成功时返回账号 id/名称（新建行 id 取自事务内 CreateAccount，updated 行复用
-// 查重时读到的账号）——调用方不再需要额外回读。
+// Never follow a changed binding, and never expose an ID before the receipt.
 func (s *Service) importCodexRow(ctx context.Context, row codexImportRow, tplID int64, groupID *int64, credType credential.Type, cfg domain.CodexImportConfig) (codexImportOutcome, error) {
 	cur, err := s.store.FindAccountExtByCodexKey(ctx, row.email, row.accountID, credType)
 	if err != nil && !errors.Is(err, repository.ErrNotFound) {
-		return codexImportOutcome{}, err
+		return codexImportOutcome{}, errors.New("账号查询失败")
 	}
+	owner := derefInt64(cfg.SupplierUserID)
 	if cur != nil {
-		// 同一身份组内也不能跨类型写入。
 		if cur.CredentialType != credType {
-			return codexImportOutcome{}, conflictErr(fmt.Sprintf("凭据类型不匹配：已存在 %s 账号（codex_email=%q codex_account_id=%q）", cur.CredentialType, row.email, row.accountID))
+			return codexImportOutcome{}, conflictErr("凭据类型不匹配，本行未写入")
 		}
-		acc, err := s.store.GetAccount(ctx, cur.AccountID)
-		if err != nil {
-			return codexImportOutcome{}, err
-		}
-		// 非空归属是重导的前置条件，不是转属指令。并发转属会推进本次 CAS 的 C。
-		if cfg.SupplierUserID != nil && *cfg.SupplierUserID != acc.SupplierUserID {
+		if cfg.SupplierUserID != nil && owner != cur.SupplierUserID {
 			return codexImportOutcome{}, conflictErr("账号归属不匹配，本行未写入")
 		}
-		if err := s.updateCodexCredentials(ctx, acc, row, credType); err != nil {
-			return codexImportOutcome{}, err
-		}
-		return codexImportOutcome{AccountID: cur.AccountID, AccountName: acc.Name,
-			supplierViewChanged: acc.DeletedAt != nil && acc.SupplierUserID > 0}, nil
+		owner = cur.SupplierUserID
 	}
-	// 不存在 → imported：单行事务。直调 tx 版 repo 原始方法——不调
-	// service.CreateAccount（invalidate/publish 副作用面在事务回滚时已发）；
-	// 副作用批末一次（importCodexAccounts）。
-	var identity *domain.CodexIdentity
-	if credType != credential.TypeBPS {
-		id := NewCodexIdentity()
-		identity = &id
-	}
-	var created *domain.Account
-	err = s.store.WithTx(ctx, func(tx repository.TxStore) error {
-		initial := &domain.Account{
-			Name: row.email, TemplateID: tplID, Enabled: codexImportEnabled(cfg),
-			MaxConcurrency: row.maxConc, // 显式写缺省（25）——不依赖表默认 8
-			// 配置面（body 级）只作用于新建行。
-			UpstreamCostMultiplierBp: codexImportMultiplierBp(cfg),
-			CacheDomain:              codexImportCacheDomain(cfg),
-			SupplierUserID:           derefInt64(cfg.SupplierUserID),
+	var out codexImportOutcome
+	err = s.store.WithAccountTx(ctx, func(tx repository.TxStore) error {
+		if cur != nil && cur.DeletedAt == nil {
+			out.AccountID, out.AccountName = cur.AccountID, cur.Name
+			return tx.AdminReimportAccountExtCAS(ctx, row.accountExt(cur.AccountID, credType), cur.BindingVersion)
 		}
+		initial := &domain.Account{Name: row.email, TemplateID: tplID, Enabled: codexCreationEnabled(cfg, cur), MaxConcurrency: row.maxConc,
+			UpstreamCostMultiplierBp: codexImportMultiplierBp(cfg), CacheDomain: codexImportCacheDomain(cfg), SupplierUserID: owner}
 		if err := setCreationProxies(initial, cfg.ProxyID, cfg.ProxyIDs); err != nil {
 			return err
 		}
-		acc, err := tx.CreateAccount(ctx, initial)
-		if errors.Is(err, repository.ErrNotFound) {
-			return ErrNotFound // 登录授权期间初始绑定失效；不回显复核详情，不覆盖后续分组错误。
+		material := row.accountExt(0, credType)
+		if cur == nil && credType != credential.TypeBPS {
+			material.CodexIdentity = new(NewCodexIdentity())
 		}
+		created, err := tx.CreateBoundAccount(ctx, initial, material, groupID, cur)
 		if err != nil {
 			return err
 		}
-		created = acc
-		ext := row.accountExt(acc.ID, credType)
-		ext.CodexIdentity = identity
-		if _, err := tx.UpsertAccountExt(ctx, ext); err != nil {
-			return err
-		}
-		if groupID != nil {
-			if err := tx.SetAccountGroups(ctx, acc.ID, []int64{*groupID}); err != nil {
-				return err
-			}
-		}
+		out = codexImportOutcome{AccountID: created.ID, AccountName: created.Name, Imported: true, transferred: cur != nil, supplierViewChanged: created.SupplierUserID > 0}
 		return nil
 	})
 	if err != nil {
-		// 并发同键兜底（查重 check-then-act 窗口——跨请求并发导入同键）：事务内
-		// UpsertAccountExt 撞 (codex_email, codex_account_id) 唯一索引 → 整体回滚
-		// → 行级 failed（后到者失败，无孤儿）
 		return codexImportOutcome{}, importKeyConflictErr(err)
 	}
-	return codexImportOutcome{AccountID: created.ID, AccountName: created.Name, Imported: true,
-		supplierViewChanged: created.SupplierUserID > 0}, nil
+	return out, nil
 }
 
 // accountExt 统一新建与重导的凭据列及登录资料。安装位只在新建时另填。
@@ -473,25 +448,19 @@ func (row *codexImportRow) accountExt(accountID int64, credType credential.Type)
 	return ext
 }
 
-// 删除本身不推进 C，所以 C 和删除标记必须都来自首次读取；冲突由调用方重试。
-func (s *Service) updateCodexCredentials(ctx context.Context, acc *domain.Account, row codexImportRow, credType credential.Type) error {
-	return mapRepoErr(s.store.AdminReimportAccountExtCAS(ctx, row.accountExt(acc.ID, credType), acc.LifecycleRevision, acc.DeletedAt))
-}
-
-// importKeyConflictErr 唯一索引冲突 → 行级 failed 文案（并发同键兜底面；
-// 也覆盖**跨归属同组合键**：供应商面查重带作用域 ⇒ 他人归属的同键行查不到，
-// 落到 INSERT 撞全局唯一索引 ⇒ 23505）。0002 把唯一性拆成两条部分索引：
-// Codex（credential_type <> 'bps'）与 BPS 各自一条键，所以同一上游身份在
-// Codex/BPS 各一行不会撞；只有同组内重复或并发才会。
-// 文案**不得回显他人 id**：判据里只出现本次请求自带的 email/account_id（那是
-// 调用方自己的输入），归属与行 id 一律不出现——越域探针拿不到任何他人信息。
+// Only confirmed write preconditions are conflicts. The batch directly returns
+// Error() to callers, so neither storage details nor the other owner may escape.
 func importKeyConflictErr(err error) error {
-	if errors.Is(err, repository.ErrInvalidInput) {
-		return ErrInvalidInput // 不回显归属校验中的用户角色、状态等内部信息。
+	var lost *repository.UnconfirmedAccountCommit
+	if errors.As(err, &lost) {
+		return lost
 	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return conflictErr("键冲突：同 (codex_email, codex_account_id) 的同组账号已存在或并发导入，本行未写入")
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" && (pg.ConstraintName == "accountext_codex_email_codex_account_id" || pg.ConstraintName == "accountext_bps_email_account_id") {
+		return conflictErr("键冲突：同组账号已存在或并发导入，本行未写入")
 	}
-	return err
+	if errors.Is(err, repository.ErrConflict) {
+		return conflictErr("账号或绑定条件已变化，本行未写入")
+	}
+	return errors.New("账号写入失败")
 }

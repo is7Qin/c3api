@@ -141,6 +141,11 @@ func parseQuotaRecord(raw string) (quotaRecord, error) {
 	return r, nil
 }
 
+func validQuotaKey(key HealthKey, field string, failureEpoch int64) bool {
+	k, ok := parseHealthKey(field)
+	return ok && k == key && k.Quality == "*" && k.AccountID > 0 && k.IdentityRevision > 0 && failureEpoch > 0
+}
+
 // applyQuota never establishes an epoch. Even an initial report must prove it
 // was dispatched after the last account clear, using the synchronized origin.
 func (h *RuntimeHealth) applyQuota(ctx context.Context, c quotaChange) (quotaReceipt, error) {
@@ -148,7 +153,7 @@ func (h *RuntimeHealth) applyQuota(ctx context.Context, c quotaChange) (quotaRec
 		return quotaReceipt{}, errors.New("health: no redis")
 	}
 	field := c.Key.String()
-	if k, ok := parseHealthKey(field); !ok || k != c.Key || k.Quality != "*" || k.AccountID <= 0 || k.IdentityRevision <= 0 || c.FailureEpoch <= 0 {
+	if !validQuotaKey(c.Key, field, c.FailureEpoch) {
 		return quotaReceipt{}, errors.New("health: invalid quota identity")
 	}
 	var route string
@@ -223,6 +228,33 @@ func (h *RuntimeHealth) CompleteQuotaWindow(ctx context.Context, task QuotaTask,
 	return r.Stamp.gen, h.publishQuota(ctx, r)
 }
 
+// A restart can restore a full record, but a new counter namespace cannot
+// certify a reused version. Compare even completed fences, not only suspensions.
+func (row healthRow) quotaLost(q *quotaRecord, epoch healthEpoch) bool {
+	old := row.quota
+	return old != nil && (q == nil || q.Generation < old.Generation ||
+		(q.Generation == old.Generation && (*q != *old || row.origin.seen.token != epoch.token)))
+}
+
+// A newer local record is concurrent progress, not a rewind of this read.
+func (row healthRow) quotaAfter(stamp healthStamp) bool {
+	return row.quota != nil && row.origin.seen.healthEpoch == stamp.healthEpoch && row.quota.Generation > stamp.gen
+}
+
+func (v *healthView) quotaRetired(k HealthKey, generation int64) bool {
+	_, retired := v.quotaRetirement(k, generation)
+	return retired
+}
+
+func (v *healthView) quotaRetirement(k HealthKey, generation int64) (int64, bool) {
+	s := v.shards[uint8(k.AccountID)]
+	if s == nil || s.fenceEpoch != v.epoch {
+		return 0, false
+	}
+	gen := s.retired[k]
+	return gen, generation <= gen
+}
+
 // Unlike ordinary cooldowns, neither absence nor a lower version is expiry.
 // Return true for a missing/rewound observation, not for a concurrent receipt
 // newer than the batch. Only a complete matching record releases isolation.
@@ -232,7 +264,7 @@ func (e *healthEdit) mergeQuota(k HealthKey, q *quotaRecord, observed int64) boo
 		row.State = StateReady
 	}
 	if q != nil {
-		if s := e.shards[uint8(k.AccountID)]; s != nil && s.fenceEpoch == e.epoch && q.Generation <= s.retired[k] {
+		if e.quotaRetired(k, q.Generation) {
 			return false
 		}
 		if e.origin != nil && q.Generation <= e.origin.clears[k.AccountID] {
@@ -240,20 +272,17 @@ func (e *healthEdit) mergeQuota(k HealthKey, q *quotaRecord, observed int64) boo
 		}
 	}
 	if old := row.quota; old != nil {
-		current := row.origin.seen.healthEpoch == e.epoch
-		if current && old.Generation > observed {
+		if row.quotaAfter(healthStamp{e.epoch, observed}) {
 			return false
 		}
-		// A run may restart with a fully restored scalar and row. A new
-		// scalar, however, cannot certify a reused version of the old row.
-		if q == nil || q.Generation < old.Generation || (q.Generation == old.Generation && (*q != *old || row.origin.seen.token != e.epoch.token)) {
+		if row.quotaLost(q, e.epoch) {
 			if !row.isolated {
 				row.isolated = true
 				e.put(k, row)
 			}
 			return true
 		}
-		if current && *q == *old && !row.isolated {
+		if row.origin.seen.healthEpoch == e.epoch && *q == *old && !row.isolated {
 			return false
 		}
 	}

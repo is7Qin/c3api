@@ -276,7 +276,7 @@ func TestAccountExtValidation(t *testing.T) {
 	saved, err := svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexOAuthToken: new("at"), CodexOAuthRefreshToken: new("rt"), CodexOAuthExpiresAt: &exp,
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "at", *saved.CodexOAuthToken)
 	require.NotEmpty(t, saved.CodexIdentity.InstallationID, "首次写入自动生成 installation_id")
@@ -295,7 +295,7 @@ func TestAccountExtValidation(t *testing.T) {
 	// 后续写入缺省身份 → 沿用存量（持久复用，账号存在期间稳定）+ 缺省列清空
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeCodexOAuth, CodexOAuthToken: new("at2"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "at2", *saved.CodexOAuthToken)
 	require.Nil(t, saved.CodexOAuthRefreshToken, "缺省列 NULL 清空")
@@ -304,7 +304,7 @@ func TestAccountExtValidation(t *testing.T) {
 	// 类型一致性：oauth 模板账号挂 pat 行 → 400（父模板类型不一致）
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeCodexPAT, CodexIdentity: &domain.CodexIdentity{InstallationID: iid}, CodexPATKey: new("pat"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "oauth 模板账号 ext 行类型必须一致（pat 拒绝）")
 
 	// pat 账号：显式身份 + email（导入时人工/上游填写）→ 采用；随后缺省沿用。
@@ -312,13 +312,13 @@ func TestAccountExtValidation(t *testing.T) {
 		AccountID: accP.ID, CredentialType: credential.TypeCodexPAT,
 		CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
 		CodexEmail:    new("user@example.com"), CodexPATKey: new("pat"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, iid, saved.CodexIdentity.InstallationID)
 	require.Equal(t, "user@example.com", *saved.CodexEmail, "email roundtrip")
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accP.ID, CredentialType: credential.TypeCodexPAT, CodexPATKey: new("pat2"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, iid, saved.CodexIdentity.InstallationID, "显式提供后缺省沿用")
 	require.Nil(t, saved.CodexEmail, "未提供 email → NULL 清空（email 不在缺省沿用面）")
@@ -326,11 +326,11 @@ func TestAccountExtValidation(t *testing.T) {
 	// 列组约束
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: iid}, CodexPATKey: new("p"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "oauth 行 pat 列必须为空")
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accP.ID, CredentialType: credential.TypeCodexPAT, CodexIdentity: &domain.CodexIdentity{InstallationID: iid}, CodexOAuthToken: new("t"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "pat 行 oauth 列必须为空")
 
 	// 复查落库态：校验先于落库——被拒写入零残留（存量行不被改动）
@@ -344,7 +344,7 @@ func TestAccountExtValidation(t *testing.T) {
 	// oauth 最小完整性：三列全空 → 400（refresh/expires 可空——仅 token 已覆盖）
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "oauth 行至少 codex_oauth_token")
 
 	// 首写零残留：新账号被拒（列组违规）→ 无行落库（修复前 TryInsert
@@ -353,7 +353,7 @@ func TestAccountExtValidation(t *testing.T) {
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accBad.ID, CredentialType: credential.TypeCodexPAT,
 		CodexPATKey: new("leaked-pat"), CodexOAuthToken: new("t"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "pat 行 oauth 列必须为空")
 	_, err = svc.GetAccountExt(ctx, accBad.ID)
 	require.ErrorIs(t, err, ErrNotFound, "被拒凭据零残留——校验失败不得落库")
@@ -363,7 +363,7 @@ func TestAccountExtValidation(t *testing.T) {
 	accP2 := seedExtAccount(t, svc, tplP.ID)
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accP2.ID, CredentialType: credential.TypeCodexPAT, CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "pat 行必须 codex_pat_key")
 	_, err = svc.GetAccountExt(ctx, accP2.ID)
 	require.ErrorIs(t, err, ErrNotFound, "pat 空 key 被拒 → 零残留")
@@ -372,13 +372,13 @@ func TestAccountExtValidation(t *testing.T) {
 	// 行 → 400（父模板类型不一致）
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accO.ID, CredentialType: credential.TypeResponsesSpecial, CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "账号 ext 不接受 special 类型")
 	apiTpl := seedExtTemplate(t, svc, "t-key", credential.TypeAPIKey, domain.FormatOpenAIChat)
 	accKey := seedExtAccount(t, svc, apiTpl.ID)
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accKey.ID, CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "api_key 模板账号不允许 codex ext 行")
 
 	// email 清空往返：提供 → 写入；未提供 → NULL 清空（全列更新含
@@ -386,12 +386,12 @@ func TestAccountExtValidation(t *testing.T) {
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accP.ID, CredentialType: credential.TypeCodexPAT, CodexPATKey: new("pat3"),
 		CodexEmail: new("again@example.com"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "again@example.com", *saved.CodexEmail, "提供 email → 写入")
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: accP.ID, CredentialType: credential.TypeCodexPAT, CodexPATKey: new("pat3"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Nil(t, saved.CodexEmail, "未提供 email → NULL 清空（不再持久复用）")
 	got, err = svc.GetAccountExt(ctx, accP.ID)
@@ -401,7 +401,7 @@ func TestAccountExtValidation(t *testing.T) {
 	// 父账号缺失 → 404
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: 999, CredentialType: credential.TypeCodexOAuth, CodexIdentity: &domain.CodexIdentity{InstallationID: iid},
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrNotFound)
 	_, err = svc.GetAccountExt(ctx, 999)
 	require.ErrorIs(t, err, ErrNotFound)
@@ -425,9 +425,9 @@ func TestAccountExtNilIdentityRejected(t *testing.T) {
 	_, err := svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexOAuthToken: new("at2"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrInvalidInput, "存量身份缺失 + 请求缺省身份 → 400（loud 拒绝）")
-	got, err := svc.store.GetAccountExt(ctx, acc.ID)
+	got, err := svc.store.(*fakeStore).GetAccountExt(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Nil(t, got.CodexIdentity, "被拒写入不改动损坏行")
 	require.Equal(t, "at", *got.CodexOAuthToken)
@@ -436,7 +436,7 @@ func TestAccountExtNilIdentityRejected(t *testing.T) {
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexIdentity:   &domain.CodexIdentity{InstallationID: "11111111-2222-3333-4444-555555555555"},
 		CodexOAuthToken: new("at3"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "11111111-2222-3333-4444-555555555555", saved.CodexIdentity.InstallationID, "显式 installation 修复损坏行")
 }
@@ -454,14 +454,14 @@ func TestAccountExtIdentityInstallationOnly(t *testing.T) {
 	saved, err := svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexIdentity: &domain.CodexIdentity{InstallationID: "i-explicit"}, CodexOAuthToken: new("at"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "i-explicit", saved.CodexIdentity.InstallationID)
 
 	// 后续写入缺省 installation → 沿用存量
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth, CodexOAuthToken: new("at"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "i-explicit", saved.CodexIdentity.InstallationID, "缺省 → 沿用存量 installation")
 
@@ -469,7 +469,7 @@ func TestAccountExtIdentityInstallationOnly(t *testing.T) {
 	acc2 := seedExtAccount(t, svc, tpl.ID)
 	saved, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc2.ID, CredentialType: credential.TypeCodexOAuth, CodexOAuthToken: new("at"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, saved.CodexIdentity.InstallationID, "空 installation → 自动生成")
 	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
@@ -496,7 +496,7 @@ func TestAccountExtConcurrentFirstWrite(t *testing.T) {
 			results[i], errs[i] = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 				AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 				CodexOAuthToken: new("at"),
-			})
+			}, nil)
 		}(i)
 	}
 	wg.Wait()
@@ -569,7 +569,7 @@ func TestAccountExtConflictLoserAdoptsWinnerIdentity(t *testing.T) {
 				CodexOAuthToken: new("at"),
 				CodexIdentity:   &domain.CodexIdentity{InstallationID: fmt.Sprintf("inst-%d", i)},
 			}
-			results[i], errs[i] = svc.UpsertAccountExt(ctx, e)
+			results[i], errs[i] = svc.UpsertAccountExt(ctx, e, nil)
 		}(i)
 	}
 	wg.Wait()

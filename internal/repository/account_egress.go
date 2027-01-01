@@ -42,12 +42,17 @@ func lockBindingProxies(ctx context.Context, client *ent.Client, ids []int64) (m
 	return byID, nil
 }
 
+// 仅标记锁定行证实的绑定资格丢失。普通创建和批改保留原哨兵与文案。
+type lockedProxyRejection struct{ error }
+
+func (e lockedProxyRejection) Unwrap() error { return e.error }
+
 // resolveProxyWrite 用锁定行合并、校验，绝不把隐藏代理的 ID、归属或规格带进错误。
 // requested=nil 仅用于转属复核；显式空集合是清空可管理项。
 func resolveProxyWrite(scope domain.AccountScope, target int64, old, requested []int64, scalar bool, byID map[int64]*domain.Proxy) ([]int64, error) {
 	for _, id := range requested {
 		if p := byID[id]; p == nil || !scope.CanBindProxy(p.OwnerUID, target) {
-			return nil, ErrNotFound
+			return nil, lockedProxyRejection{ErrNotFound}
 		}
 	}
 	ids := old
@@ -84,7 +89,7 @@ func resolveProxyWrite(scope domain.AccountScope, target int64, old, requested [
 		}
 		key := p.EgressSpec().Key()
 		if seen[key] {
-			return nil, ErrInvalidInput
+			return nil, lockedProxyRejection{ErrInvalidInput}
 		}
 		seen[key] = true
 	}

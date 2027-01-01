@@ -99,7 +99,7 @@ var cReadWhitelist = map[string]string{
 	"internal/handler/account.go#PostAccountsIdRecover":               "前置条件：recover body 的 expected_revision（对 C）",
 	"internal/handler/convert.go#toAPIAccount":                        "回显：账号响应携带 C",
 	"internal/handler/convert.go#toAPIAccountView":                    "回显：账号视图携带 C",
-	"internal/repository/account_repo.go#CreateAccount":               "写入：创建时把入参 C 投影到行",
+	"internal/repository/account_repo.go#createAccountLocked":         "写入：创建时把入参 C 投影到行",
 	"internal/repository/batch.go#updateAccountsBatch":                "前置条件与回显：锁内复核单账号 If-Match，写后回传新 C",
 	"internal/repository/codex_write.go#lockAccountsForUpdate":        "前置条件：FOR UPDATE 同读账号 C，供写入前复核 If-Match",
 	"internal/repository/group_repo.go#CompileStalenessSnapshot":      "水位：MAX(lifecycle_revision) 是重编译触发量",
@@ -109,7 +109,13 @@ var cReadWhitelist = map[string]string{
 	"internal/service/account.go#PatchAccount":                        "前置条件：预检 If-Match 并传入仓储锁内复核（陈旧 → 412）",
 	"internal/service/account.go#UpdateAccountsBatch":                 "前置条件：批量写清空单账号 If-Match，不跨账号复用 C",
 	"internal/service/ext_codex.go#UpsertAccountExt":                  "前置条件：凭据写乐观重试环以 C 作活性守卫（幂等 PUT 不推进 K，故守卫不能用 K）",
-	"internal/service/ext_codex_import.go#updateCodexCredentials":     "前置条件：重导凭据及清软删共用首次读取的 C",
+
+	"internal/repository/account_binding.go#FindAccountExtByCodexKey":    "前置条件：首次绑定查询读取 C",
+	"internal/repository/account_binding.go#lockBindingAccount":          "前置条件：在同一作用域锁内比较首次观察的 C",
+	"internal/repository/account_binding.go#CreateBoundAccount":          "前置条件：新账号不携带旧 C",
+	"internal/repository/account_termination.go#ReadAccountTerminations": "前置条件：删除前后两次读取 C，以同一观察锁内复核",
+	"internal/repository/account_termination.go#retireAccountLinks":      "前置条件：交出绑定前仍须命中原 C",
+	"internal/repository/account_binding.go#AdminReimportAccountExtCAS":  "前置条件：存活重导使用首次绑定观察的 C",
 }
 
 // structFieldSpec 钉住承载身份/内容代际的结构体字段名：更名后的拼写必须在位，

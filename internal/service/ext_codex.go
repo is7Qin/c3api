@@ -116,12 +116,11 @@ func validateAccountExt(e *domain.AccountExt) error {
 	return nil
 }
 
-// GetAccountExt 账号 ext 行（编辑回显）。账号缺 id / 越域 / 无 ext 行 → 404。
+// GetAccountExt 账号 ext 行（编辑回显）。账号缺 id / 已删 / 越域 / 无 ext 行 → 404。
 //
 // **作用域边界（C1，spec §2.5）**：改用 scoped 单读 GetOwnedAccountExt——owner
 // 谓词 AND 进**同一条 SQL**，越域 ⇒ 0 行 ⇒ 404；不再「先 GetAccount 再无作用域
-// GetAccountExt」的两查询窗口（两次查询之间的转属 TOCTOU）。管理面（无作用域）
-// 语义不变（GetOwnedAccountExt 在 {Set:false} 时退化为按 account_id 单读）。
+// GetAccountExt」的两查询窗口（两次查询之间的转属 TOCTOU）。管理面同样要求存活。
 func (s *Service) GetAccountExt(ctx context.Context, accountID int64) (*domain.AccountExt, error) {
 	e, err := s.store.GetOwnedAccountExt(ctx, accountID)
 	if err != nil {
@@ -150,7 +149,8 @@ func fillIdentityDefaults(e *domain.AccountExt, cur *domain.AccountExt) {
 	}
 }
 
-// UpsertAccountExt 幂等写入账号 ext 行。账号缺 id / 越域 → 404。
+// UpsertAccountExt 幂等写入账号 ext 行。账号缺 id / 已删 / 越域 → 404。
+// deriveAccountID 可选，仅在合法请求缺 CodexAccountID 时尝试补全。
 // 类型一致性：ext 行 credential_type 必须与父行（账号所属模板）的
 // credential_type 一致（账号无独立类型列，类型继承自模板）——不一致 → 400。
 // 身份自动管理（持久身份现只含 installation_id）：无存量行 → NewCodexIdentity()
@@ -174,13 +174,13 @@ func fillIdentityDefaults(e *domain.AccountExt, cur *domain.AccountExt) {
 // 提交后即失效：ext 行是调度快照经 Selection.Ext 消费的 codex 凭据原料，
 // 成功写入后按账号写面统一失效面做组级定向重载 + NOTIFY（快照重载幂等：值
 // 相等即复用叶子，不打断在途计划，故无条件重载恒正确，无需按值判定）。
-func (s *Service) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error) {
+func (s *Service) UpsertAccountExt(ctx context.Context, e *domain.AccountExt, deriveAccountID func() string) (*domain.AccountExt, error) {
 	if e == nil {
 		return nil, ErrInvalidInput
 	}
-	acc, err := s.store.GetAccount(ctx, e.AccountID) // scoped 单读：越域/缺失 ⇒ 404
+	acc, err := s.liveAccount(ctx, e.AccountID)
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, err
 	}
 	expectedRevision := acc.LifecycleRevision
 	// 父模板类型 = 账号类型（账号无独立 credential_type 列）
@@ -228,6 +228,12 @@ func (s *Service) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*
 	if err := validateAccountExt(e); err != nil {
 		return nil, err
 	}
+	// PAT 派生可能访问上游。先验活父、归属和输入，再在锁和 CAS 重试之外至多调用一次。
+	if deriveAccountID != nil && (e.CodexAccountID == nil || *e.CodexAccountID == "") {
+		if id := deriveAccountID(); id != "" {
+			e.CodexAccountID = &id
+		}
+	}
 	// 围栏写：CAS revision 原子递增，首写插入与 ext 变更都在写事务内完成（账号
 	// 可见性在同一事务按作用域复核，越域 ⇒ 404，早于任何 ext 写入）。并发首写
 	// 参与者全部预读同一 revision，先 CAS 者胜出、其余 stale——败者重读最新
@@ -243,9 +249,9 @@ func (s *Service) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*
 		if !errors.Is(werr, repository.ErrConflict) {
 			return nil, mapRepoErr(werr)
 		}
-		fresh, gerr := s.store.GetAccount(ctx, e.AccountID)
+		fresh, gerr := s.liveAccount(ctx, e.AccountID)
 		if gerr != nil {
-			return nil, mapRepoErr(gerr)
+			return nil, gerr
 		}
 		if fresh.LifecycleRevision <= rev {
 			return nil, mapRepoErr(werr) // 围栏未推进：非并发首写竞态，conflict 原样上抛

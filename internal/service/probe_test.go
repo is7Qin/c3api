@@ -325,7 +325,7 @@ func TestProbeNoWrites(t *testing.T) {
 		_, _ = store.CreateAccount(context.Background(), &domain.Account{Name: "should-not-write"})
 	})
 	require.Panics(t, func() {
-		_ = store.DeleteAccount(context.Background(), acc.ID)
+		_ = store.WithAccountTx(context.Background(), func(repository.TxStore) error { return nil })
 	})
 }
 

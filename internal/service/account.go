@@ -187,6 +187,18 @@ func validateAccountGroupFilter(q inputmodel.ListQuery) error {
 	return nil
 }
 
+// liveAccount 是操作前置读。可见的历史行与不存在、越域同形；事务内仍须复核。
+func (s *Service) liveAccount(ctx context.Context, id int64) (*domain.Account, error) {
+	a, err := s.GetAccount(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if a.DeletedAt != nil {
+		return nil, fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
+	}
+	return a, nil
+}
+
 // PatchAccount 账号配置的**唯一写点**：三态补丁一次落库，无条件推进配置代际 C
 // （客户端 CAS 令牌）。身份字段（模板/base_url/upstream_key/有序出口）按值变更时另推进
 // 身份代际 K（由 repository 层判定并落库）。事务提交后统一失效：组级定向重载
@@ -206,9 +218,9 @@ func (s *Service) PatchAccount(ctx context.Context, id int64, p inputmodel.Accou
 	if err := validateAccountPatch(p); err != nil {
 		return nil, err
 	}
-	cur, err := s.store.GetAccount(ctx, id)
+	cur, err := s.liveAccount(ctx, id)
 	if err != nil {
-		return nil, mapRepoErr(err) // 缺 id → 404
+		return nil, err
 	}
 	if ifMatch != nil && *ifMatch != cur.LifecycleRevision {
 		return nil, ErrPreconditionFailed
@@ -316,16 +328,68 @@ func (s *Service) checkGroupsExist(ctx context.Context, ids []int64) error {
 }
 
 func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
-	// 删除前查旧组（删除后快照须移除该账号）。
-	gids, err := s.store.GetAccountGroups(ctx, id)
+	return s.deleteAccounts(ctx, []int64{id})
+}
+
+func (s *Service) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
+	return s.deleteAccounts(ctx, ids)
+}
+
+// DeletionQuotaReader returns only identities positively verified as unblocked.
+// A missing answer withholds automatic re-entry, never deletion itself.
+type DeletionQuotaReader interface {
+	UnblockedAtDeletion(ctx context.Context, keys []domain.DeletionQuotaKey) map[domain.DeletionQuotaKey]bool
+}
+
+func (s *Service) deleteAccounts(ctx context.Context, ids []int64) error {
+	if err := validateIDs(ids); err != nil {
+		return err
+	}
+	rows, err := s.store.ReadAccountTerminations(ctx, ids)
 	if err != nil {
-		s.log.Warn("account groups query failed", logx.Int64("account_id", id), logx.Error(err))
+		return mapRepoErr(err)
 	}
-	if err := mapRepoErr(s.store.DeleteAccount(ctx, id)); err != nil {
-		return err // 404 缺 id（与批量语义对齐）
+	// Read once before opening the transaction. TerminateAccounts rechecks the
+	// same observations under lock, including the identity before detaching it.
+	unblocked := s.deletionEvidence(ctx, rows)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	s.publishAccountChange(ctx, notify.Change{Groups: gids, Templates: len(gids) == 0, SupplierView: true}, false)
-	return nil
+	err = s.store.WithAccountTx(ctx, func(tx repository.TxStore) error {
+		return tx.TerminateAccounts(ctx, rows, unblocked)
+	})
+	var lost *repository.UnconfirmedAccountCommit
+	if err == nil || errors.As(err, &lost) {
+		s.publishAccountChange(ctx, notify.Change{Templates: true, SupplierView: true}, false)
+	}
+	return mapRepoErr(err)
+}
+
+func (s *Service) deletionEvidence(ctx context.Context, rows []repository.AccountTermination) map[domain.DeletionQuotaKey]bool {
+	if s.deletionQuota == nil {
+		return nil
+	}
+	var keys []domain.DeletionQuotaKey
+	for i := range rows {
+		key := rows[i].QuotaKey
+		if key.Fingerprint == "" {
+			continue
+		}
+		if keys == nil {
+			keys = make([]domain.DeletionQuotaKey, 0, len(rows)-i)
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	read, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	result := s.deletionQuota.UnblockedAtDeletion(read, keys)
+	if read.Err() != nil {
+		return nil
+	}
+	return result
 }
 
 // 旧组并集非空也可能夹有未编组账号，不能让它的资源失效被其它行吞掉。
@@ -341,18 +405,6 @@ func (s *Service) accountBatchGroups(ctx context.Context, ids []int64) (gids []i
 	return gids, ungrouped
 }
 
-func (s *Service) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
-	if err := validateIDs(ids); err != nil {
-		return err
-	}
-	gids, ungrouped := s.accountBatchGroups(ctx, ids)
-	if err := mapRepoErr(s.store.DeleteAccountsBatch(ctx, ids)); err != nil {
-		return err
-	}
-	s.publishAccountChange(ctx, notify.Change{Groups: gids, Templates: ungrouped, SupplierView: true}, false)
-	return nil
-}
-
 // UpdateAccountsBatch 批量账号配置写入：单事务全成或全败，返回每账号的新配置
 // 代际（客户端下一次读-改-写令牌）与真实变更集。
 func (s *Service) UpdateAccountsBatch(ctx context.Context, ids []int64, p inputmodel.AccountPatch) ([]repository.AccountWriteResult, error) {
@@ -365,9 +417,9 @@ func (s *Service) UpdateAccountsBatch(ctx context.Context, ids []int64, p inputm
 	// 同一补丁对各账号的实际出口、目标归属可能不同；逐行预检，写事务内以锁定行复核。
 	if p.ProxyID != nil || p.ProxyIDs != nil || p.SupplierUserID != nil {
 		for _, id := range ids {
-			cur, err := s.store.GetAccount(ctx, id)
+			cur, err := s.liveAccount(ctx, id)
 			if err != nil {
-				return nil, mapRepoErr(err) // 缺 id/越域 → 404（整批不落）
+				return nil, err // 缺 id/越域/已删 → 404（整批不落）
 			}
 			if err := s.checkAccountProxies(ctx, cur, p); err != nil {
 				return nil, err

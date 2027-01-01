@@ -375,11 +375,24 @@ func (f *fakeStore) GetAccount(ctx context.Context, id int64) (*domain.Account, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.usageCredReads++
+	return f.accountView(ctx, id)
+}
+
+func fakeLiveAccount(ctx context.Context, a *domain.Account) bool {
+	return a != nil && a.DeletedAt == nil && domain.AccountScopeFrom(ctx).MatchesOwner(a.SupplierUserID)
+}
+
+func (f *fakeStore) accountView(ctx context.Context, id int64) (*domain.Account, error) {
 	a, ok := f.accs[id]
-	if !ok {
+	if !ok || !domain.AccountScopeFrom(ctx).MatchesOwner(a.SupplierUserID) {
 		return nil, missingErr(id)
 	}
-	return accountClone(a), nil
+	c := accountClone(a)
+	if c.DeletedAt != nil {
+		c.UpstreamKey, c.Ext = "", nil
+		_ = c.SetProxyIDs(nil)
+	}
+	return c, nil
 }
 
 // GetAccountWithTemplate 探测组装面镜像：账号 + 模板 + 已按 ctx scope 展开的
@@ -388,15 +401,11 @@ func (f *fakeStore) GetAccount(ctx context.Context, id int64) (*domain.Account, 
 func (f *fakeStore) GetAccountWithTemplate(ctx context.Context, id int64) (*domain.Account, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	a, ok := f.accs[id]
-	if !ok {
-		return nil, missingErr(id)
+	c, err := f.accountView(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	if scope := domain.AccountScopeFrom(ctx); scope.Set && !scope.MatchesOwner(a.SupplierUserID) {
-		return nil, missingErr(id)
-	}
-	c := accountClone(a)
-	if tpl, ok := f.tpls[a.TemplateID]; ok {
+	if tpl, ok := f.tpls[c.TemplateID]; ok {
 		tc := *tpl
 		c.Template = &tc
 	}
@@ -539,7 +548,7 @@ func (f *fakeStore) FailAccountCAS(ctx context.Context, id int64, expectedRevisi
 	}
 	// 与生产同语义：guard 身份代际 K，被推进的是配置代际 C（相对自增）。
 	// 以 C 为 guard、把 expected 绝对写回 C 会让夹具在 C != K 时掩盖真实缺陷。
-	if cur.IdentityRevision != expectedRevision {
+	if !fakeLiveAccount(ctx, cur) || cur.IdentityRevision != expectedRevision {
 		return fmt.Errorf("%w: id=%d expected identity revision %d stale", repository.ErrStaleIdentityRevision, id, expectedRevision)
 	}
 	// 与生产同语义：已失效 → 幂等 no-op（不推 C、不二次改写失败字段）。
@@ -558,8 +567,8 @@ func (f *fakeStore) FailAccountCAS(ctx context.Context, id int64, expectedRevisi
 func (f *fakeStore) RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cur, ok := f.accs[id]
-	if !ok {
+	cur := f.accs[id]
+	if !fakeLiveAccount(ctx, cur) {
 		return missingErr(id)
 	}
 	if cur.LifecycleRevision != expectedRevision {
@@ -572,14 +581,20 @@ func (f *fakeStore) RecoverAccountCAS(ctx context.Context, id int64, expectedRev
 	return nil
 }
 
-func (f *fakeStore) DeleteAccount(ctx context.Context, id int64) error {
+func fakeTermination(b repotest.Binding, tpl int64) repository.AccountTermination {
+	return repository.AccountTermination{BindingVersion: repository.BindingVersion(b.BindingVersion), TemplateID: tpl,
+		CredentialType: b.CredentialType, Enabled: b.Enabled, Failed: b.Failed, FailureSource: b.FailureSource}
+}
+
+func (f *fakeStore) ReadAccountTerminations(ctx context.Context, ids []int64) ([]repository.AccountTermination, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.accs[id]; !ok {
-		return missingErr(id)
-	}
-	delete(f.accs, id)
-	return nil
+	return repotest.ReadTerminations(ctx, f.accs, f.accExts, ids, fakeTermination)
+}
+
+func (t *fakeTx) TerminateAccounts(ctx context.Context, rows []repository.AccountTermination, _ map[domain.DeletionQuotaKey]bool) error {
+	return repotest.TerminateAccounts(ctx, repotest.BindingTx{Accounts: t.accs, Exts: t.accExts, Membership: t.accGroups}, rows,
+		func(a repository.AccountTermination) int64 { return a.AccountID }, fakeTermination)
 }
 
 func (f *fakeStore) CreateGroup(ctx context.Context, g *domain.Group) (*domain.Group, error) {
@@ -651,6 +666,9 @@ func (f *fakeStore) DeleteGroup(ctx context.Context, id int64) error {
 func (f *fakeStore) SetAccountGroups(ctx context.Context, accountID int64, groupIDs []int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !fakeLiveAccount(ctx, f.accs[accountID]) {
+		return missingErr(accountID)
+	}
 	f.accGroups[accountID] = slices.Clone(groupIDs)
 	return nil
 }
@@ -658,7 +676,10 @@ func (f *fakeStore) SetAccountGroups(ctx context.Context, accountID int64, group
 func (f *fakeStore) GetAccountGroups(ctx context.Context, accountID int64) ([]int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.accGroups[accountID]), nil
+	if !fakeLiveAccount(ctx, f.accs[accountID]) {
+		return []int64{}, nil
+	}
+	return append([]int64{}, f.accGroups[accountID]...), nil
 }
 
 // LoadGroupAccounts 单组账号（删组校验用；镜像真实 repo：已删账号过滤）。
@@ -732,20 +753,6 @@ func (f *fakeStore) UpdateTemplatesBatch(ctx context.Context, ids []int64, p rep
 	return nil
 }
 
-func (f *fakeStore) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, id := range ids {
-		if _, ok := f.accs[id]; !ok {
-			return fmt.Errorf("%w: id=%d missing", repository.ErrNotFound, id)
-		}
-	}
-	for _, id := range ids {
-		delete(f.accs, id)
-	}
-	return nil
-}
-
 func (f *fakeStore) UpdateAccountsBatch(ctx context.Context, ids []int64, p repository.AccountPatch) ([]repository.AccountWriteResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -758,8 +765,8 @@ func (f *fakeStore) UpdateAccountsBatch(ctx context.Context, ids []int64, p repo
 		}
 	}
 	for _, id := range ids {
-		account, ok := f.accs[id]
-		if !ok {
+		account := f.accs[id]
+		if !fakeLiveAccount(ctx, account) {
 			return nil, fmt.Errorf("%w: id=%d missing", repository.ErrNotFound, id)
 		}
 		templateID := account.TemplateID
@@ -2454,25 +2461,23 @@ func (t *fakeTx) SetAccountGroups(ctx context.Context, accountID int64, groupIDs
 			return fmt.Errorf("%w: id=%d missing", repository.ErrNotFound, gid)
 		}
 	}
-	if _, ok := t.accs[accountID]; !ok {
+	if !fakeLiveAccount(ctx, t.accs[accountID]) {
 		return missingErr(accountID)
 	}
 	t.accGroups[accountID] = slices.Clone(groupIDs)
 	return nil
 }
 
-// UpsertAccountExt 幂等写入（镜像 fakeStore 语义；upsertErr 注入回滚测试）。
-func (t *fakeTx) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error) {
-	if t.upsertErr != nil {
-		return nil, t.upsertErr
-	}
-	c := *e
-	t.accExts[e.AccountID] = &c
-	return &c, nil
+func (t *fakeTx) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, v repository.BindingVersion) error {
+	return repotest.ReimportAccountExtCAS(ctx, t.accs, t.accExts, e, repotest.BindingVersion(v))
 }
 
-func (t *fakeTx) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
-	return findFakeCodexExt(t.accExts, codexEmail, codexAccountID, credType)
+func (t *fakeTx) CreateBoundAccount(ctx context.Context, a *domain.Account, material *domain.AccountExt, gid *int64, previous *repository.AccountBinding) (*domain.Account, error) {
+	return repotest.CreateBoundAccount(ctx, repotest.BindingTx{
+		Accounts: t.accs, Exts: t.accExts, Membership: t.accGroups, Groups: t.groups,
+		CreateAccount: t.CreateAccount, SetAccountGroups: t.SetAccountGroups,
+		InvalidInput: repository.ErrInvalidInput, UpsertErr: t.upsertErr,
+	}, a, material, gid, previous, fakeBinding)
 }
 
 func (t *fakeTx) DeletePriceVariantsByModel(_ context.Context, model string) error {
@@ -2539,6 +2544,9 @@ func (f *fakeStore) GetTemplateExt(ctx context.Context, templateID int64) (*doma
 func (f *fakeStore) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) (*domain.AccountExt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !fakeLiveAccount(ctx, f.accs[e.AccountID]) {
+		return nil, missingErr(e.AccountID)
+	}
 	c := *e
 	f.accExts[e.AccountID] = &c
 	return &c, nil
@@ -2549,6 +2557,9 @@ func (f *fakeStore) UpsertAccountExt(ctx context.Context, e *domain.AccountExt) 
 func (f *fakeStore) TryInsertAccountExt(ctx context.Context, e *domain.AccountExt) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !fakeLiveAccount(ctx, f.accs[e.AccountID]) {
+		return false, missingErr(e.AccountID)
+	}
 	if _, ok := f.accExts[e.AccountID]; ok {
 		return false, nil
 	}
@@ -2571,22 +2582,19 @@ func (f *fakeStore) GetAccountExt(ctx context.Context, accountID int64) (*domain
 	return &c, nil
 }
 
-// GetOwnedAccountExt 作用域内 ext 单读镜像：管理面（无作用域）⇒ 同 GetAccountExt；
+// GetOwnedAccountExt 作用域内 ext 单读镜像：两面均要求父行存活；
 // 供应商面（scope.Set）⇒ 归属不符一律 ErrNotFound（与真实 repo 的 owner 谓词同语义
 // ——谓词读 ctx，fake 同源读 ctx）。
 func (f *fakeStore) GetOwnedAccountExt(ctx context.Context, accountID int64) (*domain.AccountExt, error) {
 	f.mu.Lock()
 	f.usageCredReads++
-	scope := domain.AccountScopeFrom(ctx)
 	defer f.mu.Unlock()
-	if scope.Set {
-		a, ok := f.accs[accountID]
-		if !ok || a.DeletedAt != nil || !scope.MatchesOwner(a.SupplierUserID) {
-			return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID)
-		}
-	}
 	if err, ok := f.accExtErr[accountID]; ok {
 		return nil, err // 注入非 ErrNotFound 故障（store 故障隔离测试）
+	}
+	a := f.accs[accountID]
+	if !fakeLiveAccount(ctx, a) {
+		return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID)
 	}
 	e, ok := f.accExts[accountID]
 	if !ok {
@@ -2601,24 +2609,17 @@ func (f *fakeStore) GetOwnedAccountExt(ctx context.Context, accountID int64) (*d
 func (f *fakeStore) GetOwnedAccountCredential(ctx context.Context, accountID int64) (*domain.AccountCredential, error) {
 	f.mu.Lock()
 	f.usageCredReads++
-	scope := domain.AccountScopeFrom(ctx)
 	defer f.mu.Unlock()
-	if scope.Set {
-		a, ok := f.accs[accountID]
-		if !ok || a.DeletedAt != nil || !scope.MatchesOwner(a.SupplierUserID) {
-			return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID)
-		}
-	}
 	if err, ok := f.accExtErr[accountID]; ok {
 		return nil, err
+	}
+	a := f.accs[accountID]
+	if !fakeLiveAccount(ctx, a) {
+		return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID)
 	}
 	e, ok := f.accExts[accountID]
 	if !ok {
 		return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID)
-	}
-	a, ok := f.accs[accountID]
-	if !ok {
-		return nil, fmt.Errorf("%w: account_id=%d missing", repository.ErrNotFound, accountID) // JOIN 无行
 	}
 	c := *e
 	cred := domain.CredentialFromExt(&c)
@@ -2636,70 +2637,37 @@ func (f *fakeStore) FindMissingOwnedAccountID(ctx context.Context, ids []int64) 
 	}
 	for _, id := range ids {
 		a, ok := f.accs[id]
-		if !ok || a.DeletedAt != nil || !scope.MatchesOwner(a.SupplierUserID) {
+		if !ok || !scope.MatchesOwner(a.SupplierUserID) {
 			return id, true, nil
 		}
 	}
 	return 0, false, nil
 }
 
-// FindAccountExtByCodexKey 组合幂等键查重（批量导入；镜像真实 repo
-// 双条件 AND——缺行 → ErrNotFound）。
-func (f *fakeStore) FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
+func (f *fakeStore) FindAccountExtByCodexKey(ctx context.Context, email, subject string, typ credential.Type) (*repository.AccountBinding, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return findFakeCodexExt(f.accExts, codexEmail, codexAccountID, credType)
+	b, err := repotest.FindBinding(ctx, f.accs, f.accExts, email, subject, typ)
+	if err != nil {
+		return nil, err
+	}
+	return fakeBinding(b), nil
 }
 
-// findFakeCodexExt 镜像真实 repo 的身份组收窄：同组内优先同类型行，否则组内
-// 最早行（调用方据此判跨类型冲突）；组外行（例如同一 ChatGPT 账号的 BPS 行）
-// 不参与 Codex 查重。
-func findFakeCodexExt(exts map[int64]*domain.AccountExt, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error) {
-	group := credType.IdentityGroup()
-	inGroup := func(t credential.Type) bool {
-		for _, g := range group {
-			if g == t {
-				return true
-			}
-		}
-		return false
-	}
-	var bestSame, bestAny *domain.AccountExt
-	for _, e := range exts {
-		if e.CodexEmail == nil || *e.CodexEmail != codexEmail ||
-			e.CodexAccountID == nil || *e.CodexAccountID != codexAccountID ||
-			!inGroup(e.CredentialType) {
-			continue
-		}
-		if bestAny == nil || e.AccountID < bestAny.AccountID {
-			bestAny = e
-		}
-		if e.CredentialType == credType && (bestSame == nil || e.AccountID < bestSame.AccountID) {
-			bestSame = e
-		}
-	}
-	pick := bestSame
-	if pick == nil {
-		pick = bestAny
-	}
-	if pick == nil {
-		return nil, fmt.Errorf("%w: codex_email=%q codex_account_id=%q missing", repository.ErrNotFound, codexEmail, codexAccountID)
-	}
-	c := *pick
-	return &c, nil
+func fakeBinding(b repotest.Binding) *repository.AccountBinding {
+	return &repository.AccountBinding{BindingVersion: repository.BindingVersion(b.BindingVersion), CredentialType: b.CredentialType,
+		Name: b.Name, DeletedAt: b.DeletedAt, Enabled: b.Enabled, Failed: b.Failed, FailureSource: b.FailureSource}
 }
 
-func (f *fakeStore) AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return repotest.ReimportAccountExtCAS(ctx, f.accs, f.accExts, e, expectedRevision, deletedAt)
+func (f *fakeStore) WithAccountTx(ctx context.Context, fn func(repository.TxStore) error) error {
+	return f.WithTx(ctx, fn)
 }
 
 func (f *fakeStore) AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	acc, ok := f.accs[e.AccountID]
-	if !ok {
+	acc := f.accs[e.AccountID]
+	if !fakeLiveAccount(ctx, acc) {
 		return nil, missingErr(e.AccountID)
 	}
 	if acc.LifecycleRevision != expectedRevision {

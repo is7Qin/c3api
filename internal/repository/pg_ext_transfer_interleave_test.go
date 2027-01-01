@@ -9,7 +9,7 @@ package repository_test
 //   - GetOwnedAccountExt：owner 判定与 ext 读取必须落在**同一条 SQL**（旧实现先
 //     执行 accounts owner id 集、再以物化旧 id 集独立查 ext，两条语句之间转属即
 //     读到他人凭据）。
-//   - FindAccountExtByCodexKey（组合键查重，经 accountExtQuery）：同上。
+//   - FindAccountExtByCodexKey（组合键查重，经一次有作用域的 JOIN）：同上。
 //   - TryInsertAccountExt：owner 判定与 INSERT 必须落在**同一 owner 行锁边界**内
 //     （旧实现无锁 Exist 通过后转属并提交，随后 INSERT 不复核 owner）。
 //
@@ -167,7 +167,7 @@ func TestPGExtOwnedReadTransferBarrier(t *testing.T) {
 	require.Equal(t, "owner-pat", *mgr.CodexPATKey)
 }
 
-// TestPGExtCodexKeyTransferBarrier 在 accountExtQuery 的 ext 查询边界打转属屏障：
+// TestPGExtCodexKeyTransferBarrier 在绑定查询边界打转属屏障：
 // 组合键查重在转属交错下必须 ErrNotFound（不得按旧 id 集命中他人行）。
 func TestPGExtCodexKeyTransferBarrier(t *testing.T) {
 	repos := newPGReposShared(t)
@@ -186,7 +186,7 @@ func TestPGExtCodexKeyTransferBarrier(t *testing.T) {
 
 	var (
 		wg  sync.WaitGroup
-		got *domain.AccountExt
+		got *repository.AccountBinding
 		err error
 	)
 	wg.Go(func() {

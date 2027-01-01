@@ -234,17 +234,21 @@ func (o *QuotaOrigin) observed(id int64) int64 { return max(o.seen.gen, o.clears
 // A rejected CAS alone is not a recovery: a lost watermark or a counter
 // rewind can also reject it. Require positive coverage in the published view.
 func (p *pendingQuota) covered(v *healthView, row healthRow, now int64) bool {
+	return p.coveredBy(v.epoch, v.origin.clears[p.Key.AccountID], row, now)
+}
+
+func (p *pendingQuota) coveredBy(epoch healthEpoch, clear int64, row healthRow, now int64) bool {
 	o := p.Origin
 	seen := o.observed(p.Key.AccountID)
 	// A successful sweep proves clears in this token even across Redis runs.
-	if clear := v.origin.clears[p.Key.AccountID]; clear != 0 && (v.epoch.token != o.seen.token || clear > seen) {
+	if clear != 0 && (epoch.token != o.seen.token || clear > seen) {
 		return true
 	}
 	q := row.quota
-	if q == nil || row.isolated || q.FailureEpoch != p.FailureEpoch || row.origin.seen.healthEpoch != v.epoch {
+	if q == nil || row.isolated || q.FailureEpoch != p.FailureEpoch || row.origin.seen.healthEpoch != epoch {
 		return false
 	}
-	if v.epoch.token != o.seen.token {
+	if epoch.token != o.seen.token {
 		// Counters cannot be compared across tokens. Require a verified completion fence.
 		return q.Cleared != 0
 	}

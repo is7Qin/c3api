@@ -66,7 +66,9 @@ func TestSIWCLoginPgReloginKeepsInstallation(t *testing.T) {
 	require.True(t, res.Imported, "首次登录 = 新建")
 	accountID := res.AccountID
 
-	ext, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "siwc-pg@example.com", "sub-pg", credential.TypeSIWC)
+	binding, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "siwc-pg@example.com", "sub-pg", credential.TypeSIWC)
+	require.NoError(t, err)
+	ext, err := repos.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, accountID, ext.AccountID)
 	require.Equal(t, credential.TypeSIWC, ext.CredentialType)

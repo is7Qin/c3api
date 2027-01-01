@@ -116,6 +116,9 @@ func (h *AdminAPI) GetAccountsId(w http.ResponseWriter, r *http.Request, id int6
 		return
 	}
 	out := toAPIAccount(domain.AccountScopeFrom(r.Context()), acc)
+	if acc.DeletedAt != nil {
+		out.UpstreamKey = nil // 历史详情省略编辑字段，而非回显一个可写的空串。
+	}
 	out.Health = toAPIAccountHealth(h.svc.GetAccountHealth(id))
 	httpface.WriteJSON(w, http.StatusOK, out)
 }

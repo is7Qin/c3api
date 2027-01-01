@@ -54,7 +54,7 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 
 	// 2) 管理面 OAuth 轮转，凭据面**逐值相同**（幂等重写）：只推进 C。
 	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-sdk"), new("rt-sdk")
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, ext, 1))
 	idem, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), idem.LifecycleRevision, "admin write always advances C")
@@ -62,7 +62,7 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 
 	// 3) 管理面 OAuth 轮转，token 真的换了：C 与 K 同时推进。
 	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-rotated"), new("rt-rotated")
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 2, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, ext, 2))
 	rotated, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), rotated.LifecycleRevision)
@@ -100,12 +100,12 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	patExt, err := repos.AccountExts.GetAccountExt(ctx, pat.ID)
 	require.NoError(t, err)
 	patExt.CodexPATKey = new("pat-1")
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, patExt, 1, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, patExt, 1))
 	afterPAT, err := repos.Accounts.GetAccount(ctx, pat.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), afterPAT.LifecycleRevision)
 	require.Equal(t, int64(2), afterPAT.IdentityRevision)
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, patExt, 2, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, patExt, 2))
 	afterPATSame, err := repos.Accounts.GetAccount(ctx, pat.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(3), afterPATSame.LifecycleRevision)
@@ -120,7 +120,7 @@ func TestPGAdminCredentialWriteAdvancesIdentityOnlyOnValueChange(t *testing.T) {
 	//    上游鉴权有效性，不是"无消费者"的展示字段。
 	expires := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	ext.CodexOAuthExpiresAt = &expires
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 5, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, ext, 5))
 	afterExpiry, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(6), afterExpiry.LifecycleRevision)
@@ -146,8 +146,10 @@ func TestWriteOAuthRotationCASWaitsForReimportPG(t *testing.T) {
 			rotationWrite(acc.ID, k, *ext.CodexOAuthToken, *ext.CodexOAuthToken, *ext.CodexOAuthRefreshToken, nil))
 	}
 	done := make(chan error, 1)
-	err := r.WithTx(ctx, func(tx repository.TxStore) error {
-		if err := tx.(*repository.Repository).AdminReimportAccountExtCAS(ctx, ext, acc.LifecycleRevision, nil); err != nil {
+	seen, err := r.FindAccountExtByCodexKey(ctx, *ext.CodexEmail, *ext.CodexAccountID, ext.CredentialType)
+	require.NoError(t, err)
+	err = r.WithAccountTx(ctx, func(tx repository.TxStore) error {
+		if err := tx.AdminReimportAccountExtCAS(ctx, ext, seen.BindingVersion); err != nil {
 			return err
 		}
 		go func() { done <- rotate(acc.IdentityRevision) }()
@@ -197,7 +199,7 @@ func TestPGReimportAccountCASExpiryPrecision(t *testing.T) {
 		{nil, nil, 0},
 	} {
 		ext.CodexOAuthExpiresAt = tc.input
-		require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, acc.LifecycleRevision, nil))
+		require.NoError(t, reimportLivePG(t, ctx, repos, ext, acc.LifecycleRevision))
 		got, err := repos.AccountExts.GetAccountExt(ctx, acc.ID)
 		require.NoError(t, err)
 		if tc.stored == nil {
@@ -210,7 +212,8 @@ func TestPGReimportAccountCASExpiryPrecision(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, acc.LifecycleRevision+1, after.LifecycleRevision, "step %d", i)
 		require.Equal(t, acc.IdentityRevision+tc.delta, after.IdentityRevision, "step %d", i)
-		require.NoError(t, repotest.ReimportAccountExtCAS(ctx, accs, exts, ext, acc.LifecycleRevision, nil))
+		v := repotest.BindingVersion{BindingID: acc.ID, AccountID: acc.ID, SupplierUserID: acc.SupplierUserID, LifecycleRevision: acc.LifecycleRevision}
+		require.NoError(t, repotest.ReimportAccountExtCAS(ctx, accs, exts, ext, v))
 		require.Equal(t, after.IdentityRevision, accs[acc.ID].IdentityRevision, "step %d", i)
 		stored := exts[acc.ID].CodexOAuthExpiresAt
 		if tc.stored == nil {
@@ -232,7 +235,7 @@ func TestPGAdminCredentialWriteVoidsOldIdentityVerdict(t *testing.T) {
 	acc, ext := seedCodexAccountWithExt(t, repos, "ext-void")
 
 	ext.CodexOAuthToken, ext.CodexOAuthRefreshToken = new("tok-2"), new("rt-2")
-	require.NoError(t, repos.AccountExts.AdminReimportAccountExtCAS(ctx, ext, 1, nil))
+	require.NoError(t, reimportLivePG(t, ctx, repos, ext, 1))
 	fresh, err := repos.Accounts.GetAccount(ctx, acc.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), fresh.IdentityRevision)

@@ -25,8 +25,8 @@ import (
 //     SetAccountGroups 分组归属边缘写（创建与导入事务经此归属）。
 //   - 运行时动词（豁免：不推进身份代际）：FailAccountCAS 与 RecoverAccountCAS
 //     是失效与恢复的围栏动词；SetAccountFailed 是降级路径，同样推进失效代际。
-//   - 软删除 DeleteAccount 与 DeleteAccountsBatch 只写删除标记，不推进代际；
-//     清标记只允许走 AccountExtRepo 的同键重导命令。
+//   - DeleteAccount 与 DeleteAccountsBatch 委托同一 TerminateAccounts 命令，
+//     C+1，解绑才 K+1；导入不能清标记，须通过 CreateBoundAccount 转交。
 //   - 其余四项是读。
 var allowedAccountRepoMethods = []string{
 	"CreateAccount",
@@ -52,6 +52,7 @@ var repositoryAccountSurface = []string{
 	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
 	"CreateAccount",
+	"CreateBoundAccount",
 	"CreatePaymentAccount",
 	"DeleteAccount",
 	"DeleteAccountsBatch",
@@ -69,13 +70,16 @@ var repositoryAccountSurface = []string{
 	"ListAccounts",
 	"ListPaymentAccounts",
 	"LoadGroupAccounts",
+	"ReadAccountTerminations",
 	"RecoverAccountCAS",
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
+	"TerminateAccounts",
 	"TryInsertAccountExt",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
+	"WithAccountTx",
 }
 
 // allowedRepositoryAccountWrites 是门面上账号域写方法的显式允许集。
@@ -85,6 +89,7 @@ var allowedRepositoryAccountWrites = []string{
 	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
 	"CreateAccount",
+	"CreateBoundAccount",
 	"CreatePaymentAccount",
 	"DeleteAccount",
 	"DeleteAccountsBatch",
@@ -92,10 +97,12 @@ var allowedRepositoryAccountWrites = []string{
 	"RecoverAccountCAS",
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
+	"TerminateAccounts",
 	"TryInsertAccountExt",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
+	"WithAccountTx",
 }
 
 // allowedRepositoryAccountReads 是门面上账号域读方法的显式允许集。
@@ -114,6 +121,7 @@ var allowedRepositoryAccountReads = []string{
 	"ListAccounts",
 	"ListPaymentAccounts",
 	"LoadGroupAccounts",
+	"ReadAccountTerminations",
 }
 
 // downstreamStoreInterfaces 是投给调度器与适配层的持久化接口的显式允许集。
@@ -142,14 +150,17 @@ var managementWriteVerbs = []string{
 	"AdminReimportAccountExtCAS",
 	"AdminUpsertAccountExtCAS",
 	"CreateAccount",
+	"CreateBoundAccount",
 	"DeleteAccount",
 	"DeleteAccountsBatch",
 	"SetAccountGroups",
 	"SoftDeletePaymentAccount",
+	"TerminateAccounts",
 	"TryInsertAccountExt",
 	"UpdateAccountsBatch",
 	"UpdatePaymentAccount",
 	"UpsertAccountExt",
+	"WithAccountTx",
 }
 
 // repoPackageDir 返回本包源码目录（被测包 internal/repository 的目录）。
@@ -297,7 +308,8 @@ func isReadMethod(name string) bool {
 
 // readMethodNameExceptions 是「不以读动词开头、但确实是读」的显式例外（见 isReadMethod）。
 var readMethodNameExceptions = map[string]struct{}{
-	"AccountConditionLabels": {},
+	"AccountConditionLabels":  {},
+	"ReadAccountTerminations": {}, // 批量取证只读，写只走 TxStore.TerminateAccounts
 }
 
 // TestAccountRepoMethodSurface 钉住 AccountRepo 的方法面：枚举结果必须与显式
@@ -338,7 +350,7 @@ func TestRepositoryAccountWriteSurface(t *testing.T) {
 		"Repository account reads changed: register the new read deliberately or remove it")
 }
 
-// TestWritePATKeyRemoved 重导只允许一个带围栏的命令，禁止把复活和写凭据拆开。
+// TestWritePATKeyRemoved 重导只允许一个带围栏的命令，禁止独立复活旧账号。
 func TestWritePATKeyRemoved(t *testing.T) {
 	files := parseGoFiles(t, repoPackageDir(t))
 	// WriteOAuthRotation 也是**必须保持删除**的名字：它是收口前那条不带旧 AT 谓词的
@@ -346,15 +358,19 @@ func TestWritePATKeyRemoved(t *testing.T) {
 	// 唯一入口 WriteOAuthRotationCAS（K + 旧 AT 双围栏，spec
 	// credential-rotation-propagation §N3）；门面（Repository）与服务接口
 	// （service.AccountExtStore）都不得再暴露任何轮转变体。
-	for _, name := range []string{"WritePATKey", "WriteOAuthRotation", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS"} {
+	for _, name := range []string{"WritePATKey", "WriteOAuthRotation", "AdminWriteOAuthRotationCAS", "AdminWritePATKeyCAS", "UndeleteAccountCAS", "accountExtQuery"} {
 		require.False(t, funcDeclExists(files, name), "%s must stay removed", name)
 	}
 	require.Equal(t, []string{
-		"AdminReimportAccountExtCAS", "AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey",
+		"AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey",
 		"GetAccountExt", "GetOwnedAccountCredential", "GetOwnedAccountExt", "TryInsertAccountExt",
 		"UpsertAccountExt", "WriteOAuthRotationCAS",
 	}, exportedMethodsOnReceiver(files, "AccountExtRepo"),
 		"轮转回写只有一个入口：K + 旧 AT 双围栏的 CAS")
+	service := parseSingleGoFile(t, filepath.Join(repoPackageDir(t), "../service/service.go"))
+	require.Equal(t, []string{
+		"AdminUpsertAccountExtCAS", "FindAccountExtByCodexKey", "GetOwnedAccountCredential", "GetOwnedAccountExt",
+	}, interfaceMethods(t, service, "AccountExtStore"), "service must not get unscoped credentials or standalone import writers")
 }
 
 // TestDownstreamStoreInterfacesNarrowed 断言投给调度器与适配层的持久化接口已

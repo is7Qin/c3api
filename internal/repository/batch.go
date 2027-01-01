@@ -69,48 +69,37 @@ type AccountWriteResult struct {
 // --- 批量删除（软删：deleted_at 置值；事务，全成或全败） ---
 
 func (r *TemplateRepo) DeleteTemplatesBatch(ctx context.Context, ids []int64) error {
-	tx, err := r.client.Tx(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback() // nolint:errcheck // Commit 成功后 Rollback 返回 ErrTxDone，忽略
-	if err := checkTemplateExist(ctx, tx.Template.Query, ids); err != nil {
-		return err
-	}
-	// 逐个软删 UPDATE（无 re-SELECT）；0 行命中 = check→update 竞态窗口缺 id
-	//（与 errMissingID 同格式，语义同 DeleteOne 时代的 NotFound 映射）。
-	for _, id := range ids {
-		n, err := tx.Template.Update().Where(template.IDEQ(id)).SetDeletedAt(time.Now()).Save(ctx)
-		if err != nil {
+	return withWriteTx(ctx, r.driver, func(client *ent.Client, driver dialect.Driver) error {
+		if err := checkTemplateExist(ctx, client.Template.Query, ids); err != nil {
 			return err
 		}
-		if n == 0 {
-			return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
+		// 与批改、转交和账号终止共用升序写锁；首条 UPDATE 前锁齐，不能只排序本次 UPDATE。
+		if err := lockTemplateWrites(ctx, driver, ids); err != nil {
+			return err
 		}
-	}
-	return tx.Commit()
+		for _, id := range ids {
+			n, err := client.Template.Update().Where(template.IDEQ(id)).SetDeletedAt(time.Now()).Save(ctx)
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
+			}
+		}
+		return nil
+	})
 }
 
+// Direct repository callers use the same command without quota evidence.
 func (r *AccountRepo) DeleteAccountsBatch(ctx context.Context, ids []int64) error {
-	tx, err := r.client.Tx(ctx)
+	repo := newRepository(r.client, r.driver, nil)
+	rows, err := repo.ReadAccountTerminations(ctx, ids)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback() // nolint:errcheck
-	if err := checkAccountExist(ctx, tx.Account.Query, ids); err != nil {
-		return err
-	}
-	// 逐个软删 UPDATE（无 re-SELECT）；0 行命中 = check→update 竞态窗口缺 id。
-	for _, id := range ids {
-		n, err := tx.Account.Update().Where(account.IDEQ(id)).SetDeletedAt(time.Now()).Save(ctx)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return fmt.Errorf("%w: id=%d missing", ErrNotFound, id)
-		}
-	}
-	return tx.Commit()
+	return repo.WithAccountTx(ctx, func(tx TxStore) error {
+		return tx.TerminateAccounts(ctx, rows, nil)
+	})
 }
 
 func (r *GroupRepo) DeleteGroupsBatch(ctx context.Context, ids []int64) error {
@@ -498,7 +487,7 @@ func loadAccountOwners(ctx context.Context, client *ent.Client, ids []int64) ([]
 		return nil, nil
 	}
 	rows, err := client.Account.Query().
-		Where(account.IDIn(sortedUniqueIDs(ids)...)).
+		Where(account.IDIn(sortedUniqueIDs(ids)...), account.DeletedAtIsNil()).
 		Select(account.FieldSupplierUserID).
 		All(ctx)
 	if err != nil {
@@ -533,13 +522,6 @@ func errMissingID(err error, id int64) error {
 func checkTemplateExist(ctx context.Context, q func() *ent.TemplateQuery, ids []int64) error {
 	return checkIDsExist(ids, func(chunk []int64) ([]int64, error) {
 		return q().Where(template.IDIn(chunk...)).IDs(ctx)
-	})
-}
-
-func checkAccountExist(ctx context.Context, q func() *ent.AccountQuery, ids []int64) error {
-	return checkIDsExist(ids, func(chunk []int64) ([]int64, error) {
-		// 作用域 AND 进存在性检查（§2.5）：越域 id 视为缺失 ⇒ 整事务失败（404）。
-		return q().Where(account.IDIn(chunk...)).Where(accountOwnerPred(domain.AccountScopeFrom(ctx))...).IDs(ctx)
 	})
 }
 

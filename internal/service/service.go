@@ -119,6 +119,7 @@ type Store interface {
 	// tx 连接）；fake 为事务语义模拟（fn 内变更先入暂存、成功提交/失败丢弃——
 	// 回滚断言的前提）。
 	WithTx(ctx context.Context, fn func(repository.TxStore) error) error
+	WithAccountTx(ctx context.Context, fn func(repository.TxStore) error) error
 }
 
 // UserStore 用户持久化。
@@ -249,8 +250,7 @@ type AccountStore interface {
 	ListAccounts(ctx context.Context, q inputmodel.ListQuery) ([]*domain.Account, int64, error)
 	FailAccountCAS(ctx context.Context, id int64, expectedRevision, expectedFailureEpoch int64, source string, failedAt time.Time, reason string) error
 	RecoverAccountCAS(ctx context.Context, id int64, expectedRevision int64) error
-	DeleteAccount(ctx context.Context, id int64) error
-	DeleteAccountsBatch(ctx context.Context, ids []int64) error
+	ReadAccountTerminations(ctx context.Context, ids []int64) ([]repository.AccountTermination, error)
 	UpdateAccountsBatch(ctx context.Context, ids []int64, p inputmodel.AccountPatch) ([]repository.AccountWriteResult, error)
 	// SetAccountGroups 替换账号的全部分组（替换语义；空数组 = 清空）。
 	SetAccountGroups(ctx context.Context, accountID int64, groupIDs []int64) error
@@ -305,13 +305,11 @@ type TemplateExtReadStore interface {
 	GetTemplateExt(ctx context.Context, templateID int64) (*domain.TemplateExt, error)
 }
 
-// AccountExtStore 账号类型化鉴权扩展持久化（account_ext 1:1；数据层 CRUD，
-// 消费接线留给后续扩展）。TryInsertAccountExt：首写原子性（ON CONFLICT DO NOTHING
-// 先写者胜）——并发双导入同一账号不覆盖不报错。
+// AccountExtStore 账号凭据扩展的作用域读取、绑定查重与管理面围栏写。
 //
-// 写入面只暴露**围栏动词**：管理面全量写走 AdminUpsertAccountExtCAS（CAS +
-// 推进 C，按值推进 K），同键重导走 AdminReimportAccountExtCAS；无围栏的 UpsertAccountExt
-// 只作为事务内动词存在（TxStore，批量导入在单事务里建行），不投给 service。
+// 管理面全量写走 AdminUpsertAccountExtCAS（CAS + 推进 C，按值推进 K）。
+// 导入/登录只在这里查重；写入通过 WithAccountTx 的 CreateBoundAccount
+// 或 AdminReimportAccountExtCAS 完成，不向 service 暴露无围栏的 UpsertAccountExt。
 //
 // **轮转回写不在这张接口上**：SDK 自刷新的落库面是
 // `repository.AccountExtRepo.WriteOAuthRotationCAS`（K + 旧 AT 双围栏），由组合根
@@ -319,8 +317,6 @@ type TemplateExtReadStore interface {
 // 也不提供（更宽的、不带旧 AT 谓词的写法已从仓储删除）。
 type AccountExtStore interface {
 	AdminUpsertAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64) (*domain.AccountExt, error)
-	TryInsertAccountExt(ctx context.Context, e *domain.AccountExt) (bool, error)
-	GetAccountExt(ctx context.Context, accountID int64) (*domain.AccountExt, error)
 	// GetOwnedAccountExt 作用域内的 ext 单读（管理面 ext 读取面）：owner 谓词
 	// AND 进同一 SQL，越域/缺失/无 ext 行 ⇒ ErrNotFound（调用方按无上游能力处理）。
 	GetOwnedAccountExt(ctx context.Context, accountID int64) (*domain.AccountExt, error)
@@ -328,12 +324,8 @@ type AccountExtStore interface {
 	// identity_revision **同一条** owner-scoped SQL 读出（分两次读会读出
 	// "旧凭据内容 + 新 K"，让旧 Auth 的事件通过新身份的围栏）。
 	GetOwnedAccountCredential(ctx context.Context, accountID int64) (*domain.AccountCredential, error)
-	// FindAccountExtByCodexKey 组合幂等键查重（批量导入——(codex_email,
-	// codex_account_id) + 凭据身份组；GetAccountExt 仅按 account_id，查重面不
-	// 存在）；缺行 → ErrNotFound。
-	FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*domain.AccountExt, error)
-	// 同键重导：按首次读取的 C 和删除标记，原子更新凭据并清软删，不恢复失效。
-	AdminReimportAccountExtCAS(ctx context.Context, e *domain.AccountExt, expectedRevision int64, deletedAt *time.Time) error
+	// 按组合键及凭据身份组观察绑定（含已删父行），不取凭据；缺行 → ErrNotFound。
+	FindAccountExtByCodexKey(ctx context.Context, codexEmail, codexAccountID string, credType credential.Type) (*repository.AccountBinding, error)
 }
 
 // EmailTemplateStore 邮件模板持久化。
@@ -646,6 +638,7 @@ type Service struct {
 	// recoverHealthClear 恢复→健康记录显式清除面（New 经
 	// Deps.RecoverHealthClear 注入；nil = 未装配，跳过清除）。
 	recoverHealthClear RecoverHealthClearer
+	deletionQuota      DeletionQuotaReader
 	// compileNotify 路由编译触发面（New 经 Deps.CompileNotify
 	// 一次性注入；nil = 未装配，定价写面静默——仅编译道装配后有效。
 	// 调用方承诺非阻塞，见 pricing.go）。
@@ -814,6 +807,8 @@ type Deps struct {
 	RecoverLatch RecoverLatchReleaser
 	// RecoverHealthClear 恢复→健康记录显式清除面：nil = 跳过清除。
 	RecoverHealthClear RecoverHealthClearer
+	// DeletionQuota is optional: without it deletion records no quota clearance.
+	DeletionQuota DeletionQuotaReader
 	// CompileNotify 路由编译触发面（定价写面统一出口的 notify 回调）：
 	// nil = 未装配（测试/降级路径），定价写面纯重载 + 仍发布 NOTIFY，
 	// 同值写静默纪律见 reloadPricingAndNotifyCompiler。生产装配传
@@ -910,6 +905,7 @@ func (d Deps) Validate() error {
 		{"EmailCodeStore", d.EmailCodeStore},
 		{"RecoverLatch", d.RecoverLatch},
 		{"RecoverHealthClear", d.RecoverHealthClear},
+		{"DeletionQuota", d.DeletionQuota},
 		{"CompileNotify", d.CompileNotify},
 		{"MailEnqueue", d.MailEnqueue},
 		{"CodexLogin", d.CodexLogin},
@@ -959,7 +955,7 @@ func (d Deps) hasCaptchaProvider() bool {
 // Features 返回本次装配实际打开的可选面名单（稳定排序），供启动时打一行——
 // 运维不必读代码就知道「这次到底开了什么」。这是 nil 语义的唯一可观测出口。
 func (d Deps) Features() []string {
-	out := make([]string, 0, 18)
+	out := make([]string, 0, 20)
 	add := func(name string, on bool) {
 		if on {
 			out = append(out, name)
@@ -974,6 +970,7 @@ func (d Deps) Features() []string {
 	add("siwc_login", d.SIWCLogin != nil)
 	add("compile_trigger", d.CompileNotify != nil)
 	add("cooldown_clear", d.ClearBalanceWarningCooldown != nil)
+	add("deletion_quota", d.DeletionQuota != nil)
 	add("invalidate", d.Invalidate != nil)
 	add("mail_enqueue", d.MailEnqueue != nil)
 	add("payment_registry", d.PaymentRegistry != nil)
@@ -1002,6 +999,7 @@ func New(deps Deps) *Service {
 		subLoc:        subscriptionLocation(deps.SubscriptionLocation),
 		captchaTokens: deps.CaptchaTokens,
 		recoverLatch:  deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,
+		deletionQuota:               deps.DeletionQuota,
 		defaultMaxConcurrency:       deps.DefaultMaxConcurrency,
 		compileNotify:               deps.CompileNotify,
 		mailEnqueue:                 deps.MailEnqueue,

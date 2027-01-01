@@ -48,19 +48,25 @@ func TestFindAccountExtByCodexKeyPG(t *testing.T) {
 	}
 
 	// 同 email 双 account_id（组合键语义——不误命中）
-	seed("k1", "k@example.com", new("ka-1"), credential.TypeCodexOAuth)
-	seed("k2", "k@example.com", new("ka-2"), credential.TypeCodexOAuth)
+	first := seed("k1", "k@example.com", new("ka-1"), credential.TypeCodexOAuth)
+	second := seed("k2", "k@example.com", new("ka-2"), credential.TypeCodexOAuth)
 
 	got, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "k@example.com", "ka-1", credential.TypeCodexOAuth)
 	require.NoError(t, err)
-	require.Equal(t, "k@example.com", *got.CodexEmail)
-	require.Equal(t, "ka-1", *got.CodexAccountID)
+	require.Equal(t, first, got.AccountID)
+	require.Positive(t, got.BindingID)
+	require.Equal(t, "k1", got.Name)
+	e, err := repos.GetAccountExt(ctx, first)
+	require.NoError(t, err)
+	require.Equal(t, "k@example.com", *e.CodexEmail)
+	require.Equal(t, "ka-1", *e.CodexAccountID)
 	require.Equal(t, credential.TypeCodexOAuth, got.CredentialType, "命中行含 credential_type（跨类型判定用）")
-	require.Equal(t, "at", *got.CodexOAuthToken)
+	require.Equal(t, "at", *e.CodexOAuthToken)
 
 	got2, err := repos.AccountExts.FindAccountExtByCodexKey(ctx, "k@example.com", "ka-2", credential.TypeCodexOAuth)
 	require.NoError(t, err)
-	require.Equal(t, "ka-2", *got2.CodexAccountID, "同 email 多 account_id 精确命中各自行")
+	require.NotEqual(t, got.BindingID, got2.BindingID)
+	require.Equal(t, second, got2.AccountID, "同 email 多 account_id 精确命中各自行")
 
 	// 缺行 → ErrNotFound
 	_, err = repos.AccountExts.FindAccountExtByCodexKey(ctx, "k@example.com", "ka-3", credential.TypeCodexOAuth)

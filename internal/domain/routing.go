@@ -377,6 +377,18 @@ func AccountCandidateFingerprint(a *Account) (CandidateFingerprintVal, error) {
 	})
 }
 
+// CanAutoEnable is the old account's policy gate, independent of quota proof.
+func CanAutoEnable(enabled, failed bool, source string) bool {
+	return enabled && (!failed || source == FailureSourceRule)
+}
+
+// DeletionQuotaKey identifies the original, still attached candidate for a
+// read-only quota check. A zero key is never evidence of clearance.
+type DeletionQuotaKey struct {
+	AccountID, IdentityRevision, FailureEpoch int64
+	Fingerprint                               string
+}
+
 // CompileStaleness pairs the §9-A1 counts and freshness maxima with the
 // account-set watermark. Timestamps use UnixNano for exact comparison.
 // GroupRepo.CompileStalenessSnapshot is the sole producer.

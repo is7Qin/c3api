@@ -59,7 +59,7 @@ func TestUpsertAccountExtInvalidates(t *testing.T) {
 	saved, err := svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexOAuthToken: new("at"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "at", *saved.CodexOAuthToken)
 	require.Equal(t, beforeInv+1, rec.countKind("accounts"), "ext 首写成功必须组级定向重载")
@@ -78,7 +78,7 @@ func TestUpsertAccountExtInvalidates(t *testing.T) {
 	_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexOAuthToken: new("at-rotated"),
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, beforeInv+1, rec.countKind("accounts"), "ext 更新成功必须组级定向重载")
 	require.Equal(t, beforePub+1, pr.total(), "一次操作一条 NOTIFY")
@@ -114,7 +114,7 @@ func TestUpsertAccountExtFailureLeavesNoInvalidation(t *testing.T) {
 		_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 			AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 			CodexOAuthToken: new("at-new"),
-		})
+		}, nil)
 		require.ErrorIs(t, err, ErrConflict)
 		require.Equal(t, beforeInv, rec.total(), "a rolled-back write must not mark any snapshot dirty")
 		require.Equal(t, beforePub, pr.total(), "a rolled-back write must not publish NOTIFY")
@@ -136,7 +136,7 @@ func TestUpsertAccountExtFailureLeavesNoInvalidation(t *testing.T) {
 		// oauth 行缺令牌 → 列组最小完整性违规 → 400，不落库。
 		_, err = svc.UpsertAccountExt(ctx, &domain.AccountExt{
 			AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
-		})
+		}, nil)
 		require.ErrorIs(t, err, ErrInvalidInput)
 		require.Equal(t, beforeInv, rec.total(), "校验失败不得失效")
 		require.Equal(t, beforePub, pr.total(), "校验失败不得发布 NOTIFY")

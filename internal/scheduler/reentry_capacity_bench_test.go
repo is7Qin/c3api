@@ -86,10 +86,43 @@ func BenchmarkReentryCapacity(b *testing.B) {
 }
 
 func BenchmarkReentryGroups(b *testing.B) {
+	benchmarkReentryGroups(b, false)
+}
+
+// Same batch as BenchmarkReentryGroups, but separate per-group projections.
+// Measure scheduler comparisons, not PG or the cost of creating the copies.
+func BenchmarkReentryGroupsDistinct(b *testing.B) {
+	benchmarkReentryGroups(b, true)
+}
+
+func benchmarkReentryGroups(b *testing.B, distinct bool) {
 	s, l := codexBatchStageFixture(b, 10, true)
 	before := s.View().static
 	require.Len(b, before.bindings, 510)
 	ids := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	if distinct {
+		for _, id := range ids {
+			rows := make([]*domain.Account, len(l.byGroup[id]))
+			require.Len(b, rows, 60)
+			for i, a := range l.byGroup[id] {
+				copy := new(*a)
+				copy.Ext = new(*a.Ext)
+				copy.Ext.CodexIdentity = new(*a.Ext.CodexIdentity)
+				copy.Template = new(*a.Template)
+				copy.Template.Models = append([]string(nil), a.Template.Models...)
+				copy.Template.SupportedFormats = append([]domain.RequestFormat(nil), a.Template.SupportedFormats...)
+				rows[i] = copy
+				if i < 10 {
+					first := l.byGroup[1][i]
+					require.NotSame(b, first, copy)
+					require.NotSame(b, first.Ext, copy.Ext)
+					require.NotSame(b, first.Template, copy.Template)
+					require.Equal(b, first, copy)
+				}
+			}
+			l.byGroup[id] = rows
+		}
+	}
 	b.ReportAllocs()
 	for b.Loop() {
 		l.reset()
@@ -98,6 +131,7 @@ func BenchmarkReentryGroups(b *testing.B) {
 	require.Zero(b, l.fullCount())
 	require.Equal(b, ids, l.groupCallsCopy())
 	after := s.publisher.pending
+	require.NotNil(b, after)
 	require.Len(b, after.bindings, 510)
 	for id, a := range before.bindings {
 		require.Same(b, a.capacity, after.bindings[id].capacity)

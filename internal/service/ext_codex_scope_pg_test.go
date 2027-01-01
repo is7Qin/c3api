@@ -77,7 +77,7 @@ func TestServiceAccountExtScope(t *testing.T) {
 		AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 		CodexIdentity:   &domain.CodexIdentity{InstallationID: "11111111-2222-3333-4444-555555555555"},
 		CodexOAuthToken: new("attacker"),
-	})
+	}, nil)
 	require.ErrorIs(t, err, ErrNotFound, "越域 ext 写必须 404（C1）")
 
 	// ④ 他人 ext 未被改动。
@@ -124,7 +124,7 @@ func TestServiceAccountExtTransferInterleave(t *testing.T) {
 		_, werr = svc.UpsertAccountExt(scopeCtxSvc(owner.ID), &domain.AccountExt{
 			AccountID: acc.ID, CredentialType: credential.TypeCodexOAuth,
 			CodexOAuthToken: new("tok-owner"),
-		})
+		}, nil)
 	})
 
 	<-bar.ready // 服务已通过作用域读，正要进入写事务

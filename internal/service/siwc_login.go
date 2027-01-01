@@ -74,8 +74,7 @@ func (s *Service) siwcProvider() (SIWCProvider, error) {
 
 // StartSIWCLogin 发起一轮 SIWC 登录：模板/分组/代理先校验，再生成待授权状态。
 //
-// 校验顺序与 CompleteDeviceLogin 一致（非法模板/分组/代理 ⇒ 在**任何**上游交互
-// 之前失败），因此拿到的 authorize URL 一定对应一个可落库的配置。
+// 发起时的预检不锁定目标；每轮 Complete（含再授权）仍须在换码前重新校验。
 func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID *int64, binding *domain.CodexImportConfig) (*SIWCLoginAuthorization, error) {
 	p, err := s.siwcProvider()
 	if err != nil {
@@ -89,7 +88,7 @@ func (s *Service) StartSIWCLogin(ctx context.Context, tplID int64, groupID *int6
 	}
 	pending, err := p.Start(ctx)
 	if err != nil {
-		s.log.Warn("siwc login: start failed", logx.Error(err))
+		s.log.Warn("siwc login: start failed")
 		return nil, fmt.Errorf("%w: 授权会话生成失败", serviceerr.ErrUpstream)
 	}
 	// 生成器（SDK）不变量：state 与 PKCE verifier 必非空。缺任一项 ⇒ 装配缺陷，
@@ -150,11 +149,10 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 	}
 	row, err := siwcImportRow(*cred)
 	if err != nil {
-		s.log.Warn("siwc login: credential bundle rejected", logx.Error(err))
-		// 校验文案是导入面词汇（siwc_*）：对外给可操作提示，细节只进日志。
+		s.log.Warn("siwc login: credential bundle rejected")
 		return nil, fmt.Errorf("%w: 登录响应凭据不完整，请重新登录", serviceerr.ErrUpstream)
 	}
-	// 落库复用设备码登录/批量导入的**同一**核心（新建/更新/软删复活/同键冲突
+	// 落库复用设备码登录/批量导入的**同一**核心（新建/更新/删后重建/同键冲突
 	// 四态同一实现）。归属与代理只用本次完成请求重新校验的配置。
 	outcomes := s.importCodexAccounts(ctx, []codexImportRow{row}, tplID, groupID, credential.TypeSIWC, cfg)
 	if len(outcomes) != 1 {
@@ -162,7 +160,7 @@ func (s *Service) CompleteSIWCLogin(ctx context.Context, pending domain.SIWCPend
 	}
 	out := outcomes[0]
 	if out.Err != nil {
-		s.log.Warn("siwc login: import failed", logx.String("email", cred.Email), logx.Error(out.Err))
+		s.log.Warn("siwc login: import failed")
 		return nil, loginImportError(out.Err)
 	}
 	s.log.Info("siwc login: imported",
@@ -236,8 +234,7 @@ func (s *Service) siwcCompleteErr(err error) error {
 	switch {
 	case errors.Is(err, domain.ErrSIWCCallbackInvalid):
 		// 形状/state 失败：客户端可修（复制正确的地址、别改 state），映射 400。
-		// cause 文本只含形状原因（不含 state/code/verifier 值），可进日志。
-		s.log.Warn("siwc login: callback rejected", logx.Error(err))
+		s.log.Warn("siwc login: callback rejected")
 		return fmt.Errorf("%w: 回调 URL 非法或 state 不匹配", ErrInvalidInput)
 	case errors.Is(err, domain.ErrSIWCScopeMissing):
 		// 常态化的账号侧配置问题：给出可操作提示（计划用量未开启），仍是上游面 502。
@@ -249,7 +246,7 @@ func (s *Service) siwcCompleteErr(err error) error {
 			logx.String("request_id", siwcErr.RequestID))
 		return fmt.Errorf("%w: 换码失败（上游不可用）", serviceerr.ErrUpstream)
 	default:
-		s.log.Warn("siwc login: exchange failed", logx.Error(err))
+		s.log.Warn("siwc login: exchange failed")
 		return fmt.Errorf("%w: 换码失败（上游不可用）", serviceerr.ErrUpstream)
 	}
 }

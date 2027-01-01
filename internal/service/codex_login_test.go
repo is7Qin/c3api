@@ -7,6 +7,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
+	"github.com/is7qin/c3api/internal/httpface"
 	"github.com/is7qin/c3api/internal/repository"
 )
 
@@ -21,8 +23,9 @@ import (
 
 // fakeCodexLoginProvider 脚本化协议面：Start 返回固定设备码；Poll 按配置返回。
 type fakeCodexLoginProvider struct {
-	startErr error
-	code     domain.CodexDeviceCode
+	startErr  error
+	startHits int
+	code      domain.CodexDeviceCode
 
 	status   domain.CodexLoginStatus
 	tokens   *domain.CodexLoginTokens
@@ -33,6 +36,7 @@ type fakeCodexLoginProvider struct {
 }
 
 func (f *fakeCodexLoginProvider) StartDeviceFlow(context.Context) (*domain.CodexDeviceCode, error) {
+	f.startHits++
 	if f.startErr != nil {
 		return nil, f.startErr
 	}
@@ -150,6 +154,121 @@ func TestCompleteCodexOAuthDeviceLoginPending(t *testing.T) {
 	require.Empty(t, store.accs)
 }
 
+// 只统计选中的目标读取，不替换存储的缺失/软删语义。
+type loginTargetReads struct {
+	Store
+	templates, groups int
+}
+
+func (s *loginTargetReads) GetTemplate(ctx context.Context, id int64) (*domain.Template, error) {
+	s.templates++
+	return s.Store.GetTemplate(ctx, id)
+}
+
+func (s *loginTargetReads) GetGroup(ctx context.Context, id int64) (*domain.Group, error) {
+	s.groups++
+	return s.Store.GetGroup(ctx, id)
+}
+
+type preflightScope struct {
+	name string
+	ctx  context.Context
+}
+
+func preflightScopes(t *testing.T, uid int64) []preflightScope {
+	return []preflightScope{{"admin", t.Context()}, {"supplier", supplierScopeCtx(uid)}}
+}
+
+func TestReentryLoginPreflight(t *testing.T) {
+	deleted := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	for _, actor := range preflightScopes(t, 17) {
+		t.Run(actor.name+"/required fields before missing template", func(t *testing.T) {
+			reads := &loginTargetReads{Store: newFakeStore()}
+			dev, siwc := &fakeBPSLoginProvider{}, &fakeSIWCProvider{}
+			svc := New(Deps{Store: reads, EmailCodeStore: testEmailCodes, CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc})
+			for _, provider := range []domain.DeviceLoginProvider{domain.DeviceLoginCodex, domain.DeviceLoginBPS} {
+				_, err := svc.CompleteDeviceLogin(actor.ctx, provider, "grant", "", 99, nil, nil)
+				require.ErrorIs(t, err, ErrInvalidInput)
+			}
+			_, err := svc.CompleteSIWCLogin(actor.ctx, domain.SIWCPending{State: "state"}, "callback", 99, nil, nil)
+			require.ErrorIs(t, err, ErrInvalidInput)
+			require.Zero(t, reads.templates+dev.pollHits+siwc.completeHits)
+		})
+
+		for _, flow := range []struct {
+			name   string
+			typ    credential.Type
+			device domain.DeviceLoginProvider
+		}{
+			{"codex", credential.TypeCodexOAuth, domain.DeviceLoginCodex},
+			{"bps", credential.TypeBPS, domain.DeviceLoginBPS},
+			{"siwc-start", credential.TypeSIWC, ""},
+			{"siwc-complete", credential.TypeSIWC, ""},
+		} {
+			t.Run(actor.name+"/"+flow.name, func(t *testing.T) {
+				seed, store, initial := siwcLoginFixture(t)
+				store.tpls[1] = &domain.Template{ID: 1, CredentialType: flow.typ}
+				store.tpls[2] = &domain.Template{ID: 2, CredentialType: credential.TypeCodexPAT}
+				store.tpls[3] = &domain.Template{ID: 3, CredentialType: flow.typ, DeletedAt: &deleted}
+				store.tpls[4] = &domain.Template{ID: 4, CredentialType: credential.TypeCodexPAT, DeletedAt: &deleted}
+				store.groups[8] = &domain.Group{ID: 8, DeletedAt: &deleted}
+				// 管理员未指定 owner，供应商不是私池主人：都不能绑定。
+				private := seedPrivateProxy(t, seed, 42, "private")
+				for _, tc := range []struct {
+					name              string
+					tpl, group        int64
+					proxy             *int64
+					want              error
+					templates, groups int
+				}{
+					{"no template ID", 0, 7, nil, ErrInvalidInput, 0, 0},
+					{"missing template", 99, 7, nil, ErrNotFound, 1, 0},
+					{"deleted template", 3, 7, nil, ErrNotFound, 1, 0},
+					{"deletion before type", 4, 7, nil, ErrNotFound, 1, 0},
+					{"live wrong type before group", 2, 8, nil, ErrInvalidInput, 1, 0},
+					{"missing group", 1, 99, nil, ErrNotFound, 1, 1},
+					{"deleted group", 1, 8, nil, ErrNotFound, 1, 1},
+					{"group before proxy", 1, 8, new(int64(-1)), ErrNotFound, 1, 1},
+					{"private proxy", 1, 7, &private, ErrNotFound, 1, 1},
+					{"live targets", 1, 7, nil, nil, 1, 1},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						reads := &loginTargetReads{Store: store}
+						dev := &fakeBPSLoginProvider{}
+						dev.status = domain.CodexLoginPending
+						siwc := &fakeSIWCProvider{pending: initial.pending, status: domain.SIWCLoginDenied}
+						svc := New(Deps{Store: reads, EmailCodeStore: testEmailCodes, CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc})
+						cfg := &domain.CodexImportConfig{ProxyID: tc.proxy}
+						var err error
+						switch flow.name {
+						case "siwc-start":
+							_, err = svc.StartSIWCLogin(actor.ctx, tc.tpl, &tc.group, cfg)
+						case "siwc-complete":
+							_, err = svc.CompleteSIWCLogin(actor.ctx, siwc.pending, "callback", tc.tpl, &tc.group, cfg)
+						default:
+							_, err = svc.CompleteDeviceLogin(actor.ctx, flow.device, "grant", "code", tc.tpl, &tc.group, cfg)
+						}
+						calls := dev.startHits + dev.pollHits + siwc.startHits + siwc.completeHits
+						if tc.want != nil {
+							require.Zero(t, calls, "invalid targets must not reach the login provider")
+							require.Zero(t, siwc.authorizeHits)
+							require.ErrorIs(t, err, tc.want)
+						} else {
+							require.NoError(t, err)
+							require.Equal(t, 1, calls)
+						}
+						require.Equal(t, tc.templates, reads.templates)
+						require.Equal(t, tc.groups, reads.groups)
+						require.Zero(t, dev.profileHits)
+						require.Empty(t, store.accs)
+						require.Empty(t, store.accExts)
+					})
+				}
+			})
+		}
+	}
+}
+
 // TestCompleteCodexOAuthDeviceLoginValidationBeforePoll 模板/分组校验必须**先于**
 // 上游轮询：上游授权码一次性，先换码再拒绝会烧掉用户刚授权的凭据。
 func TestCompleteCodexOAuthDeviceLoginValidationBeforePoll(t *testing.T) {
@@ -229,7 +348,9 @@ func TestCompleteCodexOAuthDeviceLoginImports(t *testing.T) {
 	require.Equal(t, "a@example.com", res.Email)
 	require.Equal(t, "acc-1", res.CodexAccountID)
 
-	ext, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+	binding, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext, err := store.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeCodexOAuth, ext.CredentialType)
 	require.Equal(t, "at-1", *ext.CodexOAuthToken)
@@ -259,7 +380,9 @@ func TestCompleteCodexOAuthDeviceLoginImports(t *testing.T) {
 	require.False(t, res2.Imported, "同键 → 凭据更新")
 	require.Equal(t, res.AccountID, res2.AccountID)
 
-	ext, err = store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+	binding, err = store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext, err = store.GetAccountExt(ctx, binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, "at-2", *ext.CodexOAuthToken)
 	acc, err = store.GetAccount(ctx, ext.AccountID)
@@ -317,7 +440,9 @@ func TestCompleteCodexOAuthDeviceLoginRejectsIncompleteTokens(t *testing.T) {
 		_, err := svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
 		require.ErrorIs(t, err, ErrUpstream, name)
 
-		ext, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		binding, err := store.FindAccountExtByCodexKey(ctx, "a@example.com", "acc-1", credential.TypeCodexOAuth)
+		require.NoError(t, err)
+		ext, err := store.GetAccountExt(ctx, binding.AccountID)
 		require.NoError(t, err, name)
 		require.Equal(t, "at-good", *ext.CodexOAuthToken, name+": 既有凭据不得被覆盖")
 		require.Equal(t, "rt-good", *ext.CodexOAuthRefreshToken, name+": 有效 RT 不得被空值覆盖")
@@ -364,16 +489,21 @@ func TestCompleteCodexOAuthDeviceLoginMissingClaims(t *testing.T) {
 }
 
 // errTxStore 写事务故障注入（Store 其余方法沿用 fakeStore）。
-type errTxStore struct{ *fakeStore }
+type errTxStore struct {
+	*fakeStore
+	calls int
+	err   error
+}
 
-func (errTxStore) WithTx(ctx context.Context, _ func(repository.TxStore) error) error {
-	return errors.New("db down")
+func (s *errTxStore) WithAccountTx(ctx context.Context, _ func(repository.TxStore) error) error {
+	s.calls++
+	return s.err
 }
 
 // TestCompleteCodexOAuthDeviceLoginRowErrorClassification 行级落库失败要区分
-// **冲突**（跨类型同键——可操作，409）与**存储故障**（500，细节只进日志）：上游
+// **冲突**（跨类型同键——可操作，409）与**存储故障**（500，不披露存储细节）：上游
 // 授权码已被消费，两者都要求重新登录，但状态码不能折叠成一个。
-// （软删同键不在此列：它是"重新接管"，落库成功并复活账号——见下一个用例。）
+// （软删同键不在此列：它是"重新接管"，落库成功并重建账号——见下一个用例。）
 func TestCompleteCodexOAuthDeviceLoginRowErrorClassification(t *testing.T) {
 	ctx := context.Background()
 	provider := &fakeCodexLoginProvider{status: domain.CodexLoginAuthorized,
@@ -393,17 +523,26 @@ func TestCompleteCodexOAuthDeviceLoginRowErrorClassification(t *testing.T) {
 	require.ErrorIs(t, err, ErrConflict, "跨类型同键是可操作冲突：%v", err)
 	require.NotContains(t, err.Error(), "db down")
 
-	// 存储故障 → 非冲突（500 语义；文案只进日志，不回显给客户端）。
+	// 存储故障 → 非冲突（500 语义；原文不进入日志或响应）。
 	broken := newFakeStore()
 	broken.tpls[1] = &domain.Template{ID: 1, Name: "t", CredentialType: credential.TypeCodexOAuth}
-	brokenSvc := New(Deps{Store: errTxStore{broken}, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes, CodexLogin: provider})
-	_, err = brokenSvc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrConflict)
+	for _, failure := range []error{errors.New("db down"), repository.ErrNotFound, repository.ErrInvalidInput} {
+		brokenStore := &errTxStore{fakeStore: broken, err: failure}
+		brokenSvc := New(Deps{Store: brokenStore, Invalidate: &invRecorder{}, EmailCodeStore: testEmailCodes, CodexLogin: provider})
+		_, err = brokenSvc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrConflict, "only a confirmed loss of a write precondition is a conflict")
+		require.Equal(t, 1, brokenStore.calls)
+		require.NotContains(t, err.Error(), failure.Error())
+		w := httptest.NewRecorder()
+		httpface.WriteServiceErr(w, err)
+		require.Equal(t, 500, w.Code)
+		require.JSONEq(t, `{"error":"internal error"}`, w.Body.String())
+	}
 }
 
 // TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount 软删同键再登录 =
-// 重新接管：落库成功（不是 409）并复活账号、换上新凭据。设备码登录与批量导入
+// 重新接管：落库成功（不是 409）并重建账号、换上新凭据。设备码登录与批量导入
 // 共用落库核心，故软删语义只有一份（两条入口分叉才是缺陷）。
 func TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount(t *testing.T) {
 	ctx := context.Background()
@@ -418,7 +557,7 @@ func TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount(t *testing.T) {
 	require.True(t, res.Imported)
 	ext, err := store.FindAccountExtByCodexKey(ctx, "r@example.com", "acc-r", credential.TypeCodexOAuth)
 	require.NoError(t, err)
-	now := time.Now()
+	now := getFixedTime()
 	store.mu.Lock()
 	store.accs[ext.AccountID].DeletedAt = &now
 	store.mu.Unlock()
@@ -426,12 +565,15 @@ func TestCompleteCodexOAuthDeviceLoginRestoresSoftDeletedAccount(t *testing.T) {
 	provider.tokens = &domain.CodexLoginTokens{AccessToken: "at-2", RefreshToken: "rt-2", AccountID: "acc-r", Email: "r@example.com"}
 	res, err = svc.CompleteDeviceLogin(ctx, domain.DeviceLoginCodex, "auth-1", "code", 1, nil, nil)
 	require.NoError(t, err, "软删同键是重新接管，不是冲突")
-	require.False(t, res.Imported, "复活计入 updated 面（Imported=false）")
+	require.True(t, res.Imported)
+	require.NotEqual(t, ext.AccountID, res.AccountID)
 
 	acc, err := store.GetAccount(ctx, ext.AccountID)
 	require.NoError(t, err)
-	require.Nil(t, acc.DeletedAt, "账号已复活")
-	ext2, err := store.FindAccountExtByCodexKey(ctx, "r@example.com", "acc-r", credential.TypeCodexOAuth)
+	require.Equal(t, &now, acc.DeletedAt)
+	bindingExt2, err := store.FindAccountExtByCodexKey(ctx, "r@example.com", "acc-r", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	ext2, err := store.GetAccountExt(ctx, bindingExt2.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, "at-2", *ext2.CodexOAuthToken, "凭据已换新")
 }
@@ -471,12 +613,16 @@ func TestBPSLoginCoexistsWithCodexAccountForSameUpstreamIdentity(t *testing.T) {
 	require.Equal(t, domain.CodexLoginAuthorized, res.Status)
 	require.True(t, res.Imported, "BPS 必须新建独立账号行")
 
-	codexExt, err := store.FindAccountExtByCodexKey(ctx, "same@example.com", "acct-shared", credential.TypeCodexOAuth)
+	bindingCodexExt, err := store.FindAccountExtByCodexKey(ctx, "same@example.com", "acct-shared", credential.TypeCodexOAuth)
+	require.NoError(t, err)
+	codexExt, err := store.GetAccountExt(ctx, bindingCodexExt.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeCodexOAuth, codexExt.CredentialType)
 	require.Equal(t, "at-codex", *codexExt.CodexOAuthToken, "Codex 行凭据零触碰")
 
-	bpsExt, err := store.FindAccountExtByCodexKey(ctx, "same@example.com", "acct-shared", credential.TypeBPS)
+	bindingBpsExt, err := store.FindAccountExtByCodexKey(ctx, "same@example.com", "acct-shared", credential.TypeBPS)
+	require.NoError(t, err)
+	bpsExt, err := store.GetAccountExt(ctx, bindingBpsExt.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeBPS, bpsExt.CredentialType)
 	require.Equal(t, "at-bps", *bpsExt.CodexOAuthToken)

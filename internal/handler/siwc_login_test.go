@@ -206,7 +206,9 @@ func TestSIWCLoginComplete(t *testing.T) {
 	require.Equal(t, "sub-1", *done.CodexAccountId, "codex_account_id = id_token sub")
 	require.Nil(t, done.Pending)
 
-	ext, err := store.FindAccountExtByCodexKey(context.Background(), "siwc@example.com", "sub-1", credential.TypeSIWC)
+	binding, err := store.FindAccountExtByCodexKey(context.Background(), "siwc@example.com", "sub-1", credential.TypeSIWC)
+	require.NoError(t, err)
+	ext, err := store.GetAccountExt(context.Background(), binding.AccountID)
 	require.NoError(t, err)
 	require.Equal(t, credential.TypeSIWC, ext.CredentialType)
 	require.Equal(t, "rt-1", *ext.CodexOAuthRefreshToken)

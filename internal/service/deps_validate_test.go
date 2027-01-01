@@ -81,6 +81,16 @@ func TestDepsValidateTypedNilModelLister(t *testing.T) {
 	require.Contains(t, err.Error(), "typed-nil")
 }
 
+func TestDepsDeletionQuota(t *testing.T) {
+	d := Deps{Store: newFakeStore(), EmailCodeStore: testEmailCodes}
+	require.NotContains(t, d.Features(), "deletion_quota")
+	d.DeletionQuota = (*deletionProof)(nil)
+	require.ErrorContains(t, d.Validate(), "DeletionQuota")
+	d.DeletionQuota = &deletionProof{}
+	require.NoError(t, d.Validate())
+	require.Contains(t, d.Features(), "deletion_quota")
+}
+
 // TestDepsValidateValueImplementation 反例：值型实现（NopInvalidator{}）不是
 // typed-nil。判据若把 Interface kind 之外的都交回去，这里必须过。
 func TestDepsValidateValueImplementation(t *testing.T) {
