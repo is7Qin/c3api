@@ -176,7 +176,7 @@ func TestScanAccountExtRevisionJSONNullIsNil(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			// 扫描器只解码 envelope，不在扫描期投影（投影要模板类型，见 spec J1）。
-			row, err := scanAccountExtRevision(
+			row, err := newAccountExtScanner().scanAccountExtRevision(
 				&entsql.Rows{ColumnScanner: accountExtScanFixture(t, tc.identity)})
 			require.NoError(t, err)
 			require.Equal(t, int64(29), row.identityRevision, "父行 K 紧随投影列")
@@ -238,7 +238,7 @@ func TestAccountExtProjectionOrderMatchesScanner(t *testing.T) {
 		"codex_email":               sql.NullString{String: "email-sentinel", Valid: true},
 		"codex_account_id":          sql.NullString{String: "account-sentinel", Valid: true},
 	}, 29, 7)
-	row, err := scanAccountExtRevision(&entsql.Rows{ColumnScanner: rows})
+	row, err := newAccountExtScanner().scanAccountExtRevision(&entsql.Rows{ColumnScanner: rows})
 	require.NoError(t, err)
 	ext := row.ext
 	require.Equal(t, int64(29), row.identityRevision, "父行 K 必须来自紧随投影列的那一列")

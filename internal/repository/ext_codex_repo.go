@@ -695,7 +695,7 @@ func toDomainAccountExtWithTemplate(e *ent.AccountExt) (*domain.AccountExt, erro
 }
 
 // accountExtProjectionColumns ext 投影的列清单：额度面凭据投影与调度器快照共用
-// 一份（表别名固定为 `e`，顺序即扫描顺序——改动必须同步 scanAccountExt）。
+// 一份（表别名固定为 `e`，顺序即扫描顺序——改动必须同步 newAccountExtScanner）。
 const accountExtProjectionColumns = `e.account_id, e.credential_type, e.codex_identity,
        e.codex_oauth_token, e.codex_oauth_refresh_token, e.codex_oauth_expires_at,
        e.codex_pat_key, e.codex_email, e.codex_account_id`
@@ -709,86 +709,84 @@ func nullStrPtr(v sql.NullString) *string {
 	return &raw
 }
 
-// scanAccountExtRevision 按 accountExtProjectionColumns 的列序读一行 ext 投影，
-// 两个使用方都在同一行带出父行的 K、E、BPS 持久凭据代际；仅快照还读 C 和完整出口集合。
-// codex_identity 是 jsonb：NULL → nil，坏 json → 报错原样上抛（与 ent 生成层扫描器
-// 同语义）。
-//
-// **不做身份投影**：投影分支要模板类型（spec J1），扫描器手上只有 ext 列值；投影
-// 统一由 projectExtIdentity 在拿到模板上下文后完成。
-//
-// extra 是投影列与父行 (K, E, bps_auth_epoch) 之后的额外扫描目标（额度面同源读
-// 模板类型）。快照路径不传 extra，改读 C、完整出口集合与 ext 行 xmin、id，不另建 dest 切片。
-func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
-	var (
-		ext                domain.AccountExt
-		credentialType     string
-		identity           []byte
-		oauthToken         sql.NullString
-		oauthRefresh       sql.NullString
-		oauthExpires       sql.NullTime
-		patKey             sql.NullString
-		email              sql.NullString
-		codexAccountID     sql.NullString
-		identityRevision   int64
-		failureEpoch       int64
-		authEpoch          sql.NullInt64
-		lifecycleRevision  int64
-		proxyID            *int64
-		additionalProxyIDs []int64
-	)
-	if len(extra) == 0 {
-		var tail []byte
-		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch,
-			&lifecycleRevision, &proxyID, &tail, &ext.SnapshotRowXID, &ext.BindingID); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(tail, &additionalProxyIDs); err != nil {
+// accountExtScanner 只属于一个结果集。dest 指向本对象的字段，不可复制扫描器。
+type accountExtScanner struct {
+	dest                           []any
+	snapshot                       bool
+	accountID                      int64
+	credentialType                 string
+	identity                       []byte
+	oauthToken, oauthRefresh       sql.NullString
+	oauthExpires                   sql.NullTime
+	patKey, email, codexAccountID  sql.NullString
+	identityRevision, failureEpoch int64
+	authEpoch                      sql.NullInt64
+	lifecycleRevision              int64
+	proxyID                        *int64
+	tail                           []byte
+	snapshotRowXID, bindingID      int64
+}
+
+// 两面都按 accountExtProjectionColumns 和父行 (K, E, bps_auth_epoch) 的列序绑定。
+// 额度面追加同源模板类型；快照面读 C、完整出口集合与 ext 行 xmin、id。
+func newAccountExtScanner(extra ...any) *accountExtScanner {
+	s := &accountExtScanner{snapshot: len(extra) == 0}
+	if s.snapshot {
+		extra = []any{&s.lifecycleRevision, &s.proxyID, &s.tail, &s.snapshotRowXID, &s.bindingID}
+	}
+	s.dest = make([]any, 0, 12+len(extra))
+	s.dest = append(s.dest, &s.accountID, &s.credentialType, &s.identity, &s.oauthToken, &s.oauthRefresh,
+		&s.oauthExpires, &s.patKey, &s.email, &s.codexAccountID, &s.identityRevision, &s.failureEpoch, &s.authEpoch)
+	s.dest = append(s.dest, extra...)
+	return s
+}
+
+// 每行只保留绑定，交付给调用方的值不引用扫描暂存。身份投影仍由拿到模板
+// 上下文的 projectExtIdentity 完成，扫描器只解码信封。
+func (s *accountExtScanner) scanAccountExtRevision(rows *entsql.Rows) (*accountExtSnapshotRow, error) {
+	*s = accountExtScanner{dest: s.dest, snapshot: s.snapshot}
+	if err := rows.Scan(s.dest...); err != nil {
+		return nil, err
+	}
+	var additionalProxyIDs []int64
+	if s.snapshot {
+		if err := json.Unmarshal(s.tail, &additionalProxyIDs); err != nil {
 			return nil, fmt.Errorf("read account proxy bindings: %w", err)
 		}
-	} else {
-		dest := make([]any, 0, 12+len(extra))
-		dest = append(dest, &ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
-			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch)
-		dest = append(dest, extra...)
-		if err := rows.Scan(dest...); err != nil {
-			return nil, err
-		}
 	}
-	if authEpoch.Valid && (authEpoch.Int64 <= 0 || authEpoch.Int64 > identityRevision) {
+	if s.authEpoch.Valid && (s.authEpoch.Int64 <= 0 || s.authEpoch.Int64 > s.identityRevision) {
 		return nil, fmt.Errorf("invalid BPS auth epoch")
 	}
-	ext.CredentialType = credential.Type(credentialType)
-	ext.CodexOAuthToken = nullStrPtr(oauthToken)
-	ext.CodexOAuthRefreshToken = nullStrPtr(oauthRefresh)
-	ext.CodexPATKey = nullStrPtr(patKey)
-	ext.CodexEmail = nullStrPtr(email)
-	ext.CodexAccountID = nullStrPtr(codexAccountID)
-	if oauthExpires.Valid {
-		t := oauthExpires.Time
+	ext := &domain.AccountExt{
+		AccountID: s.accountID, CredentialType: credential.Type(s.credentialType),
+		CodexOAuthToken: nullStrPtr(s.oauthToken), CodexOAuthRefreshToken: nullStrPtr(s.oauthRefresh),
+		CodexPATKey: nullStrPtr(s.patKey), CodexEmail: nullStrPtr(s.email), CodexAccountID: nullStrPtr(s.codexAccountID),
+		SnapshotRowXID: s.snapshotRowXID, BindingID: s.bindingID,
+	}
+	if s.oauthExpires.Valid {
+		t := s.oauthExpires.Time
 		ext.CodexOAuthExpiresAt = &t
 	}
 	var env *domain.IdentityEnvelope
-	if raw := bytes.TrimSpace(identity); len(raw) != 0 {
+	if raw := bytes.TrimSpace(s.identity); len(raw) != 0 {
 		if err := json.Unmarshal(raw, &env); err != nil {
 			// 坏 jsonb 仍让装载失败（既有语义）。分类只看**被读的这一行**的类型：
 			// 扫描器没有模板上下文，这不是投影分支的选择。
-			if credential.Type(credentialType).IsBPS() {
+			if credential.Type(s.credentialType).IsBPS() {
 				return nil, fmt.Errorf("%w: account_id=%d: invalid identity envelope", errInvalidBPSAccountExt, ext.AccountID)
 			}
 			return nil, fmt.Errorf("account_id=%d codex_identity decode: %w", ext.AccountID, err)
 		}
 	}
 	return &accountExtSnapshotRow{
-		ext:                &ext,
-		extCredentialType:  credential.Type(credentialType),
+		ext:                ext,
+		extCredentialType:  ext.CredentialType,
 		env:                env,
-		identityRevision:   identityRevision,
-		failureEpoch:       failureEpoch,
-		bpsAuthEpoch:       authEpoch.Int64,
-		lifecycleRevision:  lifecycleRevision,
-		proxyID:            proxyID,
+		identityRevision:   s.identityRevision,
+		failureEpoch:       s.failureEpoch,
+		bpsAuthEpoch:       s.authEpoch.Int64,
+		lifecycleRevision:  s.lifecycleRevision,
+		proxyID:            s.proxyID,
 		additionalProxyIDs: additionalProxyIDs,
 	}, nil
 }
@@ -830,7 +828,7 @@ WHERE e.account_id = $1 AND a.deleted_at IS NULL`
 		return nil, fmt.Errorf("%w: account_id=%d missing or outside scope", ErrNotFound, accountID)
 	}
 	var templateType sql.NullString
-	row, err := scanAccountExtRevision(rows, &templateType)
+	row, err := newAccountExtScanner(&templateType).scanAccountExtRevision(rows)
 	if err != nil {
 		return nil, err
 	}

@@ -342,7 +342,7 @@ func toDomainTemplate(t *ent.Template) *domain.Template {
 }
 
 // toDomainAccount ent 行 → domain 账号（模板**不共享**：每个账号各转一份）。
-// 保留这个形状给所有"单行/列表"读面；快照载入走 toDomainAccountWithTemplateScope。
+// 快照也用此入口逐行投影父字段，模板在 snapshotAccounts 的合并循环中首次绑定。
 func toDomainAccount(a *ent.Account) *domain.Account {
 	return toDomainAccountWithTemplateScope(a, nil)
 }
@@ -397,7 +397,7 @@ func (s *TemplateLoadScope) Misses() int { return s.misses }
 // （scheduler.newSnapshotStatic）与 AST 门禁（template_immutability_gate_test.go，
 // 覆盖 av.tpl.Upstream 两跳写）共同兜住。
 func toDomainAccountWithTemplateScope(a *ent.Account, scope *TemplateLoadScope) *domain.Account {
-	tpl := toDomainAccountTemplate(a, scope)
+	tpl := toDomainAccountTemplate(a.Edges.Template, scope)
 	multBp := a.UpstreamCostMultiplierBp
 	d := &domain.Account{
 		ID: a.ID, Name: a.Name, TemplateID: a.TemplateID, Template: tpl,
@@ -436,8 +436,7 @@ func toDomainAccountWithTemplateScope(a *ent.Account, scope *TemplateLoadScope) 
 
 // toDomainAccountTemplate 跨查询比对合并 ext 后的完整投影，不能只看 ID 或父行时间戳：
 // template_exts 可独立变更。只在每次查询首次遇到该模板时转换和比对。
-func toDomainAccountTemplate(a *ent.Account, scope *TemplateLoadScope) *domain.Template {
-	t := a.Edges.Template
+func toDomainAccountTemplate(t *ent.Template, scope *TemplateLoadScope) *domain.Template {
 	if t == nil {
 		return nil
 	}

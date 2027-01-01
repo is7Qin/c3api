@@ -21,7 +21,6 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/ent"
-	"github.com/is7qin/c3api/internal/ent/account"
 	"github.com/is7qin/c3api/internal/ent/group"
 	"github.com/is7qin/c3api/internal/ent/groupassignment"
 	"github.com/is7qin/c3api/internal/ent/proxy"
@@ -224,14 +223,12 @@ func (r *GroupRepo) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 // 跳1 参数数 = 组实体数，超过 PG 上限 65535（错误 54001 "too many parameters"）
 // 即崩溃；且 ent 邻接跳恒为参数化 IN（无法经分片控制），故本方法弃用 eager-load，
 // 改为**全表扫描 + 内存 join**（任务决策：语义允许时改 JOIN）：
-//  1. `Account.Query().WithTemplate().All`——账号全表扫描；模板 IN 参数数受
-//     模板表实体数约束（管理面小表 压测仅 6 个），非账号规模驱动。
-//     模板侧嵌套 WithExt（template_ext 1:1 边缘表）——快照合并
-//     StripImageTools 用；ext 的 IN 参数数同为模板实体数约束（同一小表界）。
-//  2. `Group.Query().IDs`——组 id 全表扫描（零参数；为无账号组保留空条目——
+//  1. snapshotParents 扫活账号，snapshotTemplates 按去重后的模板 ID 取模板和 WithExt，
+//     两条 IN 的参数数均受模板小表规模约束，不随账号数增长。
+//  2. account_exts JOIN 活账号，出口代理小表按 ID 展开（见 proxyIndexByID）。
+//  3. `Group.Query().IDs`——组 id 全表扫描（零参数；为无账号组保留空条目——
 //     与旧 eager-load 语义一致，调度器 Select 区分"组不存在"与"组无账号"）。
-//  3. account_groups、account_exts 分别 JOIN 活账号，零 IN 参数。
-//  4. 出口代理小表扫描后按 ID 展开（见 proxyIndexByID）。
+//  4. account_groups JOIN 活账号，零 IN 参数。
 func (r *GroupRepo) loadGroupsAccounts(ctx context.Context) (map[int64][]*domain.Account, []*domain.Account, error) {
 	all, err := r.snapshotAccounts(ctx, nil, nil)
 	if err != nil {
@@ -254,9 +251,10 @@ func (r *GroupRepo) loadGroupsAccounts(ctx context.Context) (map[int64][]*domain
 		return nil, nil, fmt.Errorf("load groups-accounts (membership scan): %w", err)
 	}
 	defer rows.Close()
+	var accountID, groupID int64
+	dest := []any{&accountID, &groupID}
 	for rows.Next() {
-		var accountID, groupID int64
-		if err := rows.Scan(&accountID, &groupID); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, nil, fmt.Errorf("load groups-accounts (membership scan): %w", err)
 		}
 		a, ok := byID[accountID]
@@ -409,8 +407,9 @@ FROM account_exts e JOIN accounts a ON a.id = e.account_id WHERE a.deleted_at IS
 	}
 	defer rows.Close() // nolint:errcheck // Rows.Err reports iteration failures.
 	out := make(map[int64]accountExtSnapshotRow)
+	scanner := newAccountExtScanner()
 	for rows.Next() {
-		row, err := scanAccountExtRevision(rows)
+		row, err := scanner.scanAccountExtRevision(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -526,11 +525,11 @@ func (r *GroupRepo) snapshotAccounts(ctx context.Context, groupID *int64, scope 
 	} else {
 		defer clear(scope.entities) // 批内只跨查询保留领域投影，不持有事务驱动。
 	}
-	q := r.client.Account.Query().Where(account.DeletedAtIsNil())
-	if groupID != nil {
-		q.Where(account.HasGroupsWith(group.IDEQ(*groupID)))
+	accs, err := r.snapshotParents(ctx, groupID)
+	if err != nil {
+		return nil, fmt.Errorf("accounts scan: %w", err)
 	}
-	accs, err := q.WithTemplate(func(q *ent.TemplateQuery) { q.WithExt() }).All(ctx)
+	templates, err := r.snapshotTemplates(ctx, accs)
 	if err != nil {
 		return nil, fmt.Errorf("accounts scan: %w", err)
 	}
@@ -542,17 +541,17 @@ func (r *GroupRepo) snapshotAccounts(ctx context.Context, groupID *int64, scope 
 	if err != nil {
 		return nil, fmt.Errorf("proxy scan: %w", err)
 	}
-	out := make([]*domain.Account, 0, len(accs))
-	for _, a := range accs {
-		d := toDomainAccountWithTemplateScope(a, scope)
-		if snap, ok := extByAccount[a.ID]; ok {
+	out := accs[:0]
+	for _, d := range accs {
+		d.Template = toDomainAccountTemplate(templates[d.TemplateID], scope)
+		if snap, ok := extByAccount[d.ID]; ok {
 			mismatched, merr := mergeExtSnapshotRow(d, snap)
 			if merr != nil {
-				return nil, fmt.Errorf("account_ext merge (account %d): %w", a.ID, merr)
+				return nil, fmt.Errorf("account_ext merge (account %d): %w", d.ID, merr)
 			}
 			if mismatched {
 				r.lastMismatches = append(r.lastMismatches, loadport.ExtCredentialMismatch{
-					AccountID:    a.ID,
+					AccountID:    d.ID,
 					TemplateType: d.Template.CredentialType,
 					ExtType:      snap.extCredentialType,
 				})
@@ -562,6 +561,7 @@ func (r *GroupRepo) snapshotAccounts(ctx context.Context, groupID *int64, scope 
 		expandAccountProxy(d, proxies)
 		out = append(out, d)
 	}
+	clear(accs[len(out):]) // 原地压实，尾部不保留被隔离的账号。
 	return out, nil
 }
 

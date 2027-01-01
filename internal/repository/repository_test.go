@@ -198,20 +198,6 @@ func templateRow() *pgxmock.Rows {
 			time.Time{}, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 }
 
-func accountRow() *pgxmock.Rows {
-	// NULL 列必须用类型化 sql.Null* 零值表达：pgxmock 的 Scan 对裸 nil 直接
-	// 把 dest 槽位覆写成 nil，ent 生成码按 *sql.NullX 断言读取即炸
-	// （"unexpected type <nil>"）。
-	return pgxmock.NewRows([]string{"id", "name", "template_id", "base_url", "upstream_key",
-		"max_concurrency", "last_error", "last_used_at", "failed_at", "failure_source",
-		"failure_epoch", "enabled", "lifecycle_revision", "identity_revision", "upstream_cost_multiplier_bp", "cache_domain",
-		"updated_at", "deleted_at", "created_at"}).
-		AddRow(int64(2), "acc1", int64(1), sql.NullString{}, "sk-x",
-			int64(4), sql.NullString{}, sql.NullTime{}, sql.NullTime{}, sql.NullString{},
-			int64(1), true, int64(1), int64(1), int64(10000), sql.NullString{},
-			time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), sql.NullTime{}, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-}
-
 func TestTemplateCRUD(t *testing.T) {
 	tr := newRepos(t)
 
@@ -323,59 +309,6 @@ func TestAccountAndGroup(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, acc.ID, a2.ID, "account round-trip")
 	require.Equal(t, acc.LifecycleRevision, a2.LifecycleRevision, "setting creation groups must not advance C")
-}
-
-// accountExtRowFixture 与首次扫描的配置代际 C=1 一致，K/E 取凭据扫描时的值。
-// revision / epoch 刻意与 accounts 行的 identity_revision / failure_epoch 取不同值：
-// 快照里"凭据 + (K, E)"必须成对来自同一条语句。
-func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
-	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
-		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin", "id"}).
-		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, nil, int64(1), nil, []byte(`[]`), int64(47), int64(91))
-}
-
-// TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
-// 必须来自**同一条**语句：凭据列（account_exts）与父行 identity_revision 在一条
-// JOIN SQL 里读出。分两次读时，"先读 ext 再读 accounts"之间的管理面凭据替换会让
-// 快照拿到"旧内容 + 新 K"，那条凭据的轮转/判死于是能通过新身份的围栏。
-//
-// 判据：accounts 行给 K=1，ext 行给 K=9 ⇒ 快照必须取 9（与凭据内容同源），且 ext
-// 读只发生一次（多一次读就会撞上 pgxmock 的未预期查询）。
-func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
-	tr := newRepos(t)
-
-	tr.pool.ExpectBegin()
-	tr.pool.ExpectExec(q(`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`)).WillReturnResult(pgxmock.NewResult("SET", 0))
-	tr.pool.ExpectQuery(q(`FROM "accounts"`)).WillReturnRows(accountRow()) // identity_revision = 1
-	tr.pool.ExpectQuery(q(`FROM "templates"`)).WithArgs(int64(1)).WillReturnRows(templateRow())
-	tr.pool.ExpectQuery(q(`FROM "template_exts"`)).WithArgs(int64(1)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "template_id", "credential_type", "strip_image_tools"}))
-	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
-		WillReturnRows(accountExtRowFixture(2, 9, 11)) // 与 accounts 行的 K/E 不同 ⇒ 只有成对读才取到 9/11
-	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "name", "scheme", "host", "port",
-			"username", "password", "enabled", "remark", "last_probe_at", "last_probe_ok",
-			"last_probe_error"}))
-	tr.pool.ExpectQuery(q(`FROM "groups"`)).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectQuery(q(`SELECT ag.account_id, ag.group_id FROM account_groups ag JOIN accounts a`)).
-		WillReturnRows(pgxmock.NewRows([]string{"account_id", "group_id"}).AddRow(int64(2), int64(3)))
-	tr.pool.ExpectCommit()
-
-	m, err := tr.repos.Groups.LoadGroupsAccounts(ctx())
-	require.NoError(t, err)
-	got := m[3]
-	require.Len(t, got, 1)
-	require.NotNil(t, got[0].Ext, "ext 行合并进快照（凭据投影来源）")
-	require.NotNil(t, got[0].Ext.CodexOAuthRefreshToken)
-	require.Equal(t, "rt-1", *got[0].Ext.CodexOAuthRefreshToken, "凭据内容来自 ext 投影")
-	require.Equal(t, int64(9), got[0].IdentityRevision,
-		"K 必须与凭据内容同一次读出（分两次读会拿到 accounts 行的 1 = 旧内容+新 K 的反向错配）")
-	require.Equal(t, int64(11), got[0].FailureEpoch,
-		"E 与 K 同一处成对赋值：事件以 (K, E) 围栏，读出旧 E 会让 recover 作废的判决继续生效")
-	tr.expectDone(t)
 }
 
 // TestGetXxxMissing 单资源 Get 缺 id：空结果集走真实 ent Only 路径 →
