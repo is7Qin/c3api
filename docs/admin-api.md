@@ -359,22 +359,22 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | 轴 | 字段 | 语义 |
 |---|---|---|
 | 启用轴 | `enabled` | 管理端启停（`PATCH /accounts/{id}`，fenced）。禁用 = 不参与选号；**enable 不清失效字段** |
-| 失效轴 | `failed_at` + `failure_source`（`rule`/`sdk`/`ineligible`）+ `last_error` | 运行时终态判死（规则 `fail_account` 命中 / SDK 凭据 fatal / 账号不满足资格：订阅共享等计划约束，`subscription_sharing_user_not_eligible`，403，账号级终止）；恢复唯一入口 `POST /accounts/{id}/recover`。**运行时冷却（`health.state = open/retry_after`）也可经同一端点强制清除**——默认路径是到期自愈，强制恢复会立即重新探测上游 |
+| 失效轴 | `failed_at` + `failure_source`（`rule`/`sdk`/`ineligible`）+ `last_error` | 运行时终态判死（规则 `fail_account` 命中 / SDK 凭据 fatal / 账号不满足资格：订阅共享等计划约束，`subscription_sharing_user_not_eligible`，403，账号级终止）；恢复唯一入口 `POST /accounts/{id}/recover`。**运行时冷却（`health.state = open/retry_after`）也可经同一端点强制清除**——该操作不向上游发起探测 |
 
-- 两轴独立：重新启用不清失效，清除失效不覆盖管理禁用。`failed_at != null` 或 `enabled = false` 的账号不进入任何路由计划热车道，也不被自动探索复活。
-- 两个代际分开：`lifecycle_revision`（C，客户端 CAS 令牌）**每次写入** +1；`identity_revision`（K，身份代际）仅在管理面**身份类写入**真的改变取值时 +1。所有 fenced 端点必须携带 `expected_revision`（即 C），过期 → `409`（重读账号后重试）。在途判定（失效判决 / latch / 健康记录 / continuation 绑定）一律围栏在 (I, K) 上、**不**看 C；SDK 内部 OAuth 自动轮转两个代际都不动——既不失效在途计划，也不失效在途 continuation/fatal fence。
+- 两轴独立：重新启用不清失效，清除失效不覆盖管理禁用。`failed_at != null` 或 `enabled = false` 时不能派发。路由计划的 Primary、Explore、Degraded 只表示已编译的候选车道，不代表当前可以预留。Explore 也可接收真实请求；实际派发还要通过发布、健康、额度、并发等检查。
+- 两个代际分开：`lifecycle_revision`（C，客户端 CAS 令牌）**每次写入** +1；`identity_revision`（K，身份代际）仅在管理面**身份类写入**真的改变取值时 +1。`/recover` 要求 `expected_revision`（即 C），过期 → `409`（重读账号后重试）；PATCH 的 `If-Match` 可选，陈旧 → `412`。SDK 内部 OAuth 自动轮转两个代际都不动——既不失效在途计划，也不失效在途 continuation/fatal fence。
 - 瞬时健康（429 节流 / 短时摘除）**不落账号行**——RuntimeHealth（Redis/本地）态，随代际过期。
-- **探测目标集 = 服务域 ∩ 规则选择器**：`enabled = false`、`deleted_at != null`（软删）或 `failed_at != null`（运行时判死）的账号**不进入周期探测**，也不计入 `target_summary` 的命中数——显式在 `targets` 里点名它们时，id 会出现在 `unmatched` 里（仍不区分「不存在 / 他人 / 已删 / 已判死」）。`POST /accounts/{id}/recover` 清掉 `failed_at` 后账号**自动**重新进入目标集：判死是状态，不是删除。该谓词在 repository 里只有一处实现（`probeBaseAccountPredicate`），周期探测与选择器摘要同源渲染。
-- **失效恢复须知（SDK 接入账号——codex-oauth / codex-pat / siwc）**：凭据被判死后 `/recover` 只清失效字段并置 PROBING（探针环接管，READY 前不吃正常流量）——若凭据确已判死，请求面仍恒失败并再次判死。**恢复须先换新凭据**（codex-oauth/codex-pat：`PUT /api/admin/accounts/{id}/ext` 重新导入；siwc：重新走**两段式**登录（`POST /api/admin/accounts/codex-siwc-login` 拿新 pending → 用户在浏览器完成授权 → `POST /api/admin/accounts/codex-siwc-login/complete` 提交回调）；**siwc 的 `codex_identity.siwc` 子树没有 HTTP 写面**（`CodexIdentity` 线缆只有 `installation_id`，`PUT /accounts/{id}/ext` 的宽松解码会静默丢弃未知键）：恢复只有两段式登录这一条路。`PUT /accounts/{id}/ext` 对 siwc 只能改 oauth 三列，单独改会让 `client_id` 与新 refresh token 不同源 ⇒ 上游 `invalid_grant` 判死，**不要这么做**。**回调 code 是一次性的，pending 不是**（pending 只是浏览器侧状态，可原样重传）：已用/失效的 code 重放会得到 **200 `reauth_required`**（自动进入第二轮授权），其它上游失败是 **502**；只有形状/`state` 不匹配才是 **400**，且那条路径**不消费**授权码。单步重试不会恢复账号。SIWC 的 client_id 与 refresh token 必须同源成套，手工改其中一列等于把账号改死；两者凭据值真变都会触发适配层重建 + 身份代际 K +1）才可真正服务——判死凭据不得在未换新的情况下复活。
+- **探测目标集 = 服务域 ∩ 规则选择器**：`enabled = false`、`deleted_at != null`（软删）或 `failed_at != null`（运行时判死）的账号**不进入周期探测**，也不计入 `target_summary` 的命中数——显式在 `targets` 里点名它们时，id 会出现在 `unmatched` 里（仍不区分「不存在 / 他人 / 已删 / 已判死」）。`POST /accounts/{id}/recover` 清掉 `failed_at` 后仍启用且符合选择器的账号重新进入目标集：判死是状态，不是删除。该谓词在 repository 里只有一处实现（`probeBaseAccountPredicate`），周期探测与选择器摘要同源渲染。
+- **恢复存活账号**：先解决实际原因。凭据失效时先换凭据（OAuth/PAT 走导入或 `PUT /accounts/{id}/ext`，SIWC 走两段式登录，BPS 走设备码登录），再按最新版本调用 `/recover`。SIWC 的 `client_id` 与刷新材料必须同源，不要单独改写 OAuth 列。计划资格不足时应先核实上游资格；重新登录不会修复资格或重置上游额度。人工恢复不写 `PROBING`，不主动探测上游，也不保证立即可选。
 
 ### fenced 写端点
 
 | 方法/路径 | 请求体 | 语义 |
 |---|---|---|
 | `PATCH /api/admin/accounts/{id}` | `AccountConfigPatch`（+ 可选 `If-Match: <C>`） | 账号配置的**唯一**写面：一次调用原子更新 `name` / `template_id` / `base_url` / `upstream_key` / `max_concurrency` / `group_ids` / `enabled` / `cache_domain` / `upstream_cost_multiplier`。三态：可空标量 `null` = 清空、缺席 = 不变、不可空标量 `null` 或可空标量 `""` → `400`；`group_ids: []` = 清空、`group_ids: null` = 不变。`If-Match` 陈旧 → `412`、语法非法（`W/` / 多值 / `*` / 非整数）→ `400`、缺席 = 无条件生效 |
-| `POST /api/admin/accounts/{id}/recover` | `{expected_revision}` | 运行时恢复唯一入口（失效 + 冷却共用）：清 `failed_at`/`failure_source`/`last_error` + C +1（K 不变）→ 显式释放 latch + 按账号**尽力**清健康记录（含 Redis 墓碑；Redis 失败只记日志、不影响 200，记录按 TTL/Sync 收敛）→ 新代际 PROBING。**不切 `enabled`** |
+| `POST /api/admin/accounts/{id}/recover` | `{expected_revision}` | 运行时恢复唯一入口（失效 + 冷却共用）：清 `failed_at`/`failure_source`/`last_error` + C +1（K 不变）→ 显式释放 latch + 按账号**尽力**清健康记录（Redis 失败只记日志，不影响 200）→ 通知刷新。**不切 `enabled`** |
 
-成功均 `200` 回显新代际账号对象；`404` 账号不存在；`409` 代际过期。
+成功均 `200` 回显新代际账号对象。已删、不存在或越域 → `404`；存活账号的版本冲突按上表区分。
 
 > `template_id` 换模板受**上游面**约束（判据见「通用约定」）：新旧模板的 `credential_type` 必须同一个面（`static-key` / `codex backend` / `BPS` / `SIWC platform`），跨面 → `400`（`ErrInvalidInput`，不是 `403`/`409`），文案逐字为 `service: invalid input: cannot switch an account across upstream faces (static-key / codex backend / BPS / SIWC platform)`。拒绝是原子的：账号仍挂在旧模板上，同一补丁里的 `base_url` / `upstream_key` 等字段一个都不写。同面内照旧放行（`codex-oauth ↔ codex-pat`、`api_key ↔ custom ↔ responses-special`，以及同类型模板之间搬账号）。只判**换模板**——`template_id` 缺席、或指向当前模板时不进入判定。
 
@@ -391,11 +391,12 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `name` | string | — | 名称模糊匹配（不区分大小写） |
 | `template_id` | int | — | 按所属模板过滤 |
 
-响应 `200`：`{"total": <总数>, "rows": [...]}`。每个元素为账号对象 + 三个运行时字段（来自调度器内存快照）：
+响应 `200`：`total` 与 `rows` 只涵盖当前作用域内匹配筛选条件的存活账号。`inflight_status` 说明本页的集群在途观测是否完整，管理面与供应商面口径相同。
 
 ```json
 {
   "total": 1,
+  "inflight_status": "complete",
   "rows": [
     {
       "ID": 1,
@@ -411,9 +412,28 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 | 运行时字段 | 说明 |
 |---|---|
-| `concurrency` | 当前在途并发数（内存计数） |
+| `concurrency` | 集群在途租约数。按资源汇总后显示在当前可见账号上。重新接入后，同一绑定仍未释放的旧请求或连接也会占用新账号的并发名额，不表示请求或账务归属改变 |
 | `err_rate` | 错误率 EWMA（0.0–1.0，定点 1e6 缩放后输出） |
 | `err_count` | 连续错误计数（决定退避指数） |
+
+在途数是周期采样的近似值，不是本机值，也不是准入依据。各节点每 2 秒上报，报告有效期 6 秒。账号列表、总览和用户排行共享集群观测，结果从采集开始计时，最多复用 2 秒。账号分页与观测不是同一时刻的快照。
+
+- `complete`：已覆盖全部已发现的在线成员，`concurrency` 包含零值。
+- `partial`：仅汇总有效样本，可能少计；本页只返回观测到的正值，缺项是未知，不是零。
+- `unavailable`：本页所有行省略 `concurrency`，不回退到本机计数。若无法核实本页账号与在途占用的对应关系，或组装本页时观测已过期，只降级本页并发，仍返回账号列表，不改变总览和用户排行。旧版响应缺少 `inflight_status` 时也不能视为正常集群值。
+
+### 删除与重新接入
+
+管理面 `/api/admin/accounts` 与供应商面 `/api/user/supplier/accounts` 使用相同的删除、批量导入和登录规则。**删除后，再导入或登录会获得新账号 ID，不会恢复旧 ID。** 这适用于 OAuth/PAT 批量导入、Codex/BPS 设备码登录和 SIWC 登录，不包括静态 Key、手动创建后写扩展、存活账号重导、人工恢复或 SDK 轮转。
+
+- **旧 ID 只读**。单删和批删都解除分组和出口。原作用域可查详情、空分组和网关用量历史，不能通过旧 ID 编辑、转属、恢复、重新删除、读写凭据或向上游探测。日志、统计、探测状态、结算与在途工作的归属仍按原 ID 保留，新 ID 不继承旧收入、消费或质量。不要按邮箱或上游 ID 把旧详情、编辑操作或用量查询指向新账号。
+- **重新选择配置**。按完整的 `codex_email` + `codex_account_id` 查重，OAuth/PAT/SIWC 共用身份组，BPS 独立。命中后须与原凭据类型和归属完全一致。供应商面按本人归属，传 `supplier_user_id`（含 `null`）即 `400`；管理面省略或传 `null` 时，首次创建归平台，已有绑定保留原归属。显式指定须为符合资格的供应商或平台管理员，使用私池代理须显式指定匹配归属。账号名默认邮箱；新 ID 的分组、出口、倍率、并发和缓存域按本次请求或创建默认值确定。
+- **刷新列表，检查启用状态**。原账号停用，或删除时已失效且来源不是 `rule`（如 `sdk`、`ineligible` 或来源不明），重新接入后先停用。对 OAuth/PAT/SIWC，还须在删除时确认没有未解除的强制额度暂停，否则也先停用，包括升级前已删除的账号；此额度条件不适用于 BPS。普通 429 或普通冷却本身不等于强制额度暂停。新账号不继承旧失效记录，但传 `enabled: true`、重复登录或等到旧窗口到期都不能代替核实资格后单独启用（PATCH 或批量更新）。启用不保证可派发，也不重置上游额度。
+- **检查规则与续接**。`probe.targets.accounts` 指向旧 ID 的项保留为 `unmatched`；普通规则的 `when.account_id` 仍只匹配旧 ID，不会自动提示。需要时手动改绑，不要清空维度以免扩大范围。模板和分组条件按新配置匹配。旧钉选不改投；OAuth/PAT 原生续接仍由 SDK 处理，SIWC/BPS 不新增持久续接，不能假定旧前驱一律返回 `409`。网关 key 和客户端会话的独立风控不变。
+- **区分会话标识与续接提示**。私有缓存域随 ID 变化。主动选用同一共享域、同一网关 key 和对话时，Codex 仍可能复用线程和轮次 ID，但即使凭据相同，新账号也不会继承旧账号的 `turn-state` 提示。旧格式提示无法确认所属账号；升级后，即使是仍存活的私域账号，在获得新版有效提示前也可能多次缺少提示。这不表示所有 `previous_response_id` 都会失败。无需迁移或删除会话记录。
+- **关闭旧连接再重连**。节点确认绑定账号已删除后，原生 Codex/BPS WebSocket 已获准的轮可以结束；旧连接上的后续新轮会被本地拒绝。旧连接未关闭仍占并发名额，尤其上限为 1 时，重连未必立即成功。重连按当时可用资源重新选号，不保证续接原会话。
+
+升级与回退必须停机，见 [0028 操作步骤](../deploy/helm/README.md#account-re-entry-0028)。先冻结管理写和新流量，排空请求、WebSocket 与后台写，停掉所有旧进程并确认心跳和并发上报过期，不清空 Redis 或历史记录。预留建索引时间，迁移后核实版本 0028、契约 0024，统一启动新版并验证就绪、路由、账号与绑定，再恢复服务。不支持混版；仅在同一维护窗内、确认写入与流量均未恢复且通过回退检查时可退到 0027，之后只做前向修复。
 
 ### 账号批量操作
 
@@ -425,7 +445,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 |---|---|
 | `200` | `{"deleted": 2}`（按去重后的条数计）；事务全成或全败 |
 | `400` | `ids` 为空或超过 100 条 |
-| `404` | 任一 id 不存在：`{"error": "...id=999 missing..."}`（全败） |
+| `404` | 任一 ID 不存在、已删或越域，整批不写入 |
+| `409` | 删除核验期间身份等条件变化，整批不写入；刷新后确认 |
 
 `POST /api/admin/accounts/batch-update`
 
@@ -433,7 +454,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 `fields` 用的是**同一个字段模型** `AccountConfigPatch`（与 `PATCH /accounts/{id}` 逐字段同语义、含三态规则）——即批量面能改 `PATCH` 能改的全部字段：`name` / `template_id` / `base_url` / `upstream_key` / `max_concurrency` / `group_ids` / `enabled` / `cache_domain` / `upstream_cost_multiplier`。逐字段的类型与约束见上文「创建账号」的字段表（`base_url` 按**合并后**的模板凭据类型判定、`upstream_key` 按**合并后**的模板类型判定等）。
 
-`fields` 必须至少提供一字段；`ids` 中任一 id 不存在 → `404`（事务全败）。成功 `200`：`{"updated": N, "items": [{"account_id": 1, "lifecycle_revision": 2}, ...]}`——**逐账号**回显新 C，供客户端下一次 CAS。批量面不携带逐账号前置条件（无 `If-Match`），但代际仍逐账号原子 +1；批量改 `group_ids` 时旧组与新组都会被刷新（旧∪新）。
+`fields` 必须至少提供一字段；`ids` 中任一 ID 不存在、已删或越域 → `404`（事务全败）。成功 `200`：`{"updated": N, "items": [{"account_id": 1, "lifecycle_revision": 2}, ...]}`——**逐账号**回显新 C，供客户端下一次 CAS。批量面不携带逐账号前置条件（无 `If-Match`），但代际仍逐账号原子 +1；批量改 `group_ids` 时旧组与新组都会被刷新（旧∪新）。
 
 `fields.template_id` 换模板同样受**上游面**约束：跨面（如 `codex-oauth → api_key`、`siwc → codex-oauth`、`bps → siwc`）→ `400`，整批全败、一行都不写（判据在写事务之前逐行判定）。该面返回固定哨兵 `{"error":"service: invalid input"}`（仓储层的面清单文案不上线，客户端按状态码分支）；四个面见「通用约定」：`static-key` / `codex backend` / `BPS` / `SIWC platform`。
 
@@ -443,23 +464,25 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 `POST /api/admin/accounts/batch-import-codex-pat`
 
-把 codex 凭据批量灌入账号表。**幂等组合键 = `codex_email` + `codex_account_id`**：键已存在 → 只更新凭据列（计入 `updated`），不存在 → 新建账号（计入 `imported`）。**行级失败不毁整批**——有失败行仍返回 `200`，明细在 `failed[]`（`index` = `items` 原始下标）。
+供应商面同路径，前缀换为 `/api/user/supplier`。每次请求按输入原序逐行提交，整批不原子。首次创建和删后重新接入都计入 `imported`（新 ID），只有存活账号更新凭据才计入 `updated`（原 ID）。同一批两行同键先重新接入、再更新均成功时，结果是 `imported: 1, updated: 1`。首次成功创建的行决定配置，最后成功的行决定凭据。
 
-> **命中已软删账号 = 更新 + 复活**：同键账号被 `DELETE /accounts/{id}` 软删后再导入，本行按 `updated` 计——先换凭据列，再清 `deleted_at` 让账号重新成为存活账号（`enabled` / 失效等其余门禁照旧生效；顺序有契约意义：凭据写失败时账号**仍保持软删**，绝不带着旧凭据回到候选）。复活**不碰** `failed_at` / `last_error` / `failure_source`：失效恢复的唯一入口仍是 `POST /accounts/{id}/recover`（复活与恢复是两条轴）。跨类型同键（例如 oauth 导入撞上 pat 行）不复活，仍是行级 failed。
+部分或全部行失败仍返回 `200`。`failed[].index` 是本次请求 `items` 的**零基原始下标**，不保证失败顺序，不返回成功 ID 列表。类型或归属冲突作为行级失败处理；已确认回滚不会消耗绑定。若提示「提交结果未确认」，不能假定未写入：该请求内后续同键不再写入，其他键继续处理。请先刷新列表核实，不要直接重放整批。
 
 请求体（两端点同构，只有 `items[]` 的元素类型不同）：
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `items` | array | ✅ | 1–100 **原始条数**（空/超限 → `400`） |
-| `template_id` | int | ✅ | codex 账号归属模板；缺失 → `400`，不存在 → `404`；**模板 `credential_type` 必须 == 端点类型**（`codex-oauth` / `codex-pat`），错配 → `400` 整批拒绝。**`siwc` 账号不走批量导入**（没有可粘贴的令牌对：client_id 与 refresh token 必须由登录流程同源签发，见「codex 登录（Sign in with ChatGPT，SIWC）」） |
-| `group_id` | int / null | 否 | 新建账号归组；缺省 = 不归组；分组不存在 → **行级 failed**（FK 违反不整批 `400`） |
-| `enabled` | bool | 否 | 新建账号的管理面启停（缺省 `true`）——**仅新建行生效** |
+| `template_id` | int | ✅ | codex 账号归属模板；缺失或非正数 → `400`，不存在或已删 → `404`；**模板 `credential_type` 必须 == 端点类型**（`codex-oauth` / `codex-pat`），错配 → `400` 整批拒绝。**`siwc` 账号不走批量导入**（没有可粘贴的令牌对：client_id 与 refresh token 必须由登录流程同源签发，见「codex 登录（Sign in with ChatGPT，SIWC）」） |
+| `group_id` | int / null | 否 | 首次创建或重新接入时归组；缺省不归组；不存在或已删 → **行级 failed**。存活更新忽略该值 |
+| `enabled` | bool | 否 | 首次创建默认启用。重新接入时 `false` 表示停用；`true` 或缺省仍受上述自启限制。存活更新不改启停 |
 | `cache_domain` | string | 否 | 新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253，非法 → `400` 整批拒绝）——**仅新建行生效** |
 | `upstream_cost_multiplier` | number | 否 | 新建账号的采购成本倍率（缺省 ×1；`0`–`10`，`0` = 免费；越界 → `400` 整批拒绝）——**仅新建行生效** |
 | `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400` 整批拒绝）——**仅新建行生效**；不可绑/不可见 → **`404` 整批拒绝**（谓词在逐行解析与任何写入之前，零落库） |
+| `proxy_ids` | int[] | 否 | 有序出口列表，空数组直连；不可与 `proxy_id` 同传 |
+| `supplier_user_id` | int / null | 否 | 仅管理面；见上文归属规则 |
 
-> **「仅新建行生效」语义**：`enabled` / `cache_domain` / `upstream_cost_multiplier` / `proxy_id` 是 **body 级**字段（不在 `items[]` 元素内），只作用于本次**新建**的账号。命中幂等键的已存在行**只更新凭据**，这四项配置不被覆盖（与 `max_concurrency` 同款"仅创建生效"语义）。四项缺省 = 走创建默认（`enabled=true` / 私有域 / ×1 / 直连）。配置非法是**整批** `400`（配置对全批生效、无行级归属），与模板类型错配同级；而 `group_id` 不存在是**行级** failed——两者不要混。
+> **仅新建行生效**包括删后重新接入。存活更新不覆盖分组、启停、并发、倍率、缓存域或出口。请求结构、模板和批级配置先做整批校验；组是否有效只在创建或重新接入时逐行检查。
 
 `items[]` 元素（codex-oauth）：
 
@@ -489,13 +512,13 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 | 字段 | 说明 |
 |---|---|
-| `imported` | 新建账号数 |
-| `updated` | 键已存在、仅更新凭据数 |
+| `imported` | 首次创建和删后重新接入的行数 |
+| `updated` | 仅更新存活账号凭据的行数 |
 | `failed` | 行级失败明细（`index` + `error`）；**整批不原子**，成功行已落库 |
 
-> 批末一次性触发 invalidate + publish（`imported` 行归组 ∪ `updated` 行既有分组）——新凭据经 `account_ext` 快照即时生效，无需重启。
+> 成功变更在批末合并通知刷新，无需重启；材料已提交不代表路由已经发布。
 
-### codex 设备码登录（ChatGPT OAuth device flow）
+### Codex / BPS 设备码登录
 
 `POST /api/admin/accounts/codex-device-login`
 
@@ -503,9 +526,9 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 供应商面同构：`POST /api/user/supplier/accounts/codex-device-login` 与 `.../complete`（落库归属恒为 JWT 本人）。
 
-用 ChatGPT 账号授权直接建号，不必手工粘贴令牌。**网关不保存待授权会话**：发起响应自带完成所需的全部凭据，用户在浏览器授权后由前端触发 `complete`，服务端当场轮询一次。因此没有 TTL、没有跨实例状态，任意实例都能处理完成调用；浏览器关掉即自然放弃。
+用 ChatGPT 或 BPS 账号授权直接建号，不必手工粘贴令牌。**网关不保存待授权会话**：发起响应自带完成所需的全部凭据，用户在浏览器授权后由前端触发 `complete`，服务端当场轮询一次。因此没有 TTL、没有跨实例状态，任意实例都能处理完成调用；浏览器关掉即自然放弃。
 
-**发起**（无请求体）→ `200`：
+**发起**（`provider` 可为 `codex`（默认）或 `bps`，不传归属）→ `200`：
 
 | 字段 | 说明 |
 |---|---|
@@ -521,9 +544,12 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 |---|---|---|---|
 | `device_auth_id` | string | ✅ | 发起响应原样回传 |
 | `user_code` | string | ✅ | 发起响应原样回传 |
+| `provider` | string | 否 | 与发起时一致；缺省 `codex` |
 | `template_id` | int | ✅ | codex 账号归属模板；**`credential_type` 必须匹配 `provider`**（`codex-oauth` / `bps`；`siwc` 不走设备码，见「codex 登录（Sign in with ChatGPT，SIWC）」），错配 → `400` 且不消费上游授权码 |
 | `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`） |
-| `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400`）；不可绑/不可见 → `404`。**仅新建行生效**（同键已存在时只换凭据，不改绑定） |
+| `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400`）；不可绑/不可见 → `404`。**仅新建行生效**（含删后重新接入；存活更新不改出口） |
+| `proxy_ids` | int[] | 否 | 有序出口列表，不能与 `proxy_id` 同传 |
+| `supplier_user_id` | int / null | 否 | 仅管理面；省略或 `null` 不改变已有归属 |
 
 响应 `200`：
 
@@ -535,15 +561,15 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `status` | 含义 | 客户端动作 |
 |---|---|---|
 | `pending` | 上游尚未看到授权（通常几秒传播延迟） | 保留一次性码，稍后再调 `complete` |
-| `authorized` | 已换码并落库（`imported=true` 新建 / `false` 更新既有账号凭据） | 停止，刷新账号列表 |
+| `authorized` | 已确认提交。首次创建或重新接入返回新 `account_id`、`imported=true`；存活更新返回原 ID、`false`。同时返回 `account_name`、`email`、`codex_account_id` | 停止，刷新列表核实启用状态。授权不保证启用或可派发 |
 | `expired` | 设备码过期 | 重新发起 |
 | `denied` | 用户拒绝授权 | 重新发起 |
 
-**信任边界（如实表述）**：`device_auth_id` + `user_code` 是一对短期 bearer 凭据——持有二者的**任一已鉴权调用者**都能完成这次登录；网关不做「发起人绑定」（不保存会话、不签名句柄）。它们只在发起者自己的浏览器上下文里流转、不落日志，落库归属由**完成调用者**的作用域决定（供应商面写本人、管理面写平台）。
+**信任边界（如实表述）**：`device_auth_id` + `user_code` 是一对短期 bearer 凭据——持有二者的**任一已鉴权调用者**都能完成这次登录；网关不做「发起人绑定」（不保存会话、不签名句柄）。它们只在发起者自己的浏览器上下文里流转、不落日志，落库归属由**完成调用者**的作用域决定（供应商面写本人，管理面遵循上述归属规则）。
 
-**顺序保证**：模板/分组/出口代理校验均在**上游轮询之前**完成——上游授权码一次性，先换码再拒绝会烧掉用户刚批准的授权。落库复用批量导入的同一 upsert 核心（幂等组合键 `codex_email` + `codex_account_id`），因此新建账号按导入缺省配置（启用 / 私有缓存域 / ×1 / 直连 / 并发 25），已存在行只换凭据列。
+**顺序保证**：在轮询上游前校验模板、分组、归属与出口。登录只使用完成请求开放的配置，首次创建和重新接入的其他字段走导入默认（邮箱为名、私有域、倍率 ×1、未选代理则直连、并发 25）。存活账号只更新登录材料。BPS profile 在服务端生成，不回显。
 
-错误：`400` 字段缺失/模板类型错配；`404` 模板、分组或出口代理不存在/不可绑；`409` 登录成功但账号写入失败（需重新登录或核对账号列表）；`502` 上游认证端点不可用（细节只进服务端日志）；`503` 该能力未装配。
+错误：`400` 必填字段缺失、模板 ID 非法或存活模板类型错配；`404` 模板或所选分组不存在、已删，或代理不可绑。授权后目标变化或写入冲突返回固定 `409`，存储故障或提交未确认返回 `500`。刷新列表核实，不要重放授权。`502` 上游认证失败；`503` 能力未装配。
 
 ### codex 登录（Sign in with ChatGPT，SIWC）
 
@@ -564,6 +590,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `template_id` | int | ✅ | siwc 账号归属模板；**`credential_type` 必须 == `siwc`**（错配 → `400`），不存在 → `404` |
 | `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`） |
 | `proxy_id` | int | 否 | 新建账号的出口代理绑定（缺省/`0` = 直连；`>0` = 绑定；`<0` → `400`）；不可绑/不可见 → `404`。**仅新建行生效** |
+| `proxy_ids` | int[] | 否 | 有序出口列表，不能与 `proxy_id` 同传 |
+| `supplier_user_id` | int / null | 否 | 仅管理面；省略或 `null` 不改变已有归属 |
 
 响应 `200`：
 
@@ -574,7 +602,7 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
                "client_id": "", "agent_name": "c3api" } }
 ```
 
-`pending` 七个字段**一个都不能丢**，`complete` 时要原样回传（它同时是第二轮授权的输入）。
+`pending` 七个字段**一个都不能丢**，`complete` 时要原样回传（它同时是第二轮授权的输入）。归属不写入 `pending`，管理面须在每次完成请求中重新提交所选归属。
 
 **完成**请求体：
 
@@ -585,6 +613,8 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 | `callback_url` | string | ✅ | 浏览器**地址栏**里的完整回调 URL（含 `code` 与 `state`）；形状/`state` 不匹配 → `400`，账号状态不变 |
 | `group_id` | int / null | 否 | 新建账号归组（不存在 → `404`，同样不消费授权码） |
 | `proxy_id` | int | 否 | 同发起（**仅新建行生效**） |
+| `proxy_ids` | int[] | 否 | 有序出口列表，不能与 `proxy_id` 同传 |
+| `supplier_user_id` | int / null | 否 | 仅管理面；省略或 `null` 不改变已有归属 |
 
 响应 `200`（三态共用同一形状，`status` 是**返回值**不是 HTTP 状态）：
 
@@ -595,23 +625,23 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 
 | `status` | 含义 | 客户端动作 |
 |---|---|---|
-| `authorized` | 已换码并落库（`imported=true` 新建 / `false` 更新既有账号凭据） | 停止，刷新账号列表 |
+| `authorized` | 已确认提交。首次创建或重新接入返回新 `account_id`、`imported=true`；存活更新返回原 ID、`false`。同时返回 `account_name`、`email`、`codex_account_id` | 停止，刷新列表核实启用状态。授权不保证启用或可派发 |
 | `reauth_required` | 上游要求带签发的 `client_id` 再授权一轮 | 用响应里的 `authorize_url` + `pending`（`client_id` 已替换）重走「授权 → 粘贴回调」 |
 | `denied` | 用户在浏览器里拒绝授权 | 重新发起（不是错误） |
 
-**信任边界（如实表述，这是本端点最容易误判的一条）**：`pending` 里的 PKCE `verifier` 与 `callback_url` 里的 `code` 是**同一份一次性凭据的两半**——持有二者的任一已鉴权调用者都能完成这次登录；网关不做「发起人绑定」（不保存会话、不签名句柄）。它们不落库、不落日志、错误文案里也绝不回显；落库归属由**完成调用者**的作用域决定（供应商面写本人、管理面写平台）。
+**信任边界（如实表述，这是本端点最容易误判的一条）**：`pending` 里的 PKCE `verifier` 与 `callback_url` 里的 `code` 是**同一份一次性凭据的两半**——持有二者的任一已鉴权调用者都能完成这次登录；网关不做「发起人绑定」（不保存会话、不签名句柄）。它们不落库、不落日志、错误文案里也绝不回显；落库归属由**完成调用者**的作用域决定（供应商面写本人，管理面遵循上述归属规则）。
 
 **平台不监听 `127.0.0.1:1455`**：`redirect_uri` 是上游 `chatgpt.com` / 本机客户端约定的回环地址，服务端（c3api）与上游都不会向浏览器所在机器发起补充请求。所以「浏览器打开 authorize URL 后页面显示无法连接」是**预期**——用户需要的是**地址栏里那条回调 URL**（`?code=...&state=...`），把它整条粘进控制台即可。控制台的对话框文案也是这样写的，别把它当故障。
 
-**顺序保证**：模板/分组/出口代理校验全部在**换码之前**完成——授权码一次性，先换码再拒绝会烧掉用户刚批准的授权。落库复用批量导入的同一 upsert 核心（幂等组合键 `codex_email` + `codex_account_id`，后者取 `id_token` 的 `sub`），新建账号按导入缺省配置（启用 / 私有缓存域 / ×1 / 直连 / 并发 25），已存在行一次 CAS **整体替换** oauth 三列 + `codex_identity.siwc` 子树（`client_id` 与新 refresh token 必须同源，旧 `client_id` 不会残留；`installation_id` 保持不变）。
+**顺序保证**：发起和每次完成（含再次授权）均在调用提供方之前校验模板、分组、归属和出口——授权码一次性，先换码再拒绝会烧掉用户刚批准的授权。落库复用批量导入的同一 upsert 核心（幂等组合键 `codex_email` + `codex_account_id`，后者取 `id_token` 的 `sub`），首次创建和重新接入使用本次完成请求的配置，其余按导入默认；存活更新一次 CAS **整体替换** oauth 三列 + `codex_identity.siwc` 子树（`client_id` 与新 refresh token 必须同源，旧 `client_id` 不会残留；`installation_id` 保持不变）。
 
-错误：`400` 字段缺失/模板类型错配/回调形状或 `state` 不匹配（**不是 502**，也不消费授权码）；`404` 模板、分组或出口代理不存在/不可绑；`409` 登录成功但该 ChatGPT 身份已存在**其他凭据类型**的账号（跨类型不静默覆盖）；`502` 上游换码失败或换码响应缺「直接使用令牌」的 scope（后者文案会提示去上游开启计划用量）；`503` 该能力未装配。
+错误：`400` 字段缺失/模板 ID 非法/存活模板类型错配/回调形状或 `state` 不匹配（**不是 502**，也不消费授权码）；`404` 模板或所选分组不存在、已删，或代理不可绑；授权后目标变化或写入冲突（含类型、归属不符）返回固定 `409`，存储故障或提交未确认返回 `500`。先刷新列表核实，不要重放授权；`502` 上游换码失败或换码响应缺「直接使用令牌」的 scope（后者文案会提示去上游开启计划用量）；`503` 该能力未装配。
 
 ### 账号用量聚合
 
 `GET /api/admin/accounts/usage?account_ids=1,2,3&from=...&to=...`
 
-一次取多个账号的用量视图（前端账号列表免逐账号轮询）。
+一次取多个账号的用量视图（前端账号列表免逐账号轮询）。作用域内的已删 ID 仅返回原网关历史，不读取上游；供应商面任一越域 ID 返回 `404`。
 
 | 查询参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -628,21 +658,22 @@ curl -sS -X POST "$C3API/api/admin/templates/upstream-models" \
 |---|---|---|
 | `account_id` | int64 | 账号 id |
 | `gateway` | object | 网关侧聚合（`usage_logs` 实时明细）：`request_count` / `error_count` / token 计数 / `cost_usd` / `raw_cost_usd`（**USD float64**，单位 ÷1e9）；无记录账号全 0 |
-| `upstream` | object / null | **codex 上游额度快照**（上游账号的用量与重置时间，百分比口径）——**不是本网关的计费**；`api-key` / 无凭据账号恒 `null` |
-| `upstream_error` | string / null | 上游快照失败分类，判定序自上而下首中即定：① 该账号**没有可用凭据**（`api_key` / `custom` / `responses-special` 等无 ext 行的非 codex 账号）或**额度快照源未装配** ⇒ `null`（双 null）；② **已冻结**（`failed_at` 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ **`null`**（不标）——三者是三种不同的运维事实，**不得合并**；③ 未冻结 + **有凭据条目** + 凭据类型**没有上游额度面** ⇒ `unsupported`（额度端点只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，因此不发上游请求）；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`、凭据 fatal ⇒ `auth_expired`、其余网络/5xx ⇒ `upstream_unavailable`。不变量是**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后由 `failure_source` 决定，见 ②） |
+| `upstream` | object / null | **codex 上游额度快照**（上游账号的用量与重置时间，百分比口径）——**不是本网关的计费**；已删 / `api-key` / 无凭据账号恒 `null` |
+| `upstream_error` | string / null | 上游快照失败分类，判定序自上而下首中即定：① 账号已删、**没有可用凭据**（`api_key` / `custom` / `responses-special` 等无 ext 行的非 codex 账号）或**额度快照源未装配** ⇒ `null`（双 null）；② **已冻结**（`failed_at` 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ **`null`**（不标）——三者是三种不同的运维事实，**不得合并**；③ 未冻结 + **有凭据条目** + 凭据类型**没有上游额度面** ⇒ `unsupported`（额度端点只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，因此不发上游请求）；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`、凭据 fatal ⇒ `auth_expired`、其余网络/5xx ⇒ `upstream_unavailable`。不变量是**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后由 `failure_source` 决定，见 ②） |
 
 ### 账号其他端点
 
 | 方法/路径 | 说明 | 响应 |
 |---|---|---|
-| `GET /api/admin/accounts/{id}` | 单个账号 | `200`：账号对象；`404` 不存在 |
-| `PATCH /api/admin/accounts/{id}` | 部分更新（唯一字段模型 `AccountConfigPatch`，三态语义；可选 `If-Match` 前置条件） | `200`：更新后账号对象；陈旧 → `412` |
-| `DELETE /api/admin/accounts/{id}` | 删除 | `200`：`{"deleted": true}`；`404` 资源不存在（消息含缺失 id） |
-| `GET /api/admin/accounts/{id}/groups` | 读取账号的全部分组 id（编辑回显；不随账号列表返回） | `200`：`{"group_ids": [...]}` |
-| `GET /api/admin/accounts/{id}/ext` | 读取账号类型化鉴权扩展（编辑回显；`codex-oauth` / `codex-pat` / `siwc` / `bps` 账号有 ext 行） | `200`：ext 配置 |
-| `PUT /api/admin/accounts/{id}/ext` | 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）；凭据值真变 → 适配层重建 + 身份代际 K +1 | `200`：写入后的 ext 配置 |
+| `GET /api/admin/accounts/{id}` | 单个账号 | `200`：账号对象（含已删只读历史，不返回旧密钥和出口）；`404` 不存在 |
+| `PATCH /api/admin/accounts/{id}` | 部分更新（唯一字段模型 `AccountConfigPatch`，三态语义；可选 `If-Match` 前置条件） | `200`：更新后账号对象；存活账号版本陈旧 → `412`；已删 → `404` |
+| `DELETE /api/admin/accounts/{id}` | 删除 | `200`：`{"deleted": true}`；`404` 不存在或已删；核验期间身份变化 → `409` |
+| `POST /api/admin/accounts/{id}/test` | 主动探测 | 已删或越域 → `404`，不调用上游 |
+| `GET /api/admin/accounts/{id}/groups` | 读取账号的全部分组 id（编辑回显；不随账号列表返回） | `200`：`{"group_ids": [...]}`；已删返回 `{"group_ids": []}` |
+| `GET /api/admin/accounts/{id}/ext` | 读取账号类型化鉴权扩展（编辑回显；`codex-oauth` / `codex-pat` / `siwc` / `bps` 账号有 ext 行） | `200`：ext 配置；已删 → `404` |
+| `PUT /api/admin/accounts/{id}/ext` | 幂等写入账号类型化鉴权扩展（Create/Update 合一；全列更新含 NULL 清空）；凭据值真变 → 适配层重建 + 身份代际 K +1 | `200`：写入后的 ext 配置；已删 → `404` |
 
-> `PUT /api/admin/accounts/{id}/ext` 的 `credential_type` 必须与账号模板**同一个上游面**（`static-key` / `codex backend` / `BPS` / `SIWC platform`）：跨面 → `400`（`ErrInvalidInput`），不落库、被拒凭据零残留。本端点另有既有的更严格校验——行类型必须与模板类型**完全相等**，因此同面不同型（`codex-pat` 行挂 `codex-oauth` 模板）同样是 `400`；面判据是它背后的存储层不变量，覆盖批量导入、SIWC 登录落库与 OAuth 轮转 CAS 等所有内部写入。**读面不变**：历史遗留的跨面 ext 行仍可读（模板不是 Responses provider 时按 ext 行自身类型投影，`GET` 照常返回），但任何写面都会拒绝——不回填、也不需要清理存量。
+> `PUT /api/admin/accounts/{id}/ext` 的 `credential_type` 必须与账号模板**同一个上游面**（`static-key` / `codex backend` / `BPS` / `SIWC platform`）：跨面 → `400`（`ErrInvalidInput`），不落库、被拒凭据零残留。本端点另有既有的更严格校验——行类型必须与模板类型**完全相等**，因此同面不同型（`codex-pat` 行挂 `codex-oauth` 模板）同样是 `400`；面判据是它背后的存储层不变量，覆盖批量导入、SIWC 登录落库与 OAuth 轮转 CAS 等所有内部写入。**读面不变**：存活账号历史遗留的跨面 ext 行仍可读（模板不是 Responses provider 时按 ext 行自身类型投影，`GET` 照常返回），但任何写面都会拒绝——不回填、也不需要清理存量。
 
 ---
 
@@ -1240,7 +1271,7 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
       "ttft_p50_ms": 490, "ttft_p90_ms": 1400, "ttft_p95_ms": 2000, "ttft_p99_ms": 3200 }
   ],
   "accounts": { "active": 12, "failed": 1, "disabled": 2,
-                "concurrency": 3, "max_concurrency": 40 },
+                "inflight_status": "complete", "concurrency": 3, "max_concurrency": 40 },
   "resources": { "templates": 8, "groups": 4, "users": 15 },
   "err_top": [ { "name": "account-01", "err_rate": 0.05, "err_count": 12 } ],
   "alerts": { "billing_lag_ms": 12345, "billing_unbilled_rows": 123, "billing_quarantined_rows": 0 }
@@ -1249,10 +1280,11 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 - `summary`：今日汇总（请求 `timezone` 时区日界，缺省 = UTC），`cost_usd` 为 USD（单位 ÷1e9），`ttft_*` 口径同 `/api/admin/stats/ttft`
 - `trend`：近 N 天日桶（SQL 侧按请求时区日界聚合；`tokens` = input+output+cache 合并；DST/半小时偏移时区扫原始明细，超上限 = 400——上限见 `/api/admin/stats/capabilities` 的 `summary`/`days`）
-- `accounts`：账号健康分布（两轴三桶：`active`=正常服务 / `failed`=运行时失效（`failed_at` 置位）/ `disabled`=手动停用（`enabled=false`））+ 并发水位（**调度器快照同源**——与账号列表运行时视图一致；运行时状态只在内存，DB 无第二份）
+- `accounts`：账号健康分布和 `max_concurrency` 上限合计来自调度器快照，不按组筛选。`active` 表示启用且未失效，不保证当前能派发；`failed` 表示已启用但运行时失效；`disabled` 表示停用，含重新接入后待核实的账号。
+- `accounts.concurrency`：集群在途租约合计。即使已删账号的凭据绑定暂时没有新账号接手，旧请求或连接仍占用的名额也计入合计；不乘副本数，也不按当前上限截断。`accounts.inflight_status` 与账号列表同义，`partial` 只含有效样本，`unavailable` 时 `0` 仅作占位。
 - `err_top`：账号维度错误率 Top5（调度器 EWMA，`name` = 账号名）
 - `alerts`：billing 游标积压观测（lag 族——`billing_lag_ms` 时滞毫秒 / `billing_unbilled_rows` 未扣费行数 / `billing_quarantined_rows` 隔离行数累计）
-- 聚合结果内部 TTL 30s 缓存（键含 `days`/`group_id`、请求 `timezone` 与该时区日界）；统计本身为离线聚合产物（≤5 分钟陈旧）
+- 慢聚合结果内部 TTL 30s 缓存（键含 `days`/`group_id`、请求 `timezone` 与该时区日界）；统计本身为离线聚合产物（≤5 分钟陈旧）。账号在途数与观测状态不走这份缓存，使用上述 2 秒集群观测。
 
 ### 实时并发排行
 
@@ -1267,13 +1299,13 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 ```json
 {
   "users": [ { "user_id": 3, "email": "alice@x.com", "concurrency": 12 } ],
-  "other_concurrency": 45
+  "other_concurrency": 45,
+  "inflight_status": "complete"
 }
 ```
 
-- 实时在途并发降序 TopN + `other_concurrency`（其余在途用户合计）
-- 数据源 = 门禁并发快照（`Auth.InFlightUsers` 只读访问器，零锁）；内部 TTL 2s
-- **本实例视角**：多实例部署下各实例独立计数，展示为当前实例视图
+- 按用户汇总集群门禁在途数，正值降序、同分按 `user_id` 升序取 TopN；`other_concurrency` 为其余在途用户合计。
+- 与账号在途数共享 2 秒集群观测，但用户门禁与账号租约计数不必相等。`inflight_status` 为 `partial` 时排行与其余合计仅基于有效样本；`unavailable` 时空榜与 `0` 仅作占位。
 
 ### 运维观测
 
@@ -1333,23 +1365,23 @@ key 是 AI 请求（`/v1/*`）的鉴权凭证，归属一个用户与一个分�
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `throttle` | object | typed 瞬时限流：`{scope: account\|account_route, mode: retry_after\|open, duration_ms?, use_reset}`。`scope=account` 作用该账号全部 RouteClass；`account_route` 只作用命中的单 RouteClass（并**有意传播**到同账号映射同质量类的其它 RouteClass）。`mode=retry_after` 要求 `use_reset=true`（上游 Reset 头优先，`duration_ms` 可选回退）；`mode=open` 要求 `use_reset=false` 且 `duration_ms > 0`（固定摘除窗口）。到期不自动 READY——进入 PROBING 由单 permit 探针接管 |
+| `throttle` | object | typed 瞬时限流：`{scope: account\|account_route, mode: retry_after\|open, duration_ms?, use_reset}`。`scope=account` 作用该账号全部 RouteClass；`account_route` 只作用命中的单 RouteClass（并**有意传播**到同账号映射同质量类的其它 RouteClass）。`mode=retry_after` 要求 `use_reset=true`（上游 Reset 头优先，`duration_ms` 可选回退）；`mode=open` 要求 `use_reset=false` 且 `duration_ms > 0`（固定摘除窗口）。普通冷却到期由 Sync 核实，不等同于强制额度复核 |
 | `fail_account` | bool | `true` = 命中即判死（终态失效：`failed_at` + `failure_source=rule`，CAS fenced；恢复唯一入口 `POST /accounts/{id}/recover`） |
 | `response_code` | int | 缺省/null = 沿用上游状态码，无状态码时用 502；设置 = 覆写为指定码（400-599） |
 | `custom_message` | string | 缺省/null = 按协议使用可公开的拒绝内容，否则无状态码时返回 `Upstream request failed`，有状态码时返回 `upstream rejected request`；设置 = 覆写为固定文案（禁止空串） |
 
 `throttle` 与 `fail_account` 互斥（一条规则只出一个健康动作）。原始 429/5xx 事件本身**不直接**改变健康——只有命中规则的 `then` 才产生 `throttle`/`fail_account`（种子规则是无窗口条件的单 kind 匹配，单事件即命中；自定义规则可叠加窗口阈值）；质量统计即时吸收每次 attempt 结果，两者互不重复记账。
 
-种子规则（规则表为空时引擎重载自动写入，共 7 条）：`kind=429` → retry_after 瞬时节流（上游 Reset 头优先，缺失回落 30s；**配额族里的耗尽族**——`QuotaExhaustionCodes()` 的 4 个码——另带 10m 的相对冷却下限，即 `max(30s, 10m)`）+ 文案 "rate limited"（码透传 429，priority 10）、`kind=4xx + http_status=400` → 不覆写、不惩罚（priority 15）、`kind=5xx + error_message_contains="overload"` → 不覆写、不惩罚（priority 16；种子只在规则表为空时写入，**已有部署里的这条规则不会自动更新**——要让它对已提交的流内失败生效，需在规则管理页去掉它的 `http_status=503` 条件）、`kind=network + error_message_contains="overload"` → 502/"Upstream request failed" 不冷却（priority 17；无 `throttle`/`fail_account`，覆盖所有 `kind=network` 且文案含 overload 的未提交 in-band 失败；**已有部署的规则表非空时不会自动写入这条种子**——播种只在规则表为空时发生：需管理员在规则页新增一条 `kind=network + error_message_contains="overload"` 规则，按种子设 `response_code=502` + `custom_message="Upstream request failed"`、不设 `throttle`/`fail_account`，且 `priority` 选空闲值并 < 25（如 17；≥ 26 会被 `seed-network`（p25）抢先命中、5s 冷却照旧），或清空规则表待引擎重载重播种子）、`kind=timeout` → 10m 摘除 + 502/"Upstream request failed"（priority 18；`error_type=timeout` = 网关等不到上游产出——SDK WS 读空闲 / 网关 `UpstreamStreamTimeout`；**不带** `http_status` 条件：已提交的流内失败恒无状态码，带条件即永不命中。冷却条件：仅在**本轮零业务帧**时投递该健康事件，已发帧的 timeout 只记日志不冷却）、`kind=5xx` → 10m 摘除 + 502/"Upstream request failed"（priority 20）、`kind=network` → 5s 摘除 + 502/"Upstream request failed"（连接级独立冷却，priority 25）。**无 ok 恢复种子**：健康恢复的唯一自动路径是 RuntimeHealth 探针——OPEN/RETRY_AFTER 窗口内不探测（跑满 TTL，到期按 Sync 保留规则回归：多数直接回 READY 交还真实流量，保留转换才进 PROBING）；探针只服务 PROBING 条目（recover 生命周期 SetProbing + 保留转换），单 permit、两次成功 READY。api_key 族无合成探测面（/v1/models 与流量无关，已删除——PROBING 视为通过，恢复由时间窗+真实流量判定），codex 族走 SDK usage 快照。成功事件不驱动状态机。删除全部规则后，下次引擎重载（任意规则 CRUD 或重启）会自动重新播种；播种仅看规则表**为空**——全部禁用（行仍在）不触发播种，引擎以零规则运行。
+种子规则（规则表为空时引擎重载自动写入，共 7 条）：`kind=429` → retry_after 瞬时节流（上游 Reset 头优先，缺失回落 30s；**配额族里的耗尽族**——`QuotaExhaustionCodes()` 的 4 个码——另带 10m 的相对冷却下限，即 `max(30s, 10m)`）+ 文案 "rate limited"（码透传 429，priority 10）、`kind=4xx + http_status=400` → 不覆写、不惩罚（priority 15）、`kind=5xx + error_message_contains="overload"` → 不覆写、不惩罚（priority 16；种子只在规则表为空时写入，**已有部署里的这条规则不会自动更新**——要让它对已提交的流内失败生效，需在规则管理页去掉它的 `http_status=503` 条件）、`kind=network + error_message_contains="overload"` → 502/"Upstream request failed" 不冷却（priority 17；无 `throttle`/`fail_account`，覆盖所有 `kind=network` 且文案含 overload 的未提交 in-band 失败；**已有部署的规则表非空时不会自动写入这条种子**——播种只在规则表为空时发生：需管理员在规则页新增一条 `kind=network + error_message_contains="overload"` 规则，按种子设 `response_code=502` + `custom_message="Upstream request failed"`、不设 `throttle`/`fail_account`，且 `priority` 选空闲值并 < 25（如 17；≥ 26 会被 `seed-network`（p25）抢先命中、5s 冷却照旧），或清空规则表待引擎重载重播种子）、`kind=timeout` → 10m 摘除 + 502/"Upstream request failed"（priority 18；`error_type=timeout` = 网关等不到上游产出——SDK WS 读空闲 / 网关 `UpstreamStreamTimeout`；**不带** `http_status` 条件：已提交的流内失败恒无状态码，带条件即永不命中。冷却条件：仅在**本轮零业务帧**时投递该健康事件，已发帧的 timeout 只记日志不冷却）、`kind=5xx` → 10m 摘除 + 502/"Upstream request failed"（priority 20）、`kind=network` → 5s 摘除 + 502/"Upstream request failed"（连接级独立冷却，priority 25）。**无 ok 恢复种子**：普通冷却由 RuntimeHealth 处理——OPEN/RETRY_AFTER 窗口内不探测（跑满 TTL，到期按 Sync 保留规则回归：多数直接回 READY 交还真实流量，保留转换才进 PROBING）；人工恢复尽力清除记录，不写 PROBING，也不主动探测。探针只服务当前运行期的 PROBING 条目，单 permit、两次成功 READY。api_key 族无合成探测面（/v1/models 与流量无关，已删除——PROBING 视为通过，恢复由时间窗+真实流量判定），codex 族走 SDK usage 快照。成功事件不驱动状态机。删除全部规则后，下次引擎重载（任意规则 CRUD 或重启）会自动重新播种；播种仅看规则表**为空**——全部禁用（行仍在）不触发播种，引擎以零规则运行。
 
 ### 事件模型与匹配语义
 
 - **事件来源**：上游 dispatch attempt 结束时通常产生一个事件 `{kind, http_status, error_message, account_id, template_id, group_id, model, occurred_at, reset_at, candidate_fingerprint}`，经有界队列投递规则 worker 匹配（队列满时丢弃并计数告警，不阻塞请求路径——**整链 best-effort 是有意契约**：风暴下允许丢事件，不丢请求）。
 - **Codex 后端 Responses 容量拒绝例外**：若网关核实首跳为容量拒绝（429），首条匹配规则与默认 `seed-429` 完全一致，且决定等待后用原输入重试同一账号，则该跳仍记为 429 失败并计入质量统计，但不投递健康事件、不触发默认节流。即使等待未获准、中途取消或同号预留失败，也不补投。自定义惩罚规则不适用此例外，后续尝试（同号或换号）均按当时的规则处理。
-- **条件投递**：仅当规则集中存在 `when.kind` 为 `nil`（任意）或 `ok` 的规则时，`ok` 事件才进入匹配；否则 ok 事件直接被跳过（性能优化）。ok 事件只服务于自定义观测/恢复类规则（种子规则不含 ok 规则——健康恢复由 RuntimeHealth 探针承担，见上节）。
+- **条件投递**：仅当规则集中存在 `when.kind` 为 `nil`（任意）或 `ok` 的规则时，`ok` 事件才进入匹配；否则 ok 事件直接被跳过（性能优化）。ok 事件只服务于自定义观测/恢复类规则（种子规则不含 ok 规则——普通冷却由 RuntimeHealth 处理，见上节）。
 - **首中即停**：规则 worker 对收到的事件按 `priority` 升序逐规则匹配，首个命中即执行其 `then` 全部动作，不再继续。
 - **命中不清零窗口**：计数窗口为滑动窗口，命中不重置计数（自然衰减）；统计窗口固定粒度近似，误差 ≤ 一个粒度。
-- **throttle 语义**：命中且 `then.throttle` 提供 → RuntimeHealth 状态机迁移（`READY → RETRY_AFTER|OPEN → PROBING → READY`），键 `(account, QualityClassID|wildcard, identity_revision)`；跨实例 ≤1s 收敛（Redis 全量快照 + 定向事件）。到期不自动 READY——进入 PROBING 由单 permit 探针接管。
+- **throttle 语义**：命中 `then.throttle` 时，RuntimeHealth 按账号或路由记录 `RETRY_AFTER` 或 `OPEN`，各实例通过 Redis 同步。普通冷却经 Sync 核实过期后可直接回 `READY`；重启后保留的记录才可能转入 `PROBING`。强制额度暂停到期仍须单次真实请求复核。
 - **fail_account 语义**：命中即走统一 FailureHandler：进程本地 fail-closed latch 先生效（本实例立即禁选，同代际静态重载不清除），PG CAS 成功才落 `failed_at` + C +1（K 不变——失效写入不是身份写入）+ 组级 NOTIFY（其它实例收敛；PG 写失败不重试——latch 兜底本实例，远端由其它路径收敛）。
 - **动作生效即时性**：规则增删改自动触发引擎重载（全实例同步，重载清窗口计数）；命中动作本地即时应用，持久化/跨实例同步走有界队列尽力投递（可丢，无 outbox——四类丢弃指标 ops 可见）。
 

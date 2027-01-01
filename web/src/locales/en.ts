@@ -477,9 +477,9 @@ export default {
       "max": "TTFT max"
     },
     "statusCards": {
-      "active": "Serving normally",
+      "active": "Enabled, no recorded failure",
       "failed": "Runtime failed",
-      "disabled": "Manually disabled"
+      "disabled": "Disabled accounts"
     },
     "totalCards": {
       "templates": "Total templates",
@@ -765,9 +765,10 @@ export default {
       "checking": "Checking authorization…",
       "unknownError": "Sign-in failed — start it again",
       "errorConflict": "A conflict prevented the account from being saved. Check the account list, then start sign-in again.",
+      "errorSaveUnconfirmed": "We couldn't confirm whether the account was saved. Refresh the account list to check. Do not resubmit this authorization.",
       "expired": "The device code expired — start the sign-in again",
       "denied": "You denied the authorization — start the sign-in again",
-      "done": "Signed in — the account has been added to the pool",
+      "done": "Signed in and saved. Check the account status in the list. Sign-in does not guarantee routing.",
       "start": "Start sign-in",
       "retry": "Start over"
     },
@@ -785,8 +786,8 @@ export default {
       "completeAction": "Complete sign-in",
       "checking": "Exchanging…",
       "reauth": "The upstream rejected the previous authorization link; a second authorization is normal — sign in again in the new window, then paste the new callback link.",
-      "done": "Signed in — the account has been added to the pool",
-      "doneEmail": "Signed in as {{email}} — the account has been added to the pool",
+      "done": "Signed in and saved. Check the account status in the list. Sign-in does not guarantee routing.",
+      "doneEmail": "Signed in as {{email}} and saved. Check the account status in the list. Sign-in does not guarantee routing.",
       "denied": "You denied the sign-in on the authorization page",
       "errorStart": "Could not start sign-in. Check the template, account owner, group, and proxy, then try again.",
       "errorInvalidCallback": "Check the callback link and sign-in settings. You can correct the link here and try again. To change the account owner or template, select Cancel and start over.",
@@ -836,8 +837,8 @@ export default {
       "groupLabel": "Destination group (optional)",
       "groupNone": "No group",
       "configTitle": "Account config (optional)",
-      "configHint": "Applies to accounts created by this import only; existing accounts get credentials updated and keep their config.",
-      "configDefault": "Default (enabled)",
+      "configHint": "These settings apply to new and re-added accounts. For accounts still on the list, only credentials change.",
+      "configDefault": "Default (enabled on first import)",
       "preview": {
         "title": "Preview",
         "valid": "Valid {{n}} / Invalid {{m}} / Total {{t}}",
@@ -853,9 +854,9 @@ export default {
       "sending": "Importing… ({{done}}/{{total}} batches)",
       "result": {
         "title": "Import result",
-        "summary": "New {{imported}} · Updated {{updated}} · Failed {{failed}}",
+        "summary": "New (including re-added) {{imported}} · Credentials updated {{updated}} · Failed {{failed}}",
         "failedTitle": "Failed rows",
-        "retryHint": "Fix the failed rows and import again"
+        "retryHint": "If a commit was not confirmed, refresh the list before deciding which rows to import again."
       },
       "noValidRows": "No valid rows to import",
       "step": {
@@ -938,7 +939,9 @@ export default {
     "maxRequired": "Max concurrency must be a whole number ≥ 1 (leave it blank on create to use the server default)",
     "batchMaxInvalid": "Batch max concurrency must be a whole number ≥ 1 (blank = unchanged)",
     "deleteTitle": "Delete account",
-    "deleteDesc": "Delete account \"{{name}}\"? The account will be unbound from all groups.",
+    "deleteDesc": "Delete account \"{{name}}\"? This removes its group and proxy bindings.",
+    "reentryNotice": "Re-adding creates a new ID. Choose settings again. Rules targeting the old ID do not follow. Some accounts start disabled. Verify eligibility, then enable them separately.",
+    "deleteReentryNotice": "Once deletion is confirmed, approved Codex/BPS WebSocket turns can finish, but the old connection rejects new turns. Close it before reconnecting. It still holds a slot, so you may need to wait.",
     "saveSuccess": "Account saved",
     "createMultFailed": "Account created, but the multiplier update failed: {{message}}",
     "editMultFailed": "Account saved, but the multiplier update failed: {{message}}",
@@ -966,7 +969,7 @@ export default {
       "cooldownTip": "Cooling until {{time}} · {{routes}} route(s) · {{left}} left"
     },
     "recover": "Recover",
-    "recoverSuccess": "Recovery requested — account re-enters probing",
+    "recoverSuccess": "Recovery complete. The enabled setting is unchanged.",
     "enableSuccess": "Account enabled",
     "disableSuccess": "Account disabled",
     "conflict": "Account changed elsewhere — list refreshed, retry the action",
@@ -1079,7 +1082,7 @@ export default {
     "owner": {
       "label": "Owning supplier (search by email)",
       "placeholder": "Search supplier by email",
-      "creationHint": "Leave blank for platform ownership. Changing the owner resets the proxy selection. Existing accounts with a different owner won’t be updated.",
+      "creationHint": "Leave blank for platform ownership on first creation or to keep the original owner on re-entry. A different owner is rejected. Changing the owner resets the proxy selection.",
       "hint": "Search for an active supplier or administrator. Leave blank to keep the current owner. Choose proxies again after changing the owner.",
       "clear": "Clear ownership (back to platform-owned)"
     },

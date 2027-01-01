@@ -772,10 +772,10 @@ type Account struct {
 	CacheDomain *string    `json:"CacheDomain"`
 	CreatedAt   *time.Time `json:"CreatedAt,omitempty"`
 
-	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查已删项）
+	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查只读历史，不可经旧 ID 编辑、恢复或访问上游）
 	DeletedAt *time.Time `json:"DeletedAt"`
 
-	// Enabled 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离）
+	// Enabled 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离；重新接入后可能停用，核实资格后单独启用；启用不保证可派发）
 	Enabled *bool `json:"Enabled,omitempty"`
 
 	// FailedAt 运行时失效时刻（rule 判死/SDK fatal；null = 未失效；恢复入口 POST /accounts/{id}/recover——失效与强制解除冷却共用）
@@ -783,7 +783,9 @@ type Account struct {
 
 	// FailureSource 失效来源（rule/sdk/ineligible 等；随 recover 清除）
 	FailureSource *string `json:"FailureSource"`
-	ID            *int64  `json:"ID,omitempty"`
+
+	// ID 本地账号 ID。删后重新导入或登录创建新 ID，不迁移历史、钉选或指定 ID 的规则。
+	ID *int64 `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
 	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
@@ -804,7 +806,7 @@ type Account struct {
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 
-	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
+	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。普通冷却由 Sync 处理到期；强制额度暂停到期仍需复核；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 	Health *AccountHealth `json:"health,omitempty"`
 
 	// ProxyId 兼容单值：仅当可见代理恰好一项时返回其 ID，否则为 null。
@@ -876,7 +878,7 @@ type AccountConfigPatch struct {
 	// ProxyId 兼容单值：null 等同 proxy_ids: []，正值等同单项数组，只替换可管理集合。 非正值或与 proxy_ids 同传返回 400；可管理集合已有多项时显式修改（含 null）返回 409。
 	ProxyId nullable.Nullable[int64] `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds               AccountProxyIDsInput       `json:"proxy_ids,omitempty"`
 	SupplierUserId         nullable.Nullable[int64]   `json:"supplier_user_id,omitempty"`
 	TemplateId             nullable.Nullable[int64]   `json:"template_id,omitempty"`
@@ -921,10 +923,11 @@ type AccountExtCredentialType string
 
 // AccountGroupsResponse defines model for AccountGroupsResponse.
 type AccountGroupsResponse struct {
+	// GroupIds 当前分组 ID；已删账号为 []，不指向重新接入的账号。
 	GroupIds []int64 `json:"group_ids"`
 }
 
-// AccountHealth 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
+// AccountHealth 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。普通冷却由 Sync 处理到期；强制额度暂停到期仍需复核；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 type AccountHealth struct {
 	// Routes 该档命中的健康键数（账号×质量类×身份×代际 = 一条候选路由）
 	Routes *int `json:"routes,omitempty"`
@@ -936,11 +939,11 @@ type AccountHealth struct {
 	Until *time.Time `json:"until"`
 }
 
-// AccountListResponse defines model for AccountListResponse.
+// AccountListResponse 若无法核实本页账号与在途占用的对应关系，或观测在组装本页时过期，仅本页 inflight_status 为 unavailable，省略所有行的 concurrency，仍返回账号列表。
 type AccountListResponse struct {
 	// InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
 	// partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
-	// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+	// 不支持混版运行。旧版响应缺少本字段时不能视为集群值；观测不可用时不回退到本机计数。
 	InflightStatus InflightStatus `json:"inflight_status"`
 	Rows           []AccountView  `json:"rows"`
 	Total          int64          `json:"total"`
@@ -949,7 +952,7 @@ type AccountListResponse struct {
 // AccountProxyIDs 按绑定顺序排列的出口代理 ID，含停用项。管理面可见全部，供应商面仅可见自有代理， 不返回隐藏项的位置或总数。无可见项时为 []，不代表账号一定直连。
 type AccountProxyIDs = []int64
 
-// AccountProxyIDsInput 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+// AccountProxyIDsInput 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 type AccountProxyIDsInput = nullable.Nullable[[]int64]
 
 // AccountRecoverBody defines model for AccountRecoverBody.
@@ -1051,7 +1054,7 @@ type AccountTestResult struct {
 	Response AccountTestResponse `json:"response"`
 }
 
-// AccountUsageItem 账号 usage 视图 item（恒 = account_ids 去重后全量；upstream 为 codex 额度快照，api-key/无凭据账号恒 null）
+// AccountUsageItem 账号 usage 视图 item（恒 = account_ids 去重后全量；upstream 为 codex 额度快照，已删账号只保留 gateway 历史，upstream 与 upstream_error 均为 null；api-key/无凭据账号的 upstream 恒 null）
 type AccountUsageItem struct {
 	AccountId int64 `json:"account_id"`
 
@@ -1059,11 +1062,11 @@ type AccountUsageItem struct {
 	Gateway  UsageGatewayStats   `json:"gateway"`
 	Upstream *CodexUsageSnapshot `json:"upstream"`
 
-	// UpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
+	// UpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 账号已删、没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
 	UpstreamError *AccountUsageItemUpstreamError `json:"upstream_error"`
 }
 
-// AccountUsageItemUpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 该账号没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
+// AccountUsageItemUpstreamError 上游快照失败分类。判定序（自上而下首中即定）：① 账号已删、没有可用凭据（api_key / custom / responses-special 等无 ext 行的非 codex 账号，`AccountUsageCredential` 返回 nil）或额度快照源未装配 ⇒ `null`（双 null）；② 已冻结（failed_at 置位）⇒ 按 `failure_source`：`ineligible` ⇒ `account_ineligible`（账号不满足资格：订阅共享等计划约束，**重登不会恢复**，恢复路径是换号 / 调计划 / 人工 `/recover`），`sdk` ⇒ `auth_expired`（凭据失效，重登/换 key 才可能恢复），`rule` / 空（规则引擎判死，凭据未必失效）⇒ `null`，**不标**——三者是三种不同的运维事实，**不得合并**；③ 未冻结、**有凭据条目**、但凭据类型没有上游额度面（`HasUsageFace()` == false）⇒ `unsupported`——额度端点 `wham/usage` 只存在于 Codex 后端面，今天走到这一支的是 `siwc` 平台面与 `bps` 面，故**不发上游请求**；④ 有额度面 ⇒ 调额度端点：成功 ⇒ `null`，凭据 fatal 类 ⇒ `auth_expired`，其余网络/5xx 类 ⇒ `upstream_unavailable`。不变量**单向 + 反向排他**：有额度面的类型**永不**出现 `unsupported`；无额度面**且有凭据条目**的类型只在**未冻结**时恒 `unsupported`（冻结后标记由 `failure_source` 决定，见 ②）
 type AccountUsageItemUpstreamError string
 
 // AccountView defines model for AccountView.
@@ -1075,10 +1078,10 @@ type AccountView struct {
 	CacheDomain *string    `json:"CacheDomain"`
 	CreatedAt   *time.Time `json:"CreatedAt,omitempty"`
 
-	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查已删项）
+	// DeletedAt 软删除时间戳；null = 存活（列表过滤已删；GET 单个可查只读历史，不可经旧 ID 编辑、恢复或访问上游）
 	DeletedAt *time.Time `json:"DeletedAt"`
 
-	// Enabled 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离）
+	// Enabled 管理面启停（写面 PATCH /accounts/{id} 的 enabled 字段；与运行时失效语义分离；重新接入后可能停用，核实资格后单独启用；启用不保证可派发）
 	Enabled *bool `json:"Enabled,omitempty"`
 
 	// FailedAt 运行时失效时刻（rule 判死/SDK fatal；null = 未失效；恢复入口 POST /accounts/{id}/recover——失效与强制解除冷却共用）
@@ -1086,7 +1089,9 @@ type AccountView struct {
 
 	// FailureSource 失效来源（rule/sdk/ineligible 等；随 recover 清除）
 	FailureSource *string `json:"FailureSource"`
-	ID            *int64  `json:"ID,omitempty"`
+
+	// ID 本地账号 ID。删后重新导入或登录创建新 ID，不迁移历史、钉选或指定 ID 的规则。
+	ID *int64 `json:"ID,omitempty"`
 
 	// IdentityRevision 身份代际 K：仅身份类字段（template_id/base_url/upstream_key、出口代理成员或顺序、可轮换凭据）按值变更时 +1；SDK 自动 token 刷新不推进
 	IdentityRevision *int64 `json:"IdentityRevision,omitempty"`
@@ -1107,12 +1112,12 @@ type AccountView struct {
 	UpstreamCostMultiplier *float64 `json:"UpstreamCostMultiplier,omitempty"`
 	UpstreamKey            *string  `json:"UpstreamKey,omitempty"`
 
-	// Concurrency 集群账号在途租约数；complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
+	// Concurrency 集群账号在途租约数，按当前可见账号展示；重新接入后可能包含同一绑定下旧连接等仍占用的名额。complete 时含 0，partial 时只返回观测到的正值，未知或 unavailable 时省略
 	Concurrency *int64   `json:"concurrency,omitempty"`
 	ErrCount    *int     `json:"err_count,omitempty"`
 	ErrRate     *float64 `json:"err_rate,omitempty"`
 
-	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。主路径是到期由 Sync 自动过期；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
+	// Health 账号级冷却聚合（最严重一档 + 该档最早到期时刻 + 该档路由数）；只读投影。普通冷却由 Sync 处理到期；强制额度暂停到期仍需复核；人工清理由 POST /accounts/{id}/recover 触发（尽力而为，失败只记日志）
 	Health *AccountHealth `json:"health,omitempty"`
 
 	// ProxyId 兼容单值：仅当可见代理恰好一项时返回其 ID，否则为 null。
@@ -1342,7 +1347,7 @@ type BatchUpdateTemplatesBody struct {
 
 // CodexCreationOwner defines model for CodexCreationOwner.
 type CodexCreationOwner struct {
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 }
 
@@ -1356,19 +1361,19 @@ type CodexDeviceLoginCompleteBody struct {
 	// DeviceAuthId 发起响应原样回传
 	DeviceAuthId string `json:"device_auth_id"`
 
-	// GroupId 可选：新建账号归组（不存在 → 404，且不消费上游授权码）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费上游授权码）
 	GroupId *int64 `json:"group_id"`
 
 	// Provider 登录上游；省略 = codex。
 	Provider *DeviceLoginProvider `json:"provider,omitempty"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
@@ -1378,9 +1383,9 @@ type CodexDeviceLoginCompleteBody struct {
 	UserCode string `json:"user_code"`
 }
 
-// CodexDeviceLoginResult 完成调用的结果；pending = 用户尚未授权（可再次调用），其余为终态
+// CodexDeviceLoginResult 完成调用的结果；pending = 用户尚未授权（可再次调用），其余为终态。authorized 不保证启用或可派发，请刷新账号列表核实。
 type CodexDeviceLoginResult struct {
-	// AccountId authorized：平台账号行 id（回读失败时缺省——刷新列表即可）
+	// AccountId authorized：已提交的本地账号 ID（重新接入为新 ID，存活更新为原 ID）
 	AccountId *int64 `json:"account_id"`
 
 	// AccountName authorized：账号名（新建 = 邮箱）
@@ -1392,7 +1397,7 @@ type CodexDeviceLoginResult struct {
 	// Email authorized：登录邮箱（组合幂等键①）
 	Email *string `json:"email"`
 
-	// Imported authorized：true = 新建账号，false = 更新既有账号凭据
+	// Imported authorized：true = 首次创建或重新接入（新 ID），false = 仅更新存活账号凭据
 	Imported *bool `json:"imported,omitempty"`
 
 	// Status pending = 再点一次；expired/denied = 重新发起；authorized = 已落库
@@ -1431,20 +1436,20 @@ type CodexOAuthImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
 
-	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	// Enabled 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// GroupId 可选：新建账号归组（缺省不归组；不存在 → 行级 failed——FK 违反归行级不整批 400）
+	// GroupId 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
 	GroupId *int64                 `json:"group_id"`
 	Items   []CodexOAuthImportItem `json:"items"`
 
 	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
@@ -1480,20 +1485,20 @@ type CodexPATImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
 
-	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	// Enabled 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// GroupId 可选：新建账号归组（不存在 → 行级 failed）
+	// GroupId 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
 	GroupId *int64               `json:"group_id"`
 	Items   []CodexPATImportItem `json:"items"`
 
 	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
@@ -1810,29 +1815,31 @@ type GroupProtocolConvert string
 // GroupVisibility defines model for GroupVisibility.
 type GroupVisibility string
 
-// ImportFailedItem 行级失败条目（index = items 原始下标——行级定位契约）
+// ImportFailedItem 行级失败条目（index = 本次请求 items 的原始零基下标——行级定位契约）
 type ImportFailedItem struct {
 	// Error 该行失败原因文案
 	Error string `json:"error"`
 
-	// Index items 原始下标
+	// Index 本次请求 items 的原始零基下标
 	Index int `json:"index"`
 }
 
-// ImportResult 批量导入结果（单行失败不毁整批——整批不原子；有失败行也 200）
+// ImportResult 按原序逐行提交，不返回成功 ID 列表。重复键首次成功创建的行决定配置，最后成功的行决定凭据；
+// 例如同键先重新接入后更新各计 1。已确认回滚不消耗绑定。部分或全部行失败仍为 200，failed 不保证排序。
+// 提交未确认不代表未写入；本次请求内后续同键不再写入，请刷新列表核实。
 type ImportResult struct {
 	Failed []ImportFailedItem `json:"failed"`
 
-	// Imported 新建账号数
+	// Imported 首次创建和删后重新接入的账号数（均为新 ID）
 	Imported int `json:"imported"`
 
-	// Updated 键存在更新凭据数（含命中已软删账号：换凭据 + 复活，同样计这里）
+	// Updated 仅更新存活账号凭据的行数（原 ID、配置及启停不变）
 	Updated int `json:"updated"`
 }
 
 // InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
 // partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
-// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+// 不支持混版运行。旧版响应缺少本字段时不能视为集群值；观测不可用时不回退到本机计数。
 type InflightStatus string
 
 // KeyStatus defines model for KeyStatus.
@@ -2383,13 +2390,13 @@ type OrganizationWalletMutation struct {
 
 // OverviewAccounts 账号健康分布及并发上限取调度器快照；当前在途数取集群观测，不按分组筛选。
 type OverviewAccounts struct {
-	// Active 正常服务（enabled 且未失效）
+	// Active 已启用且未失效，不保证实时可派发
 	Active int `json:"active"`
 
-	// Concurrency 集群账号在途租约数合计；partial 为部分合计，unavailable 时 0 仅作占位
+	// Concurrency 集群账号在途租约数合计，含已删账号的凭据绑定尚未释放的名额，即使还没有新账号接手；不按副本倍增，不按当前上限截断。partial 为部分合计，unavailable 时 0 仅作占位
 	Concurrency int64 `json:"concurrency"`
 
-	// Disabled 手动停用（enabled=false）
+	// Disabled 停用（enabled=false，含重新接入后待核实的账号）
 	Disabled int `json:"disabled"`
 
 	// Failed 运行时失效（enabled 且 failed_at 置位）
@@ -2397,7 +2404,7 @@ type OverviewAccounts struct {
 
 	// InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
 	// partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
-	// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+	// 不支持混版运行。旧版响应缺少本字段时不能视为集群值；观测不可用时不回退到本机计数。
 	InflightStatus InflightStatus `json:"inflight_status"`
 
 	// MaxConcurrency 并发上限合计（水位 = concurrency / max_concurrency）
@@ -3652,7 +3659,7 @@ type SIWCLoginCompleteBody struct {
 	// CallbackUrl 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）
 	CallbackUrl string `json:"callback_url"`
 
-	// GroupId 可选：新建账号归组（不存在 → 404，且不消费授权码）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费授权码）
 	GroupId *int64 `json:"group_id"`
 
 	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
@@ -3661,13 +3668,13 @@ type SIWCLoginCompleteBody struct {
 	// 不贴工单、不进错误文案。
 	Pending SIWCLoginPending `json:"pending"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
@@ -3702,11 +3709,11 @@ type SIWCLoginPending struct {
 }
 
 // SIWCLoginResult 发起响应 = `{authorize_url, pending}`（无 status）；完成响应 = `{status, …}`。
-// authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②）；
+// authorized 时凭据已落库（`codex_account_id` = id_token 的 sub，组合幂等键②），不保证启用或可派发；
 // reauth_required 时**不落库**，只用返回的 authorize_url + pending 再走一轮；
 // denied 是用户在授权页拒绝（正常结果，不是错误）。
 type SIWCLoginResult struct {
-	// AccountId authorized：平台账号行 id
+	// AccountId authorized：已提交的本地账号 ID（重新接入为新 ID，存活更新为原 ID）
 	AccountId *int64 `json:"account_id"`
 
 	// AccountName authorized：账号名（新建 = 邮箱）
@@ -3721,7 +3728,7 @@ type SIWCLoginResult struct {
 	// Email authorized：登录邮箱（组合幂等键①）
 	Email *string `json:"email"`
 
-	// Imported authorized：true = 新建账号，false = 更新既有账号凭据
+	// Imported authorized：true = 首次创建或重新接入（新 ID），false = 仅更新存活账号凭据
 	Imported *bool `json:"imported,omitempty"`
 
 	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
@@ -3739,16 +3746,16 @@ type SIWCLoginResultStatus string
 
 // SIWCLoginStart defines model for SIWCLoginStart.
 type SIWCLoginStart struct {
-	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不产生授权态）
 	GroupId *int64 `json:"group_id"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
-	// SupplierUserId 仅管理面：新账号归属的活跃供应商或平台管理员 ID；缺省或 null = 平台自有。已有账号不改归属、组或启停；非空值与原归属不同则不写入（导入行级失败，登录完成 409）。私池代理必须与归属匹配。
+	// SupplierUserId 仅管理面：指定活跃供应商或平台管理员 ID。缺省或 null 时，首次创建归平台，存活更新和删后重新接入保留原归属。显式指定不同归属不写入（导入行级失败，授权后 409）。使用私池代理须显式指定匹配的归属。
 	SupplierUserId nullable.Nullable[int64] `json:"supplier_user_id,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
@@ -4409,21 +4416,21 @@ type SupplierBalancePatchBody struct {
 	SharePercent nullable.Nullable[json.RawMessage] `json:"share_percent,omitempty"`
 }
 
-// SupplierCodexDeviceLoginCompleteBody 手动完成设备码登录；发起阶段不产生服务端会话。
+// SupplierCodexDeviceLoginCompleteBody 手动完成设备码登录；无服务端会话。首次创建和重新接入仅使用本次开放的配置，其余按导入默认值；存活更新不改配置。
 type SupplierCodexDeviceLoginCompleteBody struct {
 	// DeviceAuthId 发起响应原样回传
 	DeviceAuthId string `json:"device_auth_id"`
 
-	// GroupId 可选：新建账号归组（不存在 → 404，且不消费上游授权码）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费上游授权码）
 	GroupId *int64 `json:"group_id"`
 
 	// Provider 登录上游；省略 = codex。
 	Provider *DeviceLoginProvider `json:"provider,omitempty"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 模板类型须匹配 provider（codex-oauth / bps；siwc 不走设备码，见 /accounts/codex-siwc-login）；错配不会消费上游授权码。
@@ -4433,22 +4440,24 @@ type SupplierCodexDeviceLoginCompleteBody struct {
 	UserCode string `json:"user_code"`
 }
 
-// SupplierCodexOAuthImportBody 批量导入 codex-oauth 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-oauth——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+// SupplierCodexOAuthImportBody 批量导入 codex-oauth。items 原始条数须为 1–100。整批先校验模板：ID 非法或存活模板类型不是 codex-oauth → 400，不存在或已删 → 404。
+// 首次或删后同键重新接入都按本次配置新建（新 ID，邮箱为名，默认私有域、并发 25、倍率 ×1、直连）。
+// OAuth/PAT/SIWC 在同一身份组按完整组合键查重，BPS 独立。命中须精确匹配凭据类型和原归属；存活账号只更新凭据。
 type SupplierCodexOAuthImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
 
-	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	// Enabled 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// GroupId 可选：新建账号归组（缺省不归组；不存在 → 行级 failed——FK 违反归行级不整批 400）
+	// GroupId 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
 	GroupId *int64                 `json:"group_id"`
 	Items   []CodexOAuthImportItem `json:"items"`
 
 	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-oauth）
@@ -4458,22 +4467,24 @@ type SupplierCodexOAuthImportBody struct {
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
-// SupplierCodexPATImportBody 批量导入 codex-pat 请求体（items 1-100 原始条数——空/超限 → 400；template_id 必填——缺失 → 400 / 不存在 → 404；**credential_type 必须 == codex-pat——错配 → 400 整批拒绝**；group_id 可选——不存在 → 行级 failed；命中**已软删**的同键账号 → 更新凭据并复活（清 deleted_at，失效字段不动；计入 updated、不新建））
+// SupplierCodexPATImportBody 批量导入 codex-pat。items 原始条数须为 1–100。整批先校验模板：ID 非法或存活模板类型不是 codex-pat → 400，不存在或已删 → 404。
+// 首次或删后同键重新接入都按本次配置新建（新 ID，邮箱为名，默认私有域、并发 25、倍率 ×1、直连）。
+// OAuth/PAT/SIWC 在同一身份组按完整组合键查重，BPS 独立。命中须精确匹配凭据类型和原归属；存活账号只更新凭据。
 type SupplierCodexPATImportBody struct {
 	// CacheDomain 可选：新建账号的共享缓存域（缺省/空串 = 账号私有域；非空须为合法小写域名 ≤253——非法 → 400 整批拒绝）
 	CacheDomain *string `json:"cache_domain,omitempty"`
 
-	// Enabled 可选：新建账号的管理面启停（缺省 true = 启用；仅新建行生效）
+	// Enabled 首次创建默认启用。重新接入时 false 保持停用，true 或缺省也不绕过自启限制；存活更新不改启停。
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// GroupId 可选：新建账号归组（不存在 → 行级 failed）
+	// GroupId 首次创建或重新接入时归组，缺省不归组，不存在或已删 → 行级 failed；存活更新忽略。
 	GroupId *int64               `json:"group_id"`
 	Items   []CodexPATImportItem `json:"items"`
 
 	// ProxyId 仅新建行：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400 整批拒绝。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：codex 账号归属模板（credential_type 必须 == 端点类型 codex-pat）
@@ -4483,12 +4494,12 @@ type SupplierCodexPATImportBody struct {
 	UpstreamCostMultiplier *float64 `json:"upstream_cost_multiplier,omitempty"`
 }
 
-// SupplierSIWCLoginCompleteBody 完成 SIWC 登录；模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
+// SupplierSIWCLoginCompleteBody 每次完成 SIWC 登录时，首次创建或重新接入只用本次配置，其余按导入默认值；存活更新不改配置。模板/分组/代理在换码**之前**校验，回调形状/state 失败不消费上游授权码。
 type SupplierSIWCLoginCompleteBody struct {
 	// CallbackUrl 授权后从浏览器地址栏复制回来的回调 URL（含一次性 code；不落日志、不回显）
 	CallbackUrl string `json:"callback_url"`
 
-	// GroupId 可选：新建账号归组（不存在 → 404，且不消费授权码）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不消费授权码）
 	GroupId *int64 `json:"group_id"`
 
 	// Pending 一轮待授权状态。**服务端不存**：由浏览器持有并原样回传（因此不需要会话/TTL）。
@@ -4497,10 +4508,10 @@ type SupplierSIWCLoginCompleteBody struct {
 	// 不贴工单、不进错误文案。
 	Pending SIWCLoginPending `json:"pending"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400，且不消费授权码）
@@ -4509,13 +4520,13 @@ type SupplierSIWCLoginCompleteBody struct {
 
 // SupplierSIWCLoginStart 发起 SIWC 登录（模板/分组/代理先校验，再生成待授权状态）。
 type SupplierSIWCLoginStart struct {
-	// GroupId 可选：新建账号归组（不存在 → 404，且不产生授权态）
+	// GroupId 可选：首次创建或重新接入时归组（不存在或已删 → 404，且不产生授权态）
 	GroupId *int64 `json:"group_id"`
 
-	// ProxyId 仅新建账号：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
+	// ProxyId 仅首次创建或重新接入：兼容单值，0 = 直连，正值 = 绑定；负值或与 proxy_ids 同传 → 400。
 	ProxyId *int64 `json:"proxy_id,omitempty"`
 
-	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 幂等导入和重登已有账号只换凭据。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
+	// ProxyIds 按顺序替换可管理的出口代理。省略 proxy_ids 和 proxy_id 时，新建直连，PATCH / 批量更新不改。 存活账号重导或重登只换凭据；删后重新接入则按本次选择绑定，未选直连。[] 清空可管理集合，整组为空才直连，直连不能作为一项。 管理面可替换全部绑定；供应商面只依次替换自有项，删除多余旧项、追加新增项，不删除或重排隐藏项。 允许预绑停用代理。停用项不参与出站，全部不可用时不回退直连。 两键同传、proxy_ids 为 null、非法项、合并后超过 16 项或 ID / 归一化规格重复均返回 400。 平台代理仅限管理员分配，私池代理须与目标账号归属一致；越域或不存在均返回 404。 PATCH / 批量更新时，若可管理集合已有多项，使用 proxy_id 修改返回 409，须改用 proxy_ids。
 	ProxyIds AccountProxyIDsInput `json:"proxy_ids,omitempty"`
 
 	// TemplateId 必填：credential_type 必须 == siwc 的模板（错配 → 400；既有 codex-oauth/codex-pat/bps 模板不能承载 SIWC 账号）
@@ -4868,7 +4879,7 @@ type UsersTopEntry struct {
 type UsersTopResponse struct {
 	// InflightStatus 集群在途数为周期采样的近似值。complete 表示已覆盖全部已发现的在线成员；
 	// partial 表示仅汇总有效样本，可能少计；unavailable 表示无可用观测，不代表零在途。
-	// 混部时旧版不提供采样，新版可能返回 partial 或 unavailable；旧版响应缺少本字段时不能视为集群值。
+	// 不支持混版运行。旧版响应缺少本字段时不能视为集群值；观测不可用时不回退到本机计数。
 	InflightStatus InflightStatus `json:"inflight_status"`
 
 	// OtherConcurrency 其余在途用户合计（TopN 之外；非伪用户条目）
@@ -5796,10 +5807,10 @@ type ServerInterface interface {
 	// 批量删除账号（事务，全成或全败）
 	// (POST /accounts/batch-delete)
 	PostAccountsBatchDelete(w http.ResponseWriter, r *http.Request)
-	// 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+	// 批量导入 codex-oauth 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
 	// (POST /accounts/batch-import-codex-oauth)
 	PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *http.Request)
-	// 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+	// 批量导入 codex-pat 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
 	// (POST /accounts/batch-import-codex-pat)
 	PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *http.Request)
 	// 批量更新账号（fields 为任意字段子集）
@@ -5820,7 +5831,7 @@ type ServerInterface interface {
 	// 账号用量聚合（统一 usage API——批量 ≤100 条；窗口 from/to 或 window 恰择一）
 	// (GET /accounts/usage)
 	GetAccountsUsage(w http.ResponseWriter, r *http.Request, params GetAccountsUsageParams)
-
+	// 删除账号
 	// (DELETE /accounts/{id})
 	DeleteAccountsId(w http.ResponseWriter, r *http.Request, id int64)
 
@@ -5841,7 +5852,7 @@ type ServerInterface interface {
 	// 读取账号的全部分组 id（编辑回显；不随账号列表返回）
 	// (GET /accounts/{id}/groups)
 	GetAccountsIdGroups(w http.ResponseWriter, r *http.Request, id int64)
-	// 运行时恢复（fenced）：清 failed_at/last_error/failure_source 与运行冷却 + revision CAS +1 → 立即可选
+	// 恢复存活账号的运行时状态（不改变启停）
 	// (POST /accounts/{id}/recover)
 	PostAccountsIdRecover(w http.ResponseWriter, r *http.Request, id int64)
 	// 对单个账号发起一次单模型探测并原样回执上游响应（不落库、不计费、不改账号状态）
@@ -6270,13 +6281,13 @@ func (_ Unimplemented) PostAccountsBatchDelete(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 批量导入 codex-oauth 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+// 批量导入 codex-oauth 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
 // (POST /accounts/batch-import-codex-oauth)
 func (_ Unimplemented) PostAccountsBatchImportCodexOauth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 批量导入 codex-pat 凭据（幂等组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
+// 批量导入 codex-pat 凭据（组合键 codex_email + codex_account_id；items ≤100 原始条数；行级失败不毁整批）
 // (POST /accounts/batch-import-codex-pat)
 func (_ Unimplemented) PostAccountsBatchImportCodexPat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -6318,6 +6329,7 @@ func (_ Unimplemented) GetAccountsUsage(w http.ResponseWriter, r *http.Request, 
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// 删除账号
 // (DELETE /accounts/{id})
 func (_ Unimplemented) DeleteAccountsId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
@@ -6358,7 +6370,7 @@ func (_ Unimplemented) GetAccountsIdGroups(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 运行时恢复（fenced）：清 failed_at/last_error/failure_source 与运行冷却 + revision CAS +1 → 立即可选
+// 恢复存活账号的运行时状态（不改变启停）
 // (POST /accounts/{id}/recover)
 func (_ Unimplemented) PostAccountsIdRecover(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)

@@ -66,11 +66,20 @@ export function siwcResultAction(status?: string | null): SIWCResultAction {
   return 'unexpected'
 }
 
+type LoginSaveErrorKey = 'accounts.login.errorConflict' | 'accounts.login.errorSaveUnconfirmed'
+
+/** 设备码与 SIWC 共用：保存冲突或结果未确认时，不能重交本次授权。发起阶段的 500 不涉及保存。 */
+export function loginSaveErrorKey(status?: number | null, stage: 'start' | 'complete' = 'complete'): LoginSaveErrorKey | null {
+  if (status === 409) return 'accounts.login.errorConflict'
+  if (stage === 'complete' && status === 500) return 'accounts.login.errorSaveUnconfirmed'
+  return null
+}
+
 /** 失败面只存固定的 i18n key，不接受服务端响应体文本。 */
 export type SIWCErrorKey =
   | 'accounts.siwc.errorStart'
   | 'accounts.siwc.errorInvalidCallback'
-  | 'accounts.login.errorConflict'
+  | LoginSaveErrorKey
   | 'accounts.siwc.errorUpstream'
   | 'accounts.siwc.errorUnavailable'
   | 'accounts.siwc.errorGeneric'
@@ -82,10 +91,9 @@ export type SIWCErrorKey =
  */
 export function siwcErrorKey(status?: number | null, stage: 'start' | 'complete' = 'complete'): SIWCErrorKey {
   if (status === 400) return stage === 'start' ? 'accounts.siwc.errorStart' : 'accounts.siwc.errorInvalidCallback'
-  if (status === 409) return 'accounts.login.errorConflict'
   if (status === 502) return 'accounts.siwc.errorUpstream'
   if (status === 503) return 'accounts.siwc.errorUnavailable'
-  return 'accounts.siwc.errorGeneric'
+  return loginSaveErrorKey(status, stage) ?? 'accounts.siwc.errorGeneric'
 }
 
 // —— 一轮登录的组件状态（无持久化；`initialSiwcState` 是唯一的复位入口）——
@@ -202,14 +210,15 @@ export function siwcCompleted(prev: SIWCLoginState, res: SIWCResultLike): SIWCLo
 /**
  * 失败 → 下一状态（只记 i18n key，从不展示服务端响应体）。
  *
- * 409 后不能重交本轮回调。其余失败有 pending 就保留现场：400 可改链接，502 可走再授权。
+ * 保存冲突或结果未确认时清掉本轮授权。其余失败有 pending 就保留现场：400 可改链接，502 可走再授权。
  */
 export function siwcFailed(prev: SIWCLoginState, status?: number | null): SIWCLoginState {
-  const state = status === 409 ? initialSiwcState() : prev
+  const stage = prev.pending ? 'complete' : 'start'
+  const state = loginSaveErrorKey(status, stage) ? initialSiwcState() : prev
   return {
     ...state,
     phase: state.pending ? 'await' : 'error',
     callbackProblem: '',
-    errorKey: siwcErrorKey(status, prev.pending ? 'complete' : 'start'),
+    errorKey: siwcErrorKey(status, stage),
   }
 }
