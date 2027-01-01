@@ -24,7 +24,7 @@ import (
 
 // 数据面 → 控制面调用面门禁（spec 2026-11-23 P2.5）。
 //
-// 边界：数据面（internal/proxy 生产代码）只许经 8 个基线方法触碰控制面
+// 边界：数据面（internal/proxy 生产代码）只许经 10 个基线方法触碰控制面
 // （*scheduler.Scheduler），或对 p.sched 做 nil 判空。一旦出现别名、方法值、返回、
 // 传参、读内部字段，边界就只是"大家记得别这么写"的约定——本门禁把它变成红。
 //
@@ -67,7 +67,7 @@ var allowedSchedMethods = map[string]string{
 	"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
 	"MarkResult":      "上报尝试结果（健康/规则事件）",
 	"ClaimQuota":      "仅 reviewFirst 对到期且已验证的首派争取一次复核权",
-	"NextQuotaRound":  "仅原生 Codex WS 后继 create 在发布前复核本地资格并冻结来源",
+	"AdmitNextRound":  "仅 relayWS 为原生 Codex/BPS 后继派发核验原租约，Codex 同时冻结额度来源",
 	"ReportQuota":     "仅由 reportQuota 按来源租约上报明确耗尽，不经普通规则队列",
 	"Classify":        "读规则引擎的处置建议（只读）",
 	"GroupModels":     "读组可用模型列表（只读）",
@@ -87,8 +87,9 @@ type controlPlaneScan struct {
 	SchedNil   int            // 合法的 `p.sched == nil` / `!= nil`
 	SchedCalls map[string]int // 允许方法名 → 合规的直接调用点数
 	// ExtRefs 是 `.Ext` 选择器总数；ExtNil 是其中合法的 nil 判空数。
-	ExtRefs int
-	ExtNil  int
+	ExtRefs  int
+	ExtNil   int
+	BPSLoans int // package projections, not new scheduler methods
 }
 
 // checkControlPlaneSurface 是「数据面 → 控制面调用面」的唯一判据：对 files 逐个做
@@ -120,6 +121,16 @@ func scanControlPlaneFile(fset *token.FileSet, file *ast.File, out *controlPlane
 		switch x := n.(type) {
 		case *ast.SelectorExpr:
 			switch x.Sel.Name {
+			case "BPSLoanFor":
+				out.BPSLoans++
+				call, ok := stack[len(stack)-1].(*ast.CallExpr)
+				if !ok || call.Fun != x || len(stack) < 4 {
+					out.violate(fset, x.Pos(), schedBoundaryDoc, "unexpected BPS loan reference")
+				} else if prepare, ok := stack[len(stack)-4].(*ast.CallExpr); !ok || !bpsLoanSite(prepare) {
+					out.violate(fset, x.Pos(), schedBoundaryDoc, "BPS loan outside Prepare")
+				}
+			case "BPSReservation", "MatchesBPS":
+				out.violate(fset, x.Pos(), schedBoundaryDoc, "BPS loan consumed outside sdkbridge")
 			case schedField:
 				out.schedRef(fset, x, stack)
 			case extField:
@@ -224,7 +235,7 @@ func (sc *controlPlaneScan) violate(fset *token.FileSet, pos token.Pos, doc, for
 
 // ---------- 断言 ----------
 
-// TestControlPlaneSurfaceAllowedSetIsExact 钉住允许集：8 条、每条理由逐字符串相等。
+// TestControlPlaneSurfaceAllowedSetIsExact 钉住允许集：10 条、每条理由逐字符串相等。
 //
 // 双向：多一条红（新增方法不得自动放行），少一条也红（删方法必须同提交收紧 rowsMax
 // 并在评审里说明），理由被清空/改写同样红——理由是放行依据，不是注释装饰。
@@ -236,7 +247,7 @@ func TestControlPlaneSurfaceAllowedSetIsExact(t *testing.T) {
 		"ReservePrevious": "仅复核并重新预留原计划上一真实候选",
 		"MarkResult":      "上报尝试结果（健康/规则事件）",
 		"ClaimQuota":      "仅 reviewFirst 对到期且已验证的首派争取一次复核权",
-		"NextQuotaRound":  "仅原生 Codex WS 后继 create 在发布前复核本地资格并冻结来源",
+		"AdmitNextRound":  "仅 relayWS 为原生 Codex/BPS 后继派发核验原租约，Codex 同时冻结额度来源",
 		"ReportQuota":     "仅由 reportQuota 按来源租约上报明确耗尽，不经普通规则队列",
 		"Classify":        "读规则引擎的处置建议（只读）",
 		"GroupModels":     "读组可用模型列表（只读）",
@@ -264,7 +275,8 @@ func TestControlPlaneSurfaceRepo(t *testing.T) {
 	require.Equal(t, 1, scan.SchedCalls["ReservePrevious"])
 	require.Equal(t, 2, scan.SchedCalls["Classify"])
 	require.Equal(t, 3, scan.SchedCalls["MarkResult"])
-	require.Equal(t, 1, scan.SchedCalls["NextQuotaRound"])
+	require.Equal(t, 1, scan.SchedCalls["AdmitNextRound"])
+	require.Equal(t, 2, scan.BPSLoans)
 	require.Equal(t, 1, scan.SchedCalls["ReportQuota"])
 	require.Equal(t, 1, scan.SchedCalls["ClaimQuota"])
 	require.Equal(t, 15, scan.SchedRefs, "实仓 `.sched` 引用基线漂移：确认扫描面（非测试 .go）没有缩小")
@@ -324,7 +336,7 @@ func TestControlPlaneSurfaceSelfTests(t *testing.T) {
 		p.sched.ReservePrevious(plan)
 		p.sched.MarkResult(id, kind, nil, status, msg, model)
 		p.sched.ClaimQuota(ctx, sel, quality, budget)
-		p.sched.NextQuotaRound(sel)
+		p.sched.AdmitNextRound(sel)
 		p.sched.ReportQuota(ctx, sel, origin, groupID, reason, notBefore)
 		p.sched.Classify(event)
 		p.sched.GroupModels(groupID)`),
@@ -335,11 +347,29 @@ func TestControlPlaneSurfaceSelfTests(t *testing.T) {
 				"ReservePrevious": 1,
 				"MarkResult":      1,
 				"ClaimQuota":      1,
-				"NextQuotaRound":  1,
+				"AdmitNextRound":  1,
 				"ReportQuota":     1,
 				"Classify":        1,
 				"GroupModels":     1,
 			},
+		},
+		{
+			name:     "loan cannot be stashed",
+			src:      syntheticProxySource(`loan := scheduler.BPSLoanFor(sel)`),
+			wantErr:  1,
+			contains: "BPS loan",
+		},
+		{
+			name:     "loan is opaque to proxy",
+			src:      syntheticProxySource(`loan.MatchesBPS(cred, final)`),
+			wantErr:  1,
+			contains: "BPS loan",
+		},
+		{
+			name:     "后继派发准入不可提取为方法值",
+			src:      syntheticProxySource(`admit := p.sched.AdmitNextRound`),
+			wantErr:  1,
+			contains: "方法值",
 		},
 		{
 			name:     "额度上报不可提取为方法值",

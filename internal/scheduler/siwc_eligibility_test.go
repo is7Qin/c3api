@@ -126,7 +126,7 @@ func TestSIWCReviewEgress(t *testing.T) {
 			require.Same(t, chosen, sched.SIWCReviewEgress(ticket))
 			require.True(t, ticket.MatchesAccount(a))
 			requirePoolIdle(t, sched.View().static.identityPools.Lookup(a.ID))
-			require.Zero(t, plan.reserved.lease.acc.runtime.concurrency.Load())
+			require.Zero(t, plan.reserved.lease.acc.capacity.concurrency.Load())
 
 			stale := ticket
 			stale.Egress.Key[0] ^= 1

@@ -16,6 +16,7 @@ import (
 	"github.com/is7qin/c3api/internal/credential"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/rule"
+	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/pkg/logx"
 	"github.com/is7qin/c3api/pkg/sserelay"
@@ -53,7 +54,7 @@ func (c *responsesCaller) callWithDelivery(ctx context.Context, w http.ResponseW
 		var err error
 		prepared, err = p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{
 			Credential: sel.HandleOrDetached().Credential(), Format: sel.Format, Egress: sel.Egress,
-			Transport: sel.CodexResponsesTransport, ReuseKey: bpsHTTPReuseKey(ctx, sel.CodexResponsesTransport),
+			Loan: scheduler.BPSLoanFor(sel), Transport: sel.CodexResponsesTransport, ReuseKey: bpsHTTPReuseKey(ctx, sel.CodexResponsesTransport),
 		})
 		if err != nil {
 			if ctx.Err() != nil {

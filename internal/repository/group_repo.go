@@ -7,6 +7,7 @@ package repository
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"slices"
@@ -39,9 +40,9 @@ type GroupRepo struct {
 	lastMismatches []loadport.ExtCredentialMismatch
 }
 
-// accountGroupsMembershipSQL 全量成员关系（account_id, group_id）扫描。
-// 零 IN 参数——见 LoadGroupsAccounts 注释（ent m2m 跳查询的 IN 上限问题）。
-const accountGroupsMembershipSQL = `SELECT account_id, group_id FROM account_groups`
+// 只取活账号的物理边；组软删不清边，由全量装载的组白名单过滤。
+const accountGroupsMembershipSQL = `SELECT ag.account_id, ag.group_id FROM account_groups ag JOIN accounts a ON a.id = ag.account_id
+WHERE a.deleted_at IS NULL`
 
 func (r *GroupRepo) CreateGroup(ctx context.Context, g *domain.Group) (*domain.Group, error) {
 	// price_multiplier 恒写入（service 层把缺省归一为 10000 = ×1：
@@ -168,21 +169,52 @@ func (r *GroupRepo) DeleteGroup(ctx context.Context, id int64) error {
 	return nil
 }
 
+// withAccountSnapshot 固定一次装载的全部读，包括 ent 的模板预载与裸 SQL。
+// view 私有，只有成功提交后才把本次的错配名单发布给调度器。
+func (r *GroupRepo) withAccountSnapshot(ctx context.Context, read func(*GroupRepo) error) error {
+	tx, err := r.driver.Tx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() // nolint:errcheck // Commit 后忽略 ErrTxDone
+	var res sql.Result
+	if err := tx.Exec(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, []any{}, &res); err != nil {
+		return err
+	}
+	drv := &txDriver{tx: tx, drv: r.driver}
+	view := &GroupRepo{client: ent.NewClient(ent.Driver(drv)), driver: drv}
+	if err := read(view); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	r.recordAccountExtMismatches(view.lastMismatches)
+	return nil
+}
+
 // LoadGroupsAccounts 全量组→账号快照（调度器启动/定时/全量失效的数据源）。
-// 扫描纪律与返回语义见 loadGroupsAccounts；模板作用域是本调用私有的一张表。
 func (r *GroupRepo) LoadGroupsAccounts(ctx context.Context) (map[int64][]*domain.Account, error) {
-	m, _, err := r.loadGroupsAccounts(ctx, false, nil)
+	m, _, err := r.LoadGroupsAccountsFull(ctx)
 	return m, err
 }
 
-// LoadGroupsAccountsFull 与 LoadGroupsAccounts **同一次扫描**，额外返回账号全集
-// （含未编组账号）：调度器用它给账号配置权威提供"账号全集"这一份事实。不额外发
-// 查询——`all` 就来自组→账号折叠用的同一份账号表扫描结果。
+// LoadGroupsAccountsFull 同一次扫描额外返回账号全集（含未编组账号）。空全集非 nil。
 func (r *GroupRepo) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*domain.Account, []*domain.Account, error) {
-	return r.loadGroupsAccounts(ctx, true, nil)
+	var groups map[int64][]*domain.Account
+	var all []*domain.Account
+	err := r.withAccountSnapshot(ctx, func(view *GroupRepo) error {
+		var err error
+		groups, all, err = view.loadGroupsAccounts(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return groups, all, nil
 }
 
-// loadGroupsAccounts 是全量快照的扫描本体（withUniverse 决定是否额外产出账号全集）。
+// loadGroupsAccounts 是全量快照的扫描本体。
 //
 // 崩溃修复（实证：847k 组 → 启动 fatal / 运行中静默空结果）：ent
 // WithAccounts eager-load 对 m2m 边生成两跳参数化 IN——
@@ -198,74 +230,17 @@ func (r *GroupRepo) LoadGroupsAccountsFull(ctx context.Context) (map[int64][]*do
 //     StripImageTools 用；ext 的 IN 参数数同为模板实体数约束（同一小表界）。
 //  2. `Group.Query().IDs`——组 id 全表扫描（零参数；为无账号组保留空条目——
 //     与旧 eager-load 语义一致，调度器 Select 区分"组不存在"与"组无账号"）。
-//  3. `SELECT account_id, group_id FROM account_groups`——成员关系全表扫描，
-//     零参数。
-//  4. `SELECT <ext 投影列>, <账号的 K、E、BPS 凭据代际和出口> FROM account_exts e
-//     JOIN accounts a`——账号 ext 全表扫描 + 父行 (K, E) 的**同一次**读 + 内存 join
-//     （此后 codex 路由按 Account.Ext 派生 AccountCredential）。(K, E) 与凭据内容必须
-//     同一条语句带出：分两次读会得到"旧内容 + 新 K/E"的错配（那条凭据的事件能通过
-//     新身份/新判决环境的围栏）。不
-//     eager-load 的原因同成员关系：ext 的 FK 是 account_id，eager-load 生成
-//     `WHERE account_id IN (全部账号 id)`——参数数 = 账号实体数，>65,535 触顶；
-//     全表扫描零参数，与账号全表扫描同一量级带宽。
-//  5. `SELECT * FROM proxies WHERE deleted_at IS NULL`——出口代理全表扫描 +
-//     内存 join（spec-proxy-pool §4.1：把 `Account.ProxyID` 展开成
-//     `Account.Proxy`）。代理是小表（十到百条），见 proxyIndexByID 注释。
-//
-// 五条语句参数数都与实体数量无关，任何规模（组/账号 >65,535）都不会触顶。
-// 结果语义与旧 eager-load 一致：所有组都在 map 中（无账号组为空切片），
-// 账号只出现在其所属组且带模板。（唯一窗口差异：组 id 扫描后被并发删除的
-// 组不会出现在结果中——见下方白名单守卫；旧 eager-load 同窗口行为。）
-func (r *GroupRepo) loadGroupsAccounts(ctx context.Context, withUniverse bool, scope *TemplateLoadScope) (map[int64][]*domain.Account, []*domain.Account, error) {
-	if scope == nil {
-		// nil = 本次调用私有的一张表（既有调用点/测试的默认语义）。
-		scope = NewTemplateLoadScope()
-	}
-	// 软删除：已删 account/group 不进调度器快照（成员关系白名单守卫同语义）。
-	// 模板侧嵌套 WithExt：快照合并 StripImageTools（ext IN 参数数受模板
-	// 表实体数约束——同一小表界，见上方注释）；账号侧 ext 不 eager-load
-	// （FK=account_id 的 IN 参数数受账号规模驱动——触顶约束，见步骤 4）。
-	accs, err := r.client.Account.Query().Where(account.DeletedAtIsNil()).
-		WithTemplate(func(q *ent.TemplateQuery) { q.WithExt() }).All(ctx)
+//  3. account_groups、account_exts 分别 JOIN 活账号，零 IN 参数。
+//  4. 出口代理小表扫描后按 ID 展开（见 proxyIndexByID）。
+func (r *GroupRepo) loadGroupsAccounts(ctx context.Context) (map[int64][]*domain.Account, []*domain.Account, error) {
+	all, err := r.snapshotAccounts(ctx, nil, nil)
 	if err != nil {
-		return nil, nil, fmt.Errorf("load groups-accounts (accounts scan): %w", err)
+		return nil, nil, fmt.Errorf("load groups-accounts: %w", err)
 	}
-	extByAccount, err := r.accountExtSnapshot(ctx, 0)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load groups-accounts (account_ext scan): %w", err)
+	byID := make(map[int64]*domain.Account, len(all))
+	for _, a := range all {
+		byID[a.ID] = a
 	}
-	proxies, err := r.proxyIndexByID(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load groups-accounts (proxy scan): %w", err)
-	}
-	byID := make(map[int64]*domain.Account, len(accs))
-	// 模板作用域（U22 §2.1）：扫描内同 template_id 的账号复用同一枚
-	// *domain.Template（Ent 同查询同 ID 同实体，见 toDomainAccountWithTemplateScope）。
-	// 作用域由调用方持有：全量构建传一张贯穿全部组，组级失效传一张贯穿整批；
-	// nil 已在上方退化为本次调用私有的一张。
-	var extMismatches []loadport.ExtCredentialMismatch
-	for _, a := range accs {
-		d := toDomainAccountWithTemplateScope(a, scope)
-		if snap, ok := extByAccount[a.ID]; ok {
-			// 凭据内容与 K 来自**同一条**语句（见 accountExtSnapshot）：成对覆盖。
-			// BPS 位与模板不一致 ⇒ 该账号跳过（不入快照）、计数、继续装载。
-			mismatched, merr := mergeExtSnapshotRow(d, snap)
-			if merr != nil {
-				return nil, nil, fmt.Errorf("load groups-accounts (account_ext merge, account %d): %w", a.ID, merr)
-			}
-			if mismatched {
-				extMismatches = append(extMismatches, loadport.ExtCredentialMismatch{
-					AccountID:    a.ID,
-					TemplateType: d.Template.CredentialType,
-					ExtType:      snap.extCredentialType,
-				})
-				continue
-			}
-		}
-		expandAccountProxy(d, proxies)
-		byID[a.ID] = d
-	}
-	r.recordAccountExtMismatches(extMismatches)
 	gids, err := r.client.Group.Query().Where(group.DeletedAtIsNil()).IDs(ctx)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load groups-accounts (groups scan): %w", err)
@@ -286,34 +261,23 @@ func (r *GroupRepo) loadGroupsAccounts(ctx context.Context, withUniverse bool, s
 		}
 		a, ok := byID[accountID]
 		if !ok {
-			continue // 成员关系引用已删账号：忽略（与 eager-load 同语义）
+			continue // 凭据与模板错配，账号已隔离。
 		}
 		if _, ok := out[groupID]; !ok {
-			// 白名单守卫：组 id 扫描后被并发删除的组不留幽灵条目——
-			// 否则 buildSnapshots 会把幽灵组建成真实组，且其账号的共享
-			// 实例可能以幽灵组为 gid（与 eager-load 同语义：邻接查询按
-			// 已取组 id 过滤，未知父组被 ent 丢弃）。
-			continue
+			continue // 软删组的物理边保留，但不发布该组。
 		}
 		out[groupID] = append(out[groupID], a)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("load groups-accounts (membership scan): %w", err)
 	}
-	if !withUniverse {
-		return out, nil, nil
-	}
-	// 账号全集 = 本次账号表扫描的全部行（未编组的也在 byID 里）：不额外发查询。
-	all := make([]*domain.Account, 0, len(byID))
-	for _, a := range byID {
-		all = append(all, a)
-	}
 	return out, all, nil
 }
 
 // compileStalenessSQL is the single §9-A1 read-only aggregate pass: one
-// statement, nine scalar subqueries, no new columns/tables/keys/indexes
-// (schema frozen). Soft deletes mirror the snapshot inclusion (deleted_at IS
+// statement, nine change hints and the account-set watermark. A missing or
+// invalid watermark yields NULL and fails the non-nullable scan, unlike a
+// valid initial revision of zero. Soft deletes mirror snapshot inclusion (deleted_at IS
 // NULL); membership/ext rows are count-only. Known limit: an exact membership
 // swap (remove one, add one — same COUNT) is probe-invisible; membership moves
 // always ride NOTIFY → InvalidateGroup in-app, and disconnect gaps ride
@@ -355,13 +319,12 @@ const compileStalenessSQL = `SELECT` +
 	` (SELECT COUNT(*) FROM templates WHERE deleted_at IS NULL),` +
 	` (SELECT COALESCE(MAX(updated_at), 'epoch'::timestamptz) FROM templates WHERE deleted_at IS NULL),` +
 	` (SELECT COUNT(*) FROM account_groups),` +
-	` (SELECT COUNT(*) FROM account_exts)`
+	` (SELECT COUNT(*) FROM account_exts),` +
+	` (SELECT revision FROM account_set_watermark WHERE id = 1 AND revision >= 0)`
 
-// CompileStalenessSnapshot runs the §9-A1 probe tuple (counts + freshness
-// maxima) for the scheduler backstop. Colocated with LoadGroupsAccounts: same
-// tables, same driver-seam convention (zero IN parameters — the 65,535
-// discipline), same soft-delete predicates. The scheduler consumes the tuple
-// only — no SQL, no pool ever enters the lane.
+// CompileStalenessSnapshot reads the hints and watermark in one statement.
+// It shares LoadGroupsAccounts' soft-delete predicates. No SQL or pool enters
+// the scheduler.
 func (r *GroupRepo) CompileStalenessSnapshot(ctx context.Context) (domain.CompileStaleness, error) {
 	rows := &entsql.Rows{}
 	if err := r.driver.Query(ctx, compileStalenessSQL, []any{}, rows); err != nil {
@@ -375,7 +338,7 @@ func (r *GroupRepo) CompileStalenessSnapshot(ctx context.Context) (domain.Compil
 	}
 	if err := rows.Scan(&out.Accounts, &out.MaxLifecycleRevision, &accountsUpdated,
 		&out.Groups, &groupsUpdated, &out.Templates, &templatesUpdated,
-		&out.Memberships, &out.Exts); err != nil {
+		&out.Memberships, &out.Exts, &out.AccountSetRevision); err != nil {
 		return domain.CompileStaleness{}, fmt.Errorf("compile staleness snapshot (scan): %w", err)
 	}
 	if err := rows.Err(); err != nil {
@@ -429,17 +392,15 @@ func (r *GroupRepo) LoadAssignmentMultipliers(ctx context.Context) (map[domain.A
 // 因此快照里的一组"凭据 + K + E"永远属于同一个版本——分两次读会读出"旧内容 +
 // 新 K/E"，那条凭据的事件就能通过新身份/新判决环境的围栏。
 //
-// groupID = 0 读全量（与旧的全表扫描同义）；非 0 只读该组的账号（组级定向重载，
-// 不做全表扫描）。两种情形都是零 IN 参数：参数数不随账号规模增长（PG 65,535 上限
-// 约束见 loadGroupsAccounts 顶部）。
-func (r *GroupRepo) accountExtSnapshot(ctx context.Context, groupID int64) (map[int64]accountExtSnapshotRow, error) {
+// groupID = nil 读全部活账号；单组只加一个 EXISTS 参数，不随账号数增长。
+func (r *GroupRepo) accountExtSnapshot(ctx context.Context, groupID *int64) (map[int64]accountExtSnapshotRow, error) {
 	query := `SELECT ` + accountExtProjectionColumns + `, a.identity_revision, a.failure_epoch, a.bps_auth_epoch,
-       a.lifecycle_revision, a.proxy_id, a.additional_proxy_ids, e.xmin::text::bigint
-FROM account_exts e JOIN accounts a ON a.id = e.account_id`
+       a.lifecycle_revision, a.proxy_id, a.additional_proxy_ids, e.xmin::text::bigint, e.id
+FROM account_exts e JOIN accounts a ON a.id = e.account_id WHERE a.deleted_at IS NULL`
 	args := []any{}
-	if groupID != 0 {
-		args = append(args, groupID)
-		query += ` WHERE a.deleted_at IS NULL AND EXISTS (
+	if groupID != nil {
+		args = append(args, *groupID)
+		query += ` AND EXISTS (
 	SELECT 1 FROM account_groups ag WHERE ag.account_id = a.id AND ag.group_id = $1)`
 	}
 	rows := &entsql.Rows{}
@@ -476,10 +437,8 @@ type accountExtSnapshotRow struct {
 	additionalProxyIDs []int64
 }
 
-// mergeExtSnapshotRow 把一行 ext 快照合并进 domain 账号——两个合并点
-// （loadGroupsAccounts / LoadGroupAccountsScoped）共用的**唯一**实现。
-//
-// mismatched=true 表示该行 BPS 位与模板不一致：调用方必须跳过该账号（不赋 Ext、
+// mergeExtSnapshotRow 把一行 ext 快照合并进 domain 账号。
+// mismatched=true 表示该行与模板不同上游面：调用方必须跳过该账号（不赋 Ext、
 // 不覆盖 IdentityRevision、不放进快照），计数后继续装载。其余投影错误原样上抛
 // （坏 jsonb / BPS profile 结构性损坏仍是装载失败——既有语义不变）。
 func mergeExtSnapshotRow(d *domain.Account, row accountExtSnapshotRow) (mismatched bool, err error) {
@@ -496,7 +455,12 @@ func mergeExtSnapshotRow(d *domain.Account, row accountExtSnapshotRow) (mismatch
 		}
 		return false, err
 	}
-	// 两次扫描之间可能刚发生改绑。出口、凭据、(K, E) 和持久凭据代际必须同源。
+	// Only a real Responses row is a binding. Check after the mismatch
+	// isolation above; legacy static extensions have no capacity semantics.
+	if row.ext.BindingID <= 0 && credential.ChannelOf(d.Template.CredentialType) != credential.ChannelStaticKey {
+		return false, errors.New("invalid account binding ID")
+	}
+	// 出口、凭据、(K, E) 和持久凭据代际必须同源。
 	d.Ext = row.ext
 	d.IdentityRevision = row.identityRevision
 	d.FailureEpoch = row.failureEpoch
@@ -542,41 +506,52 @@ func (r *GroupRepo) LoadGroupAccounts(ctx context.Context, groupID int64) ([]*do
 // 不这样做的话，"同模板跨组"会退化成每组一份指针，后续按指针键的摘要缓存就只能
 // 做到"每组每模板一次"。scope 为 nil 时与 LoadGroupAccounts 完全等价。
 func (r *GroupRepo) LoadGroupAccountsScoped(ctx context.Context, groupID int64, scope *TemplateLoadScope) ([]*domain.Account, error) {
-	if scope == nil {
-		scope = NewTemplateLoadScope()
-	}
-	// 软删除：已删 account 不进调度器快照（与 LoadGroupsAccounts 同语义）。
-	// 账号侧 ext 同触顶约束（单组账号 >65,535）：不 eager-load，按组定向取
-	// （EXISTS 子查询，参数数恒为 1）；ext 与父行 K 在同一条语句里读出
-	// （见 accountExtSnapshot），不做全表扫描（组级定向重载语义）。
-	accs, err := r.client.Account.Query().
-		Where(account.DeletedAtIsNil(), account.HasGroupsWith(group.IDEQ(groupID))).
-		WithTemplate(func(q *ent.TemplateQuery) { q.WithExt() }). // ext 边快照合并 StripImageTools
-		All(ctx)
+	var out []*domain.Account
+	err := r.withAccountSnapshot(ctx, func(view *GroupRepo) error {
+		var err error
+		out, err = view.snapshotAccounts(ctx, &groupID, scope)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("load group accounts (group %d): %w", groupID, err)
 	}
+	return out, nil
+}
+
+// snapshotAccounts 只在 withAccountSnapshot 的私有 view 上运行。全量和单组共用
+// 同一套投影与错配隔离；未配置 ext 的账号保留，未编组账号也进全集。
+func (r *GroupRepo) snapshotAccounts(ctx context.Context, groupID *int64, scope *TemplateLoadScope) ([]*domain.Account, error) {
+	if scope == nil {
+		scope = NewTemplateLoadScope()
+	} else {
+		defer clear(scope.entities) // 批内只跨查询保留领域投影，不持有事务驱动。
+	}
+	q := r.client.Account.Query().Where(account.DeletedAtIsNil())
+	if groupID != nil {
+		q.Where(account.HasGroupsWith(group.IDEQ(*groupID)))
+	}
+	accs, err := q.WithTemplate(func(q *ent.TemplateQuery) { q.WithExt() }).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("accounts scan: %w", err)
+	}
 	extByAccount, err := r.accountExtSnapshot(ctx, groupID)
 	if err != nil {
-		return nil, fmt.Errorf("load group accounts (account_ext scan, group %d): %w", groupID, err)
+		return nil, fmt.Errorf("account_ext scan: %w", err)
 	}
-	out := make([]*domain.Account, 0, len(accs))
 	proxies, err := r.proxyIndexByID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load group accounts (proxy scan, group %d): %w", groupID, err)
+		return nil, fmt.Errorf("proxy scan: %w", err)
 	}
-	var extMismatches []loadport.ExtCredentialMismatch
+	out := make([]*domain.Account, 0, len(accs))
 	for _, a := range accs {
 		d := toDomainAccountWithTemplateScope(a, scope)
 		if snap, ok := extByAccount[a.ID]; ok {
-			// 凭据内容与 K 来自同一条语句（见 accountExtSnapshot）。BPS 位与模板
-			// 不一致 ⇒ 该账号跳过、计数，组装载照常成功。
 			mismatched, merr := mergeExtSnapshotRow(d, snap)
 			if merr != nil {
-				return nil, fmt.Errorf("load group accounts (account_ext merge, group %d, account %d): %w", groupID, a.ID, merr)
+				return nil, fmt.Errorf("account_ext merge (account %d): %w", a.ID, merr)
 			}
 			if mismatched {
-				extMismatches = append(extMismatches, loadport.ExtCredentialMismatch{
+				r.lastMismatches = append(r.lastMismatches, loadport.ExtCredentialMismatch{
 					AccountID:    a.ID,
 					TemplateType: d.Template.CredentialType,
 					ExtType:      snap.extCredentialType,
@@ -587,7 +562,6 @@ func (r *GroupRepo) LoadGroupAccountsScoped(ctx context.Context, groupID int64, 
 		expandAccountProxy(d, proxies)
 		out = append(out, d)
 	}
-	r.recordAccountExtMismatches(extMismatches)
 	return out, nil
 }
 
@@ -599,9 +573,7 @@ func (r *GroupRepo) LoadGroupAccountsScoped(ctx context.Context, groupID int64, 
 // 且旧模板对象存活期被无限拉长。
 type repoBatch struct {
 	repo *GroupRepo
-	// scope 是本批次的模板表（TemplateLoadScope 本身不动：类型、字段、Hits/Misses 全留，
-	// 它们是 mapping_template_share_internal_test.go 的观测面）。
-	// 生命周期 = 本对象；nil 不允许（NewBatch 保证非 nil）。
+	// scope 在本批次的多次只读事务间复用同版模板，NewBatch 保证非 nil。
 	scope *TemplateLoadScope
 }
 

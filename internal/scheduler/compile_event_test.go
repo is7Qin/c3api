@@ -275,17 +275,20 @@ func TestCompileEvent_ProbeSnapshotMappingIsExact(t *testing.T) {
 		Accounts: 3, MaxLifecycleRevision: 9, AccountsUpdatedAtNano: 11,
 		Groups: 2, GroupsUpdatedAtNano: 22,
 		Templates: 4, TemplatesUpdatedAtNano: 44,
-		Memberships: 5, Exts: 6,
+		Memberships: 5, Exts: 6, AccountSetRevision: 7,
 	}}
 	s := New(cfg, newMemLoader(nil), re, nil, nil, nil, nil)
 	require.NotNil(t, s.stalenessProbe)
 	c, err := s.stalenessProbe(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, compileProbeCounts{
-		accounts: 3, maxRev: 9, accUpdated: 11,
-		groups: 2, grpUpdated: 22,
-		templates: 4, tplUpdated: 44,
-		memberships: 5, exts: 6,
+		compileHints: compileHints{
+			accounts: 3, maxRev: 9, accUpdated: 11,
+			groups: 2, grpUpdated: 22,
+			templates: 4, tplUpdated: 44,
+			memberships: 5, exts: 6,
+		},
+		setRev: 7,
 	}, c)
 
 	cfgErr := testCfg()
@@ -319,8 +322,8 @@ func TestCompileEvent_IdleRecheckSkips(t *testing.T) {
 	require.Equal(t, gen, s.View().Generation(), "skip publishes nothing")
 }
 
-// TestCompileEvent_SkipThenDriftDetected pins that a skip advances only the
-// lane baselines, so the NEXT fire still catches dynamic drift: identical
+// TestCompileEvent_SkipThenDriftDetected pins that a skip keeps the prior
+// successful baseline so the NEXT fire still catches dynamic drift: identical
 // inputs skip, a changed quality map takes the scoped path (neither skip nor
 // full fallback).
 func TestCompileEvent_SkipThenDriftDetected(t *testing.T) {

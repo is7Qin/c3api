@@ -33,8 +33,9 @@ func (s *Scheduler) quotaCandidate(k HealthKey, failureEpoch, templateID int64) 
 }
 
 // Only reject against today's view. Never borrow K/E from it for a report.
-// The egress runtime must come from the same publication as the static leaf.
-func (s *Scheduler) currentCandidate(k HealthKey, failureEpoch, templateID int64) (credential.Type, *snapshotStatic, *sharedRuntime) {
+// Egress and dispatch authority must come from the same leaf. Only callers
+// starting new work check the permit; a result may still need to be recorded.
+func (s *Scheduler) currentCandidate(k HealthKey, failureEpoch, templateID int64) (credential.Type, *snapshotStatic, *accountSnapshot) {
 	v := s.view.Load()
 	if v == nil || v.static == nil {
 		return "", nil, nil
@@ -45,7 +46,7 @@ func (s *Scheduler) currentCandidate(k HealthKey, failureEpoch, templateID int64
 		s.latch.IsLatched(k.AccountID, k.Identity, k.IdentityRevision) {
 		return "", nil, nil
 	}
-	return f.planKey.credentialType, f.static, f.account.runtime
+	return f.planKey.credentialType, f.static, f.account
 }
 
 // QuotaCheck is a single-use receipt. Only the winning selection carries it;
@@ -72,7 +73,7 @@ func (q *QuotaCheck) Deadline() time.Time { return q.deadline }
 // simply a suspended account (a clear or a newer lease wins).
 func (s *Scheduler) reviewCurrent(p *selection, c quotaChange, at time.Time) bool {
 	_, current := s.quotaCandidate(c.Key, c.FailureEpoch, p.TemplateID)
-	if current == nil || current != p.lease.frozen || p.lease.released.Load() {
+	if current == nil || current != p.lease.frozen {
 		return false
 	}
 	if _, ok := s.admitSupplier(p.AccountID, current.acc.SupplierUserID); !ok {
@@ -84,7 +85,8 @@ func (s *Scheduler) reviewCurrent(p *selection, c quotaChange, at time.Time) boo
 	key := c.Key
 	key.Quality = c.Quality
 	state, o := s.health.reservationHealth(key, c.FailureEpoch, at)
-	return state == StateProbing && o.Due() && o.version == c.Origin.version && o.seen.healthEpoch == c.Origin.seen.healthEpoch
+	return state == StateProbing && o.Due() && o.version == c.Origin.version &&
+		o.seen.healthEpoch == c.Origin.seen.healthEpoch && p.dispatchOpen()
 }
 
 // ClaimQuota performs one bounded CAS after final request validation, never
@@ -150,14 +152,19 @@ func (q *QuotaCheck) Finish(ctx context.Context, completed bool) {
 	}
 }
 
-// NextQuotaRound is local-only. An established connection can never enter review.
-func (s *Scheduler) NextQuotaRound(sel *Selection) (*QuotaOrigin, bool) {
-	if s.health == nil {
-		return nil, true
+// AdmitNextRound authorizes one more native WS dispatch on the original lease.
+// BPS never participates in Codex quota review, even when health is wired.
+func (s *Scheduler) AdmitNextRound(sel *Selection) (*QuotaOrigin, bool) {
+	if sel == nil {
+		return nil, false
 	}
 	pick, ok := sel.Handle.(*selection)
-	if !ok {
+	if !ok || pick == nil || pick.lease.acc == nil || pick.lease.acc.accountID != sel.AccountID ||
+		pick.lease.frozen == nil || pick.lease.frozen.tpl.CredentialType != sel.CredentialType {
 		return nil, false
+	}
+	if s.health == nil || credential.ChannelOf(sel.CredentialType) != credential.ChannelCodex {
+		return nil, pick.dispatchOpen()
 	}
 	if o := pick.lease.quota; o != nil && o.check != nil && !o.check.done.Load() {
 		return nil, false // even a concurrent manual clear cannot overlap the review round
@@ -169,7 +176,15 @@ func (s *Scheduler) NextQuotaRound(sel *Selection) (*QuotaOrigin, bool) {
 	// Ordinary throttles affect new reservations, not an existing connection.
 	// With no review time, only a quota barrier withholds the dispatch source.
 	_, origin := s.health.reservationHealth(key, pick.failureEpoch(), time.Time{})
-	return origin, origin != nil
+	return pick.dispatchOrigin(origin)
+}
+
+// Even a valid origin may have been read across retirement of a barrier.
+func (p *selection) dispatchOrigin(origin *QuotaOrigin) (*QuotaOrigin, bool) {
+	if origin == nil || !p.dispatchOpen() {
+		return nil, false
+	}
+	return origin, true
 }
 
 // SameAuthority compares the frozen fences used by applyQuota. A health
@@ -429,6 +444,10 @@ func (v *StaticView) quotaProof(id int64) quotaAccountProof {
 	return v.ungroupedQuota[id]
 }
 
+func (p quotaAccountProof) replaces(revision int64, fingerprint string) bool {
+	return p.revision > 0 && (p.revision > revision || p.revision == revision && p.fingerprint != fingerprint)
+}
+
 func (p quotaAccountProof) recovered(k HealthKey, epoch int64) bool {
 	return p.revision == k.IdentityRevision && p.fingerprint == k.Identity && p.recoveredEpoch > epoch
 }
@@ -473,12 +492,26 @@ func (w *quotaWork) pruneIdle(v *healthView, keys []HealthKey) []HealthKey {
 	})
 }
 
-// stageQuotaRetirement uses a complete universe, not routing membership. A
-// damaged account can be absent from both the groups and the universe. Compare
-// against the pre-scan view twice: here for pending, and in Redis for records.
-func (s *Scheduler) stageQuotaRetirement(before *healthView, all []*domain.Account, next *StaticView) {
-	if before == nil || all == nil {
-		return
+// Keep verified identities even if a peer's first report has not arrived yet.
+func (v *StaticView) recordUngroupedQuota(a *domain.Account) quotaAccountProof {
+	if a.IdentityRevision <= 0 {
+		return quotaAccountProof{}
+	}
+	fp, err := candidateFingerprint(a)
+	if err != nil {
+		return quotaAccountProof{}
+	}
+	if v.ungroupedQuota == nil {
+		v.ungroupedQuota = make(map[int64]quotaAccountProof)
+	}
+	proof := quotaProofOf(a, fp)
+	v.ungroupedQuota[a.ID] = proof
+	return proof
+}
+
+func observedQuotaAccounts(before *healthView) map[int64]bool {
+	if before == nil {
+		return nil
 	}
 	present := make(map[int64]bool)
 	for key, row := range before.entries {
@@ -486,35 +519,14 @@ func (s *Scheduler) stageQuotaRetirement(before *healthView, all []*domain.Accou
 			present[key.AccountID] = false
 		}
 	}
-	if len(present) == 0 && len(all) == len(next.byID) {
+	return present
+}
+
+// Only a complete universe can prove absence. Compare against the pre-scan
+// view twice: here for pending, and in Redis for records.
+func (s *Scheduler) stageQuotaRetirement(before *healthView, present map[int64]bool, next *StaticView) {
+	if len(present) == 0 {
 		return
-	}
-	for _, a := range all {
-		if a == nil {
-			continue
-		}
-		if _, ok := present[a.ID]; ok {
-			present[a.ID] = true
-		}
-		// Egress config alone cannot prove a valid identity. Keep the missing
-		// facts even when the first peer report has not arrived.
-		if a.IdentityRevision <= 0 || next.byID[a.ID] != nil {
-			continue
-		}
-		fp, err := candidateFingerprint(a)
-		if err != nil {
-			continue
-		}
-		if next.ungroupedQuota == nil {
-			next.ungroupedQuota = make(map[int64]quotaAccountProof)
-		}
-		next.ungroupedQuota[a.ID] = quotaProofOf(a, fp)
-	}
-	if source, ok := s.loader.(AccountExtMismatchSource); ok {
-		for _, bad := range source.LastAccountExtMismatches() {
-			delete(present, bad.AccountID)
-			delete(next.ungroupedQuota, bad.AccountID)
-		}
 	}
 	for k, old := range before.entries {
 		if old.quota == nil && old.pending == nil {
@@ -524,11 +536,8 @@ func (s *Scheduler) stageQuotaRetirement(before *healthView, all []*domain.Accou
 		if !ok {
 			continue
 		}
-		if found {
-			p := next.quotaProof(k.AccountID)
-			if p.revision < k.IdentityRevision || p.revision == k.IdentityRevision && p.fingerprint == k.Identity {
-				continue // same-identity recovery requires published facts
-			}
+		if found && !next.quotaProof(k.AccountID).replaces(k.IdentityRevision, k.Identity) {
+			continue // same-identity recovery requires published facts
 		}
 		s.retireQuota(k, old)
 	}

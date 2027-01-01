@@ -794,7 +794,7 @@ func nullStrPtr(v sql.NullString) *string {
 // 统一由 projectExtIdentity 在拿到模板上下文后完成。
 //
 // extra 是投影列与父行 (K, E, bps_auth_epoch) 之后的额外扫描目标（额度面同源读
-// 模板类型）。快照路径不传 extra，改读完整出口集合与 ext 行 xmin，不另建 dest 切片。
+// 模板类型）。快照路径不传 extra，改读 C、完整出口集合与 ext 行 xmin、id，不另建 dest 切片。
 func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapshotRow, error) {
 	var (
 		ext                domain.AccountExt
@@ -817,7 +817,7 @@ func scanAccountExtRevision(rows *entsql.Rows, extra ...any) (*accountExtSnapsho
 		var tail []byte
 		if err := rows.Scan(&ext.AccountID, &credentialType, &identity, &oauthToken, &oauthRefresh,
 			&oauthExpires, &patKey, &email, &codexAccountID, &identityRevision, &failureEpoch, &authEpoch,
-			&lifecycleRevision, &proxyID, &tail, &ext.SnapshotRowXID); err != nil {
+			&lifecycleRevision, &proxyID, &tail, &ext.SnapshotRowXID, &ext.BindingID); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(tail, &additionalProxyIDs); err != nil {

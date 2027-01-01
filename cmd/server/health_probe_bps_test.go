@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -25,12 +26,12 @@ func TestProbeFirstEnabledEgressBPSHealth(t *testing.T) {
 		{ID: 8, Scheme: domain.ProxySchemeHTTP, Host: "p8.example", Port: 3128, Enabled: true},
 		{ID: 9, Scheme: domain.ProxySchemeHTTP, Host: "p9.example", Port: 3128, Enabled: true},
 	}
-	pool := egress.NewPool(nil)
+	pool := egress.NewPool(&http.Client{Transport: http.DefaultTransport})
 	table := sdkbridge.NewBPSClientTable(pool)
 	primary := pool.For(a.AdditionalProxies[0].EgressSpec())
 	other := pool.For(a.AdditionalProxies[1].EgressSpec())
 	d := domain.AccountResourceDirective{AccountID: a.ID, IdentityRevision: 3, FailureEpoch: 5, BPSAuthEpoch: 2,
-		Action: domain.ResourceRetain, PrimaryOK: true, Primary: egress.ResourceKey(primary),
+		Action: domain.ResourceRetain, PrimaryOK: true, Primary: egress.ResourceKey(primary), BPSClients: []*egress.Client{primary, other},
 		Keep: []domain.RetainedEgress{{Key: egress.ResourceKey(primary), Since: 1}, {Key: egress.ResourceKey(other), Since: 1}, {Since: 1}}}
 	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: []domain.AccountResourceDirective{d}})
 	adapter := sdkbridge.NewBPSWithTable(nil, table, nil)
@@ -66,6 +67,7 @@ func TestProbeFirstEnabledEgressBPSHealth(t *testing.T) {
 	require.NoError(t, a.SetProxyIDs(nil))
 	require.Error(t, fn(context.Background(), key), "a stale probe cannot authorize direct egress")
 	d.Primary, d.Keep = domain.EgressResourceKey{}, []domain.RetainedEgress{{Since: 1}}
+	d.BPSClients = []*egress.Client{pool.Direct()}
 	table.ApplyBatch(domain.ResourceBatch{Gen: 2, Directives: []domain.AccountResourceDirective{d}})
 	require.NoError(t, fn(context.Background(), key))
 	require.Len(t, clients, 4)

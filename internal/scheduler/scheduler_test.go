@@ -977,15 +977,15 @@ func TestReuseConcurrencyContinuity(t *testing.T) {
 	require.NoError(t, s.reload(context.Background()))
 	after := reuseByID(s, 1)
 	require.Same(t, before, after, "复用实例指针不变")
-	require.Equal(t, int64(2), after.runtime.concurrency.Load(), "重建后计数保持")
+	require.Equal(t, int64(2), after.capacity.concurrency.Load(), "重建后计数保持")
 
 	sel1.Handle.Release()
 	sel2.Handle.Release()
-	require.Equal(t, int64(0), after.runtime.concurrency.Load(), "释放归零，不得为负")
+	require.Equal(t, int64(0), after.capacity.concurrency.Load(), "释放归零，不得为负")
 
 	sel3, err := s.Select(10, domain.FormatOpenAIChat, "m")
 	require.NoError(t, err)
-	require.Equal(t, int64(1), after.runtime.concurrency.Load(), "重建后新请求在原子计数上连续 +1")
+	require.Equal(t, int64(1), after.capacity.concurrency.Load(), "重建后新请求在原子计数上连续 +1")
 	sel3.Handle.Release()
 }
 
@@ -1074,7 +1074,7 @@ func TestReuseNewAccountCreatesFresh(t *testing.T) {
 	require.NotNil(t, as2, "新账号进入 byID")
 	require.Equal(t, 0, as2.static.Load().acc.MaxConcurrency, "新账号存储值原样透传")
 	require.Equal(t, []int64{10}, as2.static.Load().groupIDs, "新账号组引用集登记")
-	require.Zero(t, as2.runtime.concurrency.Load(), "新账号计数自 0 起")
+	require.Zero(t, as2.capacity.concurrency.Load(), "新账号计数自 0 起")
 	require.Zero(t, as2.statePtr().errCount, "新账号状态全新")
 }
 

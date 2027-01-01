@@ -5,9 +5,12 @@
 package scheduler
 
 import (
+	"bytes"
+
 	"github.com/is7qin/c3api/internal/api"
 	"github.com/is7qin/c3api/internal/domain"
 	"github.com/is7qin/c3api/internal/identitypool"
+	"github.com/is7qin/c3api/pkg/egressapi"
 )
 
 // Selection 是数据面契约（api.Selection）的控制面拼写：别名，不是新类型。
@@ -58,10 +61,56 @@ func (s *selection) Release() {
 		// claim()==nil（兜底临时身份 + Warn，破坏「K 条稳定会话」）。归还会话
 		// 先于计数，使门禁观测到的空闲额度对应的会话已真正可用。
 		s.session.Release()
-		rt := s.lease.acc.runtime
-		rt.concurrency.Add(-1)
-		rt.availability.Released()
+		if m := s.lease.acc.member; m != nil {
+			m.Release()
+		}
+		resource := s.lease.acc.capacity
+		resource.concurrency.Add(-1)
+		resource.availability.AccountReleased(&resource.concurrency)
 	}
+}
+
+// BPSLoanFor projects the original handle, not a caller's copy of Selection.
+// A released loan must remain distinguishable from an unleased probe.
+func BPSLoanFor(sel *Selection) domain.BPSLoan {
+	if sel == nil {
+		return nil
+	}
+	s, _ := sel.Handle.(*selection)
+	if s == nil {
+		return nil
+	}
+	return s
+}
+
+func (s *selection) BPSReservation() (domain.BPSMemberView, uint64, bool) {
+	if s.lease.acc == nil || s.lease.acc.member == nil || s.version == nil || s.version.resourceGen == 0 {
+		return nil, 0, false
+	}
+	return s.lease.acc.member, s.version.resourceGen, !s.lease.released.Load()
+}
+
+// Match even the first lazy borrow against the actual frozen material. A later
+// membership closure doesn't revoke work confirmed before it. Release does.
+func (s *selection) MatchesBPS(cred domain.AccountCredential, final *egressapi.Client) bool {
+	if final == nil || final != s.Selection.Egress || s.lease.acc == nil || s.lease.acc.member == nil ||
+		s.version == nil || cred.ResourceGeneration != s.version.resourceGen {
+		return false
+	}
+	av := s.lease.frozen
+	ext := av.acc.Ext
+	if ext == nil || cred.AccountID != av.acc.ID || cred.IdentityRevision != av.acc.IdentityRevision ||
+		cred.FailureEpoch != av.acc.FailureEpoch || cred.CredentialType != av.tpl.CredentialType ||
+		cred.CredentialType != ext.CredentialType || cred.BPSAuthEpoch != ext.BPSAuthEpoch ||
+		cred.CodexAccountID != derefString(ext.CodexAccountID) || cred.OAuthToken != derefString(ext.CodexOAuthToken) ||
+		cred.OAuthRefreshToken != derefString(ext.CodexOAuthRefreshToken) || !bytes.Equal(cred.BPSProfile, ext.BPSProfile) {
+		return false
+	}
+	expires := ext.CodexOAuthExpiresAt
+	if expires != cred.OAuthExpiresAt && (expires == nil || cred.OAuthExpiresAt == nil || !expires.Equal(*cred.OAuthExpiresAt)) {
+		return false
+	}
+	return !s.lease.released.Load()
 }
 
 // Thread 本次请求的槽位身份数据（identity 是**请求数据**，§3.1）。

@@ -31,7 +31,10 @@ type StaticView struct {
 	version *staticVersion
 	groups  map[int64]*groupSnapshot
 	byID    map[int64]*accountSnapshot
-	facts   map[int64]compilerAccountFacts
+	// Only binding resources need a secondary index. Draining never retains a leaf.
+	bindings map[int64]*accountSnapshot
+	draining map[int64]*accountCapacity
+	facts    map[int64]compilerAccountFacts
 	// identityPools 账号级 codex 槽位池注册表，与静态叶**同发布点**：门禁读
 	// 的 MaxConcurrency（byID 叶）与 request 认领的池 K 由同一 StaticView
 	// 给出，杜绝「门禁上限已变、池仍旧」的双发布路径（P0-3）。nil = 无 codex
@@ -43,6 +46,17 @@ type StaticView struct {
 	// Verified ungrouped identities lack compiler facts. Group refreshes share
 	// this immutable full-scan proof; present routing facts win.
 	ungroupedQuota map[int64]quotaAccountProof
+	// Pre-scan watermark of the last full load. Group stages only inherit it.
+	coverage accountSetCoverage
+}
+
+type accountSetCoverage struct {
+	revision int64
+	valid    bool
+}
+
+func (s *StaticView) covers(setRev int64) bool {
+	return s != nil && s.coverage.valid && s.coverage.revision == setRev
 }
 
 func (s *StaticView) Generation() uint64 {
@@ -344,22 +358,42 @@ type routingPublisher struct {
 	// 账号配置（账号全集/当前出口/批次代号/组级基线）不在这里：它是账号运行时的
 	// 事实（scheduler.accounts），不属于路由发布状态。发布器只持 pending 与发布
 	// 序列。
-	pending *StaticView
+	pending      *StaticView
+	requireWhole bool             // survives group stages and draining of the full-stage scope
+	install      *resourceInstall // token of the staged BPS configuration, nil if unmanaged
+	retryCompile bool             // failed fire: retry on the next trigger, never spin
 }
 
 func newRoutingPublisher(s *Scheduler) *routingPublisher { return &routingPublisher{sched: s} }
+
+func (p *routingPublisher) targetLocked() *StaticView {
+	if p.pending != nil {
+		return p.pending
+	}
+	if cur := p.sched.view.Load(); cur != nil {
+		return cur.static
+	}
+	return nil
+}
+
+func (p *routingPublisher) canCompileLocked(target *StaticView) bool {
+	return target != nil && target == p.targetLocked() &&
+		(p.install == nil || p.install == p.sched.accounts.install && p.install.ready)
+}
 
 // stageLocked records sv as the staged root awaiting a paired compile. The
 // published pair is left untouched when complete; otherwise the static root
 // is published alone (nil decision, fail-closed) so static faces stay warm
 // until the first paired publish. Caller must hold p.mu.
-func (p *routingPublisher) stageLocked(sv *StaticView, resourceGen uint64) {
-	// 静默回收可在编译前另取号，资源批次必须取本次 stage 的值。
+func (p *routingPublisher) stageLocked(sv *StaticView, cfg *accountConfig) {
+	// 静默回收可在编译前另取号。冻结本次签发的号，按配置身份等回执。
 	if p.sched.cfg.ClientResources != nil {
-		sv.version = &staticVersion{resourceGen: resourceGen}
+		sv.version = &staticVersion{resourceGen: cfg.gen}
+		p.install = cfg.install
 	}
-	p.pending = sv
 	cur := p.sched.view.Load()
+	sv.handoffBindings(p.pending, cur)
+	p.pending = sv
 	if cur == nil || cur.static == nil || cur.decision == nil {
 		p.publishInitialStaticLocked(sv)
 	}
@@ -386,6 +420,13 @@ func (p *routingPublisher) storeStaticLocked(nv *RoutingView) {
 	if h := p.sched.health; h != nil {
 		h.publishMu.Lock()
 		defer h.publishMu.Unlock()
+	}
+	// Install the receiving wake bound only once this static publication
+	// is irrevocable, before an old lease can see the new root and release.
+	read := p.sched.clusterInputs.wakeCapacity
+	for _, f := range nv.static.facts {
+		c := f.account.capacity
+		c.availability.PublishReceiver(c.key, f.planKey.maxConcurrency, read)
 	}
 	p.sched.view.Store(nv)
 	p.sched.gen.Store(nv.generation)
@@ -419,6 +460,8 @@ func (p *routingPublisher) publishPairLocked(staticView *StaticView, decisionVie
 	}
 	p.storeStaticLocked(&RoutingView{generation: gen, static: staticView, decision: decisionView})
 	p.pending = nil
+	p.install = nil
+	p.requireWhole = false
 	return staticView
 }
 
@@ -431,7 +474,11 @@ func (p *routingPublisher) publishWithBase(baseGen uint64, baseStatic *StaticVie
 		return false
 	}
 	defer p.mu.Unlock()
-	newDec := build(cur)
+	p.publishDecisionLocked(cur, build(cur))
+	return true
+}
+
+func (p *routingPublisher) publishDecisionLocked(cur *RoutingView, newDec *DecisionView) {
 	// Decision-only refresh on the same root: the fresh decision gets the new
 	// generation once; the published static root is never touched.
 	gen := cur.generation + 1
@@ -439,7 +486,6 @@ func (p *routingPublisher) publishWithBase(baseGen uint64, baseStatic *StaticVie
 	nv := &RoutingView{generation: gen, static: cur.static, decision: newDec}
 	p.sched.view.Store(nv)
 	p.sched.gen.Store(gen)
-	return true
 }
 
 func (s *Scheduler) PublishDecisionForTest(route RouteRef, decision *RouteDecision) {

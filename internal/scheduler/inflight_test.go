@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/is7qin/c3api/internal/admission"
 	"github.com/is7qin/c3api/internal/domain"
 )
 
@@ -56,15 +57,53 @@ func TestRangeInFlightAccounts(t *testing.T) {
 	require.True(t, sample())
 }
 
+func TestRangeInFlightAccountsBinding(t *testing.T) {
+	a := reentryAccount(41, 1)
+	ordinary := acc(reentryBinding, tpl(22, domain.FormatOpenAIChat, []string{"m"}), 1)
+	m := newMemLoader(map[int64][]*domain.Account{10: {a, ordinary}, 20: {a}})
+	s := newSched(t, m)
+	old, err := s.Select(10, domain.FormatOpenAIResponses, "m")
+	require.NoError(t, err)
+	defer old.Handle.Release()
+	plain, err := s.Select(10, domain.FormatOpenAIChat, "m")
+	require.NoError(t, err)
+	defer plain.Handle.Release()
+	worker := AccConcSyncWorker{sched: s}
+	bound := concTarget{key: admission.ResourceKey{ID: reentryBinding, Kind: admission.BindingResource}, val: 1}
+	key := concTarget{key: admission.ResourceKey{ID: reentryBinding}, val: 1}
+	check := func(ids ...int64) {
+		t.Helper()
+		var got []int64
+		require.True(t, s.RangeInFlightAccounts(func(id, n int64) {
+			require.EqualValues(t, 1, n)
+			got = append(got, id)
+		}))
+		require.ElementsMatch(t, ids, got, "v1 can only label a current receiver by A")
+		require.ElementsMatch(t, []concTarget{bound, key}, worker.collectAccounts(), "distinct resources, even in the gap")
+	}
+	check(41, reentryBinding)
+	m.set(10, []*domain.Account{ordinary})
+	m.set(20, nil)
+	require.NoError(t, s.reload(t.Context()))
+	s.compileOnce()
+	check(reentryBinding)
+	m.set(20, []*domain.Account{reentryAccount(42, 1)})
+	require.NoError(t, s.reload(t.Context()))
+	s.compileOnce()
+	check(42, reentryBinding)
+	old.Handle.Release()
+	require.Equal(t, []concTarget{key}, worker.collectAccounts())
+}
+
 func BenchmarkInFlightAccounts(b *testing.B) {
 	const size = 50_000
 	s := schedulerWithAccounts(b, size, domain.ModelMapping{})
 	for _, active := range []int{50, size} {
 		b.Run(strconv.Itoa(active), func(b *testing.B) {
 			for id, a := range s.View().byIDReadOnly() {
-				a.runtime.concurrency.Store(0)
+				a.capacity.concurrency.Store(0)
 				if id%int64(size/active) == 0 {
-					a.runtime.concurrency.Store(1)
+					a.capacity.concurrency.Store(1)
 				}
 			}
 			var total int64

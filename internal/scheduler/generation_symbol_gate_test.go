@@ -185,6 +185,7 @@ var structFieldSpecs = []structFieldSpec{
 // 命名（见下），不与账号代际 C/K 共用 `Revision` 这条泛化目，避免一条词表承载两种含义。
 var revisionVocabulary = map[string]string{
 	"AccountRevision":            "C：批量更新响应条目（回显）",
+	"AccountSetRevision":         "删除和转交的账号集合水位：编译探针采样，非单账号 C/K/E 或传输批次号",
 	"ApprovedRevision":           "结算单审批的 CAS revision（风险评估核对绑定；非账号代际 C/K）",
 	"approvedRevision":           "结算单审批的 CAS revision 的形参写法（与 ApprovedRevision 同义：BuildRiskReview/ValidateRiskReview 的入参；非账号代际 C/K）",
 	"ConfigRevision":             "配置代际：payment_accounts.config_revision（spec 支付网关 v2 §3-1：每次 config 变更 +1，与 account_key 一起构成 service 配置缓存键；非账号代际 C/K）",
@@ -238,7 +239,7 @@ var revisionVocabulary = map[string]string{
 	"ownerRevision":            "BPS 凭据归属代际：优先用独立 auth epoch，未设置时沿用 K，不读 C",
 	"persistMissingRevision":   "K：RuleEngine 原子计数（缺乏期望 K 的 persist 失败）",
 	"persistStaleRevision":     "K：RuleEngine 原子计数（K 已陈旧的 persist 失败）",
-	"revision":                 "泛化名：候选事实、健康键、Codex 轮转与 bpsVersion 的 K；支付配置缓存的版本独立于账号",
+	"revision":                 "泛化名：候选事实、健康键、Codex 轮转与 bpsVersion 的 K；支付配置缓存版本与账号集合覆盖水位各自独立",
 	"scanAccountExtRevision":   "K：仓库层扫描器名（一条 SQL 读出凭据投影 + 父行 K；名字里的 Revision 指它读出的那个 K）",
 }
 

@@ -145,7 +145,7 @@ func TestEgressUnwiredBoundUngroupedAccountFailsClosed(t *testing.T) {
 // 组 20 随后撞上装配违例——整批放弃时那 2 条必须一起丢掉。withPublisherLock 无条件
 // 执行 reclaim，丢了这一步就会把**旧快照仍在引用**的线程退役掉（比不发布更糟）。
 func TestInvalidateGroupsFailClosedDropsCollectedRetirements(t *testing.T) {
-	codexTpl := tpl(1, domain.FormatOpenAIResponses, []string{"gpt-5"})
+	codexTpl := tpl(2, domain.FormatOpenAIResponses, []string{"gpt-5"})
 	codexTpl.CredentialType = credential.TypeCodexOAuth
 	codexAcc := func(k int) *domain.Account {
 		a := acc(1, codexTpl, k)

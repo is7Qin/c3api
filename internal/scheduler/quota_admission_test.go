@@ -94,6 +94,126 @@ func TestQuotaHalfOpenEligibility(t *testing.T) {
 	require.Error(t, err)
 }
 
+// A due reservation is still provisional. Count the actual Lua transitions:
+// a lost post-CAS check must finish once, while an authorized round keeps its
+// own result even if the next dispatch has already been denied.
+func TestReentryQuotaClaim(t *testing.T) {
+	for _, tc := range []struct {
+		phase  string
+		ops    []string
+		writes int
+	}{
+		{"before claim", nil, 0},
+		{"during first review", nil, 0},
+		{"after CAS", []string{"claim", "uncertain"}, 0},
+		{"during final review", []string{"claim", "uncertain"}, 0},
+		{"released during first review", nil, 0},
+		{"released during final review", []string{"claim", "uncertain"}, 0},
+		{"completed", []string{"claim", "completed"}, 1},
+		{"exhausted during retirement", []string{"claim"}, 1},
+		{"exhausted during group refresh", []string{"claim", "exhausted"}, 1},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			s, first, a, now, advance := quotaScheduler(t, credential.TypeSIWC, domain.RuleThen{})
+			ctx := t.Context()
+			s.ReportQuota(ctx, first, QuotaSource(first), 20, "usage_limit_reached", time.Time{})
+			first.Handle.Release()
+			advance(10 * time.Minute)
+			plan := halfOpenPlan(t, s)
+			pick, at, err := s.ReserveFirst(&plan, &FirstReservation{Entered: *now})
+			require.NoError(t, err)
+			defer pick.Handle.Release()
+			require.True(t, QuotaSource(pick).Due())
+			leaf := pick.Handle.(*selection).lease.acc
+			require.EqualValues(t, 1, leaf.capacity.concurrency.Load())
+			published := s.View()
+			remove := func() {
+				s.loader = &universeLoader{memLoader: newMemLoader(map[int64][]*domain.Account{10: {}, 20: {}})}
+				require.NoError(t, s.reload(ctx))
+				require.Same(t, published, s.View())
+			}
+			if tc.phase == "before claim" {
+				remove()
+			}
+			reviews := 0
+			s.SetSupplierAdmission(reentryPause(func() {
+				reviews++
+				if reviews == 1 && tc.phase == "during first review" || reviews == 2 && tc.phase == "during final review" {
+					remove()
+				}
+				if reviews == 1 && tc.phase == "released during first review" || reviews == 2 && tc.phase == "released during final review" {
+					pick.Handle.Release()
+				}
+			}))
+			var ops []string
+			s.health.client.AddHook(healthRedisHook(func(next redis.ProcessHook) redis.ProcessHook {
+				return func(c context.Context, cmd redis.Cmder) error {
+					if cmd.Name() != "eval" || cmd.Args()[1] != healthQuotaLua {
+						return next(c, cmd)
+					}
+					op := cmd.Args()[4+len(healthKeys)].(string)
+					ops = append(ops, op)
+					require.NoError(t, next(c, cmd))
+					if op == "claim" && tc.phase == "after CAS" {
+						remove()
+					}
+					return nil
+				}
+			}))
+			check, won := s.ClaimQuota(ctx, pick, at.QualityClassID, time.Minute)
+			businessWrites := 0
+			if won {
+				businessWrites++
+				require.Same(t, check, QuotaCheckFor(pick))
+				if tc.phase == "exhausted during group refresh" {
+					a.IdentityRevision++
+					s.InvalidateGroup(10)
+					require.Same(t, published, s.View())
+				} else {
+					remove()
+				}
+				_, allowed := s.AdmitNextRound(pick)
+				require.False(t, allowed)
+				if strings.HasPrefix(tc.phase, "exhausted") {
+					s.ReportQuota(ctx, pick, QuotaSource(pick), 20, "usage_limit_reached", time.Time{})
+				}
+				check.Finish(ctx, true)
+				check.Finish(ctx, false)
+			} else {
+				require.Nil(t, check)
+				require.Nil(t, QuotaCheckFor(pick))
+			}
+			pick.Handle.Release()
+			require.Zero(t, leaf.capacity.concurrency.Load())
+			require.Equal(t, tc.writes, businessWrites)
+			require.Equal(t, tc.ops, ops)
+			key := pick.Handle.(*selection).quotaKey()
+			if tc.phase == "exhausted during retirement" {
+				// The exact retirement CAS already owns this key's single FIFO
+				// slot. The late result must join it, not bypass it or disappear.
+				row, _ := s.health.view.Load().lookup(key)
+				require.NotNil(t, row.pending)
+				require.Same(t, check.source.Origin, row.pending.Origin)
+				require.Equal(t, []HealthKey{key}, s.quota.retry)
+				return
+			}
+			raw, err := s.health.client.HGet(ctx, healthQuotaHash, key.String()).Result()
+			require.NoError(t, err)
+			row, err := parseQuotaRecord(raw)
+			require.NoError(t, err)
+			require.Zero(t, row.LeaseUntil)
+			switch tc.phase {
+			case "completed":
+				require.Positive(t, row.Cleared)
+			case "exhausted during group refresh":
+				require.EqualValues(t, 2, row.Stage)
+			default:
+				require.Equal(t, len(tc.ops) != 0, row.Lease != 0)
+			}
+		})
+	}
+}
+
 func TestQuotaLostHolder(t *testing.T) {
 	s, sel, a, now, advance := quotaScheduler(t, credential.TypeSIWC, domain.RuleThen{})
 	h, ctx := s.health, t.Context()
@@ -461,14 +581,17 @@ func TestQuotaRecoveryPublication(t *testing.T) {
 			s, initial, a, now, _ := quotaScheduler(t, credential.TypeSIWC, domain.RuleThen{})
 			ctx, h := t.Context(), s.health
 			initial.Handle.Release()
+			m := s.loader.(*memLoader)
+			s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return m.probeCounts(), nil }
+			// Establish a sampled, paired root before taking the old lease.
+			require.NoError(t, s.reload(ctx))
+			s.compileOnce()
 			_, err := h.ClearAccount(ctx, a.ID)
 			require.NoError(t, err)
 			old, err := s.Select(20, domain.FormatOpenAIResponses, "m")
 			require.NoError(t, err)
 			defer old.Handle.Release()
 			key := HealthKey{a.ID, "*", old.CandidateFingerprint, a.IdentityRevision}
-			m := s.loader.(*memLoader)
-			s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return m.probeCounts(), nil }
 			stage := func() {
 				a.FailureEpoch++
 				switch mode {
@@ -487,7 +610,10 @@ func TestQuotaRecoveryPublication(t *testing.T) {
 				case "absent":
 					m.byGroup = map[int64][]*domain.Account{10: {}, 20: {}}
 				}
+				reads := &countingLoader{inner: m}
+				s.loader = reads
 				s.InvalidateTargets([]int64{10, 20}, nil)
+				require.Equal(t, 2, reads.loadsN(), "read both groups, not one full scan")
 			}
 			// Loading failed_at disables the shared runtime even before the compile.
 			stageAfterWrite := mode == "pending before scan" || mode == "failed"
@@ -909,7 +1035,7 @@ func TestQuotaReport(t *testing.T) {
 			s.rule.Enqueue(rule.Event{Kind: rule.KindOK}) // full ordinary queue
 			origin := QuotaSource(sel)
 			require.NotNil(t, origin)
-			next, ok := s.NextQuotaRound(sel)
+			next, ok := s.AdmitNextRound(sel)
 			require.True(t, ok)
 			require.Same(t, origin, next)
 			s.ReportQuota(ctx, sel, origin, 20, "usage_limit_reached", time.Time{})
@@ -920,7 +1046,7 @@ func TestQuotaReport(t *testing.T) {
 			require.Empty(t, s.cfg.QuotaQueue.ch)
 			key := HealthKey{7, "*", sel.CandidateFingerprint, 3}
 			require.Equal(t, now.Add(tc.wait).UnixMilli(), s.health.View()[key].ExpiresAt)
-			_, ok = s.NextQuotaRound(sel)
+			_, ok = s.AdmitNextRound(sel)
 			require.False(t, ok)
 			_, err := s.Select(10, domain.FormatOpenAIResponses, "m")
 			require.Error(t, err)
@@ -928,7 +1054,7 @@ func TestQuotaReport(t *testing.T) {
 			require.NoError(t, err)
 			s.ReportQuota(t.Context(), sel, origin, 20, "usage_limit_reached", time.Time{})
 			require.Empty(t, s.health.View(), "a delayed pre-recover rejection cannot suspend again")
-			next, ok = s.NextQuotaRound(sel)
+			next, ok = s.AdmitNextRound(sel)
 			require.True(t, ok)
 			s.ReportQuota(t.Context(), sel, next, 20, "usage_limit_reached", time.Time{})
 			require.Equal(t, StateRetryAfter, s.health.View()[key].State)
@@ -1032,7 +1158,7 @@ func TestQuotaReportStale(t *testing.T) {
 			}
 			require.EqualValues(t, 3, sel.Handle.Credential().IdentityRevision)
 			require.EqualValues(t, 8, sel.Handle.Credential().FailureEpoch)
-			_, ok := s.NextQuotaRound(sel)
+			_, ok := s.AdmitNextRound(sel)
 			require.False(t, ok)
 			s.ReportQuota(t.Context(), sel, QuotaSource(sel), 20, "usage_limit_reached", time.Time{})
 			require.Empty(t, s.health.View())
@@ -1132,7 +1258,7 @@ func TestQuotaPending(t *testing.T) {
 				t.Fatal("no quota write")
 			}
 			require.Equal(t, StateRetryAfter, h.EffectiveState(a.ID, "q", key.Identity, 3))
-			_, ok := s.NextQuotaRound(sel)
+			_, ok := s.AdmitNextRound(sel)
 			require.False(t, ok)
 			_, err := s.Select(10, domain.FormatOpenAIResponses, "m")
 			require.Error(t, err)

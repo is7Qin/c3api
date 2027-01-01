@@ -32,12 +32,10 @@ func TestQuietBackstopReclaimsLateResource(t *testing.T) {
 	cl := &countingLoader{inner: m}
 	cfg := testCfg()
 	cfg.ClientResources = table
+	cfg.StalenessProbe = &fakeStalenessSource{snap: domain.CompileStaleness{Accounts: 1, Groups: 1, Templates: 1, Memberships: 1}}
 	s := newSchedWithCfg(t, cfg, cl)
 
-	// 静默轮的三个前提：探针命中（tuple 未变）、无 reload 义务、已发布完整视图。
-	c := m.probeCounts()
-	s.lastProbe.Store(&c)
-	s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
+	// 已经从有效探针样本完成一次全量装载和配对发布（包括合法的零水位）。
 	require.True(t, s.publishedViewWhole(), "前置：整视图已发布（静默轮只在整视图上跳过重载）")
 	genBefore := s.accounts.gen
 
@@ -73,11 +71,9 @@ func TestQuietBackstopDoesNotBurnGenerations(t *testing.T) {
 	table := newRecordingResources(1)
 	cfg := testCfg()
 	cfg.ClientResources = table
+	cfg.StalenessProbe = &fakeStalenessSource{snap: domain.CompileStaleness{Accounts: 1, Groups: 1, Templates: 1, Memberships: 1}}
 	s := newSchedWithCfg(t, cfg, cl)
 
-	c := m.probeCounts()
-	s.lastProbe.Store(&c)
-	s.stalenessProbe = func(context.Context) (compileProbeCounts, error) { return c, nil }
 	require.True(t, s.publishedViewWhole(), "前置：整视图已发布")
 
 	genBefore, batchesBefore, loadsBefore := s.accounts.gen, table.count(), cl.loadsN()

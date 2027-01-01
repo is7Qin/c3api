@@ -478,6 +478,8 @@ type AccountExt struct {
 	SIWCProfile json.RawMessage `json:"-"`
 	// SnapshotRowXID 只标识快照读到的 ext 行版本（0 未知），仅供诊断，不是凭据或代际围栏。
 	SnapshotRowXID int64 `json:"-"`
+	// BindingID 是调度快照中的 account_exts.id，转交时随行保留；其他读面为 0。
+	BindingID int64 `json:"-"`
 }
 
 // CodexImportConfig 导入面 body 级账号配置（作用于本次**新建**账号——已存在

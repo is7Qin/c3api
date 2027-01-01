@@ -361,8 +361,15 @@ func (a *wsAttempt) call(ctx context.Context, w http.ResponseWriter, r *http.Req
 			return 0, nil, nil, true, nil
 		}
 		cred := sel.HandleOrDetached().Credential()
-		prepared, err := p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{Credential: cred, Format: domain.FormatOpenAIResponsesWS, Egress: sel.Egress, Transport: sel.CodexResponsesTransport})
+		prepared, err := p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{
+			Credential: cred, Format: domain.FormatOpenAIResponsesWS, Egress: sel.Egress,
+			Loan: scheduler.BPSLoanFor(sel), Transport: sel.CodexResponsesTransport,
+		})
 		if err != nil {
+			if errors.Is(err, sdkbridge.ErrBPSLoanMismatch) {
+				p.rejectBPSWS(ctx, st.client, reqID, groupID, start, sel, reqModel)
+				return 0, nil, nil, true, nil
+			}
 			if isBPSLocalReject(err) {
 				p.finishBPSLocalReject(r.Context(), reqID, groupID, start, sel, reqModel, domain.FormatOpenAIResponsesWS)
 				st.writeWSError(sdkbridge.BPSLocalRejectMessage(err))

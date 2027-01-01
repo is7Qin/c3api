@@ -3,8 +3,10 @@ package admission
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -42,6 +44,13 @@ func requireDrained(t *testing.T, q *Queue, signals ...*Signal) {
 		require.Zero(t, s.linked)
 		require.Zero(t, s.offers.Load())
 	}
+}
+
+func requireAccountDrained(t *testing.T, q *Queue, s *AccountSignal) {
+	t.Helper()
+	requireDrained(t, q, &s.Signal)
+	require.Zero(t, s.lent)
+	require.Zero(t, s.overlap)
 }
 
 func TestAdmissionConcDroppedReport(t *testing.T) {
@@ -209,6 +218,496 @@ func TestSignalTransferBudget(t *testing.T) {
 	require.Same(t, a.Signal, settleTicket(next).Signal)
 	require.Nil(t, rest.Close().Signal, "a transferred hint did not free another seat")
 	requireDrained(t, q, a.Signal, b.Signal)
+}
+
+func TestSignalRollbackTransferBudget(t *testing.T) {
+	for _, mode := range []string{"transfer old", "transfer new", "delayed notification"} {
+		q, s, tickets, _ := rollbackWaiters(t, 7, 4)
+		pass := func(w *Ticket) {
+			require.Same(t, &s.Signal, w.Close().Signal)
+			s.Notify()
+		}
+		first, retry, next, last := tickets[0], tickets[1], tickets[2], tickets[3]
+		var active atomic.Int64
+		active.Store(7)
+		active.Add(-1)
+		if mode == "transfer old" {
+			s.AccountReleased(&active) // first owns the opening that retry takes
+		}
+		require.False(t, retry.Won(&s.Signal))
+		require.True(t, active.CompareAndSwap(6, 7))
+		s.BeginRetry(&active, false)
+		switch mode {
+		case "transfer old":
+			pass(first)
+		case "delayed notification":
+			require.Zero(t, first.Close())
+			s.AccountReleased(&active) // the original decrement and notification straddled the CAS
+		}
+		active.Add(-1)
+		s.AccountReleased(&active)
+		if mode == "transfer new" {
+			pass(first) // pass the new release, not the old opening
+		}
+		s.FinishRetry(&active, retry, false, false)
+		require.True(t, signaled(next.Ready()), "missing rollback hint; %s", mode)
+		require.False(t, signaled(last.Ready()), "duplicate rollback hint; %s", mode)
+		pass(retry)
+		require.Same(t, &s.Signal, settleTicket(next).Signal)
+		require.Same(t, &s.Signal, settleTicket(last).Signal)
+		requireAccountDrained(t, q, s)
+	}
+}
+
+func rollbackWaiters(t *testing.T, limit, n int) (*Queue, *AccountSignal, []*Ticket, *Capacity) {
+	t.Helper()
+	var report Capacity
+	q, s, tickets := accountWaiters(t, limit, n, func(ResourceKey) Capacity { return report })
+	return q, s, tickets, &report
+}
+
+func accountWaiters(t *testing.T, limit, n int, read func(ResourceKey) Capacity) (*Queue, *AccountSignal, []*Ticket) {
+	t.Helper()
+	q, s := New(n), new(AccountSignal)
+	s.PublishReceiver(ResourceKey{ID: 1}, limit, read)
+	tickets := make([]*Ticket, n)
+	for i := range tickets {
+		w := q.Begin(1, 1, 0, 0, 10)
+		require.NotNil(t, w)
+		w.Watch(Target{ID: 1, Limit: limit, Signal: &s.Signal})
+		require.True(t, w.Armed())
+		tickets[i] = w
+	}
+	return q, s, tickets
+}
+
+func TestSignalRollbackGateSize(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		return
+	}
+	// Same layout as proxy.gateCounter, without importing the consumer.
+	var gate struct {
+		atomic.Int64
+		availability        Signal
+		userLimit, keyLimit atomic.Int64
+	}
+	t.Logf("Signal=%d gate=%d AccountSignal=%d receiver=%d overlapSlot=%d", unsafe.Sizeof(Signal{}), unsafe.Sizeof(gate),
+		unsafe.Sizeof(AccountSignal{}), unsafe.Sizeof(accountReceiver{}), unsafe.Sizeof(Capacity{}))
+	require.LessOrEqual(t, unsafe.Sizeof(Signal{}), uintptr(40))
+	require.LessOrEqual(t, unsafe.Sizeof(gate), uintptr(64))
+}
+
+func TestSignalRollbackLateScanAfterPublication(t *testing.T) {
+	tight := Capacity{Limit: 9, Instances: 2, Remote: 1, Fresh: true} // ceiling 7
+	wide := Capacity{Limit: 9, Instances: 2, Fresh: true}             // ceiling 8
+	for _, tc := range []struct {
+		name      string
+		old, next Capacity
+		busy      int64
+		want      int // additional hints after the later return
+	}{
+		{"Relaxed", tight, wide, 7, 2},
+		{"Tightened", wide, tight, 8, 0},
+		{"OneInstance", tight, Capacity{Limit: 9, Instances: 1, Remote: 1, Fresh: true}, 7, 3},
+		{"NoReport", tight, Capacity{Limit: 9, Instances: 2}, 7, 3},
+		{"Expired", tight, Capacity{Limit: 9, Instances: 2, Remote: 1, Fresh: true, Until: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)}, 7, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, s, w, report := rollbackWaiters(t, 9, 5)
+			var active atomic.Int64
+			active.Store(tc.busy)
+			*report = tc.old
+			s.ReconcileAccount(&active)
+			active.Add(-1)
+			s.AccountReleased(&active)
+			require.Same(t, &s.Signal, w[0].Close().Signal)
+			require.True(t, active.CompareAndSwap(tc.busy-1, tc.busy)) // independent request won
+			// W0 saw full. While it is about to retire the hint, the receiving
+			// side publishes a new borrow report for the same local limit.
+			*report = tc.next
+			s.ReconcileAccount(&active)
+			s.Missed(&active)
+			active.Add(-1)
+			s.AccountReleased(&active)
+			for i, ticket := range w[1:] {
+				require.Equal(t, i < tc.want, signaled(ticket.Ready()), "wrong readiness of waiter %d after late miss", i+1)
+				settleTicket(ticket)
+			}
+			requireAccountDrained(t, q, s)
+		})
+	}
+}
+
+func duringAccountRead(t *testing.T, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { f(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("another notification blocked behind the budget read")
+	}
+}
+
+// A full retry and a reconciliation can each sample before the other owns
+// the FIFO. Only one seat opens when the receiving ceiling changes 5 → 6.
+func TestSignalRollbackBudgetHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		before, after int64 // remote counts; local stays at 5
+		publishFirst  bool
+		second        string
+	}{
+		{"RelaxDuringMiss", 1, 0, false, ""},
+		{"TightenDuringMiss", 0, 1, false, ""},
+		{"RelaxDuringPublication", 1, 0, true, ""},
+		{"TightenDuringPublication", 0, 1, true, ""},
+		{"RelaxDuringResample", 1, 0, false, "report"},
+		{"TightenDuringResample", 0, 1, false, "report"},
+		{"LowerLimitDuringResample", 0, 1, false, "limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var active atomic.Int64
+			active.Store(5)
+			report := Capacity{Instances: 2, Remote: 1, Fresh: true}
+			var intervene func()
+			read := func(ResourceKey) Capacity {
+				v := report
+				if f := intervene; f != nil {
+					intervene = nil
+					duringAccountRead(t, f)
+				}
+				return v
+			}
+			q, s, tickets := accountWaiters(t, 7, 3, read)
+			active.Add(-1)
+			s.AccountReleased(&active)
+			require.Same(t, &s.Signal, tickets[0].Close().Signal)
+			require.True(t, active.CompareAndSwap(4, 5)) // W0 lost its seat and saw full.
+
+			outer, inner := s.Missed, s.ReconcileAccount
+			if tc.publishFirst {
+				outer, inner = inner, outer
+			}
+			report.Remote = tc.before
+			intervene = func() {
+				if tc.second == "limit" {
+					s.PublishReceiver(ResourceKey{ID: 1}, 6, read) // Same row, ceiling now 5.
+					return
+				}
+				report.Remote = tc.after
+				inner(&active)
+			}
+			if tc.second != "" {
+				second := intervene
+				intervene = func() {
+					s.ReconcileAccount(&active) // Same-value publication also owns the FIFO.
+					intervene = second
+				}
+			}
+			outer(&active)
+			require.Nil(t, intervene)
+			require.Equal(t, tc.after == 0, signaled(tickets[1].Ready()), "old budget crossed a completed handoff")
+			require.False(t, signaled(tickets[2].Ready()), "only one seat could open")
+			if tc.after == 1 {
+				active.Add(-1) // At 5/5 only a new release can help W1.
+				s.AccountReleased(&active)
+			}
+			require.Same(t, &s.Signal, tickets[1].Close().Signal)
+			active.Add(1)
+			s.BeginRetry(&active, true)
+			s.FinishRetry(&active, nil, true, true)
+			require.Zero(t, tickets[2].Close())
+			for active.Load() > 0 {
+				active.Add(-1)
+				s.AccountReleased(&active)
+			}
+			require.Zero(t, active.Load())
+			require.False(t, s.Pending())
+			requireAccountDrained(t, q, s)
+		})
+	}
+}
+
+func TestSignalRollbackPublicationRelock(t *testing.T) {
+	for _, mode := range []string{"Remote", "Receiver"} {
+		t.Run(mode, func(t *testing.T) {
+			var active atomic.Int64
+			active.Store(4)
+			report := Capacity{Instances: 2, Fresh: true} // Two openings at 4/6.
+			var tighten func()
+			reads := 0
+			read := func(ResourceKey) Capacity {
+				v := report
+				reads++
+				if reads == 2 { // First winner claimed, publication dropped the lock.
+					duringAccountRead(t, tighten)
+				}
+				return v
+			}
+			q, s, w := accountWaiters(t, 7, 2, read)
+			tighten = func() {
+				if mode == "Receiver" {
+					s.PublishReceiver(ResourceKey{ID: 1}, 6, read) // new receiver, same resource
+				} else {
+					report.Remote = 1
+					s.ReconcileAccount(&active)
+				}
+			}
+			s.ReconcileAccount(&active)
+			require.Same(t, &s.Signal, w[0].Close().Signal)
+			require.False(t, signaled(w[1].Ready()), "resumed publication revived the old second opening")
+			active.Add(1)
+			s.BeginRetry(&active, true)
+			s.FinishRetry(&active, nil, true, true)
+			active.Add(-1)
+			s.AccountReleased(&active)
+			require.Same(t, &s.Signal, settleTicket(w[1]).Signal)
+			requireAccountDrained(t, q, s)
+		})
+	}
+}
+
+func TestSignalRollbackIdlePublication(t *testing.T) {
+	var s AccountSignal
+	var active atomic.Int64
+	report := Capacity{Limit: 5, Instances: 2, Fresh: true}
+	read := func(ResourceKey) Capacity { return report }
+	s.PublishReceiver(ResourceKey{ID: 1}, 5, read)
+	active.Store(5)
+	s.ReconcileAccount(&active) // before registration
+	q := New(2)
+	a, b := q.Begin(1, 1, 0, 0, 0), q.Begin(2, 2, 0, 0, 0)
+	for _, w := range []*Ticket{a, b} {
+		w.Watch(Target{ID: 1, Limit: 5, Signal: &s.Signal})
+	}
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.False(t, signaled(a.Ready()), "the fourth occupied slot is still the borrowed ceiling")
+	report.Instances = 1
+	s.ReconcileAccount(&active)
+	require.Same(t, &s.Signal, settleTicket(a).Signal)
+	s.PublishReceiver(ResourceKey{ID: 1}, 0, read)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Zero(t, b.Close(), "a removed limit cannot inherit the old borrowed ceiling")
+	requireAccountDrained(t, q, &s)
+}
+
+func TestSignalRollbackExpiredBorrow(t *testing.T) {
+	q, s, tickets, report := rollbackWaiters(t, 5, 3)
+	var active atomic.Int64
+	active.Store(5)
+	// A report that has passed its own deadline must not cap later returns
+	// or the settlement of an old scan that saw the tighter ceiling.
+	*report = Capacity{Limit: 5, Instances: 2, Remote: 2, Fresh: true, Until: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)}
+	s.ReconcileAccount(&active)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Same(t, &s.Signal, tickets[0].Close().Signal)
+	s.Missed(&active)
+	require.True(t, signaled(tickets[1].Ready()), "stale borrowing suppressed an open slot")
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Same(t, &s.Signal, settleTicket(tickets[1]).Signal)
+	require.Same(t, &s.Signal, settleTicket(tickets[2]).Signal)
+	requireAccountDrained(t, q, s)
+}
+
+func TestSignalRollbackPublicationDuringGrant(t *testing.T) {
+	q, s, tickets, report := rollbackWaiters(t, 3, 2)
+	a, b := tickets[0], tickets[1]
+	var active atomic.Int64
+	active.Store(3)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Same(t, &s.Signal, a.Close().Signal)
+	local := &active // the publication can start before A's CAS
+	require.EqualValues(t, 2, local.Load())
+	require.True(t, active.CompareAndSwap(2, 3))
+	s.BeginRetry(&active, true)
+	*report = Capacity{Limit: 3, Instances: 1}
+	s.ReconcileAccount(local)
+	require.False(t, signaled(b.Ready()), "publication charged a borrowed grant against a pre-CAS count")
+	s.FinishRetry(&active, nil, true, true)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Same(t, &s.Signal, settleTicket(b).Signal)
+	requireAccountDrained(t, q, s)
+}
+
+func TestSignalRollbackFullRetryAcrossRelease(t *testing.T) {
+	q, s, tickets, _ := rollbackWaiters(t, 3, 2)
+	a, b := tickets[0], tickets[1]
+	var active atomic.Int64
+	active.Store(3)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.Same(t, &s.Signal, a.Close().Signal)
+	require.True(t, active.CompareAndSwap(2, 3)) // independent request takes the opening
+	require.EqualValues(t, 3, active.Load())     // A's grant retry observes full
+	active.Add(-1)
+	s.AccountReleased(&active)
+	s.Missed(&active) // A now settles that full retry
+	require.True(t, signaled(b.Ready()), "a full retry swallowed the later release")
+	require.Same(t, &s.Signal, settleTicket(b).Signal)
+	requireAccountDrained(t, q, s)
+}
+
+func TestSignalRollbackBeforeGrantHandoff(t *testing.T) {
+	q, s, tickets, _ := rollbackWaiters(t, 9, 5) // W0, X, W1, W2, W3
+	var active atomic.Int64
+	active.Store(9)
+	for i := range 2 {
+		active.Add(-1)
+		s.AccountReleased(&active)
+		require.Same(t, &s.Signal, tickets[i].Close().Signal)
+	}
+	w1 := tickets[2]
+	require.True(t, active.CompareAndSwap(7, 8)) // W1
+	s.BeginRetry(&active, false)
+	require.True(t, active.CompareAndSwap(8, 9)) // X pauses before reporting the successful CAS
+	s.Missed(&active)                            // W0 retried against a full resource
+	active.Add(-1)
+	s.AccountReleased(&active)
+	require.True(t, w1.Won(&s.Signal))
+	s.FinishRetry(&active, w1, false, false)
+	require.Same(t, &s.Signal, w1.Close().Signal)
+	s.Notify()
+	s.BeginRetry(&active, true) // X resumes and confirms
+	s.FinishRetry(&active, nil, true, true)
+	for i := 3; i < 5; i++ {
+		require.True(t, signaled(tickets[i].Ready()), "X's handoff stranded a vacancy")
+		require.Same(t, &s.Signal, settleTicket(tickets[i]).Signal)
+	}
+	requireAccountDrained(t, q, s)
+}
+
+func TestSignalRollbackTwoUnhintedChecks(t *testing.T) {
+	t.Run("Registered", func(t *testing.T) { testTwoUnhintedChecks(t, false) })
+	t.Run("CASGap", func(t *testing.T) { testTwoUnhintedChecks(t, true) })
+}
+
+func testTwoUnhintedChecks(t *testing.T, delayed bool) {
+	q, s, w, _ := rollbackWaiters(t, 13, 7) // FIFO: W0, X, W1, W2, W3, W4, Y
+	var active atomic.Int64
+	active.Store(13)
+	for i := range 2 {
+		active.Add(-1)
+		s.AccountReleased(&active)
+		require.Same(t, &s.Signal, w[i].Close().Signal)
+	}
+	require.True(t, active.CompareAndSwap(11, 12)) // W1
+	s.BeginRetry(&active, false)
+	require.True(t, active.CompareAndSwap(12, 13)) // Y
+	if !delayed {
+		s.BeginRetry(&active, false)
+	}
+	s.Missed(&active) // W0 lost the retry
+	s.Notify()        // X passes to W1
+	require.True(t, w[2].Won(&s.Signal))
+	active.Add(-1) // real release interrupted by W1's rollback
+	s.FinishRetry(&active, w[2], false, false)
+	if delayed {
+		s.BeginRetry(&active, false)
+	}
+	s.AccountReleased(&active)
+	s.FinishRetry(&active, w[6], false, true) // Y wins without spending a hint
+	require.Zero(t, w[6].Close())
+	require.Same(t, &s.Signal, w[2].Close().Signal)
+	s.Notify()
+	require.EqualValues(t, 11, active.Load())
+	require.True(t, signaled(w[3].Ready()) && signaled(w[4].Ready()))
+	require.False(t, signaled(w[5].Ready()), "Y was not carrying a grant")
+	settleTicket(w[3])
+	settleTicket(w[4])
+	require.Zero(t, w[5].Close())
+	requireAccountDrained(t, q, s)
+}
+
+func TestSignalRollbackBeforeReleaseNotification(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		view Capacity
+	}{
+		{"Local", Capacity{Limit: 9, Instances: 1}},
+		{"Borrowed", Capacity{Limit: 10, Instances: 2, Fresh: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testRollbackBeforeReleaseNotification(t, tc.view) })
+	}
+}
+
+func testRollbackBeforeReleaseNotification(t *testing.T, view Capacity) {
+	q, s, tickets, report := rollbackWaiters(t, view.Limit, 5)
+	var active atomic.Int64
+	active.Store(9)
+	*report = view
+	s.ReconcileAccount(&active)
+	active.Add(-1)
+	s.AccountReleased(&active)
+	grant := tickets[0].Close().Signal
+	require.Same(t, &s.Signal, grant)
+	retry := tickets[1]
+	require.True(t, active.CompareAndSwap(8, 9))
+	s.BeginRetry(&active, false)
+	grant.Notify()
+	require.True(t, retry.Won(&s.Signal))
+	active.Add(-1)                              // H1 has returned its slot, but not yet signaled it.
+	s.FinishRetry(&active, retry, false, false) // W1 rolls back with a transferred hint.
+	s.AccountReleased(&active)                  // H1 finishes notifying.
+	require.Same(t, &s.Signal, retry.Close().Signal)
+	s.Notify()
+	require.EqualValues(t, 7, active.Load())
+	require.True(t, signaled(tickets[2].Ready()) && signaled(tickets[3].Ready()))
+	require.False(t, signaled(tickets[4].Ready()), "two vacancies woke three successors")
+	require.Same(t, &s.Signal, settleTicket(tickets[2]).Signal)
+	require.Same(t, &s.Signal, settleTicket(tickets[3]).Signal)
+	require.Zero(t, tickets[4].Close())
+	requireAccountDrained(t, q, s)
+}
+
+func TestReentryWaitPositionsNamespace(t *testing.T) {
+	const id = 1<<40 + 8
+	ordinary := Target{ID: id, Signal: new(Signal), Limit: 1}
+	bound := Target{ID: id, Kind: BindingResource, Signal: new(Signal), Limit: 1}
+	require.NotEqual(t, ordinary.Key(), bound.Key())
+	q := New(4)
+	delay := q.BeginDelay(1, 1, 0, 0, 1, bound)
+	require.NotNil(t, delay)
+	require.Nil(t, delay.position.Signal)
+	watch := q.Begin(2, 2, 0, 0, 1)
+	watch.Watch(ordinary)
+	require.True(t, watch.Armed())
+	require.Nil(t, q.BeginDelay(3, 3, 0, 0, 0, bound))
+	delay.Close()
+	require.Nil(t, q.BeginDelay(3, 3, 0, 0, 0, ordinary))
+	second := q.Begin(3, 3, 0, 0, 0)
+	second.Watch(bound)
+	require.True(t, second.Armed())
+	require.True(t, bound.Signal.Pending())
+	second.Recheck()
+	second.Watch(Target{ID: id, Kind: BindingResource, Signal: new(Signal), Limit: 1})
+	require.True(t, second.Changed())
+	require.False(t, second.Armed())
+	second.Close()
+	require.False(t, bound.Signal.Pending())
+	ordinary.Signal.Released()
+	winner := watch.Close()
+	require.True(t, ordinary.Signal.Pending(), "the hint is still outstanding")
+	winner.Signal.Notify()
+	require.False(t, ordinary.Signal.Pending())
+	requireDrained(t, q, ordinary.Signal, bound.Signal)
+}
+
+func TestReentryWaitPositionsInvalid(t *testing.T) {
+	q := New(1)
+	for _, id := range []int64{0, -1} {
+		ticket := q.Begin(1, 1, 0, 0, 0)
+		ticket.Watch(Target{ID: id, Signal: new(Signal), Limit: 1})
+		require.False(t, ticket.Armed(), "a busy account must have a positive resource ID")
+		ticket.Close()
+	}
+	requireDrained(t, q)
 }
 
 func TestBeginDelay(t *testing.T) {

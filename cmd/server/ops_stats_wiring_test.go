@@ -25,7 +25,6 @@ import (
 	"github.com/is7qin/c3api/internal/latch"
 	"github.com/is7qin/c3api/internal/proxy"
 	"github.com/is7qin/c3api/internal/repository"
-	"github.com/is7qin/c3api/internal/scheduler"
 	"github.com/is7qin/c3api/internal/sdkbridge"
 	"github.com/is7qin/c3api/internal/worker"
 )
@@ -43,7 +42,7 @@ func TestAdmissionWiring(t *testing.T) {
 		a := proxy.NewAuth(nil, nil, nil, nil, false)
 		p := newCodexFace(codexDeps{
 			cfg: cfg, auth: a, rdb: rdb, src: "test", disco: &discovery.Discovery{},
-			sched: &scheduler.Scheduler{}, latchStore: latch.NewLatchStore(), bps: &sdkbridge.BPS{},
+			sched: newReadyScheduler(t), latchStore: latch.NewLatchStore(), bps: &sdkbridge.BPS{},
 			repos: &repository.Repository{Accounts: &repository.AccountRepo{}, AccountExts: &repository.AccountExtRepo{}},
 		}).px
 		request := func(id int64, raw string) *httptest.ResponseRecorder {

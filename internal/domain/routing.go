@@ -377,11 +377,9 @@ func AccountCandidateFingerprint(a *Account) (CandidateFingerprintVal, error) {
 	})
 }
 
-// CompileStaleness is the §9-A1 probe tuple: the snapshot-source table counts
-// plus per-table freshness maxima. UpdatedAt nanos ride as int64 (UnixNano —
-// exact == comparison; time.Time carries location/monotonic hazards). Owner:
-// repository (sole producer, GroupRepo.CompileStalenessSnapshot); the compile
-// lane maps it 1:1 and never queries for it. Lifecycle: fire-owned.
+// CompileStaleness pairs the §9-A1 counts and freshness maxima with the
+// account-set watermark. Timestamps use UnixNano for exact comparison.
+// GroupRepo.CompileStalenessSnapshot is the sole producer.
 type CompileStaleness struct {
 	Accounts               int64
 	MaxLifecycleRevision   int64
@@ -392,4 +390,5 @@ type CompileStaleness struct {
 	TemplatesUpdatedAtNano int64
 	Memberships            int64
 	Exts                   int64
+	AccountSetRevision     int64 // deletion/transfer watermark, not an account identity
 }

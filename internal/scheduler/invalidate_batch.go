@@ -96,10 +96,8 @@ func (s *Scheduler) InvalidateTargets(groupIDs, accountIDs []int64) {
 		ids := slices.Clip(groupIDs) // 追加时不能覆盖调用方的备用容量
 		if len(accountIDs) > 0 {
 			var byID map[int64]*accountSnapshot
-			if pending := s.publisher.pending; pending != nil {
-				byID = pending.byID
-			} else {
-				byID = s.View().byIDReadOnly()
+			if base := s.publisher.targetLocked(); base != nil {
+				byID = base.byID
 			}
 			for _, id := range accountIDs {
 				if a := byID[id]; a != nil {
@@ -118,7 +116,7 @@ func (s *Scheduler) InvalidateTargets(groupIDs, accountIDs []int64) {
 // gid 仍可被后续成功 gid 的共享账号 fix-up 依单组规则修改其共享引用/池。
 // 全批共享一个 batchStageTimeout deadline（refresh + 各单组 load），步骤间复查；
 // 超时走同一失败分支（置位 + 跳过），不把失败响应当空组。
-// 仅当至少一组成功（succeeded）才 stage：一次 newStaticView + 一次 stage +
+// 仅当至少一组成功且批内输入一致才 stage：一次 newStaticView + 一次 stage +
 // 一次 enqueueCompileScope（有序去重）+ 一次 RequestCompile（先 scope 后 wake）。
 func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	gids := sortedUniqueInt64(ids)
@@ -132,17 +130,25 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	// that group) — it is never treated as a failed group's empty response.
 	ctx, cancel := context.WithTimeout(context.Background(), batchStageTimeout)
 	defer cancel()
-	// refresh-first baseline (never after — see refreshProbeBaseline).
-	s.refreshProbeBaseline(ctx)
-	m, byID, pools := s.workingRootLocked()
-	prevPools := pools
+	sample := s.sampleCompileProbe(ctx)
+	base := s.publisher.targetLocked()
+	if s.stalenessProbe != nil && (sample == nil || !base.covers(sample.setRev)) {
+		// The group cannot account for a missing deletion or transfer. Reuse
+		// this sample, lock and deadline for one authoritative load instead.
+		if err := s.reloadLocked(ctx, reclaim, sample); err != nil {
+			s.log.Warn("account universe refresh failed", logx.Error(err))
+		}
+		return
+	}
 	// 批次状态：**循环外**建一次。摘要表（一批一张，不是一组一张）与载入会话同生
 	// 同灭：生产上会话的模板表贯穿整批（repository 的批次会话自持那张表），同一模板
 	// 因此在跨组时仍是同一枚指针——缓存若建在 per-group 的 buildSnapshots 里，
 	// 同一模板会被派生 G 次。
 	st := newBatchState(s.loader)
-	var scope []int64
-	succeeded := false
+	// Collect before folding. A later group can contradict an earlier one;
+	// by then the pool builder could already have touched shared slots.
+	// A successful empty group is distinct from a failed load.
+	loaded := make(map[int64][]*domain.Account, len(gids))
 	for _, gid := range gids {
 		if ctx.Err() != nil {
 			// Deadline exhausted between steps: stop issuing further loads,
@@ -156,9 +162,28 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 			s.reloadRequired = true
 			continue
 		}
-		succeeded = true
+		loaded[gid] = accs
 		// 组级装载同样的账号级隔离审计（每次装载覆盖，见 AccountExtMismatchSource）。
 		s.logAccountExtMismatches()
+	}
+	if len(loaded) == 0 {
+		return
+	}
+	if !s.consistentAccountInputs(base, loaded, nil) {
+		if err := s.reloadLocked(ctx, reclaim, sample); err != nil {
+			s.log.Warn("account universe refresh failed", logx.Error(err))
+		}
+		return
+	}
+	m, byID, pools := s.workingRootLocked(base)
+	statuses := pendingRuntimeStatuses(loaded, byID)
+	prevPools := pools
+	var scope []int64
+	for _, gid := range gids {
+		accs, ok := loaded[gid]
+		if !ok {
+			continue
+		}
 		// ctx 一路透传到 buildIdentityPools：池构建的 store 预算**就是**本批共享的
 		// batchStageTimeout（临界区入口派生一次，步骤之间不再叠加新预算）。
 		stepScope, nextPools, err := s.invalidateOneIntoLocked(ctx, m, byID, pools, gid, accs, st, reclaim)
@@ -174,18 +199,6 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 		pools = nextPools
 		scope = unionScope(scope, stepScope)
 	}
-	if !succeeded {
-		return
-	}
-	// 最后一个组也已摘除：组装载看不出账号是被删、变更了出口还是仍可探测。
-	// 仅此时在同一锁和预算内改走权威全集，失败沿用 reloadRequired，不发布半批。
-	if _, ok := s.loader.(AccountUniverseLoader); ok && len(st.ungrouped) > 0 {
-		reclaim.discard()
-		if err := s.reloadLocked(ctx, reclaim); err != nil {
-			s.log.Warn("account universe refresh failed", logx.Error(err))
-		}
-		return
-	}
 	// 无全集能力的装载源只摘路由与槽位，不能从离组推断删除。
 	for id := range st.ungrouped {
 		delete(byID, id)
@@ -197,14 +210,20 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 	// 全量装载的全集差分发现（§3.3b-4）。
 	cfg := s.accounts.mergedLocked(byID, s.clientAccounts())
 	sv := newStaticView(m, byID, pools)
-	if prev := s.publisher.pending; prev != nil {
-		sv.ungroupedQuota = prev.ungroupedQuota
-	} else if cur := s.view.Load(); cur != nil && cur.static != nil {
-		sv.ungroupedQuota = cur.static.ungroupedQuota
+	s.acceptDispatch(sv, nil, nil)
+	statuses.apply(byID)
+	if base != nil {
+		sv.ungroupedQuota = base.ungroupedQuota
+		sv.coverage = base.coverage
 	}
-	s.publisher.stageLocked(sv, cfg.gen)
+	if sample != nil {
+		s.lastHints = sample.compileHints
+	}
+	s.publisher.stageLocked(sv, &cfg)
 	// 与全量重载使用同一批资源指令，锁内摘表、锁外关闭。
-	reclaim.egress = s.pruneEgress(cfg.batch)
+	if len(s.accounts.draining) == 0 {
+		reclaim.egress = s.pruneEgress(cfg.batch)
+	}
 	reclaim.config = &cfg
 	// this staging touches exactly scope — the lane recomputes only their
 	// routes. Scope-first, then wake.
@@ -216,23 +235,16 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 // (groups + byID) from the newest staged-or-published static root, plus the
 // latest pending-or-published identity registry as the prev pool source.
 // Caller must hold publisher.mu.
-func (s *Scheduler) workingRootLocked() (map[int64]*groupSnapshot, map[int64]*accountSnapshot, *identitypool.Registry) {
-	cur := s.view.Load()
+func (s *Scheduler) workingRootLocked(base *StaticView) (map[int64]*groupSnapshot, map[int64]*accountSnapshot, *identitypool.Registry) {
 	var m map[int64]*groupSnapshot
 	var byID map[int64]*accountSnapshot
-	if s.publisher.pending != nil {
-		m = s.publisher.pending.groups
-		byID = s.publisher.pending.byID
-	} else if cur != nil && cur.static != nil {
-		m = cur.static.groups
-		byID = cur.static.byID
-	} else {
-		m = map[int64]*groupSnapshot{}
-		byID = map[int64]*accountSnapshot{}
+	var pools *identitypool.Registry
+	if base != nil {
+		m, byID, pools = base.groups, base.byID, base.identityPools
 	}
 	// byID 兼作复用查询源（oldByID）：组级重载同样复用旧实例——errRate/errCount
 	// 跨组级 NOTIFY 重载保留，静态字段 DB 权威同步。持 publisher.mu 读取安全。
-	return cloneSnapMap(m), cloneSnapMap(byID), s.prevIdentityPoolsLocked()
+	return cloneSnapMap(m), cloneSnapMap(byID), pools
 }
 
 // invalidateOneIntoLocked folds ONE group's reload into the mutable working
@@ -240,7 +252,7 @@ func (s *Scheduler) workingRootLocked() (map[int64]*groupSnapshot, map[int64]*ac
 // step-wise identity registry; the caller holds publisher.mu. It does NOT build
 // global facts/index, stage, or wake. Returns the step's affected group scope
 // and the next pool source (callers MUST thread pools forward — never re-read
-// prevIdentityPoolsLocked, which would snapshot the pre-batch source).
+// the pre-batch registry from the publisher).
 //
 // Equivalence to the single-group path: the pre-step read source is captured
 // explicitly (oldGroup := m[gid] BEFORE the overwrite; each removed account's
@@ -257,7 +269,7 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 	// Capture the pre-step source: oldGroup must be read before m[gid] is
 	// replaced by this step's fresh snapshot.
 	oldGroup := m[gid]
-	gs, _, err := buildSnapshots(map[int64][]*domain.Account{gid: accs}, byID, s.cfg.Egress, st.digests)
+	gs, _, err := s.accounts.buildSnapshots(map[int64][]*domain.Account{gid: accs}, byID, s.cfg.Egress, st.digests)
 	if err != nil {
 		// 装配违例：本步**一个字节都不折叠**（buildSnapshots 在写 m/byID 之前
 		// 就失败），错误由批路径统一处理（整批放弃 + 丢弃 reclaim）。
@@ -303,7 +315,7 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 			// 不变量，事件投递归组会指向一个该账号已不属于的组。
 			// 只改组归属，整套已解析出口原样接续，不重新查池。
 			newStatic := newSnapshotStatic(ost.acc, ost.tpl, newGids, ost.accountEgress(), st.digests)
-			newLeaf := &accountSnapshot{accountID: ost.acc.ID, runtime: os.runtime}
+			newLeaf := &accountSnapshot{accountID: ost.acc.ID, runtime: os.runtime, capacity: os.capacity, permit: os.permit, member: os.member}
 			newLeaf.static.Store(newStatic)
 			byID[ost.acc.ID] = newLeaf
 			// Record for other group replacement.
@@ -353,15 +365,12 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 					otherGids = append(otherGids, g)
 				}
 			}
-			// Share runtime: new leaf already shares oa.runtime via buildSnapshots,
-			// no extra Store needed. Ensure pointer sharing.
-			if ns.runtime != oa.runtime {
-				ns.runtime = oa.runtime
-			}
 		}
-		// New leaf is local (not yet published), safe to mutate static before publish.
-		// 同款：出口指针随组归属重派生原样接续（本步只改 groupIDs，不动出口）。
-		ns.static.Store(newSnapshotStatic(nst.acc, nst.tpl, append([]int64{gid}, otherGids...), nst.accountEgress(), st.digests))
+		// buildSnapshots already froze [gid]. Only a fresh leaf with other
+		// memberships needs new static keys; never write to a reused leaf.
+		if len(otherGids) != 0 && ns != byID[nst.acc.ID] {
+			ns.static.Store(newSnapshotStatic(nst.acc, nst.tpl, append([]int64{gid}, otherGids...), nst.accountEgress(), st.digests))
+		}
 		byID[nst.acc.ID] = ns
 		for _, og := range otherGids {
 			if _, ok := otherRefs[og]; ok {
@@ -393,7 +402,8 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 	// （P0-3）——否则调高 max_concurrency / 新增账号的窗口内门禁上限已变新而池
 	// 仍旧（新增账号无池 → 不注入身份；旧 K 槽不足 → claim==nil 兜底）。
 	// 逐步池转换：每成功组一次全表重建，prev 源 = 上一步工作池，不得重取批前源。
-	poolsOut = s.buildIdentityPools(ctx, byID, pools, reclaim)
+	// consistentAccountInputs 已排除资源变更，增量步骤无需再比对旧叶。
+	poolsOut = s.buildIdentityPools(ctx, byID, nil, pools, reclaim)
 	return scope, poolsOut, nil
 }
 

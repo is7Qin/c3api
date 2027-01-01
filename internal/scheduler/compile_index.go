@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package scheduler
 
-import "github.com/is7qin/c3api/internal/identitypool"
+import (
+	"github.com/is7qin/c3api/internal/admission"
+	"github.com/is7qin/c3api/internal/identitypool"
+)
 
 // Stage-built route index (v5 §4/C2): maps events to affected routes so scoped
 // fires name exactly the routes a full recompile would visit. Owner: compile
@@ -55,5 +58,14 @@ func buildRouteIndex(groups map[int64]*groupSnapshot) *compileRouteIndex {
 // mutated after staging). pools is the codex identity registry published
 // together with this root (gate limit and pool K share one source).
 func newStaticView(groups map[int64]*groupSnapshot, byID map[int64]*accountSnapshot, pools *identitypool.Registry) *StaticView {
-	return &StaticView{groups: groups, byID: byID, facts: attachCompilerFacts(byID), identityPools: pools, routeIndex: buildRouteIndex(groups)}
+	sv := &StaticView{groups: groups, byID: byID, facts: attachCompilerFacts(byID), identityPools: pools, routeIndex: buildRouteIndex(groups)}
+	for _, a := range byID {
+		if k := a.capacity.key; k.Kind == admission.BindingResource {
+			if sv.bindings == nil {
+				sv.bindings = make(map[int64]*accountSnapshot)
+			}
+			sv.bindings[k.ID] = a
+		}
+	}
+	return sv
 }

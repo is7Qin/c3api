@@ -98,6 +98,68 @@ const (
 	wantProbeOutboundCalls = 6
 )
 
+// The short-lived loan must be projected at each Prepare, from the same
+// Selection as its final egress, never stashed on another object.
+func bpsLoanSite(call *ast.CallExpr) bool {
+	if len(call.Args) != 2 {
+		return false
+	}
+	source, ok := call.Args[1].(*ast.CompositeLit)
+	if !ok || !credentialSelectorSuffix(source.Type, "BPSRequestSource") {
+		return false
+	}
+	var loan, exit bool
+	for _, field := range source.Elts {
+		kv, ok := field.(*ast.KeyValueExpr)
+		if !ok {
+			return false
+		}
+		if isPkgIdent(kv.Key, "Loan") {
+			if projection, ok := kv.Value.(*ast.CallExpr); ok && len(projection.Args) == 1 && isPkgIdent(projection.Args[0], "sel") {
+				fn, ok := projection.Fun.(*ast.SelectorExpr)
+				loan = ok && isPkgIdent(fn.X, "scheduler") && fn.Sel.Name == "BPSLoanFor"
+			}
+		}
+		if isPkgIdent(kv.Key, "Egress") {
+			arg, ok := kv.Value.(*ast.SelectorExpr)
+			exit = ok && isPkgIdent(arg.X, "sel") && arg.Sel.Name == "Egress"
+		}
+	}
+	return loan && exit
+}
+
+func TestEgressCallSitesBPSLoan(t *testing.T) {
+	fset, files := controlPlaneParseRepo(t)
+	var sites []string
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Prepare" && credentialSelectorSuffix(sel.X, "bps") {
+						pos := fset.Position(call.Pos())
+						require.True(t, bpsLoanSite(call), "%s: missing original BPS loan", pos)
+						sites = append(sites, filepath.Base(pos.Filename)+"|"+fn.Name.Name)
+					}
+				}
+				return true
+			})
+		}
+	}
+	require.ElementsMatch(t, []string{"caller_responses.go|callWithDelivery", "caller_responses_ws.go|call"}, sites)
+}
+
+func TestEgressCallSitesBPSLoanRejectsBypass(t *testing.T) {
+	for _, fields := range []string{"Egress: sel.Egress", "Egress: sel.Egress, Loan: nil", "Egress: sel.Egress, Loan: scheduler.BPSLoanFor(other)", "Egress: other.Egress, Loan: scheduler.BPSLoanFor(sel)"} {
+		x, err := parser.ParseExpr("p.bps.Prepare(ctx, sdkbridge.BPSRequestSource{" + fields + "})")
+		require.NoError(t, err)
+		require.False(t, bpsLoanSite(x.(*ast.CallExpr)), fields)
+	}
+}
+
 // TestEgressCallSitesDecorated 门禁主体：动态枚举 + 全量扫描（proxy + probe）+
 // 白名单/计数断言。
 func TestEgressCallSitesDecorated(t *testing.T) {

@@ -73,6 +73,24 @@ func TestToDomainAccountSharesOneTemplatePerIDInScope(t *testing.T) {
 	require.Equal(t, 1, scope.Hits(), "命中 = 账号数 - 不同 template_id 数")
 }
 
+// 即使 ID 和时间戳相同，下一组也可能读到另一版模板。旧对象不能原地改写。
+func TestTemplateScopeChecksParentContent(t *testing.T) {
+	scope := NewTemplateLoadScope()
+	load := func(tpl *ent.Template) *domain.Template {
+		return toDomainAccountWithTemplateScope(shareEntAccount(1, tpl.ID, tpl), scope).Template
+	}
+	before := load(shareEntTemplate(11, "tpl", "before"))
+	changed := shareEntTemplate(11, "tpl", "after")
+	after := load(changed)
+	require.NotSame(t, before, after)
+	require.Equal(t, []string{"before"}, before.Models)
+	require.Equal(t, []string{"after"}, after.Models)
+	require.Same(t, after, load(changed))
+	require.Same(t, after, load(shareEntTemplate(11, "tpl", "after")))
+	require.Equal(t, 2, scope.Misses())
+	require.Equal(t, 2, scope.Hits())
+}
+
 // TestToDomainAccountWithoutScopeKeepsOneCopyPerAccount 钉住 nil 作用域的既有语义：
 // 其它读面（管理面单读/列表）仍然每账号各转一份。这条同时是"别把作用域偷偷做成包级
 // 单例"的对照组——那种改法会让这里也变成同一枚。

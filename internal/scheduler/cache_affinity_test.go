@@ -107,7 +107,7 @@ func TestAttemptPlan_explicitAffinityPrefersDomainAndSpillsWithoutDuplicates(t *
 
 	acc3, ok := s.View().Account(3)
 	require.True(t, ok)
-	acc3.runtime.concurrency.Store(1)
+	acc3.capacity.concurrency.Store(1)
 	second, attempt, err := s.ReserveAttempt(&plan)
 	require.NoError(t, err)
 	require.Contains(t, []int64{1, 2}, attempt.AccountID)

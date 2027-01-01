@@ -338,10 +338,9 @@ func TestAccountAndGroup(t *testing.T) {
 		WithArgs(int64(2)).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
 
-	// LoadGroupsAccounts -> accounts 全表 + templates(eager) + groups id 全表
-	// + account_groups 全表成员关系（零 IN 参数全扫描，替代 ent
-	// eager-load 的 `WHERE group_id IN (全部组 id)`——组数 >65,535 超 PG
-	// 参数上限）
+	// LoadGroupsAccounts：账号、模板、凭据、代理、组与有效账号的边共享只读快照。
+	tr.pool.ExpectBegin()
+	tr.pool.ExpectExec(q(`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`)).WillReturnResult(pgxmock.NewResult("SET", 0))
 	tr.pool.ExpectQuery(q(`FROM "accounts"`)).
 		WillReturnRows(accountRow())
 	tr.pool.ExpectQuery(q(`FROM "templates"`)).
@@ -359,7 +358,7 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`FROM account_exts e JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 			"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}))
+			"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin", "id"}))
 	// 出口代理全表扫描（spec-proxy-pool §4.1：`Account.ProxyID` → `Account.Proxy`
 	// 展开）。代理是小表，零参数全扫描；空结果 ⇒ 全部直连（Proxy 留 nil）。
 	tr.pool.ExpectQuery(q(`FROM "proxies"`)).
@@ -368,9 +367,10 @@ func TestAccountAndGroup(t *testing.T) {
 			"last_probe_error"}))
 	tr.pool.ExpectQuery(q(`FROM "groups"`)).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectQuery(q(`SELECT account_id, group_id FROM account_groups`)).
+	tr.pool.ExpectQuery(q(`SELECT ag.account_id, ag.group_id FROM account_groups ag JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "group_id"}).
 			AddRow(int64(2), int64(3)))
+	tr.pool.ExpectCommit()
 
 	// Account Get -> round-trip
 	tr.pool.ExpectQuery(q(`FROM "accounts" WHERE`)).
@@ -409,9 +409,9 @@ func TestAccountAndGroup(t *testing.T) {
 func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
 	return pgxmock.NewRows([]string{"account_id", "credential_type", "codex_identity",
 		"codex_oauth_token", "codex_oauth_refresh_token", "codex_oauth_expires_at",
-		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin"}).
+		"codex_pat_key", "codex_email", "codex_account_id", "identity_revision", "failure_epoch", "bps_auth_epoch", "lifecycle_revision", "proxy_id", "additional_proxy_ids", "xmin", "id"}).
 		AddRow(accountID, "codex-oauth", []byte(`{"installation_id":"inst-1"}`),
-			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, nil, int64(1), nil, []byte(`[]`), int64(47))
+			"at-1", "rt-1", sql.NullTime{}, sql.NullString{}, sql.NullString{}, "codex-up-1", revision, epoch, nil, int64(1), nil, []byte(`[]`), int64(47), int64(91))
 }
 
 // TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision 快照装载的凭据内容与 K
@@ -424,6 +424,8 @@ func accountExtRowFixture(accountID, revision, epoch int64) *pgxmock.Rows {
 func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
 	tr := newRepos(t)
 
+	tr.pool.ExpectBegin()
+	tr.pool.ExpectExec(q(`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`)).WillReturnResult(pgxmock.NewResult("SET", 0))
 	tr.pool.ExpectQuery(q(`FROM "accounts"`)).WillReturnRows(accountRow()) // identity_revision = 1
 	tr.pool.ExpectQuery(q(`FROM "templates"`)).WithArgs(int64(1)).WillReturnRows(templateRow())
 	tr.pool.ExpectQuery(q(`FROM "template_exts"`)).WithArgs(int64(1)).
@@ -436,8 +438,9 @@ func TestLoadGroupsAccountsPairsCredentialWithItsOwnRevision(t *testing.T) {
 			"last_probe_error"}))
 	tr.pool.ExpectQuery(q(`FROM "groups"`)).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(3)))
-	tr.pool.ExpectQuery(q(`SELECT account_id, group_id FROM account_groups`)).
+	tr.pool.ExpectQuery(q(`SELECT ag.account_id, ag.group_id FROM account_groups ag JOIN accounts a`)).
 		WillReturnRows(pgxmock.NewRows([]string{"account_id", "group_id"}).AddRow(int64(2), int64(3)))
+	tr.pool.ExpectCommit()
 
 	m, err := tr.repos.Groups.LoadGroupsAccounts(ctx())
 	require.NoError(t, err)

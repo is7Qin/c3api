@@ -4,7 +4,29 @@
 
 package admission
 
-import "math"
+import (
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+// ResourceKey names an execution and waiting budget, not an account identity.
+// Account and binding IDs come from independent positive integer sequences.
+type ResourceKey struct {
+	ID   int64
+	Kind ResourceKind
+}
+
+type ResourceKind uint8
+
+const (
+	AccountResource ResourceKind = iota
+	BindingResource
+)
+
+func (k ResourceKey) valid() bool {
+	return k.ID > 0 && (k.Kind == AccountResource || k.Kind == BindingResource)
+}
 
 // Share is the guaranteed local share for both acquisition and wake hints.
 func Share(limit, instances int) int { return max(1, limit/instances) }
@@ -15,6 +37,7 @@ type Capacity struct {
 	Limit, Instances int
 	Remote           int64
 	Fresh            bool
+	Until            time.Time // expiry of an account borrow report
 	UserLimit        func(keyID int64) (int, bool)
 }
 
@@ -72,21 +95,32 @@ func (s *Signal) Reconcile(local int64, v Capacity) {
 	if first := s.first.Load(); first == nil || (first.target.Limit > 0 && v.Limit <= 0) {
 		return
 	}
-	// Account lists can be wide. Don't scan a full resource, and drop the
-	// lock between hints. Work is bounded by the starting list, not the cap.
-	available := v.ceiling(v.Limit) - local
+	s.publish(v.ceiling(v.Limit), local, offers, nil, nil)
+}
+
+// Work is bounded by the starting list, not the cap. Drop the lock between
+// hints and recheck account loans and consumption as a pair on resumption.
+func (s *Signal) publish(ceiling, local, offers int64, account *AccountSignal, inUse *atomic.Int64) {
+	available := ceiling - local
 	for range s.linked {
 		w := s.first.Load()
-		if w == nil || offers >= available {
+		if w == nil || offers >= available || account != nil && ceiling-inUse.Load() <= s.offers.Load()-account.lent {
 			return
 		}
 		if s.claim(w) {
+			if account != nil {
+				account.overlap = 0
+			}
 			offers++
 		}
 		if s.linked == 0 || offers >= available {
 			return
 		}
 		s.mu.Unlock()
-		s.mu.Lock()
+		if account != nil {
+			ceiling = account.lockBudget()
+		} else {
+			s.mu.Lock()
+		}
 	}
 }

@@ -115,7 +115,8 @@ type poolReclaim struct {
 	// 等待，不能留在 publisher.mu 里。
 	egress []*egressapi.Client
 	retire func(accountID int64, threadKey string)
-	apply  func(batch domain.ResourceBatch)
+	apply  func(batch domain.ResourceBatch) domain.ResourceApplyStatus
+	sched  *Scheduler
 }
 
 // discard 丢弃本批已收集的锁外副作用（本批**不会发布**时调用：装配违例 / 装载
@@ -151,10 +152,11 @@ func (b *poolReclaim) run() {
 	// 配置面回收放最后：账号删除与出口可见性必须在**同一个** gen 准入之后应用——
 	// 旧批次删掉的可能是新配置刚建出来的条目。
 	if b.config != nil {
+		status := domain.ResourceInstalled // no external work when unwired
 		if b.apply != nil {
-			b.apply(b.config.batch)
+			status = b.apply(b.config.batch)
 		}
-		b.config.markApplied()
+		b.sched.finishResourceApply(b.config, status)
 	}
 	if b.clearHealth != nil {
 		b.clearHealth()
@@ -187,7 +189,7 @@ func (b *poolReclaim) retireSink() identitypool.Reclaimer {
 // ctx 是本次池构建的 store 预算（调用方在临界区入口派生一次；见 slotBuildCtx）；
 // `s.cfg.SlotSessions` 作为**参数**下传给 Sync/Resize——池不持有它，也不因此改变
 // 布局。store 失败走 `s.slotSessionFailed`（按账号 1/min），不阻塞构建。
-func (s *Scheduler) buildIdentityPools(ctx context.Context, byID map[int64]*accountSnapshot, prevReg *identitypool.Registry, reclaim *poolReclaim) *identitypool.Registry {
+func (s *Scheduler) buildIdentityPools(ctx context.Context, byID, oldByID map[int64]*accountSnapshot, prevReg *identitypool.Registry, reclaim *poolReclaim) *identitypool.Registry {
 	pools := make(map[int64]*identitypool.Pool)
 	sink := reclaim.retireSink()
 	store := s.cfg.SlotSessions
@@ -209,7 +211,15 @@ func (s *Scheduler) buildIdentityPools(ctx context.Context, byID map[int64]*acco
 			// 随机值——一次性 WARN，不在每 build 重复。
 			s.warnSlotSessionNoInstallation(id)
 		}
-		pools[id] = identitypool.Sync(prevReg.Lookup(id), identitypool.Spec{
+		prev := prevReg.Lookup(id)
+		// Only an authoritative reload can replace a resource under the same
+		// account. A registry diff cannot see that replacement; retire idle
+		// threads here and keep even Resize from migrating the old slots.
+		if old := oldByID[id]; old != nil && old.capacity != as.capacity {
+			prev.CollectThreads(sink)
+			prev = nil
+		}
+		pools[id] = identitypool.Sync(prev, identitypool.Spec{
 			AccountID:      id,
 			K:              k,
 			InstallationID: inst,
@@ -218,19 +228,6 @@ func (s *Scheduler) buildIdentityPools(ctx context.Context, byID map[int64]*acco
 		}, sink, ctx, store, s.slotSessionFailed)
 	}
 	return &identitypool.Registry{Pools: pools}
-}
-
-// prevIdentityPoolsLocked 取当前「最新」静态根的池注册表作为复用源：优先
-// staged（pending）根，否则已发布根——与 reload 取 oldByID 同纪律（持
-// publisher.mu 读取安全）。
-func (s *Scheduler) prevIdentityPoolsLocked() *identitypool.Registry {
-	if p := s.publisher.pending; p != nil {
-		return p.identityPools
-	}
-	if cur := s.view.Load(); cur != nil && cur.static != nil {
-		return cur.static.identityPools
-	}
-	return nil
 }
 
 // claimCodexSession 为一次**已成功预留**的 codex 调用认领会话：入参是已解析好的

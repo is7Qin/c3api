@@ -28,6 +28,17 @@ type Target struct {
 	ID     int64
 	Limit  int
 	Clamp  int // Positive only for users subject to a frozen request-local cap.
+	Kind   ResourceKind
+}
+
+func (t Target) Key() ResourceKey { return ResourceKey{ID: t.ID, Kind: t.Kind} }
+
+// Pending is a cold retirement check. The lock covers unlink → offer and
+// transfer → claim: two independent loads could see a false idle interval.
+func (s *Signal) Pending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.linked != 0 || s.offers.Load() != 0
 }
 
 type watch struct {
@@ -58,6 +69,10 @@ func (s *Signal) Notify() {
 func (s *Signal) notify(transfer bool, eligible func(*watch) bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.notifyLocked(transfer, eligible)
+}
+
+func (s *Signal) notifyLocked(transfer bool, eligible func(*watch) bool) {
 	if transfer {
 		if s.offers.Load() == 0 {
 			return
@@ -112,7 +127,7 @@ type Queue struct {
 	watching   int
 	users      map[int64]int
 	keys       map[int64]int
-	accounts   map[int64]int
+	accounts   map[ResourceKey]int
 }
 
 func New(maxWaiting int) *Queue {
@@ -121,7 +136,7 @@ func New(maxWaiting int) *Queue {
 		done:       make(chan struct{}),
 		users:      make(map[int64]int),
 		keys:       make(map[int64]int),
-		accounts:   make(map[int64]int),
+		accounts:   make(map[ResourceKey]int),
 	}
 }
 
@@ -167,7 +182,7 @@ func (q *Queue) Begin(userID, keyID int64, userLimit, keyLimit, bytes int) *Tick
 // BeginDelay charges the same positions as a wait on this account. The owner
 // waits on its own timer, cancellation or Done and must Close on every exit.
 func (q *Queue) BeginDelay(userID, keyID int64, userLimit, keyLimit, bytes int, account Target) *Ticket {
-	if account.ID <= 0 || account.Limit <= 0 {
+	if !account.Key().valid() || account.Limit <= 0 {
 		return nil
 	}
 	return q.begin(userID, keyID, userLimit, keyLimit, bytes, &account)
@@ -193,17 +208,18 @@ func (q *Queue) begin(userID, keyID int64, userLimit, keyLimit, bytes int, delay
 		t.ready = make(chan struct{})
 		t.watches = make(map[*Signal]*watch)
 	} else {
-		t.position = &Target{ID: delay.ID, Limit: delay.Limit}
+		t.position = &Target{ID: delay.ID, Kind: delay.Kind, Limit: delay.Limit}
 	}
 	return t
 }
 
 // Caller holds q.mu and supplies a positive account limit.
 func (q *Queue) chargeAccount(account Target) bool {
-	if q.accounts[account.ID] >= positions(account.Limit, 16) {
+	k := account.Key()
+	if q.accounts[k] >= positions(account.Limit, 16) {
 		return false
 	}
-	q.accounts[account.ID]++
+	q.accounts[k]++
 	return true
 }
 
@@ -243,7 +259,7 @@ func (t *Ticket) Watch(target Target) {
 	if seen != nil {
 		return
 	}
-	if s == nil || target.Limit < 0 || len(t.watches) >= maxTicketWatches {
+	if s == nil || target.Limit < 0 || (target.Limit > 0 && !target.Key().valid()) || len(t.watches) >= maxTicketWatches {
 		t.refused = true
 		return
 	}
@@ -290,7 +306,18 @@ func (t *Ticket) Armed() bool {
 
 func (t *Ticket) Ready() <-chan struct{} { return t.ready }
 
-func refund(counts map[int64]int, id int64) {
+// Watching is an owner-only check on the cold path. An unrelated candidate
+// need not enter a signal's retry protocol just because a ticket exists.
+func (t *Ticket) Watching(s *Signal) bool { return t.watches[s] != nil }
+
+// Won reports whether this ticket already owns a hint from s. Close still
+// transfers ownership to the caller; a losing watch on s is not a hint.
+func (t *Ticket) Won(s *Signal) bool {
+	won := t.winner.Load()
+	return won != nil && won != &closed && won.Signal == s
+}
+
+func refund[K comparable](counts map[K]int, id K) {
 	counts[id]--
 	if counts[id] == 0 {
 		delete(counts, id)
@@ -319,7 +346,7 @@ func (t *Ticket) Close() Target {
 	refund(q.users, t.userID)
 	refund(q.keys, t.keyID)
 	if a := t.position; a != nil && a.Limit > 0 {
-		refund(q.accounts, a.ID)
+		refund(q.accounts, a.Key())
 	}
 	q.mu.Unlock()
 	t.q, t.position, t.watches = nil, nil, nil

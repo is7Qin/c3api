@@ -43,7 +43,7 @@ func TestAdmissionCapacityOnly(t *testing.T) {
 				// Local 2 < 4, but remote 1 + next 3 == 4 fails strict borrow.
 				s.SetInstancesProvider(fixedN(2))
 				concSetCur(s, 1, 2)
-				s.concView.Store(&clusterView{accounts: map[int64]concSnap{1: {total: 3, selfLast: 2, at: time.Now()}}})
+				s.concView.Store(&clusterView{accounts: map[admission.ResourceKey]concSnap{{ID: 1}: {total: 3, selfLast: 2, at: time.Now()}}})
 			case "disabled":
 				reuseByID(s, 1).runtime.state.Store(&accState{status: domain.StatusDisabled})
 			case "latched":
@@ -198,29 +198,65 @@ func TestAdmissionGrantConsumption(t *testing.T) {
 	s, route, exec := admissionAffinity(t)
 	base, err := s.NewAttemptPlan(AttemptPlanIdentity{}, route, exec, Eligibility{})
 	require.NoError(t, err)
-	first := FirstReservation{Grant: &reuseByID(s, 1).runtime.availability}
+	issue := func(s *admission.Signal) *admission.Ticket {
+		w := admissionTicket(t)
+		w.Watch(admission.Target{ID: 1, Limit: 1, Signal: s})
+		s.Released()
+		require.True(t, w.Won(s))
+		return w
+	}
+	signal := &reuseByID(s, 1).capacity.availability.Signal
+	first := FirstReservation{Grant: issue(signal).Close().Signal}
 	plan := base
 	sel, _, err := s.ReserveFirst(&plan, &first)
 	require.NoError(t, err)
 	require.Nil(t, first.Grant, "the promoted account consumed its grant")
+	require.False(t, signal.Pending(), "a success consumes the offer before caller cleanup")
 	defer sel.Handle.Release()
-	first.Grant = &reuseByID(s, 1).runtime.availability
+	first.Grant = issue(signal).Close().Signal
+	s.reserveHook = func() {
+		s.reserveHook = nil
+		require.False(t, signal.Pending(), "the full retry must consume its hint before a sibling reserves")
+	}
 	plan = base
 	other, _, err := s.ReserveFirst(&plan, &first)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, other.AccountID)
 	require.Nil(t, first.Grant, "a still-full retry consumes the hint even if a sibling wins")
+	require.False(t, signal.Pending(), "a full retry consumes the offer before caller cleanup")
 	other.Handle.Release()
 	unrelated := &admission.Signal{}
-	first.Grant = unrelated
+	first.Grant = issue(unrelated).Close().Signal
 	first.Watch = admissionTicket(t)
 	plan = base
 	other, _, err = s.ReserveFirst(&plan, &first)
 	require.NoError(t, err)
 	require.Same(t, unrelated, first.Grant, "leave unrelated signals transferable")
-	require.Same(t, &reuseByID(s, 2).runtime.availability, first.Reserved, "match the exact runtime on watched success")
+	require.Same(t, &reuseByID(s, 2).capacity.availability.Signal, first.Reserved, "match the exact capacity on watched success")
 	require.Nil(t, first.Watch.Close().Signal)
 	other.Handle.Release()
+	require.True(t, unrelated.Pending())
+	first.Grant.Notify()
+	require.False(t, unrelated.Pending())
+}
+
+func TestAdmissionWatchedSuccessConsumesHint(t *testing.T) {
+	s := newTestScheduler(t, []*domain.Account{reentryAccount(41, 1)})
+	signal := &reuseByID(s, 41).capacity.availability.Signal
+	holder, _, err := s.ReserveAttempt(reentryPlan(t, s, 10))
+	require.NoError(t, err)
+	first := FirstReservation{Watch: admissionTicket(t)}
+	_, _, err = s.ReserveFirst(reentryPlan(t, s, 10), &first)
+	require.ErrorIs(t, err, RejectBusy)
+	holder.Handle.Release()
+	require.True(t, first.Watch.Won(signal))
+	first.Watch.Recheck()
+	sel, _, err := s.ReserveFirst(reentryPlan(t, s, 10), &first)
+	require.NoError(t, err)
+	defer sel.Handle.Release()
+	require.Same(t, signal, first.Reserved)
+	require.False(t, signal.Pending(), "a watched success consumes the offer before Close")
+	require.Nil(t, first.Watch.Close().Signal, "the consumed hint cannot be passed or settled twice")
 }
 
 func TestAdmissionPin(t *testing.T) {
@@ -260,7 +296,7 @@ func TestAdmissionPin(t *testing.T) {
 	t.Run("CAS losses with headroom are neither stale nor full", func(t *testing.T) {
 		// Exercise the terminal decision directly, without racing the two CASes.
 		first := FirstReservation{Pin: &AdmissionPin{AccountID: 3, Fingerprint: "fp", IdentityRevision: 1}, Watch: admissionTicket(t)}
-		first.noteMiss(&AttemptPlan{}, &sharedRuntime{}, 3, 4, false)
+		first.noteMiss(&AttemptPlan{}, &accountCapacity{}, 4, false)
 		require.True(t, first.Contended)
 		require.False(t, first.Busy || first.PreferredBusy || first.Watch.Armed())
 	})
@@ -304,7 +340,7 @@ func TestAdmissionPin(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, pin.AccountID, sel.AccountID)
 		require.Nil(t, first.Grant)
-		wake.Signal.Settled()
+		require.False(t, wake.Signal.Pending())
 		require.Equal(t, uint8(1), got.Ordinal)
 		require.Nil(t, got.PreviousAttemptID)
 		sel.Handle.Release()
@@ -346,7 +382,7 @@ func TestAdmissionRelease(t *testing.T) {
 	require.Zero(t, concCur(s, 1))
 	requirePoolIdle(t, s.View().static.identityPools.Pools[1])
 	wake := one.Close()
-	require.Same(t, &reuseByID(s, 1).runtime.availability, wake.Signal)
+	require.Same(t, &reuseByID(s, 1).capacity.availability.Signal, wake.Signal)
 	next := reserveOnce(t, s, route, false)
 	wake.Signal.Settled()
 	require.Same(t, s.View().static.identityPools.Pools[1].Slot(0), handleOf(t, next).session)

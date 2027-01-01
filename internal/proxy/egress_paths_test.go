@@ -427,7 +427,7 @@ type egressConnections struct {
 	aux   []egressFaceUpstream
 }
 
-func checkEgressCredentials(t *testing.T, h http.Header, wantAuth string) {
+func checkEgressCredentials(t testing.TB, h http.Header, wantAuth string) {
 	t.Helper()
 	if h.Get("Authorization") != wantAuth || h.Get("Proxy-Authorization") != "" ||
 		h.Get("X-Api-Key") != "" || h.Get("X-Goog-Api-Key") != "" || h.Get("Cookie") != "" {
@@ -435,7 +435,7 @@ func checkEgressCredentials(t *testing.T, h http.Header, wantAuth string) {
 	}
 }
 
-func (f *egressConnections) startLines(t *testing.T, up *httptest.Server, n int, serveTLS func(int, http.ResponseWriter, *http.Request)) (*http.Transport, []*domain.Proxy) {
+func (f *egressConnections) startLines(t testing.TB, up *httptest.Server, n int, serveTLS func(int, http.ResponseWriter, *http.Request)) (*http.Transport, []*domain.Proxy) {
 	t.Helper()
 	tr := &http.Transport{}
 	var proxies []*domain.Proxy

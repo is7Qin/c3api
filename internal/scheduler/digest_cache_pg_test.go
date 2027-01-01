@@ -69,11 +69,8 @@ func TestPGLoadGroupAccountsFeedsDigestCache(t *testing.T) {
 	require.Same(t, accs[0].Template, accs[1].Template,
 		"真实载入器必须让同 template_id 的账号共享同一枚 *domain.Template（缓存的键就是它）")
 
-	// 本用例是**单组载入的半边**：直接调 buildSnapshots 喂一组账号，每账号恰好
-	// 构造 1 次（buildSnapshots 的 infoMap 循环），不经过 invalidateOneIntoLocked
-	// 的第二次 groupIDs 重派生 ⇒ 构造次数 = 账号数 A、不同模板对象数 = T = 1，
-	// 精确不变量是 **hits = 构造次数 − 不同模板对象数 = A − T**。
-	// （生产单组失效的公式是 2A − T，见 TestPGBatchInvalidationHitsDigestCacheAcrossGroups。）
+	// 本用例直接调 buildSnapshots 喂一组账号，每账号恰好构造 1 次。
+	// 仅属一组的账号在失效批次也满足 **hits = 构造次数 − 不同模板对象数 = A − T**。
 	cache := newTemplateDigestCache()
 	_, byID, err := buildSnapshots(map[int64][]*domain.Account{g.ID: accs}, nil, testEgressPool, cache)
 	require.NoError(t, err)
@@ -173,8 +170,7 @@ func newPGDigestFixture(t *testing.T) *pgDigestFixture {
 // 构造全部命中——包括第二个组的构造（跨组命中）。载入若退回未 scoped 变体，两个组
 // 各拿一枚模板对象：misses 变 2、hits 少 1（每组第一次构造由命中变未命中）。
 //
-// 构造次数是 2×账号数：invalidateOneIntoLocked 对每个新账号构造两次静态叶
-// （buildSnapshots 一次、groupIDs 重派生一次），两处都必须吃同一张批次表。
+// 此处各账号只属一组，buildSnapshots 已给出完整的 groupIDs，不再重派生。
 func TestPGBatchInvalidationHitsDigestCacheAcrossGroups(t *testing.T) {
 	f := newPGDigestFixture(t)
 	s := f.scheduler(t)
@@ -189,16 +185,10 @@ func TestPGBatchInvalidationHitsDigestCacheAcrossGroups(t *testing.T) {
 	cache := rec.caches[0]
 	accounts := len(f.accounts())
 	const distinctTemplates = 1
-	// 冷批次的构造次数是 **2A**，不是 A：每个账号被构造两次——
-	//   ① invalidate_batch.go:187 的 buildSnapshots 一次；
-	//   ② 同函数末尾（:282）为新叶重派生 groupIDs 再一次。
-	// 两处必须吃同一张批次表，否则 ② 会对同一枚模板再未命中一次。本夹具没有
-	// 账号被移出组，跨代保留分支（:225）不触发，故精确公式是 **hits = 2A − T**。
-	const constructionsPerAccount = 2
 	require.Equal(t, distinctTemplates, cache.misses,
 		"misses = 批次内不同模板对象数：真 repo 的批次作用域必须让两个组拿到同一枚模板指针")
-	require.Equal(t, constructionsPerAccount*accounts-distinctTemplates, cache.hits,
-		"hits = 构造次数 − 不同模板对象数 = 2A − T：跨组的 buildSnapshots 与 groupIDs 重派生必须全部命中（未 scoped 时 misses=2、hits 少 1）")
+	require.Equal(t, accounts-distinctTemplates, cache.hits,
+		"hits = A − T：两个组各构造两次，不得再构造相同的单组载荷")
 
 	sv := s.publisher.pending
 	require.NotNil(t, sv, "成功批次必须 stage 恰好一个冻结根")
@@ -209,6 +199,26 @@ func TestPGBatchInvalidationHitsDigestCacheAcrossGroups(t *testing.T) {
 		requirePlanKeyMatchesFrozen(t, planKeyOf(av), av.acc, av.tpl, av.groupIDs,
 			"账号 %d：命中路径的键必须与独立 oracle 相等（缓存不得改变任何事实；凭据摘要维度由 1125 组参照测试覆盖）", acc.ID)
 	}
+}
+
+func TestPGBatchInvalidationHitsDigestCacheAcrossGroupsWithMembership(t *testing.T) {
+	f := newPGDigestFixture(t)
+	id := f.g1Accs[0].ID
+	require.NoError(t, f.repos.SetAccountGroups(t.Context(), id, []int64{f.g1.ID, f.g2.ID}))
+	s := f.scheduler(t)
+	rec := installDigestCacheRecorder(t)
+	s.InvalidateGroups([]int64{f.g2.ID, f.g1.ID})
+
+	// 冷批次先载 g1 的 2 项，再载 g2 的 3 项。只有第二步的共享账号要补回 g1。
+	require.Len(t, rec.caches, 1)
+	require.Equal(t, 1, rec.caches[0].misses)
+	require.Equal(t, 2+3+1-1, rec.caches[0].hits)
+	sv := s.publisher.pending
+	require.NotNil(t, sv)
+	av := sv.byID[id].static.Load()
+	require.Equal(t, []int64{f.g2.ID, f.g1.ID}, av.groupIDs)
+	require.Same(t, sv.byID[f.g1Accs[1].ID].static.Load().tpl, av.tpl)
+	requirePlanKeyMatchesFrozen(t, planKeyOf(av), av.acc, av.tpl, []int64{f.g2.ID, f.g1.ID})
 }
 
 // TestPGReloadDigestCacheSpansGroups 是真库上的全量半边：一次 reload 恰好一张表、
@@ -226,8 +236,7 @@ func TestPGReloadDigestCacheSpansGroups(t *testing.T) {
 	cache := rec.caches[0]
 	accounts := len(f.accounts())
 	// reload 是**一次扫描**：每账号恰好 1 次构造（buildSnapshots 的 infoMap 循环），
-	// 没有 invalidateOneIntoLocked 的第二次重派生 ⇒ 精确公式是 **hits = A − T**
-	// （冷批次的 2A − T 不适用于这里，两个场景的公式不能互相代入）。
+	// 各组成员一次收齐 ⇒ 精确公式是 **hits = A − T**。
 	const distinctTemplates = 1
 	require.Equal(t, distinctTemplates, cache.misses,
 		"misses = 不同模板对象数（真库全量装在一次扫描里只转一枚模板）")
@@ -250,21 +259,10 @@ func TestPGReloadDigestCacheSpansGroups(t *testing.T) {
 //   - 服务端改动：a1 移出 g1（仍留 g2）⇒ g1 变成 {a2}。
 //   - InvalidateGroups([g1])：批次载入给的是**本代**新对象，但 buildSnapshots 拿
 //     它与上一代叶做 staticKeyOf（值比较，指针不入键）⇒ 判等 ⇒ 整叶复用，
-//     本代对象被丢弃。此后两处直构点用的是**上一代**叶的 `ost.tpl`/`nst.tpl`。
+//     本代对象被丢弃。a2 的组归属未变，不应再用旧模板做第二次构造。
+//   - a1 仅剥离 g1，必须用上一代叶的 `ost.tpl` 构造新载荷。
 //
-// 于是三次构造的归属是：本代对象未命中（构造了却因复用被丢）、上一代对象在
-// "保留剥离"（:225）与"groupIDs 重派生"（:282）各命中/未命中一次 —— 见下面逐项
-// 断言。结论：**misses 由"本批触到的不同模板对象数"决定，不是由模板行数决定**。
-//
-// 这是**已知语义，不是 bug**：
-//
-//   - 正确性不受影响：每个对象都按**自己的内容**派生，同内容的不同对象得到同一组
-//     字节；本轮没有任何陈旧摘要（陈旧需要一枚**内容被就地改过**的对象，那由
-//     template_digest_cache_staleness_test.go 单独钉住）。
-//   - 代价是"本代对象派生一次、整叶复用后再用上一代对象派生一次"，即每次跨代
-//     复用白付一次摘要。属**待优化**（可把旧叶已定型的 5 项摘要接续过来、只改
-//     groupIDs），但收益未测量，不在 U22 范围内；真做了这一条会变绿得不同——
-//     那正是"已知语义被改掉"的信号。
+// 这两次构造各触到一枚模板对象，均未命中；同一行不代表同一个对象。
 func TestPGWarmBatchDigestCacheMissesExceedTemplateCount(t *testing.T) {
 	f := newPGDigestFixture(t)
 	s := f.scheduler(t)
@@ -292,7 +290,7 @@ func TestPGWarmBatchDigestCacheMissesExceedTemplateCount(t *testing.T) {
 
 	const (
 		distinctTemplates = 1 // 模板**行**数
-		constructions     = 3 // 本代对象 + 保留剥离 + groupIDs 重派生
+		constructions     = 2 // 本代 a2 + 上一代 a1 保留剥离
 	)
 	require.Equal(t, 2, cache.misses,
 		"misses = 本批触到的不同模板**对象**数：本代对象 + 上一代对象（跨代叶复用）")
@@ -304,10 +302,12 @@ func TestPGWarmBatchDigestCacheMissesExceedTemplateCount(t *testing.T) {
 
 	sv := s.publisher.pending
 	require.NotNil(t, sv)
-	// 保留剥离分支接续上一代的指针；a2 的叶因 staticKey 判等被整叶复用，同样是
-	// 上一代对象 —— 这就是"本代对象白付一次派生"的全部原因。
+	require.Same(t, warm.byID[f.g1Accs[1].ID], sv.byID[f.g1Accs[1].ID], "单组不变，整叶复用")
+	require.NotSame(t, warm.byID[crossGroup.ID], sv.byID[crossGroup.ID])
+	require.ElementsMatch(t, []int64{f.g1.ID, f.g2.ID}, warm.byID[crossGroup.ID].static.Load().groupIDs)
+	require.Equal(t, []int64{f.g2.ID}, sv.byID[crossGroup.ID].static.Load().groupIDs)
 	require.Same(t, prevTpl, sv.byID[crossGroup.ID].static.Load().tpl,
-		"保留剥离分支（:225）用的是上一代叶的 ost.tpl")
+		"保留剥离分支用的是上一代叶的 ost.tpl")
 	require.Same(t, prevTpl, sv.byID[f.g1Accs[1].ID].static.Load().tpl,
 		"a2 的静态事实未变 ⇒ 整叶复用，叶仍指向上一代对象")
 

@@ -4,6 +4,8 @@
 
 package domain
 
+import "github.com/is7qin/c3api/pkg/egressapi"
+
 // 传输层资源的**配置批次指令**（spec §3.3b-1："传输表不认识配置"）。
 //
 // 为什么这些类型在 domain：一份指令有两侧——配置权威（scheduler 的 accountRuntime）
@@ -22,6 +24,16 @@ type EgressPin struct {
 	Key     EgressResourceKey
 }
 
+// ResourceApplyStatus 是整批回执。仅 Installed 确认这批指令已全部安装。
+type ResourceApplyStatus uint8
+
+const (
+	ResourceFailed ResourceApplyStatus = iota
+	ResourceInstalled
+	ResourceSuperseded
+	ResourceClosed
+)
+
 // AccountResourceAction 配置权威对某账号传输资源的动作。
 type AccountResourceAction uint8
 
@@ -39,18 +51,40 @@ type RetainedEgress struct {
 	Since uint64
 }
 
+// BPSMemberView identifies one uninterrupted transport membership. Only the
+// scheduler may close it. Closure stops new work, not an existing loan.
+type BPSMemberView interface{ Closed() bool }
+
+// BPSMember is held by the resource table, never handed to the data plane.
+type BPSMember interface {
+	BPSMemberView
+	Retain()
+	Release()
+}
+
+// BPSLoan is borrowed only during Prepare. Recheck the original lease AFTER
+// taking a separate Prepared reference, even on the first lazy Auth build.
+type BPSLoan interface {
+	BPSReservation() (BPSMemberView, uint64, bool)
+	MatchesBPS(cred AccountCredential, final *egressapi.Client) bool
+}
+
 // AccountResourceDirective 一条**账号级**资源指令。Action 与 Keep 都是显式值：
 // 表只执行，不做差分、不补默认、不推断"没被提到的账号该怎么办"。
 type AccountResourceDirective struct {
 	AccountID int64
 	Action    AccountResourceAction
+	// Primary 为首个可用业务出口。只有 PrimaryOK 且 Primary 为零才允许业务直连。
+	PrimaryOK bool
+	Primary   EgressResourceKey
 	// Keep 该账号要保留的出口资源键（仅 ResourceRetain 有意义）。**配置权威负责**
 	// 把"直连恒保留"之类的策略折进来——表不认识这条策略。
 	Keep []RetainedEgress
-	// Primary 为首个可用业务出口。只有 PrimaryOK 且 Primary 为零才允许业务直连；
-	// Keep 中的直连键也可仅供辅助面使用，不能据此授权。
-	Primary   EgressResourceKey
-	PrimaryOK bool
+	// BPSClients 只授权 BPS 业务出口：首个是刷新主出口，其余按可用规格顺序。
+	// 整片只读，空表示无成员。非空时与 Keep 的业务前缀按下标一一对应，
+	// 唯一业务直连对应首项零键；代理之后的辅助直连不是业务授权。
+	BPSClients []*egressapi.Client
+	Member     BPSMember
 	// 与出口配置取自同一账号版本；BPSAuthEpoch 为零时由凭据面沿用 K。
 	IdentityRevision, FailureEpoch, BPSAuthEpoch int64
 }
@@ -74,4 +108,6 @@ func (d AccountResourceDirective) RetainedSince(key EgressResourceKey) (uint64, 
 type ResourceBatch struct {
 	Gen        uint64
 	Directives []AccountResourceDirective
+	// Only explicitly named, closed and drained memberships may be reclaimed.
+	RetireMembers []BPSMember
 }

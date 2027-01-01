@@ -18,10 +18,11 @@ type recordingResources struct {
 	mu      sync.Mutex
 	held    []int64
 	batches []domain.ResourceBatch
+	status  domain.ResourceApplyStatus
 }
 
 func newRecordingResources(held ...int64) *recordingResources {
-	return &recordingResources{held: held}
+	return &recordingResources{held: held, status: domain.ResourceInstalled}
 }
 
 func (r *recordingResources) Accounts() []int64 {
@@ -30,10 +31,11 @@ func (r *recordingResources) Accounts() []int64 {
 	return append([]int64(nil), r.held...)
 }
 
-func (r *recordingResources) ApplyBatch(batch domain.ResourceBatch) {
+func (r *recordingResources) ApplyBatch(batch domain.ResourceBatch) domain.ResourceApplyStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.batches = append(r.batches, batch)
+	return r.status
 }
 
 func (r *recordingResources) count() int {

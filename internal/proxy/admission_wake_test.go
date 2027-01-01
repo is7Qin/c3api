@@ -113,4 +113,5 @@ func testLostRetry(t *testing.T, layer, exit string) {
 	require.Equal(t, 200, b.Code, b.Body.String())
 	require.Len(t, f.calls, 1)
 	require.Zero(t, f.admission.timeout.Load())
+	require.False(t, signal.Pending(), "a matched retry must settle exactly once")
 }

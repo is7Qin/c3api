@@ -84,7 +84,7 @@ func bpsRetain(cred domain.AccountCredential, members ...*egress.Client) domain.
 func configuredBPS(t *testing.T, rdb *redis.Client, pool *egress.Pool, failure FailureHandler, ds ...domain.AccountResourceDirective) *BPS {
 	t.Helper()
 	table := NewBPSClientTable(pool)
-	table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: ds})
+	require.Equal(t, domain.ResourceInstalled, table.ApplyBatch(domain.ResourceBatch{Gen: 1, Directives: ds}))
 	a := NewBPSWithTable(rdb, table, failure)
 	t.Cleanup(func() { require.NoError(t, a.Close()) })
 	return a
@@ -118,6 +118,52 @@ func prepareBPS(t *testing.T, adapter *BPS, cred domain.AccountCredential, eg *e
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, p.Close()) })
 	return p
+}
+
+func TestApplyBatchBPSMembership(t *testing.T) {
+	pool, primary, backup := bpsTestPool()
+	cred := bpsCredential(t)
+	ordinary := cred
+	ordinary.CredentialType = credential.TypeCodexOAuth
+	adapter := configuredBPS(t, bpsRedisClient(t), pool, nil, retainFrom(ordinary, 1, 1, primary, backup))
+	table := adapter.table
+	source := BPSRequestSource{Credential: cred, Egress: primary, Format: domain.FormatOpenAIResponses}
+	_, err := adapter.Prepare(t.Context(), source)
+	require.ErrorIs(t, err, ErrBPSEgressRequired, "Keep alone must not confer BPS membership")
+
+	d := retainFrom(cred, 2, 2, primary, backup)
+	apply := func(gen uint64) domain.ResourceApplyStatus {
+		return table.ApplyBatch(domain.ResourceBatch{Gen: gen, Directives: []domain.AccountResourceDirective{d}})
+	}
+	require.Equal(t, domain.ResourceInstalled, apply(2))
+	require.NotNil(t, table.accounts[cred.AccountID])
+	require.Nil(t, table.accounts[cred.AccountID].entry, "installation is not a request")
+	require.Empty(t, table.owners)
+	old := prepareBPS(t, adapter, cred, primary, domain.FormatOpenAIResponses)
+	for _, invalid := range []domain.AccountResourceDirective{
+		{AccountID: cred.AccountID}, // no action is not an explicit withdrawal
+		bpsRetain(cred, primary, pool.Direct()),
+		{AccountID: cred.AccountID, Action: domain.ResourceRetain, PrimaryOK: true, BPSClients: []*egress.Client{pool.Direct(), backup}},
+		{AccountID: cred.AccountID, Action: domain.ResourceRetain, PrimaryOK: true, BPSClients: []*egress.Client{nil}},
+	} {
+		require.Equal(t, domain.ResourceFailed, table.ApplyBatch(domain.ResourceBatch{Gen: 3, Directives: []domain.AccountResourceDirective{invalid}}))
+		require.Same(t, old.client, prepareBPS(t, adapter, cred, primary, domain.FormatOpenAIResponses).client)
+	}
+	egress.CloseClients(pool.Detach(map[[16]byte]struct{}{egress.ResourceKey(backup): {}}))
+	rebuilt := pool.For(primary.Spec)
+	require.NotSame(t, primary, rebuilt)
+	require.Equal(t, domain.ResourceFailed, apply(3)) // a key match must not substitute the ABA replacement
+	require.Same(t, old.entry, table.accounts[cred.AccountID].entry, "failed install must preserve the registration")
+	require.Nil(t, adapter.ProbeEgress(cred.AccountID, primary.Spec))
+	for _, eg := range []*egress.Client{primary, rebuilt, backup, pool.Direct()} {
+		source.Egress = eg
+		_, err = adapter.Prepare(t.Context(), source)
+		require.ErrorIs(t, err, ErrBPSEgressRequired, "no new borrow without the exact refresh primary")
+	}
+	d = retainFrom(cred, 3, 2, rebuilt, backup)
+	require.Equal(t, domain.ResourceInstalled, apply(3)) // rejected batches cannot consume the generation
+	prepareBPS(t, adapter, cred, rebuilt, domain.FormatOpenAIResponses)
+	prepareBPS(t, adapter, cred, backup, domain.FormatOpenAIResponsesWS)
 }
 
 func TestBPSEgressABA(t *testing.T) {

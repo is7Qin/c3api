@@ -55,20 +55,88 @@ func (v *RoutingView) planRoute(route RouteRef) (*RouteDecision, error) {
 	return decision, nil
 }
 
-// A sibling's static change can open the generation fence. Resolve the original
-// request again, including exact-over-default precedence, before trusting the
-// old locator. A current global account alone does not prove route membership.
-func (p *selectSession) previousStillRouted(v *RoutingView) bool {
-	if p.attemptedCnt == 0 || v.static.routeIndex == nil {
+// Confirm once after the CAS, before writing lastUsed or settling the attempt.
+// On a static switch an identical leaf proves capacity continuity. The very
+// same immutable decision must still win (including exact-over-default); the
+// candidate came from that decision, so no second candidate walk is needed.
+func (s *Scheduler) confirmReservation(v *RoutingView, plan *AttemptPlan, a *accountSnapshot) bool {
+	if s.reserveHook != nil {
+		s.reserveHook()
+	}
+	current := s.view.Load()
+	if current == nil || current.static == nil {
 		return false
+	}
+	if current.static != v.static && (current.static.byID[a.accountID] != a || plan.currentRoute(current) != plan.route) {
+		return false
+	}
+	// A deletion can already be accepted while this same pair is serving.
+	return a.reservationOpen()
+}
+
+func (a *accountSnapshot) reservationOpen() bool {
+	return a.permit.open() && (a.member == nil || !a.member.Closed())
+}
+
+// Ordinary failover skips a CAS loser. First admission retries once, then
+// checks capacity one last time: a lost CAS alone is not proof of fullness.
+func (a *accountSnapshot) tryCapacity(cur, limit, share int64, cluster *clusterView, plan *AttemptPlan, first *FirstReservation, origin *QuotaOrigin) (hinted bool, miss RejectionSet) {
+	resource := a.capacity
+	var full bool
+	for tries := 0; ; tries++ {
+		full = cur >= share && (cur >= limit || !concAllows(cluster, resource.key, limit, cur+1))
+		if full || tries == 2 {
+			break
+		}
+		// Only carry the hint observed immediately before the winning CAS.
+		if first != nil {
+			signal := &resource.availability.Signal
+			hinted = first.Grant == signal || first.Watch != nil && first.Watch.Won(signal)
+		}
+		if resource.concurrency.CompareAndSwap(cur, cur+1) {
+			return hinted, 0
+		}
+		if first == nil {
+			break
+		}
+		cur = resource.concurrency.Load()
+	}
+	// A successor may have filled the shared slot after our precheck. Only
+	// an authority still open after the miss can justify a spill or a watch.
+	if !a.reservationOpen() {
+		return false, RejectStale
+	}
+	if origin.Due() { // A review candidate never arms a capacity wait.
+		return false, RejectHealth
+	}
+	if first != nil {
+		first.noteMiss(plan, resource, int(limit), full)
+	}
+	return false, RejectBusy
+}
+
+// Resolve the original request again, preserving exact-over-default precedence.
+func (p *selectSession) currentRoute(v *RoutingView) *RouteDecision {
+	if v.static.routeIndex == nil {
+		return nil
 	}
 	ref, ok := v.static.routeIndex.rcRoutes[p.identity.RouteClassID]
 	if !ok {
-		return false
+		return nil
 	}
 	ref.Model = p.identity.RequestedModel
 	d, err := v.planRoute(ref)
 	if err != nil || d.RouteClassID != p.identity.RouteClassID {
+		return nil
+	}
+	return d
+}
+
+// A sibling's static change can open the generation fence. A current global
+// account alone does not prove that the previous locator is still routed.
+func (p *selectSession) previousStillRouted(v *RoutingView) bool {
+	d := p.currentRoute(v)
+	if d == nil || p.attemptedCnt == 0 {
 		return false
 	}
 	id := p.attempted[p.attemptedCnt-1]
@@ -158,7 +226,7 @@ func skipContinuationFor(t credential.Type) bool {
 // planKey == c.PlanKey"，而 planKey 按定义就是门禁与 Selection 所读的全部静态
 // 字段——于是对 planKey 覆盖的每个字段，"读当前叶"与"读计划冻结值"恒等；两者
 // 的唯一差异恰好落在 payloadKey 上，而那组字段正是要取新值的载荷。
-// runtime 在重载间共享同一个 *accountRuntime，故并发/状态读当前叶即读现值。
+// 实例状态随 A 复用，容量随资源键复用；两者均由当前叶直接引用。
 //
 // Boundary preserved: the (Selection, Attempt) VALUE shape is
 // unchanged — only the session carriage moved from heap box to stack value.
@@ -203,10 +271,8 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			return nil, Attempt{}, RejectStale
 		}
 	}
-	instances := s.instancesN()
-	cluster := s.concView.Load()
+	instances, cluster := s.clusterInputs.snapshot()
 	applyMapping := plan.execution.ApplyModelMapping
-	byID := v.static.byID
 	facts := v.static.facts
 	// admittedFinance 捕获**本次放行候选**的财务上下文：与准入判定同一次视图
 	// 读取（§4.2/§4.6——归属随选中固定，收尾不再 Load/查 owner）。只在谓词真正
@@ -241,22 +307,17 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			rejected |= RejectStale
 			return c, false
 		}
-		a := byID[c.AccountID]
-		if a == nil {
+		// attachCompilerFacts indexes only non-nil byID leaves with a static
+		// view. One current-root lookup gives both the leaf and its planKey;
+		// never lease through the candidate's potentially older leaf.
+		fact, ok := facts[c.AccountID]
+		a := fact.account
+		if !ok || a == nil || fact.planKey != c.PlanKey {
 			rejected |= RejectStale
 			return c, false
 		}
 		av := a.static.Load()
-		if av == nil {
-			rejected |= RejectStale
-			return c, false
-		}
-		// 计划判据取视图**发布时**按账号预计算的 planKey（与 baseURL/fingerprint
-		// 同源的那份逐账号事实），不在每次预留尝试里现算：planKeyOf 要做规范序
-		// 摘要（排序拷贝 + 多次 sha256），现算会给热路径加十余次分配。缺席
-		// （账号不在视图/静态面缺失）⇒ 拒绝，与旧指针比较的缺席语义等价。
-		fact, ok := facts[c.AccountID]
-		if !ok || fact.planKey != c.PlanKey || av.tpl == nil {
+		if av == nil || av.tpl == nil {
 			rejected |= RejectStale
 			return c, false
 		}
@@ -322,34 +383,48 @@ func (s *Scheduler) reserveOnView(plan *AttemptPlan, v *RoutingView, scan *reser
 			rejected |= RejectSupplier
 			return c, false
 		}
+		// A previous dispatch may have lost its permit between two identical
+		// planKeys (I changed and then reverted). Recheck the actual lease,
+		// not the locator's older leaf, before reporting any capacity miss.
+		if scan != nil && scan.previous && (plan.reserved == nil || plan.reserved.lease.acc.permit != a.permit) {
+			rejected |= RejectStale
+			return c, false
+		}
+		if !a.reservationOpen() {
+			rejected |= RejectStale
+			return c, false
+		}
 		limit := int64(av.acc.MaxConcurrency)
 		share := int64(concShare(int(limit), instances))
-		// Ordinary failover skips a CAS loser. First admission retries once,
-		// then checks capacity one last time: a lost CAS alone is not proof.
-		for tries := 0; ; tries++ {
-			cur := a.runtime.concurrency.Load()
-			full := cur >= share && (cur >= limit || !concAllows(cluster, av.acc.ID, limit, cur+1))
-			if full || tries == 2 {
-				if origin.Due() { // A review candidate never arms a capacity wait.
-					rejected |= RejectHealth
-					return c, false
-				}
-				rejected |= RejectBusy
-				if first != nil {
-					first.noteMiss(plan, a.runtime, av.acc.ID, int(limit), full)
-				}
-				return c, false
-			}
-			if a.runtime.concurrency.CompareAndSwap(cur, cur+1) {
-				break
-			}
-			if first == nil {
-				rejected |= RejectBusy
-				return c, false
-			}
+		resource := a.capacity
+		hinted, miss := a.tryCapacity(resource.concurrency.Load(), limit, share, cluster, plan, first, origin)
+		if miss != 0 {
+			rejected |= miss
+			return c, false
 		}
-		if s.reserveHook != nil {
-			s.reserveHook()
+		retrying := hinted || first != nil && first.Watch != nil && first.Watch.Watching(&resource.availability.Signal)
+		if retrying {
+			resource.availability.BeginRetry(&resource.concurrency, hinted)
+		}
+		if a.member != nil {
+			a.member.Retain()
+		}
+		accepted := s.confirmReservation(v, plan, a)
+		if !accepted && a.member != nil {
+			a.member.Release()
+		}
+		if retrying {
+			first.finishRetry(resource, hinted, accepted)
+		}
+		if !accepted {
+			if !retrying {
+				resource.availability.Rollback(&resource.concurrency)
+			}
+			rejected |= RejectStale
+			return c, false
+		}
+		if first != nil && (hinted || first.Watch != nil || first.Grant != nil) {
+			first.Reserved = &resource.availability.Signal
 		}
 		// 使用时刻的观测写：独立原子字上一次 Store（0 alloc）。它不是 accState
 		// 的一部分——写 state 要 copy-modify-CAS，复制品取地址（`&next`）逃逸，
