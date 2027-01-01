@@ -300,7 +300,7 @@ func TestAccountAndGroup(t *testing.T) {
 	tr.pool.ExpectQuery(q(`INSERT INTO "accounts"`)).
 		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
 			pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(),
-			json.RawMessage(`[]`), pgxmock.AnyArg()).
+			json.RawMessage(`[]`), false, pgxmock.AnyArg()).
 		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(int64(2)))
 	tr.pool.ExpectCommit()
 

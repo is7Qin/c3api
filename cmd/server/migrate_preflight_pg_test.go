@@ -37,7 +37,7 @@ import (
 func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 	ctx := context.Background()
 
-	// 模板库是 head 形状（27）：先把 0027（收银台截止时间）、0026（流式观测）、0025（账号出口）、0024（契约步）、
+	// 模板库是 head 形状（28）：先把 0028（账号重新接入）、0027（收银台截止时间）、0026（流式观测）、0025（账号出口）、0024（契约步）、
 	// 0023（订阅四表 + orders 四列）、0022（钱包部分索引）与组织面五条
 	// expand（0021…0017）回滚掉，再回滚 0016，得到「0016 还没应用」的现场（数据为空，
 	// 单位往返的正确性由 internal/db/migrate 的 money_unit_scale_pg_test 证明）。
@@ -47,7 +47,7 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		db, err := sql.Open("pgx", dsn)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		for _, want := range []int64{27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17} {
+		for _, want := range []int64{28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17} {
 			rolled, err := migrate.Down(ctx, db, migrate.DownOptions{AllowDestructive: true})
 			require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 			require.Len(t, rolled.Rolled, 1)
@@ -101,7 +101,8 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 		require.True(t, ledgerHasVersion(t, db, 24), "0024 也落地")
 		require.True(t, ledgerHasVersion(t, db, 25), "0025 也落地")
 		require.True(t, ledgerHasVersion(t, db, 26), "0026 也落地")
-		require.True(t, ledgerHasVersion(t, db, 27), "一路升到 head（0027 也落地）")
+		require.True(t, ledgerHasVersion(t, db, 27), "0027 也落地")
+		require.True(t, ledgerHasVersion(t, db, 28), "一路升到 head（0028 也落地）")
 	})
 
 	t.Run("expired heartbeat does not block", func(t *testing.T) {
@@ -145,9 +146,20 @@ func TestMigrateUpRefusesLiveMembersPG(t *testing.T) {
 }
 
 func TestAccountEgressMigrationPreflightPG(t *testing.T) {
+	testAccountMigrationPreflight(t, 25)
+}
+
+func TestAccountReentryMigrationPreflightPG(t *testing.T) {
+	require.Equal(t, []int64{16, 25, 28}, migrate.NeedsZeroInstances())
+	testAccountMigrationPreflight(t, 28)
+}
+
+// 各测一步，避免其它停机迁移遮蔽漏检。
+func testAccountMigrationPreflight(t *testing.T, version int64) {
+	t.Helper()
 	ctx := t.Context()
 	db, dsn := openProbeDBWithDSN(t)
-	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: 24, AllowContract: true})
+	_, err := migrate.Up(ctx, db, migrate.UpOptions{Target: version - 1, AllowContract: true})
 	require.NoError(t, err)
 	mr, client := newPreflightRedis(t)
 	// discovery 只取活跃下界；固定远期 score 让这条心跳不会在用例中途失效。
@@ -156,19 +168,20 @@ func TestAccountEgressMigrationPreflightPG(t *testing.T) {
 		DB:    config.DBConfig{DSN: dsn, MaxConns: 4},
 		Redis: config.RedisConfig{Addr: mr.Addr()},
 	}
-	require.NoError(t, exclusiveUpPreflight(ctx, cfg, db, migrateOptions{Command: migrateCmdUp, Target: 24}))
-	require.NotZero(t, runMigrate(cfg, migrateOptions{Command: migrateCmdUp}))
-	require.False(t, ledgerHasVersion(t, db, 25), "有旧实例时不得应用 0025")
+	require.NoError(t, exclusiveUpPreflight(ctx, cfg, db, migrateOptions{Command: migrateCmdUp, Target: version - 1}))
+	opt := migrateOptions{Command: migrateCmdUp, Target: version}
+	require.NotZero(t, runMigrate(cfg, opt))
+	require.False(t, ledgerHasVersion(t, db, version), "有旧实例时不得应用 %04d", version)
 	require.NoError(t, client.ZRem(ctx, discovery.MembersKey, "old-pod").Err())
 	_, err = db.ExecContext(ctx, `INSERT INTO public.settings (key, type, value, updated_at)
 		VALUES ('default_user_balance', 'number', 'invalid', '2026-08-01')`)
 	require.NoError(t, err)
 	out := captureStdout(t, func() {
-		require.Zero(t, runMigrate(cfg, migrateOptions{Command: migrateCmdUp}))
+		require.Zero(t, runMigrate(cfg, opt))
 	})
 	require.NotContains(t, out, "default_user_balance", "只有 0016 待应用时才检查金额设置")
 	require.NotContains(t, out, "money-unit")
-	require.True(t, ledgerHasVersion(t, db, 25))
+	require.True(t, ledgerHasVersion(t, db, version))
 }
 
 // TestPreflightFlagGates 钉住新 flag 的闸门位置：只有 up 认 `-allow-live-members`。

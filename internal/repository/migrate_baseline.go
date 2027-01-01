@@ -56,6 +56,7 @@ func PostBaselineColumns() []PostBaselineColumn {
 		{Table: account.Table, Column: "additional_proxy_ids"},
 		{Table: account.Table, Column: "bps_auth_epoch"},
 		{Table: order.Table, Column: order.FieldCheckoutExpiresAt},
+		{Table: account.Table, Column: account.FieldQuotaUnblockedAtDelete}, // 0028_account_reentry
 	}
 }
 

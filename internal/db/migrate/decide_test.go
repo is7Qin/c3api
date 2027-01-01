@@ -90,8 +90,8 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 	head, _ := Head()
 	require.LessOrEqual(t, RequiredVersion, head,
 		"RequiredVersion 不能超过本二进制的迁移 head：否则二进制要求一个它自己都建不出来的版本")
-	// 理由都写在这里，是因为水位是**累积**的：升到 27 的二进制同时需要 2..27。
-	require.Equal(t, int64(27), RequiredVersion,
+	// 理由都写在这里，是因为水位是**累积**的：升到 28 的二进制同时需要 2..28。
+	require.Equal(t, int64(28), RequiredVersion,
 		"0002 把导入幂等键按凭据类型收窄（Codex/BPS 同一上游账号可并存）；"+
 			"0003 = attempt_logs 写路径 + err_logs.attempt_ordinal，缺了是 42P01/42703；"+
 			"0004 = template_exts.request_patch（ent client 恒带该列，head<4 的库读 template_ext 会 42703）；"+
@@ -152,6 +152,7 @@ func TestRequiredVersionIsTheBaseline(t *testing.T) {
 			"0025 = accounts.additional_proxy_ids 与 bps_auth_epoch（ent 读取账号即依赖两列；旧实例不识别多出口与独立凭据代际）。"+
 			"0026 = err_logs 三列流式观测（ent 错误明细查询即读三列，缺列报 42703）。"+
 			"0027 = orders.checkout_expires_at（ent 与订阅订单查询都依赖此列）。"+
+			"0028 = accounts.quota_unblocked_at_delete 与 account_set_watermark（账号删除与全集装载依赖）。"+
 			"（迁移号全局串行：同一个 version 在 ledger 里只能对应一种 schema 变更，"+
 			"所以在多个分支并行加迁移时，后落地的一条必须让位到下一个号）")
 }
@@ -175,11 +176,11 @@ func TestNeedsZeroInstances(t *testing.T) {
 		require.Equal(t, PhaseExpand, m.Phase,
 			"%04d 是停机清单里的迁移，阶段必须是 expand（contract 的闸门是 -allow-contract）", v)
 	}
-	// 0016 涉及金额单位；0025 不允许旧实例按单出口语义继续读写。
-	require.Equal(t, []int64{16, 25}, NeedsZeroInstances())
+	// 0016 涉及金额单位；0025 禁止旧实例只用首出口，0028 禁止旧实例原地复活。
+	require.Equal(t, []int64{16, 25, 28}, NeedsZeroInstances())
 
 	// 拷贝语义：调用方改返回值不得影响内部清单（preflight 每次部署都会读它）。
 	got := NeedsZeroInstances()
 	got[0] = 999
-	require.Equal(t, []int64{16, 25}, NeedsZeroInstances(), "NeedsZeroInstances 必须返回拷贝")
+	require.Equal(t, []int64{16, 25, 28}, NeedsZeroInstances(), "NeedsZeroInstances 必须返回拷贝")
 }

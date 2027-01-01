@@ -58,6 +58,8 @@ const (
 	FieldAdditionalProxyIds = "additional_proxy_ids"
 	// FieldBpsAuthEpoch holds the string denoting the bps_auth_epoch field in the database.
 	FieldBpsAuthEpoch = "bps_auth_epoch"
+	// FieldQuotaUnblockedAtDelete holds the string denoting the quota_unblocked_at_delete field in the database.
+	FieldQuotaUnblockedAtDelete = "quota_unblocked_at_delete"
 	// EdgeTemplate holds the string denoting the template edge name in mutations.
 	EdgeTemplate = "template"
 	// EdgeGroups holds the string denoting the groups edge name in mutations.
@@ -112,6 +114,7 @@ var Columns = []string{
 	FieldCreatedAt,
 	FieldAdditionalProxyIds,
 	FieldBpsAuthEpoch,
+	FieldQuotaUnblockedAtDelete,
 }
 
 var (
@@ -151,6 +154,8 @@ var (
 	DefaultCreatedAt func() time.Time
 	// DefaultAdditionalProxyIds holds the default value on creation for the "additional_proxy_ids" field.
 	DefaultAdditionalProxyIds []int64
+	// DefaultQuotaUnblockedAtDelete holds the default value on creation for the "quota_unblocked_at_delete" field.
+	DefaultQuotaUnblockedAtDelete bool
 )
 
 // OrderOption defines the ordering options for the Account queries.
@@ -264,6 +269,11 @@ func ByCreatedAt(opts ...sql.OrderTermOption) OrderOption {
 // ByBpsAuthEpoch orders the results by the bps_auth_epoch field.
 func ByBpsAuthEpoch(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldBpsAuthEpoch, opts...).ToFunc()
+}
+
+// ByQuotaUnblockedAtDelete orders the results by the quota_unblocked_at_delete field.
+func ByQuotaUnblockedAtDelete(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldQuotaUnblockedAtDelete, opts...).ToFunc()
 }
 
 // ByTemplateField orders the results by template field.

@@ -59,6 +59,8 @@ func (Account) Fields() []ent.Field {
 		// 0025_account_egress：只存第 2..N 项；BPS 持久凭据代际为 NULL 时沿用 K。
 		field.JSON("additional_proxy_ids", []int64{}).Default([]int64{}),
 		field.Int64("bps_auth_epoch").Optional().Nillable(),
+		// 0028_account_reentry：仅删除时记录；旧墓碑没有额度放行证明。
+		field.Bool("quota_unblocked_at_delete").Default(false),
 	}
 }
 
