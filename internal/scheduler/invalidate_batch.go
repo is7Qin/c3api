@@ -205,6 +205,14 @@ func (s *Scheduler) invalidateGroupsLocked(ids []int64, reclaim *poolReclaim) {
 		delete(pools.Pools, id)
 	}
 	identitypool.CollectRetiredPools(prevPools, pools, reclaim.retireSink())
+	// 邻组可被多次修补或直接载入覆盖，只为最后留下的私有副本派生路由。
+	// m 是浅拷贝，不写旧根；直接载入的 routes（包括非 nil 空集）已完整。
+	for _, gid := range scope {
+		gs := m[gid]
+		if gs != nil && gs.routes == nil && (base == nil || gs != base.groups[gid]) {
+			gs.routes = buildRoutes(gs.accounts)
+		}
+	}
 	// 账号配置快照：以全量装载的全集为基线，用折叠后的工作根（byID）覆盖本次触达的
 	// 账号。从组里移除账号不是账号移除——它仍在全集里，资源保留；真正的删除由下一次
 	// 全量装载的全集差分发现（§3.3b-4）。
@@ -341,11 +349,10 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 					repl[i] = nl
 				}
 			}
-			m[og] = &groupSnapshot{accounts: repl, routes: buildRoutes(repl)}
+			m[og] = &groupSnapshot{accounts: repl}
 		}
 	}
-	// 新实例替换 byID + 其它组引用（多组账号：旧实例在其它组路由中的位置换成
-	// 新实例并重建该组路由——共享实例纪律；单组账号 otherGids 为空，零开销）。
+	// 新实例同步替换 byID 与其它组成员引用；邻组路由留到整批折叠后再建。
 	// 其它组引用替换同禁嵌套扫描——每其它组先建 账号ID→位置 索引
 	// （O(该组大小)），替换 O(1)，总量 O(受影响组账号和)。
 	type ogRef struct {
@@ -396,7 +403,7 @@ func (s *Scheduler) invalidateOneIntoLocked(ctx context.Context, m map[int64]*gr
 				repl[i] = ns
 			}
 		}
-		m[og] = &groupSnapshot{accounts: repl, routes: buildRoutes(repl)}
+		m[og] = &groupSnapshot{accounts: repl}
 	}
 	// codex 槽位池与静态叶**同一发布点**：组级重载同样按新 byID 重建注册表
 	// （P0-3）——否则调高 max_concurrency / 新增账号的窗口内门禁上限已变新而池
