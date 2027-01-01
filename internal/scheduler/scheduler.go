@@ -520,18 +520,13 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim, samp
 	receivers := s.acceptDispatch(sv, all, quotaBefore, dispatch)
 	statuses.apply(byID)
 	if s.latch != nil {
-		for id, as := range byID {
-			av := as.static.Load()
-			if av == nil || !as.permit.open() {
-				continue
-			}
-			fp, err := candidateFingerprint(&av.acc)
-			if err != nil {
+		for id, f := range sv.facts {
+			if f.fingerprint == "" || !f.account.permit.open() {
 				continue
 			}
 			// 指纹变更 = 新候选人 ⇒ 清旧锁存。K 变更**无需**写侧动作：读侧
 			// IsLatched 比 (指纹, K)，旧代际条目天然不匹配。
-			s.latch.ClearIfFingerprintChanged(id, fp)
+			s.latch.ClearIfFingerprintChanged(id, f.fingerprint)
 		}
 		// Bound accounts are cleared on actual departure in acceptDispatch,
 		// not on losing the last route or a partial loader's missing row.

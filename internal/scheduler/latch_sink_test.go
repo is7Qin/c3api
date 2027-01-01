@@ -3,6 +3,7 @@ package scheduler
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"testing"
 	"time"
@@ -152,6 +153,108 @@ func TestLatchFingerprintAndRemoveReaddFence(t *testing.T) {
 	sel, err := s.Select(10, domain.FormatOpenAIChat, "m")
 	require.NoError(t, err)
 	sel.Handle.Release()
+}
+
+func TestReentryFreezeLatch(t *testing.T) {
+	t.Run("missing identity, weaker permit and same identity keep stored tuples", func(t *testing.T) {
+		plain := acc(1, tpl(1, domain.FormatOpenAIChat, nil), 1)
+		codex := codexAcc(2, domain.FormatOpenAIResponses, "m", 1, "original")
+		codex.IdentityRevision = 2
+		same := acc(3, plain.Template, 1)
+		rows := []*domain.Account{plain, codex, same}
+		m := newMemLoader(map[int64][]*domain.Account{10: rows})
+		s, ls, _ := newSchedWithLatch(t, m)
+		before := s.View()
+		for _, a := range rows {
+			require.True(t, ls.TryAcquire(a.ID, currentFingerprint(t, s, a.ID), a.IdentityRevision))
+		}
+		stored := ls.Snapshot()
+		bad, weak, advanced := *plain, *codex, *same
+		bad.BaseURL = new("://invalid")
+		weak.IdentityRevision--
+		weak.Ext = codexExt("replacement")
+		advanced.IdentityRevision++
+		m.set(10, []*domain.Account{&bad, &weak, &advanced})
+		require.NoError(t, s.reload(t.Context()))
+		next := s.publisher.pending
+		require.True(t, s.View() == before && s.IsLatched(3))
+		require.True(t, next.facts[1].fingerprint == "" && next.byID[1].permit.open())
+		fp := next.facts[2].fingerprint
+		require.Equal(t, weak.IdentityRevision, next.facts[2].revision)
+		require.True(t, fp != "" && fp != currentFingerprint(t, s, 2) && !next.byID[2].permit.open())
+		require.Equal(t, advanced.IdentityRevision, next.facts[3].revision)
+		require.True(t, next.facts[3].fingerprint == currentFingerprint(t, s, 3) && next.byID[3].permit.open())
+		require.True(t, maps.Equal(stored, ls.Snapshot()))
+		s.compileOnce()
+		require.True(t, s.View().static == next)
+		require.False(t, s.IsLatched(3), "only the read fence changes with K")
+		require.True(t, maps.Equal(stored, ls.Snapshot()))
+	})
+
+	for _, order := range []string{"reuse", "acquire first", "reload first", "together"} {
+		t.Run(order, func(t *testing.T) {
+			ctx := t.Context()
+			a := codexAcc(1, domain.FormatOpenAIResponses, "m", 1, "original")
+			m := newMemLoader(map[int64][]*domain.Account{10: {a}})
+			s, ls, _ := newSchedWithLatch(t, m)
+			before := s.View()
+			old := currentFingerprint(t, s, 1)
+			middle := *a
+			middle.Ext = codexExt("pending")
+			m.set(10, []*domain.Account{&middle})
+			require.NoError(t, s.reload(ctx))
+			pending := s.publisher.pending
+			mid := pending.facts[1].fingerprint
+			require.True(t, s.View() == before && mid != "" && mid != old)
+			require.True(t, ls.TryAcquire(1, old, a.IdentityRevision))
+			require.True(t, s.IsLatched(1))
+			if order == "reuse" {
+				require.NoError(t, s.reload(ctx))
+				require.True(t, s.View() == before && s.publisher.pending.byID[1] == pending.byID[1])
+				require.Zero(t, len(ls.Snapshot()), "a reused leaf still needs a fresh check")
+				return
+			}
+
+			target := *a
+			target.Ext = codexExt("target")
+			fp, err := candidateFingerprint(&target)
+			require.True(t, err == nil && fp != "" && fp != old && fp != mid)
+			m.set(10, []*domain.Account{&target})
+			acquire := func() bool { return ls.TryAcquire(1, fp, target.IdentityRevision) }
+			switch order {
+			case "acquire first":
+				require.True(t, acquire())
+				require.NoError(t, s.reload(ctx))
+			case "reload first":
+				require.NoError(t, s.reload(ctx))
+				require.Zero(t, len(ls.Snapshot()))
+				require.True(t, acquire())
+			case "together":
+				var start, workers sync.WaitGroup
+				var acquired bool
+				var loadErr error
+				start.Add(2)
+				workers.Go(func() { start.Done(); start.Wait(); acquired = acquire() })
+				workers.Go(func() { start.Done(); start.Wait(); loadErr = s.reload(ctx) })
+				done := make(chan struct{})
+				go func() { workers.Wait(); close(done) }()
+				select {
+				case <-done:
+					require.NoError(t, loadErr)
+					require.True(t, acquired)
+				case <-time.After(5 * time.Second):
+					t.Fatal("reload and acquire did not finish")
+				}
+			}
+			next := s.publisher.pending
+			require.True(t, s.View() == before && next.facts[1].fingerprint == fp && next.byID[1].permit.open())
+			require.True(t, ls.Snapshot()[latch.LatchKey{AccountID: 1, Fingerprint: fp, IdentityRevision: target.IdentityRevision}])
+			require.False(t, s.IsLatched(1))
+			s.compileOnce()
+			require.True(t, s.View().static == next && s.IsLatched(1))
+			require.Equal(t, next.Generation(), s.View().DecisionView().Generation())
+		})
+	}
 }
 
 func TestLatchSinkProbeAndEffectiveStateWithLatch(t *testing.T) {

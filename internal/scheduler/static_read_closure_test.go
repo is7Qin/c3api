@@ -548,8 +548,8 @@ func snapChain(e ast.Expr) (root string, parts []string, ok bool) {
 //
 // 登记面（缺一个就是一条绕过）：
 //   - 具名参数/接收者：`*snapshotStatic`、`snapshotStatic`；
-//   - `X := <recv>.static.Load()`、`X := &snapshotStatic{…}`；
-//   - **整拷贝**：`x := av`、`m := *av`（选择器链为空且右值解析到某个根）。
+//   - `<recv>.static.Load()`、`&snapshotStatic{…}` 的直接绑定（等长赋值逐位识别，不猜多返回）；
+//   - **单赋值整拷贝**：`x := av`、`m := *av`（选择器链为空且右值解析到某个根）。
 //
 // 局部闭包的形参**不在这里**登记：它不是函数级事实而是**作用域级**事实（内层同名形参
 // 会遮蔽外层变量），放在这里会让整段函数体按内层类型解释。闭包形参见 snapPaths 的
@@ -577,21 +577,23 @@ func snapRoots(fn *ast.FuncDecl) map[string]string {
 	}
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+		if !ok || len(as.Lhs) != len(as.Rhs) {
 			return true
 		}
-		lhs, ok := as.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		if snapStaticLoadCall(as.Rhs[0]) || snapComposite(as.Rhs[0]) {
-			roots[lhs.Name] = snapRootAlias
-			return true
-		}
-		// 整拷贝：`x := av` / `m := *av` —— 链为空但右值就是某个根。
-		if r, parts, ok := snapChain(as.Rhs[0]); ok && len(parts) == 0 {
-			if prefix := roots[r]; prefix != "" {
-				roots[lhs.Name] = prefix
+		for i, rhs := range as.Rhs {
+			lhs, ok := as.Lhs[i].(*ast.Ident)
+			if !ok || lhs.Name == "_" {
+				continue
+			}
+			if snapStaticLoadCall(rhs) || snapComposite(rhs) {
+				roots[lhs.Name] = snapRootAlias
+				continue
+			}
+			// 多赋值不追整拷贝：右值不能引用同句刚登记的左值根。
+			if len(as.Rhs) == 1 {
+				if r, parts, ok := snapChain(rhs); ok && len(parts) == 0 && roots[r] != "" {
+					roots[lhs.Name] = roots[r]
+				}
 			}
 		}
 		return true
@@ -923,6 +925,37 @@ func TestProxyMaterialGateRejectsConsumptionTimeRead(t *testing.T) {
 	m := av
 	_ = m.acc.Proxy
 	_ = m.acc.Enabled`)
+	})
+
+	t.Run("多赋值的两个静态根分别拦截", func(t *testing.T) {
+		rejects(t, `
+	var a, b accountSnapshot
+	left, right := a.static.Load(), b.static.Load()
+	_ = left.acc.ProxyID
+	_ = right.acc.Enabled`, "$S.acc.ProxyID", "$S.acc.Enabled")
+	})
+
+	t.Run("多赋值右侧的 left 仍是外层普通值", func(t *testing.T) {
+		reads := proxyMaterialReadsOf(t, `
+	var a accountSnapshot
+	var left struct{ acc domain.Account }
+	{
+		left, right := a.static.Load(), left
+		_ = left.acc.ProxyID
+		_ = right.acc.Enabled
+	}`)
+		require.False(t, reads["$S.acc.Enabled"]["injected"])
+		got := proxyMaterialUnregisteredReaders(reads)
+		require.Len(t, got, 1)
+		require.Contains(t, got[0], "$S.acc.ProxyID")
+	})
+
+	t.Run("跳过空标识符和下标不漏同句构造根", func(t *testing.T) {
+		rejects(t, `
+	var slots [1]*snapshotStatic
+	var right *snapshotStatic
+	_, slots[0], right = 0, nil, &snapshotStatic{}
+	_ = right.acc.Enabled`, "$S.acc.Enabled")
 	})
 
 	t.Run("对照：读非原料字段不报", func(t *testing.T) {
