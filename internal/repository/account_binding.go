@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 
@@ -226,11 +227,17 @@ func (r *Repository) CreateBoundAccount(ctx context.Context, initial *domain.Acc
 		return nil, err
 	}
 	if groupID != nil {
-		if err := r.lockBindingGroup(ctx, *groupID); err != nil {
+		gid := *groupID
+		if err := r.lockBindingGroup(ctx, gid); err != nil {
 			return nil, err
 		}
-		if err := setAccountGroupsLocked(ctx, r.Client, created.ID, []int64{*groupID}); err != nil {
+		// This transaction created the parent. Insert its first edge without rewriting it.
+		var result sql.Result
+		if err := r.driver.Exec(ctx, `INSERT INTO account_groups (account_id,group_id) VALUES ($1,$2)`, []any{created.ID, gid}, &result); err != nil {
 			return nil, err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return nil, errors.New("initial account membership write failed")
 		}
 	}
 	if previous != nil {

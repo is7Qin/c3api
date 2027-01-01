@@ -66,7 +66,8 @@ func TestReentryBindingPG(t *testing.T) {
 				require.NoError(t, err)
 				const mail, subject = "account@example.com", "subject"
 				dev, siwc := &fakeBPSLoginProvider{}, &fakeSIWCProvider{}
-				svc := New(Deps{Store: r, Invalidate: NopInvalidator{}, EmailCodeStore: testEmailCodes, CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc})
+				pub := &notifyRecorder{}
+				svc := New(Deps{Store: r, Invalidate: NopInvalidator{}, Publisher: pub, EmailCodeStore: testEmailCodes, CodexLogin: dev, BPSLogin: dev, SIWCLogin: siwc})
 				add := func(tpl int64, group *int64, value string, cfg domain.CodexImportConfig, maxConc *int, imported bool) (int64, int64) {
 					t.Helper()
 					var id int64
@@ -106,6 +107,7 @@ func TestReentryBindingPG(t *testing.T) {
 					return a, b
 				}
 				a, b := add(first, &g.ID, "initial", domain.CodexImportConfig{ProxyID: &left}, new(9), true)
+				require.Equal(t, []notify.Change{{Groups: []int64{g.ID}, SupplierView: supplier}}, pub.changes)
 				require.Positive(t, b)
 				_, err = pool.Exec(ctx, `UPDATE account_exts SET codex_identity = codex_identity || '{"extra":{"kept":true}}'::jsonb WHERE id=$1`, b)
 				require.NoError(t, err)
@@ -132,7 +134,9 @@ func TestReentryBindingPG(t *testing.T) {
 					if generation == 1 {
 						cfg, group, limit = domain.CodexImportConfig{}, nil, nil
 					}
+					pub.changes = nil
 					freshID, nextB := add(second, group, value, cfg, limit, true)
+					require.Equal(t, []notify.Change{{Templates: true, SupplierView: supplier}}, pub.changes)
 					require.NotEqual(t, a, freshID)
 					require.Equal(t, b, nextB)
 					require.Equal(t, mark+1, readWatermark(t, pool))
@@ -295,7 +299,7 @@ func TestReentryBindingMixedGroupPG(t *testing.T) {
 func TestReentryGrantLostPG(t *testing.T) {
 	for _, typ := range []credential.Type{credential.TypeCodexOAuth, credential.TypeBPS, credential.TypeSIWC} {
 		for _, supplier := range []bool{false, true} {
-			for _, target := range []string{"template", "group", "type", "proxy", "storage"} {
+			for _, target := range []string{"template", "group", "type", "proxy", "storage", "missing edge"} {
 				t.Run(fmt.Sprintf("%s/supplier=%t/%s", typ, supplier, target), func(t *testing.T) {
 					pool := pgtest.OpenPool(t, pgtest.Clone(t))
 					seed, r := codexImportOnPool(t, pool)
@@ -325,6 +329,9 @@ func TestReentryGrantLostPG(t *testing.T) {
 							_, err = pool.Exec(ctx, `UPDATE templates SET credential_type='codex-pat' WHERE id=$1`, tpl)
 						case "storage":
 							_, err = pool.Exec(ctx, `ALTER TABLE groups RENAME TO unavailable_groups`)
+						case "missing edge":
+							_, err = pool.Exec(ctx, `CREATE FUNCTION skip_edge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+								CREATE TRIGGER skip_edge BEFORE INSERT ON account_groups FOR EACH ROW EXECUTE FUNCTION skip_edge()`)
 						}
 						require.NoError(t, err)
 					}}
@@ -343,8 +350,9 @@ func TestReentryGrantLostPG(t *testing.T) {
 					require.Error(t, err)
 					w := httptest.NewRecorder()
 					httpface.WriteServiceErr(w, err)
-					if target == "storage" {
+					if target == "storage" || target == "missing edge" {
 						require.Equal(t, 500, w.Code)
+						require.JSONEq(t, `{"error":"internal error"}`, w.Body.String())
 						require.NotContains(t, w.Body.String(), "groups")
 					} else {
 						require.Equal(t, 409, w.Code)
@@ -693,6 +701,13 @@ func TestReentryBindingConflictsPG(t *testing.T) {
 			require.Equal(t, 1, store.reads)
 			require.Len(t, res.Failed, 1)
 			require.NotContains(t, res.Failed[0].Error, "reject_")
+			if mutation == "membership" || mutation == "watermark" || mutation == "overflow" {
+				require.Equal(t, "账号写入失败", res.Failed[0].Error)
+				var rolledBack bool
+				require.NoError(t, pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM account_groups) AND
+					EXISTS(SELECT FROM account_exts WHERE id=$1 AND account_id=$2)`, b.BindingID, b.AccountID).Scan(&rolledBack))
+				require.True(t, rolledBack)
+			}
 			require.Zero(t, res.Updated+res.Imported)
 			after, err := r.GetAccount(ctx, b.AccountID)
 			require.NoError(t, err)

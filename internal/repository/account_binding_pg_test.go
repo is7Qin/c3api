@@ -87,6 +87,147 @@ func TestReentryBindingCommandPG(t *testing.T) {
 	require.Zero(t, material.AccountID)
 }
 
+func TestReentryInitialGroupPG(t *testing.T) {
+	for _, path := range []string{"create", "transfer"} {
+		for _, mode := range []string{"ungrouped", "grouped", "duplicate", "zero"} {
+			t.Run(path+"/"+mode, func(t *testing.T) {
+				r, db := newPGReposShared(t), pgSharedPool(t)
+				owner := seedSupplierUser(t, r, "owner@example.com").ID
+				ctx := domain.WithAccountScope(t.Context(), domain.SupplierAccountScope(owner))
+				tpl := seedPGTemplateOfType(t, r, "pat", credential.TypeCodexPAT)
+				proxy := seedPGProxyOwned(t, r, owner, "private")
+				legacy, target := seedPGGroup(t, r, "legacy"), seedPGGroup(t, r, "target")
+				initial := &domain.Account{Name: "fresh", TemplateID: tpl.ID, MaxConcurrency: 11, SupplierUserID: owner,
+					ProxyID: &proxy, UpstreamCostMultiplierBp: new(7200)}
+				const email, subject = "item@example.com", "item"
+				material := &domain.AccountExt{CredentialType: credential.TypeCodexPAT,
+					CodexEmail: new(email), CodexAccountID: new(subject), CodexPATKey: new("after")}
+				var previous *repository.AccountBinding
+				if path == "transfer" {
+					old := seedOwnedAccount(t, r, tpl.ID, owner, "old")
+					seedCodexKeyExtPG(t, r, old.ID, email, subject, "before")
+					require.NoError(t, r.SetAccountGroups(ctx, old.ID, []int64{legacy.ID}))
+					seedReentryTombstone(t, r, old.ID)
+					var err error
+					previous, err = r.FindAccountExtByCodexKey(ctx, email, subject, material.CredentialType)
+					require.NoError(t, err)
+				} else {
+					material.CodexIdentity = &domain.CodexIdentity{InstallationID: "first"}
+				}
+				gid := &target.ID
+				if mode == "ungrouped" {
+					gid = nil
+				}
+				switch mode {
+				case "duplicate":
+					// Seed the conflicting edge in this transaction, before membership is written.
+					pgExec(t, db, `CREATE FUNCTION prefill_edge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+						INSERT INTO account_groups(account_id,group_id) SELECT NEW.id,id FROM groups WHERE name='target';
+						RETURN NEW; END $$;
+						CREATE TRIGGER prefill AFTER INSERT ON accounts FOR EACH ROW EXECUTE FUNCTION prefill_edge()`)
+				case "zero":
+					pgExec(t, db, `CREATE FUNCTION skip_edge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+						CREATE TRIGGER skip_edge BEFORE INSERT ON account_groups FOR EACH ROW EXECUTE FUNCTION skip_edge()`)
+				default:
+					// A transfer may update the tombstone, never the just-inserted live parent.
+					pgExec(t, db, `CREATE FUNCTION reject_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+						RAISE EXCEPTION 'second write to new parent'; END $$;
+						CREATE TRIGGER no_rewrite BEFORE UPDATE ON accounts FOR EACH ROW WHEN (OLD.deleted_at IS NULL)
+						EXECUTE FUNCTION reject_rewrite()`)
+				}
+				mark := pgCount(t, db, setMarkSQL)
+				var created *domain.Account
+				err := r.WithAccountTx(ctx, func(tx repository.TxStore) error {
+					var err error
+					created, err = tx.CreateBoundAccount(ctx, initial, material, gid, previous)
+					return err
+				})
+				if mode == "duplicate" || mode == "zero" {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, repository.ErrConflict)
+					require.Nil(t, created)
+					if mode == "duplicate" {
+						require.True(t, repository.IsUniqueViolation(err))
+					}
+					require.Equal(t, mark, pgCount(t, db, setMarkSQL))
+					require.Zero(t, pgCount(t, db, `SELECT count(*) FROM accounts WHERE deleted_at IS NULL`))
+					require.Zero(t, pgCount(t, db, `SELECT count(*) FROM account_groups WHERE group_id=$1`, target.ID))
+					if previous == nil {
+						require.Zero(t, pgCount(t, db, `SELECT count(*) FROM account_exts`))
+					} else {
+						require.Equal(t, int64(1), pgCount(t, db, `SELECT count(*) FROM account_exts WHERE id=$1 AND account_id=$2 AND codex_pat_key='before'`, previous.BindingID, previous.AccountID))
+						require.Equal(t, legacy.ID, pgCount(t, db, `SELECT group_id FROM account_groups WHERE account_id=$1`, previous.AccountID))
+					}
+					return
+				}
+				require.NoError(t, err)
+				require.Positive(t, created.ID)
+				stored, err := r.GetAccount(ctx, created.ID)
+				require.NoError(t, err)
+				require.Equal(t, created.CreatedAt.UnixMicro(), stored.CreatedAt.UnixMicro())
+				require.Equal(t, created.UpdatedAt.UnixMicro(), stored.UpdatedAt.UnixMicro())
+				for _, a := range []*domain.Account{created, stored} {
+					require.Nil(t, a.DeletedAt)
+					require.Equal(t, []int64{1, 1, 1}, []int64{a.LifecycleRevision, a.IdentityRevision, a.FailureEpoch})
+					require.Equal(t, owner, a.SupplierUserID)
+					require.Equal(t, []int64{proxy}, a.ProxyIDs())
+					require.Equal(t, proxy, a.Proxy.ID)
+					require.Equal(t, 7200, *a.UpstreamCostMultiplierBp)
+				}
+				require.Equal(t, int64(1), pgCount(t, db, `SELECT count(*) FROM account_exts`))
+				binding := pgCount(t, db, `SELECT id FROM account_exts WHERE account_id=$1 AND codex_pat_key='after'`, created.ID)
+				require.Positive(t, binding)
+				if previous != nil {
+					require.NotEqual(t, previous.AccountID, created.ID)
+					require.Equal(t, previous.BindingID, binding)
+					mark++
+				}
+				require.Equal(t, mark, pgCount(t, db, setMarkSQL))
+				if gid == nil {
+					require.Zero(t, pgCount(t, db, `SELECT count(*) FROM account_groups`))
+				} else {
+					require.Equal(t, int64(1), pgCount(t, db, `SELECT count(*) FROM account_groups`))
+					require.Equal(t, target.ID, pgCount(t, db, `SELECT group_id FROM account_groups WHERE account_id=$1`, created.ID))
+				}
+			})
+		}
+	}
+}
+
+func TestReentryInitialGroupDeleteRacePG(t *testing.T) {
+	for _, order := range []string{"delete_first", "transfer_first"} {
+		t.Run(order, func(t *testing.T) {
+			r, db := newPGReposShared(t), pgSharedPool(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			a, material := seedCodexAccountWithExt(t, r, "old")
+			seedReentryTombstone(t, r, a.ID)
+			previous, err := r.FindAccountExtByCodexKey(ctx, *material.CodexEmail, *material.CodexAccountID, material.CredentialType)
+			require.NoError(t, err)
+			material.AccountID = 0
+			g := seedPGGroup(t, r, "target")
+			transfer := func(tx *repository.Repository) error {
+				_, err := tx.CreateBoundAccount(ctx, &domain.Account{Name: "new", TemplateID: a.TemplateID, MaxConcurrency: 8}, material, &g.ID, previous)
+				return err
+			}
+			remove := func(tx *repository.Repository) error { return tx.DeleteGroup(ctx, g.ID) }
+			if order == "delete_first" {
+				require.ErrorIs(t, contendAccountWrites(t, ctx, r, remove, transfer, false, nil), repository.ErrStaleRevision)
+				require.Zero(t, pgCount(t, db, setMarkSQL))
+				require.Zero(t, pgCount(t, db, `SELECT count(*) FROM account_groups`))
+				require.Equal(t, a.ID, pgCount(t, db, `SELECT account_id FROM account_exts WHERE id=$1`, previous.BindingID))
+			} else {
+				require.NoError(t, contendAccountWrites(t, ctx, r, transfer, remove, false, nil))
+				require.Equal(t, int64(1), pgCount(t, db, setMarkSQL))
+				id := pgCount(t, db, `SELECT account_id FROM account_exts WHERE id=$1`, previous.BindingID)
+				require.NotEqual(t, a.ID, id)
+				require.Equal(t, g.ID, pgCount(t, db, `SELECT group_id FROM account_groups WHERE account_id=$1`, id))
+			}
+			require.Equal(t, int64(1), pgCount(t, db, `SELECT count(*) FROM groups WHERE id=$1 AND deleted_at IS NOT NULL`, g.ID))
+		})
+	}
+}
+
 func TestReentryOldRotationTransferPG(t *testing.T) {
 	for _, order := range []string{"rotation_first", "transfer_first"} {
 		t.Run(order, func(t *testing.T) {
