@@ -348,6 +348,11 @@ func (v *RoutingView) Account(id int64) (*accountSnapshot, bool) {
 	return v.static.Account(id)
 }
 
+type receiverUpdate struct {
+	capacity *accountCapacity
+	limit    int
+}
+
 type routingPublisher struct {
 	mu    sync.Mutex
 	sched *Scheduler
@@ -359,6 +364,7 @@ type routingPublisher struct {
 	// 事实（scheduler.accounts），不属于路由发布状态。发布器只持 pending 与发布
 	// 序列。
 	pending      *StaticView
+	receivers    []receiverUpdate // pending only; consumed at its first static Store
 	requireWhole bool             // survives group stages and draining of the full-stage scope
 	install      *resourceInstall // token of the staged BPS configuration, nil if unmanaged
 	retryCompile bool             // failed fire: retry on the next trigger, never spin
@@ -385,15 +391,17 @@ func (p *routingPublisher) canCompileLocked(target *StaticView) bool {
 // published pair is left untouched when complete; otherwise the static root
 // is published alone (nil decision, fail-closed) so static faces stay warm
 // until the first paired publish. Caller must hold p.mu.
-func (p *routingPublisher) stageLocked(sv *StaticView, cfg *accountConfig) {
+func (p *routingPublisher) stageLocked(sv *StaticView, cfg *accountConfig, receivers []receiverUpdate) {
 	// 静默回收可在编译前另取号。冻结本次签发的号，按配置身份等回执。
 	if p.sched.cfg.ClientResources != nil {
 		sv.version = &staticVersion{resourceGen: cfg.gen}
 		p.install = cfg.install
 	}
 	cur := p.sched.view.Load()
-	sv.handoffBindings(p.pending, cur)
-	p.pending = sv
+	if cur != nil && cur.static != nil {
+		sv.retainDraining(cur.static)
+	}
+	p.pending, p.receivers = sv, receivers
 	if cur == nil || cur.static == nil || cur.decision == nil {
 		p.publishInitialStaticLocked(sv)
 	}
@@ -423,10 +431,13 @@ func (p *routingPublisher) storeStaticLocked(nv *RoutingView) {
 	}
 	// Install the receiving wake bound only once this static publication
 	// is irrevocable, before an old lease can see the new root and release.
-	read := p.sched.clusterInputs.wakeCapacity
-	for _, f := range nv.static.facts {
-		c := f.account.capacity
-		c.availability.PublishReceiver(c.key, f.planKey.maxConcurrency, read)
+	if len(p.receivers) != 0 {
+		read := p.sched.clusterInputs.wakeCapacity
+		for _, update := range p.receivers {
+			c := update.capacity
+			c.availability.PublishReceiver(c.key, update.limit, read)
+		}
+		p.receivers = nil
 	}
 	p.sched.view.Store(nv)
 	p.sched.gen.Store(nv.generation)

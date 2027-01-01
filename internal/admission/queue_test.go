@@ -468,6 +468,29 @@ func TestSignalRollbackPublicationRelock(t *testing.T) {
 	}
 }
 
+func TestSignalReceiverLimit(t *testing.T) {
+	var s AccountSignal
+	key := ResourceKey{ID: 1}
+	read := func(ResourceKey) Capacity { return Capacity{} }
+	require.True(t, s.NeedsReceiver(0))
+	require.Nil(t, s.receiver.Load())
+	s.PublishReceiver(key, 0, read)
+	zero := s.receiver.Load()
+	require.NotNil(t, zero)
+	require.False(t, s.NeedsReceiver(0))
+	require.True(t, s.NeedsReceiver(3))
+	s.PublishReceiver(key, 0, read)
+	require.Same(t, zero, s.receiver.Load())
+	s.PublishReceiver(key, 3, read)
+	higher := s.receiver.Load()
+	require.NotSame(t, zero, higher)
+	require.Zero(t, zero.limit)
+	s.PublishReceiver(key, 0, read)
+	require.NotSame(t, higher, s.receiver.Load())
+	require.Equal(t, 3, higher.limit)
+	require.Zero(t, s.receiver.Load().limit)
+}
+
 func TestSignalRollbackIdlePublication(t *testing.T) {
 	var s AccountSignal
 	var active atomic.Int64

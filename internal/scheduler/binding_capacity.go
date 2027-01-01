@@ -195,9 +195,12 @@ func (sv *StaticView) handoffBindings(pending *StaticView, current *RoutingView)
 			a.capacity = capacity
 		}
 	}
-	// A pending root cannot originate a reservation. Retain departures
-	// relative to the published root for one handoff even when idle: its
-	// final CAS may still arrive before the next paired publication.
+}
+
+// A pending root cannot originate a reservation. Retain departures
+// relative to the published root for one handoff even when idle: its
+// final CAS may still arrive before the next paired publication.
+func (sv *StaticView) retainDraining(published *StaticView) {
 	keep := func(id int64, c *accountCapacity) {
 		if sv.draining == nil {
 			sv.draining = make(map[int64]*accountCapacity)

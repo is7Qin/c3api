@@ -516,7 +516,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim, samp
 	cancelPool()
 	identitypool.CollectRetiredPools(prevReg, pools, reclaim.retireSink())
 	sv := newStaticView(groups, byID, pools)
-	s.acceptDispatch(sv, all, quotaBefore)
+	receivers := s.acceptDispatch(sv, all, quotaBefore)
 	statuses.apply(byID)
 	if s.latch != nil {
 		for id, as := range byID {
@@ -571,7 +571,7 @@ func (s *Scheduler) reloadLocked(ctx context.Context, reclaim *poolReclaim, samp
 		s.lastHints = sample.compileHints
 	}
 	s.publisher.requireWhole = true
-	s.publisher.stageLocked(sv, &cfg)
+	s.publisher.stageLocked(sv, &cfg, receivers)
 	// 出口 client 回收（spec §8 失效矩阵）：新快照成为唯一活跃根之后，池里不再被
 	// **账号配置**引用的规格 client 摘出注册表。输入与传输资源表的配置批次是同一份
 	// 快照（账号全集）——两级资源同口径。关闭动作进 reclaim（**锁外**执行）：

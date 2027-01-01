@@ -25,10 +25,17 @@ type accountReceiver struct {
 	read  func(ResourceKey) Capacity
 }
 
+// NeedsReceiver compares with the installed limit, not a staged change.
+// Even a zero limit needs a receiver on first publication.
+func (s *AccountSignal) NeedsReceiver(limit int) bool {
+	old := s.receiver.Load()
+	return old == nil || old.limit != limit
+}
+
 // PublishReceiver updates the limit without taking the queue lock. The key
 // and shared numeric reader are fixed for the lifetime of this signal.
 func (s *AccountSignal) PublishReceiver(key ResourceKey, limit int, read func(ResourceKey) Capacity) {
-	if old := s.receiver.Load(); old == nil || old.limit != limit {
+	if s.NeedsReceiver(limit) {
 		s.receiver.Store(&accountReceiver{key, limit, read})
 	}
 }

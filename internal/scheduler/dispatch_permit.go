@@ -66,7 +66,11 @@ func (d dispatchAccount) accept(ch credential.Channel, proof quotaAccountProof, 
 
 // Publisher lock only, after both grouped and ungrouped parsing have succeeded.
 // Full scans replace the live set; a partial read can only supply positive facts.
-func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, before *healthView) {
+func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, before *healthView) []receiverUpdate {
+	// Resolve the final capacity before comparing limits. A reused leaf can
+	// come from an unpublished stage, so it needs the same check as a new one.
+	next.handoffBindings(s.publisher.pending, s.view.Load())
+	var receivers []receiverUpdate
 	previous := s.accounts.dispatch
 	current := previous
 	if all != nil && previous != nil {
@@ -74,6 +78,10 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 	}
 	base := s.publisher.targetLocked()
 	for id, f := range next.facts {
+		c, limit := f.account.capacity, f.planKey.maxConcurrency
+		if c.availability.NeedsReceiver(limit) {
+			receivers = append(receivers, receiverUpdate{c, limit})
+		}
 		ch := credential.ChannelOf(f.planKey.credentialType)
 		if ch == credential.ChannelStaticKey {
 			continue
@@ -88,7 +96,7 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 			}
 			continue
 		}
-		current[id] = previous[id].accept(ch, quotaProofOf(&f.static.acc, f.fingerprint), f.account.capacity.key, f.account)
+		current[id] = previous[id].accept(ch, quotaProofOf(&f.static.acc, f.fingerprint), c.key, f.account)
 	}
 	if all == nil {
 		// A loader without a universe can still prove a transfer on its
@@ -97,7 +105,7 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 			s.revokeDepartures(next, current, nil)
 		}
 		s.accounts.dispatch = current
-		return
+		return receivers
 	}
 	present := observedQuotaAccounts(before)
 	ungrouped := make(map[int64]int64)
@@ -141,6 +149,7 @@ func (s *Scheduler) acceptDispatch(next *StaticView, all []*domain.Account, befo
 	s.revokeDepartures(next, current, ungrouped)
 	s.accounts.dispatch = current
 	s.stageQuotaRetirement(before, present, next)
+	return receivers
 }
 
 // The old A may still be present with incomplete evidence. A positive new
