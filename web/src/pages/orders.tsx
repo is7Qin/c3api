@@ -2,13 +2,7 @@
 // Dual-licensed: AGPL-3.0-or-later (open source) or commercial license (closed-source
 // deployment exemption); see LICENSE and LICENSE.commercial. Copyright (c) 2026 is7Qin.
 
-// 管理面订单页（spec 支付网关 §9）：全量表格 + user_id/status/out_trade_no 过滤 +
-// 详情抽屉（raw_notify / fail_reason / fail_count / last_notify_at / resolved_at）+
-// sync / close / resolve。
-//
-// 这里是「已付款未到账」的唯一运维闭环：fail_reason 说明卡在哪一步，last_notify_at
-// 说明网关还在不在重试，resolved_at 记录人工已处置（防同一单被补两次）。因此详情
-// 用抽屉而不是跳页——处置动作要能看着信号做，并且做完就地刷新。
+// 订单列表、筛选和详情只认各自 GET。人工收款和关单共用一次性确认框。
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ArrowDownUp, CircleCheck, Filter, Lock, RefreshCw, X } from 'lucide-react'
@@ -17,11 +11,12 @@ import { asPlainKey } from '@/lib/i18n'
 import { api } from '@/App'
 import { ApiError } from '@/lib/api/client'
 import { Pagination } from '@/components/pagination'
-import { Alert, AlertDescription } from '@/components/ui/alert'
+import { currentRead, gatewayReceiptKey, validId, type OrderIntent } from '@/lib/order-confirmation'
+import { orderRefreshKeys } from '@/lib/wallet-mode'
+import { OrderConfirmationDialog } from './order-confirmation'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -39,10 +34,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { toast } from '@/components/ui/toast'
 import { formatDateTime } from '@/components/fmt'
 import { cn } from '@/lib/utils'
-import type { components } from '@/lib/api/schema'
+import type { components } from '@/lib/api/schema.d.ts'
 
 type OrderDetail = components['schemas']['OrderDetail']
 type OrderStatus = components['schemas']['OrderStatus']
+type OrderResult = Pick<OrderDetail, 'id' | 'user_id' | 'status' | 'kind' | 'admin_actions'>
+type ReceiptEffect = components['schemas']['OrderReceipt']['effect']
 
 const STATUSES: OrderStatus[] = ['pending', 'paid', 'closed']
 // 服务端上限 100（openapi /orders 的 limit maximum）——分页条必须传同一个集合，
@@ -94,8 +91,30 @@ function prettyRawJSON(raw?: string | null): string {
   }
 }
 
-// errMsg 统一取服务端 error 文案（401 由全局 handleAuthError 处理，页面不再弹）。
-const errMsg = (e: unknown) => (e instanceof ApiError ? e.message : (e as Error)?.message)
+function ActionHistory({ actions }: { actions: components['schemas']['OrderAdminAction'][] }) {
+  const { t } = useTranslation()
+  const labels = {
+    force_pay: t('orders.manual.forcePay'), manual_credit: t('orders.manual.credit'),
+    manual_link: t('orders.manual.link'), close: t('orders.forceLabel'),
+  }
+  return (
+    <section className="space-y-2 border-t pt-3 text-sm [overflow-wrap:anywhere]">
+      <h3 className="font-medium">{t('orders.manual.history')}</h3>
+      {actions.length === 0 && <p className="text-muted-foreground">{t('orders.manual.noHistory')}</p>}
+      {actions.map(a => (
+        <div key={a.action} className="space-y-1 border-l-2 pl-3">
+          <p className="font-medium">{labels[a.action]}</p>
+          <p className="text-xs text-muted-foreground">{formatDateTime(a.created_at)} · {t('orders.manual.operator')} #{a.actor_id}</p>
+          {a.from_status && <p>{t('orders.manual.from')} · {t(`orders.status.${a.from_status}`)}</p>}
+          {a.receipt_ref && <p>{t('orders.manual.ref')} · <code>{a.receipt_ref}</code></p>}
+          {a.balance_log_id != null && <p>{t('orders.manual.adjustment')} #{a.balance_log_id} · {formatDateTime(a.balance_log_created_at ?? undefined)}</p>}
+          {a.override_used != null && <p>{a.override_used ? t('orders.manual.override') : t('orders.manual.verifiedClose')}</p>}
+          <p className="whitespace-pre-wrap">{t('orders.manual.reason')} · {a.reason}</p>
+        </div>
+      ))}
+    </section>
+  )
+}
 
 export default function Orders() {
   const { t } = useTranslation()
@@ -153,72 +172,76 @@ export default function Orders() {
     enabled: detailId != null,
   })
   const detail = detailQ.data
-  // 动作返回的权威订单：直接回写缓存，抽屉里的 fail_reason/fail_count 立即反映结果
-  const applyOrder = (o: OrderDetail) => {
-    qc.setQueryData(['order', o.id], o)
-    qc.invalidateQueries({ queryKey: ['orders'] })
+  const [action, setAction] = useState<OrderIntent['action'] | null>(null)
+  const invalidateBeneficiary = ({ id, user_id: uid, status, kind, admin_actions }: OrderResult, effect?: ReceiptEffect) => {
+    const linked = effect === 'existing_credit_linked' || admin_actions?.some(a => a.action === 'manual_link')
+    const paid = status === 'paid' && !linked
+    const subscription = effect === 'subscription_issued' || kind === 'subscription'
+    if (paid) {
+      void qc.invalidateQueries({ queryKey: ['users'] })
+      void qc.invalidateQueries({ queryKey: ['admin', 'balance-logs', uid] })
+      if (subscription) {
+        void qc.invalidateQueries({ queryKey: ['admin', 'temp-balances', uid] })
+        void qc.invalidateQueries({ queryKey: ['subscriptions'] })
+      }
+    }
+    const me = qc.getQueryData<components['schemas']['User']>(['user', 'me'])
+    if (!me?.ID || me.ID === uid) {
+      for (const queryKey of orderRefreshKeys(status)) void qc.invalidateQueries({ queryKey })
+      void qc.invalidateQueries({ queryKey: ['user', 'order', id] })
+      if (paid) void qc.invalidateQueries({ queryKey: subscription ? ['user', 'subscriptions', uid] : ['user', 'redemptions'] })
+    }
+  }
+
+  const refresh = async (id: number | null, receipt?: OrderResult) => {
+    void qc.invalidateQueries({ queryKey: ['orders'] })
+    if (id == null) return
+    const queryKey = ['order', id]
+    // 旧 GET 即使晚到也不能盖掉这次读；离开过的目标只更新缓存，不再打开抽屉。
+    await qc.cancelQueries({ queryKey })
+    await qc.invalidateQueries({ queryKey, refetchType: 'all' })
+    if (receipt?.status === 'paid') return // 已按不可逆的付款回执处理
+    // 关单可能未拿到回执，也可能随后被补收。首次和手动重读都取实际终态，读失败才用本次回执。
+    const latest = qc.getQueryState<OrderDetail>(queryKey)
+    const result = latest?.status === 'success' ? latest.data : receipt
+    if (result && (receipt || result.status !== 'pending')) invalidateBeneficiary(result)
+  }
+  const completed = (result: OrderResult, effect?: ReceiptEffect) => {
+    if (result.status === 'paid') invalidateBeneficiary(result, effect)
+    void refresh(result.id, result)
   }
 
   const sync = useMutation({
-    mutationFn: (id: number) => api.syncOrder(id),
-    onSuccess: res => {
-      applyOrder(res.order)
-      toast.add({
-        title: res.credited ? t('orders.syncCredited') : t('orders.syncDone'),
-        description: res.already_paid ? t('orders.syncAlreadyPaid') : undefined,
-        type: 'success',
-      })
+    mutationFn: (o: Pick<OrderDetail, 'id' | 'kind'>) => api.syncOrder(o.id),
+    onSuccess: (res, original) => {
+      const order = { ...res.order, kind: original.kind }
+      completed(order)
+      toast.add({ type: 'success', title: t(gatewayReceiptKey('sync', order, res.credited)) })
     },
-    onError: (e: unknown) =>
-      toast.add({ title: t('orders.syncFailed'), description: errMsg(e), type: 'error' }),
-  })
-
-  // close 需要确认：它是"关单"这个不可逆处置；force 只在无查单能力/查询失败时生效
-  // （服务端优先级写死），所以默认不勾。
-  const [closing, setClosing] = useState<OrderDetail | null>(null)
-  const [force, setForce] = useState(false)
-  const close = useMutation({
-    mutationFn: (id: number) => api.closeOrder(id, force),
-    onSuccess: res => {
-      applyOrder(res.order)
-      setClosing(null)
-      if (res.status === 'paid') {
-        toast.add({
-          title: res.credited ? t('orders.closeCredited') : t('orders.syncAlreadyPaid'),
-          type: 'success',
-        })
-      } else {
-        toast.add({ title: t('orders.closed'), type: 'success' })
-      }
-    },
-    onError: (e: unknown) => {
-      // 502 = 查到 paid 但入账失败：订单**保持 pending**，fail_reason 已落库
-      toast.add({ title: t('orders.closeFailed'), description: errMsg(e), type: 'error' })
+    onError: (_, original) => {
+      refresh(original.id)
+      toast.add({ title: t('orders.syncFailed'), type: 'error' })
     },
   })
 
   const resolve = useMutation({
     mutationFn: (id: number) => api.resolveOrder(id),
     onSuccess: res => {
-      applyOrder(res.order)
+      refresh(res.order.id)
       toast.add({ title: t('orders.resolved'), type: 'success' })
     },
-    onError: (e: unknown) => {
-      // 409 = 已处置过（防同一单补两次），不是故障
-      if (e instanceof ApiError && e.status === 409) {
-        toast.add({ title: t('orders.alreadyResolved'), type: 'error' })
-        return
-      }
-      toast.add({ title: t('orders.resolveFailed'), description: errMsg(e), type: 'error' })
+    onError: (e, id) => {
+      refresh(id)
+      toast.add({ title: e instanceof ApiError && e.status === 409 ? t('orders.alreadyResolved') : t('orders.resolveFailed'), type: 'error' })
     },
   })
 
-  // 抽屉里的动作是否可用：非 pending 的订单不能 sync/close（服务端 409，别给死按钮）；
-  // resolve 只在「有异常信号且未处置」时才有意义。
   const canSync = detail?.status === 'pending'
   const canClose = detail?.status === 'pending'
   const canResolve = !!detail && !detail.resolved_at && !!detail.fail_reason
-  const busy = sync.isPending || close.isPending || resolve.isPending
+  const ready = detail && validId(detail.id) && validId(detail.user_id) && detail.id === detailId && detailQ.fetchStatus === 'idle'
+    && currentRead(qc.getQueryState(['order', detailId]), detail)
+  const busy = !ready || sync.isPending || resolve.isPending || !!action
 
   const statusItems = useMemo(
     () => Object.fromEntries([['all', t('orders.all')], ...STATUSES.map(s => [s, t(`orders.status.${s}`)])]),
@@ -228,9 +251,12 @@ export default function Orders() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight">{t('orders.title')}</h1>
-        <p className="text-sm text-muted-foreground">{t('orders.subtitle')}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight">{t('orders.title')}</h1>
+          <p className="text-sm text-muted-foreground">{t('orders.subtitle')}</p>
+        </div>
+        <Button disabled={!!action} onClick={() => setAction('manual')}>{t('orders.manual.add')}</Button>
       </div>
 
       {/* —— 过滤工具栏 —— */}
@@ -285,7 +311,7 @@ export default function Orders() {
       </div>
 
       {ordersQ.isError ? (
-        <p className="text-sm text-destructive">{t('common.loadFailed', { message: errMsg(ordersQ.error) })}</p>
+        <p role="alert" className="text-sm text-destructive">{t('orders.manual.listFailed')}</p>
       ) : ordersQ.isLoading ? (
         <div className="space-y-2">
           {Array.from({ length: 5 }).map((_, i) => <Skeleton key={i} className="h-12" />)}
@@ -329,12 +355,13 @@ export default function Orders() {
                     <TableCell><StatusBadge status={o.status} /></TableCell>
                     <TableCell className="tabular-nums">{o.amount_usd} USD</TableCell>
                     <TableCell className="tabular-nums">{o.pay_amount} {o.currency}</TableCell>
-                    <TableCell className="text-xs text-muted-foreground">{o.pay_type} · {o.provider}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{o.provider === 'manual'
+                      ? <Badge variant="outline">{t('orders.manual.source')}</Badge> : `${o.pay_type} · ${o.provider}`}</TableCell>
                     <TableCell><code className="font-mono text-xs">{o.account_key}</code></TableCell>
                     <TableCell><FailReasonBadge reason={o.fail_reason} /></TableCell>
                     <TableCell>{formatDateTime(o.created_at)}</TableCell>
                     <TableCell className="text-right">
-                      <Button variant="outline" size="sm" onClick={() => setDetailId(o.id)}>
+                      <Button variant="outline" size="sm" disabled={!validId(o.id) || !!action} onClick={() => setDetailId(o.id)}>
                         {t('orders.detail')}
                       </Button>
                     </TableCell>
@@ -355,21 +382,29 @@ export default function Orders() {
       )}
 
       {/* —— 详情抽屉（右侧整高）：运维闭环的唯一信号面 —— */}
-      <Dialog open={detailId != null} onOpenChange={o => { if (!o) setDetailId(null) }}>
-        <DialogContent className="top-0 right-0 left-auto h-dvh max-h-dvh translate-x-0 translate-y-0 rounded-none rounded-l-[14px] sm:max-w-xl">
+      <Dialog open={detailId != null} onOpenChange={o => { if (!o && !action) setDetailId(null) }}>
+        <DialogContent className="top-0 right-0 left-auto h-dvh max-h-dvh translate-x-0 translate-y-0 grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden rounded-none rounded-l-[14px] sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{t('orders.detailTitle')}</DialogTitle>
             <DialogDescription className="break-all font-mono">{detail?.order_no ?? ''}</DialogDescription>
           </DialogHeader>
 
           {detailQ.isError ? (
-            <p className="text-sm text-destructive">{errMsg(detailQ.error)}</p>
+            <div className="space-y-3">
+              <p role="alert" className="text-sm text-destructive">{t('orders.manual.readFailed')}</p>
+              <Button variant="outline" disabled={detailQ.isFetching} onClick={() => refresh(detailId)}>{t('orders.manual.reread')}</Button>
+            </div>
           ) : detailQ.isLoading || !detail ? (
             <div className="space-y-2">
               {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-8" />)}
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="min-h-0 space-y-4 overflow-y-auto pr-1 [overflow-wrap:anywhere]">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline">{detail.kind === 'subscription' ? t('orders.manual.subscription') : t('orders.manual.topup')}</Badge>
+                {detail.provider === 'manual' ? <Badge variant="secondary">{t('orders.manual.source')}</Badge>
+                  : <span>{detail.pay_type} · {detail.provider}</span>}
+              </div>
               {/* 关键信号：状态 + fail_reason + fail_count + last_notify_at + resolved_at */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
@@ -411,8 +446,8 @@ export default function Orders() {
                   <p className="break-all font-mono text-sm">{detail.account_key}</p>
                 </div>
                 <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">{t('orders.table.amount')}</p>
-                  <p className="tabular-nums text-sm">{detail.amount_usd} USD</p>
+                  <p className="text-xs text-muted-foreground">{t('orders.manual.price')}</p>
+                  <p className="tabular-nums text-sm">{detail.exact_amount_usd} USD</p>
                 </div>
                 <div className="space-y-1">
                   <p className="text-xs text-muted-foreground">{t('orders.table.payAmount')}</p>
@@ -440,9 +475,9 @@ export default function Orders() {
                 </div>
               </div>
 
-              {/* raw_notify：含买家信息，仅管理面可见；超长已由服务端以
-                  {"truncated":true,"prefix":…} 形式截断，这里只做展示 */}
-              <div className="space-y-1">
+              <ActionHistory actions={detail.admin_actions ?? []} />
+              {detail.provider !== 'manual' && <section className="space-y-2 border-t pt-3">
+                <h3 className="font-medium">{t('orders.manual.gateway')}</h3>
                 <p className="text-xs text-muted-foreground">{t('orders.field.rawNotify')}</p>
                 {rawText ? (
                   <ScrollArea className="max-h-56 rounded-lg border bg-muted/40 p-3">
@@ -451,80 +486,42 @@ export default function Orders() {
                 ) : (
                   <p className="text-sm text-muted-foreground">{t('orders.rawNotifyEmpty')}</p>
                 )}
-              </div>
-
-              {(sync.isError || close.isError || resolve.isError) && (
-                <Alert>
-                  <AlertDescription className="text-destructive">
-                    {errMsg(sync.error ?? close.error ?? resolve.error)}
-                  </AlertDescription>
-                </Alert>
-              )}
+              </section>}
             </div>
           )}
 
-          <DialogFooter className="sm:justify-between">
-            <Button variant="outline" onClick={() => setDetailId(null)} disabled={busy}>
-              {t('common.close')}
-            </Button>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                onClick={() => detail && sync.mutate(detail.id)}
-                disabled={!canSync || busy}
-                title={canSync ? undefined : t('orders.onlyPending')}
-              >
+          <DialogFooter className="sm:flex-wrap sm:justify-between">
+            <Button variant="outline" onClick={() => setDetailId(null)} disabled={!!action}>{t('common.close')}</Button>
+            {detail && !detailQ.isError && <div className="flex flex-wrap gap-2 sm:justify-end">
+              <Button variant="outline" onClick={() => sync.mutate({ id: detail.id, kind: detail.kind })} disabled={!canSync || busy} title={canSync ? undefined : t('orders.onlyPending')}>
                 <RefreshCw className={cn(sync.isPending && 'animate-spin')} /> {t('orders.sync')}
               </Button>
-              <Button
-                variant="outline"
-                onClick={() => { if (detail) { setForce(false); setClosing(detail) } }}
-                disabled={!canClose || busy}
-                title={canClose ? undefined : t('orders.onlyPending')}
-              >
+              <Button variant="outline" onClick={() => setAction('close')} disabled={!canClose || busy} title={canClose ? undefined : t('orders.onlyPending')}>
                 <Lock /> {t('orders.close')}
               </Button>
-              <Button
-                onClick={() => detail && resolve.mutate(detail.id)}
-                disabled={!canResolve || busy}
-                title={canResolve ? undefined : t('orders.resolveHint')}
-              >
+              <Button variant="outline" onClick={() => resolve.mutate(detail.id)} disabled={!canResolve || busy} title={canResolve ? undefined : t('orders.resolveHint')}>
                 <CircleCheck /> {t('orders.resolve')}
               </Button>
-            </div>
+              {detail.can_force_pay && <Button onClick={() => setAction('force_pay')} disabled={busy}>{t('orders.manual.forcePay')}</Button>}
+              {canResolve && <p className="w-full text-xs text-muted-foreground">{t('orders.manual.noCredit')}</p>}
+            </div>}
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* —— 关单确认（三态语义：查单报 paid 时会转入账而非关单，force 无效）—— */}
-      <Dialog open={!!closing} onOpenChange={o => { if (!o && !close.isPending) setClosing(null) }}>
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t('orders.closeTitle')}</DialogTitle>
-            <DialogDescription>{t('orders.closeDesc', { orderNo: closing?.order_no ?? '' })}</DialogDescription>
-          </DialogHeader>
-          <div className="flex items-start gap-2">
-            <Checkbox id="orders-close-force" checked={force} onCheckedChange={c => setForce(c === true)} />
-            <div className="space-y-1">
-              <Label htmlFor="orders-close-force">{t('orders.forceLabel')}</Label>
-              <p className="text-xs text-muted-foreground">{t('orders.forceHint')}</p>
-            </div>
-          </div>
-          {close.isError && <p className="text-sm text-destructive">{errMsg(close.error)}</p>}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setClosing(null)} disabled={close.isPending}>
-              {t('common.cancel')}
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={() => closing && close.mutate(closing.id)}
-              disabled={close.isPending}
-            >
-              {close.isPending ? t('orders.closing') : t('orders.closeConfirm')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {action && <OrderConfirmationDialog
+        key={`${action}:${detailId}`}
+        action={action}
+        order={detailQ.isError ? undefined : detail}
+        targetId={detailId}
+        onDismiss={() => setAction(null)}
+        onRefresh={() => refresh(detailId)}
+        onDone={(result, effect) => {
+          completed(result, effect)
+          setAction(null)
+          if (action === 'manual') setDetailId(result.id)
+        }}
+      />}
 
     </div>
   )

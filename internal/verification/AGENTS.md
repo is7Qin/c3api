@@ -1,4 +1,4 @@
-# internal/verification — 邮箱验证码与人机验证 token 的 Redis 存储
+# internal/verification — 邮箱验证码、人机验证 token 与人工订单口令限流的 Redis 存储
 
 > 根 `AGENTS.md` 覆盖项目级约定。spec 2026-08-25-emailcode-redis-migration §2
 > （邮箱验证码）+ spec captcha-provider §2.6（CAPTCHA token 一次性消费）。
@@ -8,7 +8,9 @@
 - `store.go` 的 `Store` / `New`：一个 `(purpose, email)` 一个 HASH，四命令直映
   `service.EmailCodeStore`，**零 Lua**。
 - `consume_captcha.go` 的 `ConsumeCaptchaToken`：CAPTCHA token 的**一次性消费**，
-  直映 `service.CaptchaTokenStore`（同一个 `*Store` 实例喂两个窄接口）。
+  直映 `service.CaptchaTokenStore`。
+- `order_confirmation.go` 的 `AllowOrderConfirmation`：人工订单口令校验的固定窗限流，
+  直映 `service.OrderConfirmationLimiter`。三个窄接口共用同一个 `*Store` 实例。
 
 ## 协议
 
@@ -22,6 +24,11 @@ CAPTCHA token（一次性消费）
 key    c3api:captcha:<sha256hex>      # 不含 purpose：跨面复用由上层 action 校验拦
 value  "1"
 expiry SET NX EX <provider.TokenValidity()>
+
+人工订单口令限流（补收、新增、强制关单共用）
+key    c3api:order-confirm:<uid>      # 仅操作者 ID，不含订单、口令或哈希
+value  INCR                          # 前 5 次允许校验，含成功和重放
+expiry EXPIRE 60 NX                  # 与 INCR 同一 TxPipeline，首请求起 60 秒，拒绝也不续期
 ```
 
 ## 不变量

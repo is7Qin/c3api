@@ -34,7 +34,7 @@ func TestAccountReentryMigrationPG(t *testing.T) {
 
 	t.Run("fresh", func(t *testing.T) {
 		db := newEmptyDB(t)
-		up, err := Up(t.Context(), db, UpOptions{AllowContract: true})
+		up, err := Up(t.Context(), db, UpOptions{Target: 28, AllowContract: true})
 		require.NoError(t, err)
 		require.Equal(t, int64(28), up.To)
 		checkSchema(t, db)
@@ -58,7 +58,7 @@ VALUES ('reentry', '', 'codex-oauth', '["openai-responses"]', '[]', '{}', '{}', 
 INSERT INTO public.accounts (name, upstream_key, updated_at, created_at, template_id, deleted_at)
 VALUES ('live', '', '2026-08-01', '2026-08-01', 1, NULL),
        ('deleted', '', '2026-08-01', '2026-08-01', 1, '2026-08-02');`)
-	require.Equal(t, int64(28), RequiredVersion)
+	require.Equal(t, int64(29), RequiredVersion)
 	up, err := Up(ctx, db, UpOptions{Target: 28})
 	require.NoError(t, err)
 	require.Len(t, up.Applied, 1)

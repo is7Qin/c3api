@@ -15,6 +15,16 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
+func TestFormatOrderUSDExact(t *testing.T) {
+	require.Equal(t, "0.00", FormatOrderUSDExact(0))
+	require.Equal(t, "1.50", FormatOrderUSDExact(150*domain.MoneyUnitsPerCent))
+	require.Equal(t, "1.000000001", FormatOrderUSDExact(domain.MoneyUnitsPerUSD+1))
+	require.Equal(t, "0.00125", FormatOrderUSDExact(1_250_000))
+	require.Equal(t, "9007199.254740993", FormatOrderUSDExact(9_007_199_254_740_993))
+	require.Equal(t, "-0.000000001", FormatOrderUSDExact(-1))
+	require.Equal(t, "-9223372036.854775808", FormatOrderUSDExact(-1<<63))
+}
+
 type decodePayload struct {
 	X string `json:"x"`
 }

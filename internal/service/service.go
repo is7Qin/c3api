@@ -83,7 +83,7 @@ type Store interface {
 	SupplierStore
 	SupplierAdminStore
 	// PaymentStore 支付订单持久化（spec 支付网关 §4-1）：建单/读单/列表/失败记录/
-	// 关单/处置标记。完成订单的唯一入账路径另走 WithTx + repository.TxStore。
+	// 管理详情/普通关单/处置标记。网关入账和人工操作另走 WithTx + repository.TxStore。
 	PaymentStore
 	// ProbeRuleStore 探测规则与账号×规则状态格（spec-probe-rules）：raw SQL 面，
 	// 与账号/模板无关的独立表集合。不进 TxStore 的面没有意义——规则的写面是
@@ -581,7 +581,8 @@ type Service struct {
 	// captchaTokens 人机验证 token 一次性消费面（New 经 Deps.CaptchaTokens 一次性
 	// 注入；生产与 emailCodes 指向同一个 *verification.Store）。nil = 装配缺失：
 	// 启用 captcha 的面按 ErrCaptchaUnavailable fail-closed（不 panic）。
-	captchaTokens CaptchaTokenStore
+	captchaTokens      CaptchaTokenStore
+	orderConfirmations OrderConfirmationLimiter
 	// captchaProviders provider 选路表（New 由 Deps.CaptchaProviders 建成 name →
 	// provider）。**没有** registry 包：同时只有一个 active provider，一个 map 就够。
 	// 空 map = 任何配置都判不可用（fail-closed）。
@@ -780,10 +781,12 @@ type Deps struct {
 	// fail-fast（与原 SetEmailCodeStore 同纪律——生产误接线必须启动即炸，
 	// 无降级路径）。
 	EmailCodeStore EmailCodeStore
-	// CaptchaTokens 人机验证 token 一次性消费面（生产传**同一个** verification.Store
-	// 实例，与 EmailCodeStore 同源——一个 Redis 连接池，两个窄接口）。nil = 装配
-	// 缺失：启用 captcha 的面按 ErrCaptchaUnavailable fail-closed。
+	// CaptchaTokens 人机验证 token 一次性消费面。nil = 装配缺失：启用 captcha 的面
+	// 按 ErrCaptchaUnavailable fail-closed。
 	CaptchaTokens CaptchaTokenStore
+	// OrderConfirmations 人工订单口令限流。生产与 EmailCodeStore、CaptchaTokens
+	// 共用一个 verification.Store；缺失时仅人工写拒绝（503）。
+	OrderConfirmations OrderConfirmationLimiter
 	// CaptchaProviders 人机验证 provider 清单（main 传 turnstile.New(captchaHTTP)）：
 	// New 建成 name → provider 的选路表，settings 的 captcha.provider 按名字选路。
 	// 空 = 任何配置都判不可用（fail-closed）。
@@ -904,6 +907,7 @@ func (d Deps) Validate() error {
 		{"Auth", d.Auth},
 		{"SupplierViewReload", d.SupplierViewReload},
 		{"EmailCodeStore", d.EmailCodeStore},
+		{"OrderConfirmations", d.OrderConfirmations},
 		{"RecoverLatch", d.RecoverLatch},
 		{"RecoverHealthClear", d.RecoverHealthClear},
 		{"DeletionQuota", d.DeletionQuota},
@@ -974,6 +978,7 @@ func (d Deps) Features() []string {
 	add("deletion_quota", d.DeletionQuota != nil)
 	add("invalidate", d.Invalidate != nil)
 	add("mail_enqueue", d.MailEnqueue != nil)
+	add("order_confirmations", d.OrderConfirmations != nil && !isTypedNil(d.OrderConfirmations))
 	add("payment_registry", d.PaymentRegistry != nil)
 	add("publisher", d.Publisher != nil)
 	add("recover_health_clear", d.RecoverHealthClear != nil)
@@ -1000,6 +1005,7 @@ func New(deps Deps) *Service {
 		subLoc:        subscriptionLocation(deps.SubscriptionLocation),
 		captchaTokens: deps.CaptchaTokens,
 		recoverLatch:  deps.RecoverLatch, recoverHealthClear: deps.RecoverHealthClear,
+		orderConfirmations:          deps.OrderConfirmations,
 		deletionQuota:               deps.DeletionQuota,
 		defaultMaxConcurrency:       deps.DefaultMaxConcurrency,
 		compileNotify:               deps.CompileNotify,

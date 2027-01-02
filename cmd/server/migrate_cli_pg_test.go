@@ -99,7 +99,7 @@ func TestMigrateFlagGates(t *testing.T) {
 // 「**空库也会被拒**」在真实迁移集上唯一的 bearer（spec probe-facts-only §8.2 F5）：
 //
 //	① 空库 + 普通 up ⇒ 非 0 退出、错误含 -allow-contract、业务表 0、账本表不存在；
-//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 54 张业务表 + 账本 28 行 + 八张
+//	② 空库 + 带 -allow-contract ⇒ 全部迁移落地 = 55 张业务表 + 账本 29 行 + 八张
 //	   父表的当日/明日分区；再跑一次不产生任何变化。
 //
 // 为什么 ① 必须在前：head 里有本树三条 contract（0011、0013、0024），contract 闸门在
@@ -130,20 +130,20 @@ func TestMigrateUpBootstrapsEmptyDatabasePG(t *testing.T) {
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp, AllowContract: true}))
 
 	head, _ := migrate.Head()
-	require.Equal(t, 54, countBusinessTables(t, db),
-		"0027 的 53 张业务表 + 0028 的 account_set_watermark；分区实例不计入本数")
-	require.Equal(t, 28, countRows(t, db, catalog.ControlTable),
-		"账本恰 28 行（0001_baseline 至 0028_account_reentry）")
+	require.Equal(t, 55, countBusinessTables(t, db),
+		"0028 的 54 张业务表 + 0029 的 order_admin_actions；分区实例不计入本数")
+	require.Equal(t, 29, countRows(t, db, catalog.ControlTable),
+		"账本恰 29 行（0001_baseline 至 0029_order_admin_actions）")
 	requirePartitionHorizon(t, db)
 
 	// 幂等：第二次 up 不应用任何版本，也不改变对象数（已应用的 contract 不再拦）。
 	require.Equal(t, 0, runMigrateUp(ctx, db, pool, nil, migrateOptions{Command: migrateCmdUp}))
-	require.Equal(t, 54, countBusinessTables(t, db))
-	require.Equal(t, 28, countRows(t, db, catalog.ControlTable))
+	require.Equal(t, 55, countBusinessTables(t, db))
+	require.Equal(t, 29, countRows(t, db, catalog.ControlTable))
 
 	ledger, err := migrate.Status(ctx, db)
 	require.NoError(t, err)
-	require.Len(t, ledger.Applied, 28, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
+	require.Len(t, ledger.Applied, 29, "账本必须覆盖全部嵌入迁移（版本号最高的那行就是 head）")
 	require.Equal(t, head, ledger.Applied[len(ledger.Applied)-1].Version, "最后一行就是 head")
 	require.Empty(t, ledger.Pending)
 	require.Empty(t, ledger.Mismatches)

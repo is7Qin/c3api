@@ -49,15 +49,21 @@ const (
 
 // Only the merchant is a stand-in. Each isolated database gets exactly one checkout.
 type gmPaymentPG struct {
-	repos            *repository.Repository
-	pool             *pgxpool.Pool
-	svc              *service.Service
-	do               func(method, path, body string) *httptest.ResponseRecorder
-	origin, planBody string
-	cutoff           time.Time
-	creates          atomic.Int32
-	started          chan string
-	release          chan struct{}
+	repos             *repository.Repository
+	pool              *pgxpool.Pool
+	svc               *service.Service
+	do                func(method, path, body string) *httptest.ResponseRecorder
+	doAs              func(method, path, body, token string) *httptest.ResponseRecorder
+	admin, user       *domain.User
+	adminJWT, userJWT string
+	iss               *auth.Issuer
+	auth              orderHTTPSnapshot
+	budget            orderHTTPBudget
+	origin, planBody  string
+	cutoff            time.Time
+	creates           atomic.Int32
+	started           chan string
+	release           chan struct{}
 }
 
 func gmMAC(key, canonical string) string {
@@ -131,36 +137,33 @@ func newGMPayPG(t *testing.T, subscription bool) *gmPaymentPG {
 	}
 	snap := settingssnap.New(repos, nil)
 	require.NoError(t, snap.Load(ctx))
-	g.svc = service.New(service.Deps{Store: repos, SettingsSnapshot: snap, PaymentRegistry: reg, Invalidate: service.NopInvalidator{}, EmailCodeStore: testEmailCodes})
+	g.svc = service.New(service.Deps{Store: repos, SettingsSnapshot: snap, PaymentRegistry: reg, Invalidate: service.NopInvalidator{}, EmailCodeStore: testEmailCodes, OrderConfirmations: &g.budget})
 	if subscription {
 		plan, err := g.svc.CreateSubscriptionPlan(ctx, subServicePlanInput("basic", 5, 5, true))
 		require.NoError(t, err)
 		g.planBody = fmt.Sprintf(`{"plan_id":%d,"pay_type":"gmpay"}`, plan.ID)
 	}
-	iss := auth.NewIssuer("test-secret")
-	login := func(role domain.Role) string {
-		u, err := repos.CreateUser(ctx, &domain.User{Email: string(role) + "@example.com", PasswordHash: "x", Role: role, Status: domain.UserStatusActive})
-		require.NoError(t, err)
-		token, err := iss.Issue(u.ID, u.Email, string(role), u.TokenVersion)
-		require.NoError(t, err)
-		return token
-	}
-	admin, user := login(domain.RolePlatformAdmin), login(domain.RoleUser)
-	status := pgUserStatus{repos: repos}
+	g.iss = auth.NewIssuer("test-secret")
+	g.auth.users = make(map[int64]domain.UserSnapshot)
+	g.admin, g.adminJWT = g.login(t, "admin@example.test", domain.RolePlatformAdmin, orderOperatorPassword)
+	g.user, g.userJWT = g.login(t, "user@example.test", domain.RoleUser, orderCustomerPassword)
+	g.auth.metas = map[string]domain.ManagementKeyMeta{orderOperatorKey: {UserID: g.admin.ID, Status: domain.ManagementKeyStatusActive}}
 	srv := server.NewServer(server.Options{
-		JWTIssuer: iss, Auth: status, AdminHandler: New(g.svc).Router(),
+		JWTIssuer: g.iss, Auth: g.auth, AdminHandler: New(g.svc).Router(),
 		PaymentAdminHandler: paymentadminapi.New(g.svc, nil).Router(), PaymentHandler: paymentapi.Router(g.svc, nil),
-		UserHandler: userapi.Router(g.svc, iss, status, nil, nil, userapi.Features{}),
+		UserHandler: userapi.Router(g.svc, g.iss, g.auth, nil, nil, userapi.Features{}),
 	}).Handler()
-	request := (&paymentHarness{}).do
+	g.doAs = func(method, path, body, token string) *httptest.ResponseRecorder {
+		return (&paymentHarness{}).do(srv, method, path, body, token)
+	}
 	g.do = func(method, path, body string) *httptest.ResponseRecorder {
 		var token string
 		if strings.HasPrefix(path, "/api/user/") {
-			token = user
+			token = g.userJWT
 		} else if strings.HasPrefix(path, "/api/admin/") {
-			token = admin
+			token = g.adminJWT
 		}
-		return request(srv, method, path, body, token)
+		return g.doAs(method, path, body, token)
 	}
 	created := g.do("POST", "/api/admin/payment/accounts", fmt.Sprintf(`{"key":"chain","provider":"gmpay","config":{"base_url":"%s/","pid":"1000","secret_key":%q}}`, g.origin, gmKey))
 	require.Equal(t, http.StatusCreated, created.Code)
@@ -406,7 +409,7 @@ func TestGMPayCheckoutPG(t *testing.T) {
 		path := fmt.Sprintf("/api/admin/orders/%d", o.ID)
 		require.Equal(t, 409, g.do("POST", path+"/sync", "").Code)
 		require.Equal(t, 409, g.do("POST", path+"/close", "").Code)
-		require.Equal(t, 200, g.do("POST", path+"/close", `{"force":true}`).Code)
+		checkOrderReply(t, g.do("POST", path+"/close", verifiedClose), 200)
 		logPath := filepath.Join(t.TempDir(), "closed.log")
 		log, err := logx.New("error", logPath)
 		require.NoError(t, err)

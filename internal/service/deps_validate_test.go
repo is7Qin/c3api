@@ -81,6 +81,17 @@ func TestDepsValidateTypedNilModelLister(t *testing.T) {
 	require.Contains(t, err.Error(), "typed-nil")
 }
 
+func TestDepsOrderConfirmations(t *testing.T) {
+	d := Deps{Store: newFakeStore(), EmailCodeStore: testEmailCodes}
+	require.NotContains(t, d.Features(), "order_confirmations")
+	d.OrderConfirmations = (*orderAuthSpy)(nil)
+	require.ErrorContains(t, d.Validate(), "OrderConfirmations")
+	require.NotContains(t, d.Features(), "order_confirmations")
+	d.OrderConfirmations = &orderAuthSpy{}
+	require.NoError(t, d.Validate())
+	require.Contains(t, d.Features(), "order_confirmations")
+}
+
 func TestDepsDeletionQuota(t *testing.T) {
 	d := Deps{Store: newFakeStore(), EmailCodeStore: testEmailCodes}
 	require.NotContains(t, d.Features(), "deletion_quota")

@@ -198,21 +198,11 @@ func (r *OrderRepo) MarkOrderNotifyFailure(ctx context.Context, outTradeNo, reas
 	return err
 }
 
-// CloseOrder 关单（单语句原子，§4-2：close ∥ notify 互斥）：
-// WHERE id=? AND status='pending'；0 行 → (false, nil)（service 映射 409）。
-// failReason nil = 不动 fail_reason（正常关单）；强制关单传 forced。
-func (r *OrderRepo) CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error) {
-	u := r.client.Order.Update().
-		Where(order.IDEQ(id), order.StatusEQ(order.StatusPending)).
-		SetStatus(order.StatusClosed)
-	if failReason != nil {
-		u = u.SetFailReason(*failReason)
-	}
-	n, err := u.Save(ctx)
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+// CloseOrder 返回本次关单的快照（提交后可能马上被人工补收）。0 行 → (nil, nil)。
+func (r *OrderRepo) CloseOrder(ctx context.Context, id int64, failReason *string) (*domain.Order, error) {
+	return queryRawOrder(ctx, r.driver, `UPDATE public.orders
+		SET status = 'closed', fail_reason = COALESCE($2, fail_reason)
+		WHERE id = $1 AND status = 'pending' RETURNING `+orderRawColumns, id, failReason)
 }
 
 // CloseUnboundOrder 仅补偿未绑定的未决单；过期不影响补偿，已绑定的单不能被撤销。
@@ -238,19 +228,15 @@ func (r *OrderRepo) ResolveOrder(ctx context.Context, id int64) (bool, error) {
 	return n > 0, nil
 }
 
-// UpdateOrderRawNotify 只更新 raw_notify（sync 遇到非 paid 状态时"只写 raw_notify
-// 与审计"，§7-3）：不迁移状态、不碰 fail_reason。
+// UpdateOrderRawNotify 非 paid 查单只能写仍 pending 的单，未命中由调用方回读最新状态。
 func (r *OrderRepo) UpdateOrderRawNotify(ctx context.Context, id int64, rawNotify *string) error {
-	u := r.client.Order.UpdateOneID(id)
+	u := r.client.Order.Update().Where(order.IDEQ(id), order.StatusEQ(order.StatusPending))
 	if rawNotify != nil {
 		u = u.SetRawNotify(*rawNotify)
 	} else {
 		u = u.ClearRawNotify()
 	}
-	if err := u.Exec(ctx); err != nil {
-		return errMissingID(err, id)
-	}
-	return nil
+	return u.Exec(ctx)
 }
 
 // LockOrderByOutTradeNo 事务内按单号加行锁读整行（CompleteOrder 的唯一入口）：
@@ -345,7 +331,7 @@ func (r *Repository) MarkOrderNotifyFailure(ctx context.Context, outTradeNo, rea
 	return r.Orders.MarkOrderNotifyFailure(ctx, outTradeNo, reason)
 }
 
-func (r *Repository) CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error) {
+func (r *Repository) CloseOrder(ctx context.Context, id int64, failReason *string) (*domain.Order, error) {
 	return r.Orders.CloseOrder(ctx, id, failReason)
 }
 

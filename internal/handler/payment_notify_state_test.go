@@ -16,9 +16,13 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	userapi "github.com/is7qin/c3api/internal/handler/user"
 	"github.com/is7qin/c3api/internal/repository"
 	"github.com/is7qin/c3api/internal/service/epay"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // postNotify 用默认商户密钥签一组通知（mutate 在签名**之前**应用）并打回调。
@@ -181,7 +186,8 @@ func TestPaymentNotifyClosedOrderAuditsClosed(t *testing.T) {
 
 	closed, err := p.store.CloseOrder(t.Context(), order.ID, nil)
 	require.NoError(t, err)
-	require.True(t, closed)
+	require.NotNil(t, closed)
+	require.Equal(t, domain.OrderStatusClosed, closed.Status)
 
 	rec := p.do(p.pay, http.MethodGet,
 		"/api/payment/"+paymentMainAccount+"/notify?"+signedNotify(t, notifyQuery(created.OrderNo)).Encode(), "", "")
@@ -382,6 +388,87 @@ func TestPaymentCloseRefusesPaidOrder(t *testing.T) {
 	// 已 paid 的单再关 → 409（不是"再关一次"）。
 	rec = p.do(p.admin, http.MethodPost, "/api/admin/orders/29/close", "", "")
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+}
+
+func TestPaymentVerifiedCloseQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		paid   int64
+		want   int
+		status domain.OrderStatus
+	}{
+		{"unpaid", 0, 200, domain.OrderStatusClosed},
+		{"paid", 7200, 200, domain.OrderStatusPaid},
+		{"wrong amount", 7100, 502, domain.OrderStatusPending},
+		{"credit failure", 7200, 502, domain.OrderStatusPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "orders.log")
+			log, err := logx.New("error", logPath)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, log.Close()) })
+			provider := newCountingProvider("counting_v1")
+			provider.paidMinor = tc.paid
+			p := newPaymentHarnessWithLog(t, log, provider)
+			_, err = p.store.CreatePaymentAccount(t.Context(), &domain.PaymentAccount{Key: "acct_a", Provider: provider.Name(), MerchantRef: "a", DisplayName: "a", Enabled: true, Config: []byte(`{"merchant_ref":"a"}`)})
+			require.NoError(t, err)
+			o := seedOrder(t, p, 29, testOrderNo, "acct_a")
+			if tc.name == "credit failure" {
+				p.store.markPaidErr = errors.New("order-sql-marker")
+			}
+			post := p.orderOperator(t)
+			const path = "/api/admin/orders/29/close"
+			before := snapshotOrder(t, p, o.ID)
+			checkOrderReply(t, post(path, strings.Replace(verifiedClose, orderOperatorPassword, strings.TrimSpace(orderOperatorPassword), 1)), 403)
+			require.Zero(t, provider.count("a"))
+			require.Equal(t, before, snapshotOrder(t, p, o.ID))
+			rec := post(path, verifiedClose)
+			checkOrderReply(t, rec, tc.want)
+			require.Equal(t, 1, provider.count("a"))
+			v, err := p.store.GetAdminOrder(t.Context(), o.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.status, v.Order.Status)
+			if tc.paid > 0 {
+				require.Empty(t, v.Actions)
+			} else {
+				require.Len(t, v.Actions, 1)
+				require.Equal(t, new(false), v.Actions[0].OverrideUsed)
+				require.Nil(t, v.Order.FailReason)
+			}
+			if tc.want == 200 {
+				var reply OrderCloseResponse
+				decodeInto(t, rec, &reply)
+				require.Equal(t, OrderStatus(tc.status), reply.Status)
+				require.Equal(t, reply.Status, reply.Order.Status)
+				require.Equal(t, tc.paid > 0, reply.Credited)
+			} else {
+				if tc.name == "wrong amount" {
+					var reply map[string]string
+					decodeInto(t, rec, &reply)
+					require.Equal(t, "amount", reply["fail_reason"])
+					require.Equal(t, new("amount"), v.Order.FailReason)
+				}
+				require.NoError(t, log.Sync())
+				raw, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				require.True(t, strings.Contains(string(raw), testOrderNo))
+				for _, marker := range []string{"order-sql-marker", strings.TrimSpace(orderOperatorPassword), "notified 7100"} {
+					require.False(t, strings.Contains(string(raw), marker))
+				}
+			}
+			if tc.name == "credit failure" {
+				// The same gateway error must not expose SQL when the operator retries without force.
+				checkOrderReply(t, post(path, ""), http.StatusBadGateway)
+			}
+			if tc.status == domain.OrderStatusPaid {
+				require.Equal(t, o.CreditMilli, balanceOf(t, p))
+				require.Len(t, p.store.codes, 1)
+			} else {
+				require.Zero(t, balanceOf(t, p))
+				require.Empty(t, p.store.codes)
+			}
+		})
+	}
 }
 
 // TestPaymentMethodsOnlySellableChannels P17/B19：methods 只列**可售**渠道

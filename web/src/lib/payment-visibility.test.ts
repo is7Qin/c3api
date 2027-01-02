@@ -201,6 +201,20 @@ describe('接线：开关取值与失效', () => {
   })
 })
 
+describe('人工收款只在订单管理面接线', () => {
+  const orders = read('pages/orders.tsx')
+  it('新增与原单补收共用确认入口，补收只认详情资格', () => {
+    assert.ok(orders.includes('<OrderConfirmationDialog'), '订单页缺少人工确认入口')
+    assert.ok(orders.includes('orders.manual.add') && orders.includes('orders.manual.forcePay'))
+    assert.ok(orders.includes('detail.can_force_pay'))
+    assert.doesNotMatch(read('pages/user/wallet.tsx'), /OrderConfirmationDialog|forcePayOrder|createManualOrder/)
+  })
+  it('动作摘要不能覆盖详情，重读不清空整个用户域', () => {
+    assert.ok(!orders.includes('setQueryData('), '不能用动作摘要覆盖订单详情')
+    assert.doesNotMatch(orders, /invalidateQueries\(\{\s*queryKey:\s*\[\s*'user'\s*\]/)
+  })
+})
+
 it('支付订单：选择状态立即筛选并回到第一页', () => {
   const select = read('pages/orders.tsx').match(/<Select\b[^<]*\bitems=\{statusItems\}[^<]*>/)?.[0]
   assert.ok(select, '找不到订单状态选择器')

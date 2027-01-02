@@ -248,7 +248,7 @@
      `publish{Multipliers, Keys}`
   6. `UpdateGroupsBatch`（`group.go`）——**仅 `p.Visibility != nil`**；`inv.Keys()` +
      `publish{Keys:true}`；name-only 批量改名仍**零失效**
-  7. **订阅写路径七条**（`subscription.go` / `payment.go`，spec
+  7. **订阅写路径七类**（`subscription.go` / `payment.go` / `order_admin.go`，spec
      `subscription-entitlement` E1）——订阅授予是组资格与并发下限的**第四输入**，任一
      成功写都改变 `LoadKeys` 的折叠输入 ⇒ 本地 `inv.Keys()` + 一条
      `publish{Users:true, Keys:true}`：
@@ -257,7 +257,8 @@
      `ChangeSubscription`（条款整体替换；本地同时 `inv.Users()`（扣余额）与
      `inv.Keys()`，远端一条 NOTIFY 带两位）、
      `SetSubscriptionAutoRenew`（`auto_renew` 是派生输入：期末是否进 grace ⇒ 是否保留
-     权益）、`CompleteOrder` 尾部 `if !alreadyPaid`（履约把 pending 推成 active）。
+     权益）、订单履约（`CompleteOrder` 的 `!alreadyPaid` 和 `ForcePayOrder` 的首次发放均走
+     `publishOrderFulfillment`，把 pending 推成 active）。
      门禁 `TestSubscriptionEntitlementInvalidation`（PG 七行表驱动）+ 反向门
      `TestSubscriptionEntitlementInvalidationReverseGates`：`PatchSubscriptionCycle`
      （只改本期授信额度）与 `CheckoutSubscription`（建 pending 采购行，**pending 不
@@ -476,6 +477,12 @@ TEST_DATABASE_URL="postgres://postgres:c3api@localhost:15432/c3api_test" \
   go test ./internal/service -run 'TestSIWCLoginPg' -count=1
 go test ./internal/service/ -run 'TestProbeSIWC|TestAccountExtSIWCValidation' -count=1 -v
 ```
+
+## 人工核账（`order_admin.go`）
+
+- `GetAdminOrder` 与 `ForcePayOrder` 共用 `canForcePay`：只读 raw 订单和已注册协议能力，不从 ent 零值推断种类。只有未处置的外部充值单可从 closed 补收；托管单须已绑定。订阅只接外部待付首购 0/0，锁内核对本人、状态、未发且无已有付款，按当前条款调用 `issueTx`，非 issued 整笔回滚。
+- `ForcePayOrder` / `CreateManualOrder` 先校验形状和操作者本人密码，再交无口令命令给 `settleAdminOrder`。锁序为订单 → 订阅及既有周期 → 按 ID 升序一次锁操作者及受益人。原单锁后下一语句按规范收款号认重；重放只复核操作者和意图。认领失利或新单空读后开关/受益人拦截，先回滚，再用短事务复核一次赢家，不能再建单。
+- 凭证、临时订单、履约和最终条件写同一事务。网关和人工充值只走 `creditOrderTx`；关联正向同人同额 `admin_adjust` 不重新入账。人工事务只重试单号/码碰撞和 40P01/55P03，总尝试 ≤3。`publishOrderFulfillment` 只在确认提交的新履约调用一次（Users + Keys）；关联、重放、回滚和提交结果未知不发。
 
 ## 订阅制（`subscription.go` / `subscription_issue.go` / `payment.go` 的履约分支，spec `subscription-service` D2a）
 

@@ -13,7 +13,9 @@ package handler
 // 不共用网关语义）。
 
 import (
-	"bytes"
+	"encoding/json/v2"
+	"errors"
+	"io"
 	"net/http"
 
 	"github.com/is7qin/c3api/internal/domain"
@@ -55,14 +57,73 @@ func (h *AdminAPI) GetOrders(w http.ResponseWriter, r *http.Request, params GetO
 	httpface.WriteJSON(w, http.StatusOK, OrderListResponse{Total: total, Rows: out})
 }
 
-// GetOrdersId 订单详情（唯一能看到 raw_notify / fail_* / resolved_at 的面）。
+// GetOrdersId 仅详情扩展人工凭证、精确金额与静态资格；不为列表逐单读凭证。
 func (h *AdminAPI) GetOrdersId(w http.ResponseWriter, r *http.Request, id int64) {
-	o, err := h.svc.GetOrder(r.Context(), id)
+	view, err := h.svc.GetAdminOrder(r.Context(), id)
 	if err != nil {
-		httpface.WriteServiceErr(w, err)
+		writeOrderCommandErr(w, err)
 		return
 	}
-	httpface.WriteJSON(w, http.StatusOK, toOrderDetail(o))
+	o := &view.Detail.Order
+	out := toOrderDetail(o)
+	out.Kind = new(OrderDetailKind(o.Kind))
+	out.ExactAmountUsd = new(httpface.FormatOrderUSDExact(o.CreditMilli))
+	out.CanForcePay = &view.CanForcePay
+	actions := make([]OrderAdminAction, 0, len(view.Detail.Actions))
+	for _, a := range view.Detail.Actions {
+		actions = append(actions, OrderAdminAction{
+			Action: OrderAdminActionAction(a.Action), ActorId: a.ActorID, Reason: a.Reason,
+			FromStatus: (*string)(a.FromStatus), ReceiptRef: a.ReceiptRef,
+			BalanceLogId: a.BalanceLogID, BalanceLogCreatedAt: a.BalanceLogCreatedAt,
+			OverrideUsed: a.OverrideUsed, CreatedAt: a.CreatedAt,
+		})
+	}
+	out.AdminActions = &actions
+	httpface.WriteJSON(w, http.StatusOK, out)
+}
+
+func (h *AdminAPI) PostOrdersManual(w http.ResponseWriter, r *http.Request) {
+	var in ManualOrderRequest
+	if !decodeOrderBody(r, &in, false) {
+		writeOrderCommandErr(w, service.ErrInvalidInput)
+		return
+	}
+	actor, ok := requireFundsActor(w, r)
+	if !ok {
+		return
+	}
+	receipt, err := h.svc.CreateManualOrder(r.Context(), actor, service.ManualOrderInput{
+		Mode: string(in.Mode), UserID: in.UserId, AmountUSD: in.AmountUsd,
+		ReceiptRef: in.ReceiptRef, BalanceLogID: in.BalanceLogId,
+		Confirmation: service.OrderConfirmation{Password: httpface.Deref(in.Password), Reason: in.Reason},
+	})
+	writeOrderReceipt(w, receipt, err)
+}
+
+func (h *AdminAPI) PostOrdersIdForcePay(w http.ResponseWriter, r *http.Request, id int64) {
+	var in ForcePayOrderRequest
+	if !decodeOrderBody(r, &in, false) {
+		writeOrderCommandErr(w, service.ErrInvalidInput)
+		return
+	}
+	actor, ok := requireFundsActor(w, r)
+	if !ok {
+		return
+	}
+	receipt, err := h.svc.ForcePayOrder(r.Context(), actor, id, service.ForcePayInput{
+		OrderNo: in.OrderNo, ExpectedStatus: domain.OrderStatus(in.ExpectedStatus), ReceiptRef: in.ReceiptRef,
+		Confirmation: service.OrderConfirmation{Password: httpface.Deref(in.Password), Reason: in.Reason},
+	})
+	writeOrderReceipt(w, receipt, err)
+}
+
+func writeOrderReceipt(w http.ResponseWriter, receipt service.OrderReceipt, err error) {
+	if err != nil {
+		writeOrderCommandErr(w, err)
+		return
+	}
+	httpface.WriteJSON(w, http.StatusOK, OrderReceipt{Id: receipt.ID, OrderNo: receipt.OrderNo,
+		Effect: OrderReceiptEffect(receipt.Effect), Replayed: receipt.Replayed})
 }
 
 // PostOrdersIdSync 手动查单（§7-3 sync 流程）：非 pending / 无查单能力 → 409；
@@ -83,18 +144,34 @@ func (h *AdminAPI) PostOrdersIdSync(w http.ResponseWriter, r *http.Request, id i
 
 // PostOrdersIdClose 关单（§4-2 三态，force 的优先级写死在 service）：
 //
-//	paid + 入账成功 → 200 {status: paid, credited: true}
-//	paid + 入账失败 → 502 + fail_reason（**不关单**，订单保持 pending）
-//	非 paid        → 200 {status: closed}（0 行 → 409）
+//	paid → 不关单，处理成功返回 paid（credited 不表示订阅已发放），失败返回 502
+//	非 paid → 200 {status: closed}（0 行 → 409）
 func (h *AdminAPI) PostOrdersIdClose(w http.ResponseWriter, r *http.Request, id int64) {
-	force, err := decodeCloseRequest(r)
-	if err != nil {
-		httpface.WriteErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+	var in OrderCloseRequest
+	if !decodeOrderBody(r, &in, true) {
+		writeOrderCommandErr(w, service.ErrInvalidInput)
 		return
 	}
-	res, err := h.svc.CloseOrder(r.Context(), id, force)
+	var actor domain.FundsActor
+	var force *service.OrderConfirmation
+	if httpface.Deref(in.Force) {
+		if in.Password == nil || in.Reason == nil {
+			writeOrderCommandErr(w, service.ErrInvalidInput)
+			return
+		}
+		var ok bool
+		actor, ok = requireFundsActor(w, r)
+		if !ok {
+			return
+		}
+		force = &service.OrderConfirmation{Password: *in.Password, Reason: *in.Reason}
+	} else if in.Password != nil || in.Reason != nil {
+		writeOrderCommandErr(w, service.ErrInvalidInput)
+		return
+	}
+	res, err := h.svc.CloseOrder(r.Context(), id, actor, force)
 	if err != nil {
-		h.writeOrderErr(w, err)
+		writeOrderCommandErr(w, err)
 		return
 	}
 	httpface.WriteJSON(w, http.StatusOK, OrderCloseResponse{
@@ -115,22 +192,59 @@ func (h *AdminAPI) PostOrdersIdResolve(w http.ResponseWriter, r *http.Request, i
 	httpface.WriteJSON(w, http.StatusOK, OrderResolveResponse{Resolved: true, Order: toOrderDetail(o)})
 }
 
-// decodeCloseRequest 解析**可选**请求体（空体 = 不强制）。生成器只对必填体注入
-// 参数（可选体连解码都不生成），故这里自己读——DecodeRaw 会把 body 复原给
-// httpface.Decode 的严格解码（未知字段 → 400）。
-func decodeCloseRequest(r *http.Request) (bool, error) {
-	raw, err := httpface.DecodeRaw(r)
+// 不复原含口令的正文。拒绝重复键、未知键、非法 UTF-8 和显式 null（不能等价于未提供）。
+func decodeOrderBody(r *http.Request, dst any, allowEmpty bool) bool {
+	if r.URL.RawQuery != "" {
+		return false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 4096))
 	if err != nil {
-		return false, err
+		return false
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false, nil
+	if len(body) == 0 {
+		return allowEmpty
 	}
-	var in OrderCloseRequest
-	if err := httpface.Decode(r, &in); err != nil {
-		return false, err
+	if json.Unmarshal(body, dst, json.RejectUnknownMembers(true)) != nil {
+		return false
 	}
-	return httpface.Deref(in.Force), nil
+	var fields map[string]any
+	if json.Unmarshal(body, &fields) != nil || fields == nil {
+		return false
+	}
+	for _, value := range fields {
+		if value == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// 人工写只接受服务层归一后的哨兵，不能把错误链里的输入、商户或 SQL 详情写到响应。
+func writeOrderCommandErr(w http.ResponseWriter, err error) {
+	switch err {
+	case service.ErrInvalidInput:
+		httpface.WriteErr(w, http.StatusBadRequest, "invalid order request")
+	case service.ErrForbidden:
+		httpface.WriteErr(w, http.StatusForbidden, "order confirmation failed")
+	case service.ErrNotFound:
+		httpface.WriteErr(w, http.StatusNotFound, "order or user not found")
+	case service.ErrConflict:
+		httpface.WriteErr(w, http.StatusConflict, "order conflict")
+	case service.ErrTooManyRequests:
+		httpface.WriteErr(w, http.StatusTooManyRequests, "too many order confirmations")
+	case service.ErrUnavailable:
+		httpface.WriteErr(w, http.StatusServiceUnavailable, "order service unavailable")
+	default:
+		if errors.Is(err, service.ErrUpstream) {
+			out := map[string]string{"error": "order payment failed"}
+			if reason := service.OrderFailReason(err); isOrderSignalReason(reason) {
+				out["fail_reason"] = reason
+			}
+			httpface.WriteJSON(w, http.StatusBadGateway, out)
+			return
+		}
+		httpface.WriteErr(w, http.StatusInternalServerError, "internal error")
+	}
 }
 
 // writeOrderErr 管理面订单端点的错误映射（§7-4 + §8 的共用副作用）：

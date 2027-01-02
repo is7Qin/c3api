@@ -517,11 +517,12 @@ export class ApiClient {
   syncOrder = (id: number) => this.request<components['schemas']['OrderSyncResponse']>(`/orders/${id}/sync`, { method: 'POST' })
   // force 只在「无查单能力 / 查询本身失败」时生效——查询明确报 paid 时服务端忽略它，
   // 因此这里不把它包装成「强制成功」的语义（失败仍回 502 + fail_reason）。
-  closeOrder = (id: number, force?: boolean) =>
-    this.request<components['schemas']['OrderCloseResponse']>(`/orders/${id}/close`, {
-      method: 'POST',
-      body: JSON.stringify(force ? { force } : {}),
-    })
+  closeOrder = (id: number, body: components['schemas']['OrderCloseRequest']) =>
+    this.request<components['schemas']['OrderCloseResponse']>(`/orders/${id}/close`, { method: 'POST', body: JSON.stringify(body) })
+  forcePayOrder = (id: number, body: components['schemas']['ForcePayOrderRequest']) =>
+    this.request<components['schemas']['OrderReceipt']>(`/orders/${id}/force-pay`, { method: 'POST', body: JSON.stringify(body) })
+  createManualOrder = (body: components['schemas']['ManualOrderRequest']) =>
+    this.request<components['schemas']['OrderReceipt']>('/orders/manual', { method: 'POST', body: JSON.stringify(body) })
   resolveOrder = (id: number) => this.request<components['schemas']['OrderResolveResponse']>(`/orders/${id}/resolve`, { method: 'POST' })
   // —— 支付账户 / 渠道（spec §10-3，tag payment-admin；base '/api/admin'）——
   // 协议元数据（spec §18-2）：只回字段名与标志、**永不回任何配置值**（连 `***` 也不回）；

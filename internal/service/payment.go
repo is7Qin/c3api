@@ -57,12 +57,13 @@ type PaymentStore interface {
 	// BindOrderCheckout 仅绑定仍有效的未决空单；未命中返回 (false, nil)。
 	BindOrderCheckout(ctx context.Context, id int64, c domain.Checkout) (bool, error)
 	GetOrderByID(ctx context.Context, id int64) (*domain.Order, error)
+	GetAdminOrder(ctx context.Context, id int64) (*domain.AdminOrder, error)
 	ListOrders(ctx context.Context, q inputmodel.OrderQuery) ([]*domain.Order, int64, error)
 	// MarkOrderNotifyFailure 失败审计（非事务；WHERE status <> 'paid'）。**验签/
 	// 重复键/未知单号失败不得调用**——单号未验证，会被伪造签名污染任意订单。
 	MarkOrderNotifyFailure(ctx context.Context, outTradeNo, reason string) error
-	// CloseOrder 单语句原子关单（WHERE id=? AND status='pending'）；0 行 → (false,nil)。
-	CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error)
+	// CloseOrder 只关 pending，返回本次更新的行；0 行 → (nil,nil)。
+	CloseOrder(ctx context.Context, id int64, failReason *string) (*domain.Order, error)
 	// ResolveOrder 写 resolved_at（防同一订单被补两次）；已标记 → (false,nil)。
 	ResolveOrder(ctx context.Context, id int64) (bool, error)
 	// UpdateOrderRawNotify 只更新 raw_notify（sync 遇到非 paid 状态时记录，不迁移状态）。
@@ -199,19 +200,19 @@ type CompleteInput struct {
 	RawNotify    *string // 清洗+截断后的 JSON（≤4 KiB）
 }
 
-// SyncResult 查单结果（管理面 POST /orders/{id}/sync）。
+// SyncResult 查单结果（管理面 POST /orders/{id}/sync）。网关未报已付时两个标志均为 false，
+// 但并发收款可能已提交，订单状态以 Order.Status 为准。
 type SyncResult struct {
 	Order       *domain.Order
-	Credited    bool // 本次调用完成入账（false = 早已 paid 或非 paid 状态）
-	AlreadyPaid bool // 查单时订单已 paid（幂等重放）
+	Credited    bool // 本次由 CompleteOrder 新确认付款，不保证订阅已发放
+	AlreadyPaid bool // 本次 CompleteOrder 命中幂等分支
 }
 
-// CloseResult 关单结果（管理面 POST /orders/{id}/close）。Status 是**处置后**
-// 的状态：paid（查单发现已付款并转入账）或 closed（真的关掉了）。
+// CloseResult 关单结果（管理面 POST /orders/{id}/close）：paid（已付款，未关单）或 closed。
 type CloseResult struct {
 	Order    *domain.Order
 	Status   domain.OrderStatus
-	Credited bool // Status=paid 时：本次调用是否完成入账
+	Credited bool // 同 SyncResult.Credited，关单成功时为 false
 }
 
 // Resolved 选路结果（§5-1）。`Config` 是**选路当时**取出的配置快照（N3）：
@@ -709,7 +710,7 @@ func (s *Service) CreateOrder(ctx context.Context, userID int64, in CreateOrderI
 	return &CreateOrderResult{Order: created, PayURL: payURL}, nil
 }
 
-// CompleteOrder 完成订单——**唯一入账路径**（单事务，§6-2 第 7–10 步）：
+// CompleteOrder 网关收款入口（单事务，§6-2 第 7–10 步）：
 //
 //	FOR UPDATE 行锁 → 账户/协议一致 → 关闭与未知状态拒绝 → 付款凭据 → 用户状态 → 订阅或余额履约
 //
@@ -813,33 +814,14 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 				// 订阅单：**不建兑换码、不入账余额**（钱买的是订阅条款，不是余额）。
 				return s.fulfillSubscriptionTx(ctx, tx, o, meta, in, &alreadyPaid)
 			}
-			// ↓↓↓ topup 路径**逐字不变** ↓↓↓
-			remark := "order " + o.OutTradeNo
-			c := &domain.RedemptionCode{
-				Code: code, Type: domain.RedemptionTypeBalance, Value: o.CreditMilli,
-				Remark: &remark, MaxUses: 1, UsedCount: 0,
-				Status: domain.RedemptionStatusActive, CreatedBy: 0,
+			if meta.Kind != domain.OrderKindTopup {
+				return domain.ErrInternal
 			}
-			if err := tx.CreateCodes(ctx, []*domain.RedemptionCode{c}); err != nil {
+			codeID, err := s.creditOrderTx(ctx, tx, o, code)
+			if err != nil {
 				return err
 			}
-			if err := s.applyInTx(ctx, tx, o.UserID, c); err != nil {
-				return err
-			}
-			if err := tx.CreateUse(ctx, &domain.RedemptionUse{
-				CodeID: c.ID, UserID: o.UserID, Value: c.Value,
-			}); err != nil {
-				return err
-			}
-			ok, incErr := tx.IncrementUsed(ctx, c.ID)
-			if incErr != nil {
-				return incErr
-			}
-			if !ok {
-				// 码用尽（max_uses=1 已用）→ 冲突回滚（F44：既有 Redeem 也检查 bool）。
-				return fmt.Errorf("%w: code exhausted", repository.ErrConflict)
-			}
-			return tx.MarkOrderPaid(ctx, o.ID, c.ID, in.TradeNo, in.RawNotify)
+			return tx.MarkOrderPaid(ctx, o.ID, codeID, in.TradeNo, in.RawNotify)
 		})
 		if err != nil && attempt < completeOrderAttempts-1 && isRetryableTxErr(err) {
 			continue // 新事务 + 新码（多造码无副作用，F51）
@@ -850,14 +832,50 @@ func (s *Service) CompleteOrder(ctx context.Context, in CompleteInput) (alreadyP
 		return alreadyPaid, err
 	}
 	if !alreadyPaid {
-		// 履约的两个面一起失效：`Users`（余额/授信结算）与 `Keys`（订阅授予的
-		// 组资格 + 并发 floor——履约把订阅行推成 active，LoadKeys 的折叠输入变了）。
-		// 本地各 mark 一次（NOTIFY 自播被跳过），远端一条 NOTIFY 同时带两位。
-		s.inv.Users()
-		s.inv.Keys()
-		s.publish(ctx, notify.Change{Users: true, Keys: true})
+		s.publishOrderFulfillment(ctx)
 	}
 	return alreadyPaid, nil
+}
+
+// orderCollision 仅标记重新生成单号或兑换码就能重试的冲突，保留原仓储错误链。
+type orderCollision struct{ error }
+
+func (e orderCollision) Unwrap() error { return e.error }
+
+// creditOrderTx 只履约，不判定收款来源，也不改写订单证据。
+func (s *Service) creditOrderTx(ctx context.Context, tx repository.TxStore, o *domain.Order, code string) (int64, error) {
+	remark := "order " + o.OutTradeNo
+	c := &domain.RedemptionCode{
+		Code: code, Type: domain.RedemptionTypeBalance, Value: o.CreditMilli,
+		Remark: &remark, MaxUses: 1, Status: domain.RedemptionStatusActive,
+	}
+	if err := tx.CreateCodes(ctx, []*domain.RedemptionCode{c}); err != nil {
+		if errors.Is(err, repository.ErrConflict) { // CreateCodes 仅唯一冲突映射为 ErrConflict。
+			return 0, orderCollision{err}
+		}
+		return 0, err
+	}
+	if err := s.applyInTx(ctx, tx, o.UserID, c); err != nil {
+		return 0, err
+	}
+	if err := tx.CreateUse(ctx, &domain.RedemptionUse{CodeID: c.ID, UserID: o.UserID, Value: c.Value}); err != nil {
+		return 0, err
+	}
+	ok, err := tx.IncrementUsed(ctx, c.ID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("%w: code exhausted", repository.ErrConflict)
+	}
+	return c.ID, nil
+}
+
+// 本地各标记一次（NOTIFY 自播被跳过）；远端一次同时失效余额、授信及订阅组资格。
+func (s *Service) publishOrderFulfillment(ctx context.Context) {
+	s.inv.Users()
+	s.inv.Keys()
+	s.publish(ctx, notify.Change{Users: true, Keys: true})
 }
 
 // SyncOrder 管理面查单（§7-3/M27）：非 pending → 409；无查单能力 → 409；查单失败
@@ -956,80 +974,83 @@ func (s *Service) orderQuerier(ctx context.Context, o *domain.Order) (domain.Ord
 // closeQueryTarget 关单的「前置查询目标」（§9 的 409 族唯一判定点）：
 //
 //   - querier != nil：有查单面 → 调用方正常发起查询；
-//   - querier == nil && err == nil：**无查单面**，noQuery 说明原因（账户行缺失 /
-//     协议未注册 / cfg 不可解析 / 协议无查单能力）→ 调用方返 **409**（提示 force
-//     或先修配置）。这四种都在"发起查询"之前就查不了，故不是 502；
+//   - querier == nil && err == nil：账户行缺失、协议未注册、cfg 不可解析或协议无查单能力，
+//     普通关单返回 409，不把商户账户或配置详情带出；
 //   - err != nil：仅账户读取本身的**非 NotFound** 故障（DB 不可用）→ 500。502 只
 //     留给"查询请求本身失败"（网络 / 非 JSON / code!=0）。
-func (s *Service) closeQueryTarget(ctx context.Context, o *domain.Order) (domain.OrderQuerier, domain.AccountConfig, string, error) {
+func (s *Service) closeQueryTarget(ctx context.Context, o *domain.Order) (domain.OrderQuerier, domain.AccountConfig, error) {
 	acct, err := s.store.GetPaymentAccountByKey(ctx, o.AccountKey)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
-			// 账户行消失（数据损坏/人工清理）：订单仍可读，但查单面没了 → 409。
-			return nil, nil, fmt.Sprintf("account %q no longer exists", o.AccountKey), nil
+			return nil, nil, nil
 		}
 		// 账户读取失败不是"无查单面"，是真内部错误：别把 500 说成 409。
-		return nil, nil, "", fmt.Errorf("%w: get payment account %q: %w", domain.ErrInternal, o.AccountKey, err)
+		return nil, nil, domain.ErrInternal
 	}
 	p, ok := s.paymentRegistry.Get(acct.Provider)
 	if !ok {
-		// 协议未注册：可观测（与管理面 config_error / 选路跳过同一口径，§17-12）。
 		s.warnPaymentAccount(acct, fmt.Errorf("%w: %q", ErrPaymentProviderMissing, acct.Provider))
-		return nil, nil, fmt.Sprintf("provider %q is not registered", acct.Provider), nil
+		return nil, nil, nil
 	}
 	cfg, cfgErr := s.paymentAccountConfig(ctx, acct, p)
 	if cfgErr != nil {
-		return nil, nil, fmt.Sprintf("account %q config is not parseable", acct.Key), nil
+		return nil, nil, nil
 	}
-	q, ok := p.(domain.OrderQuerier)
-	if !ok {
-		return nil, nil, fmt.Sprintf("provider %s does not support order query", acct.Provider), nil
-	}
-	return q, cfg, "", nil
+	q, _ := p.(domain.OrderQuerier)
+	return q, cfg, nil
 }
 
 // CloseOrder 关单（§9 完整语义）：有查单能力时**必须先查**
 //
-//	paid + 入账成功 → 200 {status: paid, credited: true}
-//	paid + 入账失败 → **绝不关单**，502 + 同一 fail_reason 落库（订单保持 pending）
+//	paid → 不关单，走 CompleteOrder：成功返回 paid（不保证订阅已发放），失败返回 502 并记录失败原因
 //	非 paid → 正常关单 → 200 {status: closed}（0 行 → 409）
 //
-// force 只在「无查单能力 / 查询本身失败」时生效；查询明确报 paid 时 force 无效。
+// 普通关单无查单面 → 409（与订单状态冲突共用固定错误），查询请求失败 → 502。
+// force 只在这两种无法查单的情形生效；查到已付款时不能强关。
 // 账户/配置一律取**订单快照的 account_key**（M27）。
-//
-// **409 族**（§9 例外）：账户行缺失 / 账户 cfg 不可解析 / 协议未注册（以及协议无
-// 查单能力）在"发起查询"之前就没有查单面 → 409 + "重试加 force 或先修配置"，
-// **不是 502**。502 只留给"查询请求本身失败"（网络 / 非 JSON / code!=0）。
-func (s *Service) CloseOrder(ctx context.Context, id int64, force bool) (*CloseResult, error) {
+func (s *Service) CloseOrder(ctx context.Context, id int64, actor domain.FundsActor, force *OrderConfirmation) (*CloseResult, error) {
+	if id <= 0 {
+		return nil, ErrInvalidInput
+	}
+	var reason string
+	if force != nil {
+		var err error
+		reason, err = normalizeOrderReason(force.Reason)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.verifyOrderOperator(ctx, actor, force.Password); err != nil {
+			return nil, err
+		}
+	}
 	o, err := s.store.GetOrderByID(ctx, id)
 	if err != nil {
-		return nil, mapRepoErr(err)
+		return nil, orderAdminError(err)
 	}
 	if o.Status != domain.OrderStatusPending {
-		return nil, fmt.Errorf("%w: order %s is %s", ErrConflict, o.OutTradeNo, o.Status)
+		return nil, ErrConflict
 	}
-	forced := false
-	querier, acctCfg, noQuery, qErr := s.closeQueryTarget(ctx, o)
+	override := false
+	querier, acctCfg, qErr := s.closeQueryTarget(ctx, o)
 	if qErr != nil {
 		return nil, qErr
 	}
 	if querier == nil {
-		if !force {
-			return nil, fmt.Errorf("%w: order %s has no usable order query (%s); retry with force or fix the payment account",
-				ErrConflict, o.OutTradeNo, noQuery)
+		if force == nil {
+			return nil, ErrConflict
 		}
-		forced = true
+		override = true
 	} else {
 		ev, queryErr := querier.Query(ctx, acctCfg, o.OutTradeNo)
 		switch {
 		case queryErr != nil:
-			if !force {
+			if force == nil {
 				s.markNotifyFailure(ctx, o.OutTradeNo, domain.OrderFailReasonInternal)
 				return nil, fmt.Errorf("%w: query order %s: %w", ErrUpstream, o.OutTradeNo, queryErr)
 			}
-			forced = true
+			override = true
 		case ev.Status == domain.NotifyStatusPaid:
-			// 已付款：转入账（force 无效）。入账失败绝不关单。
+			// 已付款：走网关完成流程，成功或失败均不关单（force 无效）。
 			currency := ev.PaidCurrency
 			if currency == "" {
 				currency = o.Currency
@@ -1040,39 +1061,33 @@ func (s *Service) CloseOrder(ctx context.Context, id int64, force bool) (*CloseR
 				Status: ev.Status, Timestamp: ev.Timestamp, RawNotify: SanitizeRawNotify(ev.Raw),
 			})
 			if cerr != nil {
-				if reason := OrderFailReason(cerr); reason != "" {
-					s.markNotifyFailure(ctx, o.OutTradeNo, reason)
-				}
+				failure := OrderFailReason(cerr)
+				s.markNotifyFailure(ctx, o.OutTradeNo, failure)
 				s.log.Error("payment: close refused, order is paid but credit failed",
-					logx.String("out_trade_no", o.OutTradeNo), logx.String("trade_no", ev.TradeNo),
-					logx.Error(cerr))
+					logx.String("out_trade_no", o.OutTradeNo), logx.String("reason", failure))
 				return nil, fmt.Errorf("%w: order %s is paid but credit failed: %w", ErrUpstream, o.OutTradeNo, cerr)
 			}
 			fresh, err := s.store.GetOrderByID(ctx, id)
 			if err != nil {
-				return nil, mapRepoErr(err)
+				return nil, orderAdminError(err)
 			}
-			return &CloseResult{Order: fresh, Status: domain.OrderStatusPaid, Credited: !alreadyPaid}, nil
+			return &CloseResult{Order: fresh, Status: fresh.Status, Credited: !alreadyPaid}, nil
 		}
 	}
-	var failReason *string
-	if forced {
-		reason := domain.OrderFailReasonForced
-		failReason = &reason
+	var closed *domain.Order
+	if force == nil {
+		closed, err = s.store.CloseOrder(ctx, o.ID, nil)
+	} else {
+		closed, err = s.closeOrderWithAction(ctx, o.ID, actor, reason, override)
 	}
-	closed, err := s.store.CloseOrder(ctx, o.ID, failReason)
 	if err != nil {
-		return nil, fmt.Errorf("%w: close order: %w", domain.ErrInternal, err)
+		return nil, orderAdminError(err)
 	}
-	if !closed {
+	if closed == nil {
 		// close ∥ notify 互斥：行已不是 pending（notify 赢）→ 409。
-		return nil, fmt.Errorf("%w: order %s is no longer pending", ErrConflict, o.OutTradeNo)
+		return nil, ErrConflict
 	}
-	fresh, err := s.store.GetOrderByID(ctx, id)
-	if err != nil {
-		return nil, mapRepoErr(err)
-	}
-	return &CloseResult{Order: fresh, Status: domain.OrderStatusClosed}, nil
+	return &CloseResult{Order: closed, Status: closed.Status}, nil
 }
 
 // ListOrders 管理面订单列表（§7-3）：limit 默认 20 / 上限 100；status 非法枚举 →
@@ -1243,7 +1258,7 @@ func (s *Service) markNotifyFailure(ctx context.Context, outTradeNo, reason stri
 	}
 	if err := s.store.MarkOrderNotifyFailure(ctx, outTradeNo, reason); err != nil {
 		s.log.Warn("payment: mark notify failure",
-			logx.String("out_trade_no", outTradeNo), logx.String("reason", reason), logx.Error(err))
+			logx.String("out_trade_no", outTradeNo), logx.String("reason", reason))
 	}
 }
 

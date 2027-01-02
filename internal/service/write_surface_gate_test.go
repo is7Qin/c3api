@@ -84,6 +84,7 @@ var allowedServiceMethods = []string{
 	"CreateGroup",
 	"CreateKey",
 	"CreateManagementKey",
+	"CreateManualOrder", // 手工充值或绑定已有调账；仅新履约在提交后失效 Users/Keys。
 	"CreateOrder",
 	"CreateOrganization",
 	// CreateMyOrganization 是**用户自建组织**（org-admin-completeness S1）：单条 CTE
@@ -124,6 +125,7 @@ var allowedServiceMethods = []string{
 	// 也不进 allowedServiceAccountWrites：名称不含 Account/OAuth/PAT）。
 	"FetchTemplateUpstreamModels",
 	"FetchUpstreamModelsPreview",
+	"ForcePayOrder", // 原单补收；复用充值或订阅发放，提交后失效 Users/Keys。
 	"GenerateCodes",
 	"GetAccount",
 	// GetAccountConditions 是账号级条件投影的只读面（spec probe-conditions
@@ -138,6 +140,7 @@ var allowedServiceMethods = []string{
 	// 不落库、不推进配置/身份代际——登记为读面。
 	"GetAccountHealth",
 	"GetAccountInflight", // 仅给已授权的当页视图投影计数，不改账号或共享观测。
+	"GetAdminOrder",      // raw 管理详情与人工收款静态资格，只读。
 	"GetBalanceWarningThreshold",
 	"GetCode",
 	"GetCodeUses",

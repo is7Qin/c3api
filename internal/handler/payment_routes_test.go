@@ -39,9 +39,11 @@ import (
 	paymentadminapi "github.com/is7qin/c3api/internal/handler/paymentadmin"
 	userapi "github.com/is7qin/c3api/internal/handler/user"
 	"github.com/is7qin/c3api/internal/repository"
+	"github.com/is7qin/c3api/internal/server"
 	"github.com/is7qin/c3api/internal/service"
 	"github.com/is7qin/c3api/internal/service/epay"
 	"github.com/is7qin/c3api/internal/settingssnap"
+	"github.com/is7qin/c3api/pkg/logx"
 )
 
 // testOrderNo 形状合法的订单号（P + 14 位 UTC + 10 位 base32，字符集 A-Z 去 I/O
@@ -163,6 +165,11 @@ func seedDefaultPaymentAccounts(t *testing.T, p *paymentHarness) {
 // 的形状本身就是断言对象）。
 func newPaymentHarnessBare(t *testing.T, providers ...domain.PaymentProvider) *paymentHarness {
 	t.Helper()
+	return newPaymentHarnessWithLog(t, nil, providers...)
+}
+
+func newPaymentHarnessWithLog(t *testing.T, log *logx.Logger, providers ...domain.PaymentProvider) *paymentHarness {
+	t.Helper()
 	ctx := t.Context()
 	store := newFakeStore()
 	// main 装配同序：先共享 settings 快照（首载失败仅 Warn）→ 协议 → service。
@@ -186,7 +193,7 @@ func newPaymentHarnessBare(t *testing.T, providers ...domain.PaymentProvider) *p
 	svc := service.New(service.Deps{
 		Store: store, Scheduler: fakeSched{}, Invalidate: service.NopInvalidator{},
 		Auth: &fakeKeys{}, EmailCodeStore: store, SettingsSnapshot: snap,
-		PaymentRegistry: paymentRegistry,
+		PaymentRegistry: paymentRegistry, OrderConfirmations: &orderHTTPBudget{}, Log: log,
 	})
 
 	iss := auth.NewIssuer("test-secret")
@@ -206,6 +213,19 @@ func newPaymentHarnessBare(t *testing.T, providers ...domain.PaymentProvider) *p
 		token:    token,
 		userID:   u.ID,
 	}
+}
+
+// The bare admin router deliberately has no actor. Verified commands use real adminAuth.
+func (p *paymentHarness) orderOperator(t *testing.T) func(path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	u, err := p.store.CreateUser(t.Context(), &domain.User{Email: "admin@example.test", Role: domain.RolePlatformAdmin,
+		Status: domain.UserStatusActive, TokenVersion: 7, PasswordHash: orderPasswordHash(t, orderOperatorPassword)})
+	require.NoError(t, err)
+	iss := auth.NewIssuer("test-secret")
+	token, err := iss.Issue(u.ID, u.Email, string(u.Role), u.TokenVersion)
+	require.NoError(t, err)
+	h := server.NewServer(server.Options{JWTIssuer: iss, Auth: fakeUserStatus{store: p.store}, AdminHandler: p.admin}).Handler()
+	return func(path, body string) *httptest.ResponseRecorder { return p.do(h, http.MethodPost, path, body, token) }
 }
 
 // do 打一条路由（h 为四条子路由之一；token 非空时带 Authorization）。
@@ -541,6 +561,7 @@ func TestAdminOrdersSurface(t *testing.T) {
 	// 种一行 pending 订单（不经 CreateOrder：这里只验路由与状态机边界）。
 	order := &domain.Order{
 		ID: 1, OutTradeNo: testOrderNo, UserID: p.userID, Provider: domain.ProviderEpayV2,
+		Kind:       domain.OrderKindTopup,
 		AccountKey: paymentMainAccount,
 		Status:     domain.OrderStatusPending, CreditMilli: 10 * domain.MoneyUnitsPerUSD, PayMinor: 7200,
 		Currency: "CNY", RateMicro: 7_200_000, PayType: epay.PayTypeAlipay,
@@ -581,18 +602,23 @@ func TestAdminOrdersSurface(t *testing.T) {
 	require.NotNil(t, stored.FailReason)
 	require.Equal(t, domain.OrderFailReasonInternal, *stored.FailReason)
 
-	rec = p.do(p.admin, http.MethodPost, "/api/admin/orders/1/close", `{"force":true}`, "")
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	post := p.orderOperator(t)
+	rec = post("/api/admin/orders/1/close", verifiedClose)
+	checkOrderReply(t, rec, http.StatusOK)
 	var closed OrderCloseResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &closed))
 	require.Equal(t, OrderStatus("closed"), closed.Status)
 	require.False(t, closed.Credited)
 	require.NotNil(t, closed.Order.FailReason)
 	require.Equal(t, domain.OrderFailReasonForced, *closed.Order.FailReason)
+	v, err := p.store.GetAdminOrder(t.Context(), order.ID)
+	require.NoError(t, err)
+	require.Len(t, v.Actions, 1)
+	require.Equal(t, new(true), v.Actions[0].OverrideUsed)
 
 	// 关单后再关 → 409（只有 pending 可关）。
-	rec = p.do(p.admin, http.MethodPost, "/api/admin/orders/1/close", `{"force":true}`, "")
-	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	rec = post("/api/admin/orders/1/close", verifiedClose)
+	checkOrderReply(t, rec, http.StatusConflict)
 }
 
 // seedOrder 种一行 pending 订单（不经 CreateOrder：本用例只验 §9 的关单前置判定）。
@@ -600,7 +626,7 @@ func seedOrder(t *testing.T, p *paymentHarness, id int64, outTradeNo, accountKey
 	t.Helper()
 	o := &domain.Order{
 		ID: id, OutTradeNo: outTradeNo, UserID: p.userID, Provider: domain.ProviderEpayV2,
-		AccountKey: accountKey, Status: domain.OrderStatusPending,
+		Kind: domain.OrderKindTopup, AccountKey: accountKey, Status: domain.OrderStatusPending,
 		CreditMilli: 10 * domain.MoneyUnitsPerUSD, PayMinor: 7200, Currency: "CNY",
 		RateMicro: 7_200_000, PayType: epay.PayTypeAlipay,
 		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(30 * time.Minute),
@@ -648,8 +674,8 @@ func TestCloseOrderNoQueryFaceIs409(t *testing.T) {
 			require.Equal(t, domain.OrderStatusPending, stored.Status, "409 不关单")
 
 			// force 才是出口：无查单面时允许强制关单，fail_reason=forced。
-			rec = p.do(p.admin, http.MethodPost, "/api/admin/orders/"+strconv.FormatInt(tc.id, 10)+"/close", `{"force":true}`, "")
-			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			rec = p.orderOperator(t)("/api/admin/orders/"+strconv.FormatInt(tc.id, 10)+"/close", verifiedClose)
+			checkOrderReply(t, rec, http.StatusOK)
 			var closed OrderCloseResponse
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &closed))
 			require.Equal(t, OrderStatus("closed"), closed.Status)

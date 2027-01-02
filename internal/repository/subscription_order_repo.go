@@ -17,7 +17,7 @@ package repository
 //     `domain.Order.Kind/SubscriptionID/CycleIndex/Segment` **恒为零值**。
 //
 // 结论（D2b/F 的交接约束）：任何要按 `kind` 分支、或要按槽号定位订单的路径，
-// 都必须走本文件的 `SubscriptionOrderMeta`，不得相信 ent 读出的四个字段。
+// 都必须走 `SubscriptionOrderMeta` 或 `orderRawColumns` 整行投影，不得相信 ent 读出的四个字段。
 //
 // # 订阅单的两类写入
 //
@@ -46,7 +46,7 @@ import (
 	"github.com/is7qin/c3api/internal/domain"
 )
 
-// orderRawColumns 是订阅侧订单读取的列清单（比 ent 多出 0023 的四列）。
+// orderRawColumns 是订阅与管理操作共用的订单列清单（比 ent 多出 0023 的四列）。
 // 与 `scanSubscriptionOrder` 逐列对应。
 const orderRawColumns = `id, out_trade_no, user_id, provider, account_key, status,
 	credit_milli, pay_minor, currency, rate_micro, pay_type, trade_no, redemption_code_id,
@@ -55,18 +55,18 @@ const orderRawColumns = `id, out_trade_no, user_id, provider, account_key, statu
 
 // scanSubscriptionOrder 按 orderRawColumns 的列序扫描一行到 `domain.Order`
 // （含 ent 读不到的四个订阅列）。
-func scanSubscriptionOrder(rows rowScanner) (*domain.Order, error) {
+func scanSubscriptionOrder(rows rowScanner, extra ...any) (*domain.Order, error) {
 	var (
 		o        domain.Order
 		provider string
 		status   string
 	)
-	err := rows.Scan(&o.ID, &o.OutTradeNo, &o.UserID, &provider, &o.AccountKey, &status,
+	dest := []any{&o.ID, &o.OutTradeNo, &o.UserID, &provider, &o.AccountKey, &status,
 		&o.CreditMilli, &o.PayMinor, &o.Currency, &o.RateMicro, &o.PayType, &o.TradeNo,
 		&o.RedemptionCodeID, &o.RawNotify, &o.FailReason, &o.FailCount, &o.LastNotifyAt,
 		&o.ResolvedAt, &o.CreatedAt, &o.PaidAt, &o.ExpiresAt, &o.Kind, &o.SubscriptionID,
-		&o.CycleIndex, &o.Segment, &o.CheckoutExpiresAt)
-	if err != nil {
+		&o.CycleIndex, &o.Segment, &o.CheckoutExpiresAt}
+	if err := rows.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
 	o.Provider = domain.ProviderName(provider)
@@ -133,8 +133,7 @@ func (r *Repository) CreateSubscriptionOrder(ctx context.Context, o *domain.Orde
 // SubscriptionOrderMeta 读订单的四列 raw 投影（同事务版供履约分支，非事务版供
 // 管理面/报表）。缺失 → ErrNotFound。
 //
-// 这是**唯一**能安全读到 `kind` 的入口——`OrderRepo.GetOrderByID` 返回的
-// `domain.Order.Kind` 恒为空串（ent 不认识该列）。
+// 已有整行 raw 投影时无需再读；`OrderRepo.GetOrderByID` 的 `Kind` 恒为空串。
 func (r *Repository) SubscriptionOrderMeta(ctx context.Context, orderID int64) (*domain.SubscriptionOrderMeta, error) {
 	rows, err := r.subQuery(ctx,
 		`SELECT id, kind, subscription_id, cycle_index, segment

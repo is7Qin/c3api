@@ -656,8 +656,13 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
   `r.driver` 就是 `txDriver` ⇒ 同一个接收者同时满足常驻面与事务面（`SubscriptionTxStore`）。
 - **`orders` 的四个订阅列（`kind`/`subscription_id`/`cycle_index`/`segment`）ent 读不到**：
   `toDomainOrder` 里它们恒为零值。任何按 `kind` 分支或按槽号定位订单的路径**必须**走
-  `SubscriptionOrderMeta`（raw 投影），**不得**相信 `GetOrderByID`/`ListOrders` 的返回值。
+  `SubscriptionOrderMeta` 或 `orderRawColumns` 整行投影，**不得**相信 `GetOrderByID`/`ListOrders` 的返回值。
   反过来，`OrderRepo.CreateOrder`（ent）也无法写这四列（`kind` 取列 DEFAULT `'topup'`）。
+- **人工订单（0029）**：`GetAdminOrder` 单语句取 raw 订单和最多两条凭证（关单在先）；
+  `GetOrderReceipt` 只取指定收款凭证。事务内先锁订单，再按订阅原锁序锁既有行，最后按 id
+  升序锁操作者和受益人。`ClaimOrderAction` 唯一冲突须整事务回滚，不能留下人工未决单。
+  `CloseOrder` 返回本次 UPDATE 快照；迟到的非 paid 查单只写 pending。`closed` 对网关和
+  订阅仍是终态，仅未处置的外部充值单可凭 `force_pay` 经 `MarkManualPaid` 从 closed 补收。
 - **`MarkOrderPaidNoCode` 不能用 `MarkOrderPaid`**：后者走 ent 的 `SetRedemptionCodeID(codeID)`，
   订阅单没有兑换码，传 0 会与 `orders_redemption_code_id_key` 冲突 ⇒ 第二张订阅单永远写不进
   `paid`（网关无限重试）。订阅履约因此用 raw SQL 显式置 `redemption_code_id = NULL`。
@@ -778,7 +783,7 @@ go test ./internal/repository -run 'TestPGBatch|TestBatch' -count=1
     被关闭：钱已收，归人工）；
   - 只改 `status`，**不写** `fail_reason`——那是通知失败面的字段（付款回调对 closed 单走
     fail+closed），终止是业务决定，混用会让对账把两类单算在一起。
-  `closed` 是 `domain.OrderStatus` 的终态：之后的通知一律 `ErrOrderClosed`（fail+closed，
+  `closed` 是订阅单终态：之后的通知一律 `ErrOrderClosed`（fail+closed，
   不复活、不入账）。sweep 在 B/C 自然到期或 lag、折算不足终止时关全槽，
   余额不足那一轮留下的 pending 单**不**关（宽限内用户还能外部渠道补付）。
 - **`orders` 的订阅索引/唯一（0024 之后，`0024_subscription_contract` 落地）**：

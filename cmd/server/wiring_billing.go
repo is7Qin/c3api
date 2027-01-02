@@ -325,14 +325,14 @@ func newBillingFace(d billingDeps) *billingFace {
 			return http.ErrUseLastResponse
 		},
 	}
-	// 验证码存储与 captcha token 一次性消费**同一个实例**（一个 Redis 连接池，
-	// 两个窄接口）：拆成两个 Store 只会多一份构造，语义上没有第二份状态。
-	captchaStore := verification.New(rdb)
+	// 邮箱验证码、captcha token 和人工订单口令限流共用同一个 Redis 存储实例。
+	verificationStore := verification.New(rdb)
 	// Deps 先落到具名变量（不是内联字面量）：Validate 要能在 New 之前拿到可读错误，
 	// Features 要能打一行「这次开了什么」。这两行的顺序是契约——先校验再构造。
 	deps := service.Deps{Store: repos, Scheduler: sched, Invalidate: inv, Publisher: pub, RuleReload: ruleEngine, Auth: auth, Log: log,
-		EmailCodeStore: captchaStore,
-		CaptchaTokens:  captchaStore,
+		EmailCodeStore:     verificationStore,
+		CaptchaTokens:      verificationStore,
+		OrderConfirmations: verificationStore,
 		// 同时只有一个 active provider；清单在 service.New 里建成选路表。
 		CaptchaProviders: []domain.CaptchaProvider{turnstile.New(captchaHTTP)},
 		// codex 设备码登录：无服务端会话（发起返回凭据、完成时一次性轮询落库），

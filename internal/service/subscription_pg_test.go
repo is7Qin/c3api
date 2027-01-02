@@ -1729,9 +1729,10 @@ func TestHostedCheckoutCleanupPG(t *testing.T) {
 					c.ExpiresAt = o.ExpiresAt.Add(time.Second)
 				case "closed":
 					reason := domain.OrderFailReasonForced
-					won, err := repos.CloseOrder(ctx, orderID, &reason)
+					closed, err := repos.CloseOrder(ctx, orderID, &reason)
 					require.NoError(t, err)
-					require.True(t, won)
+					require.NotNil(t, closed)
+					require.Equal(t, domain.OrderStatusClosed, closed.Status)
 				case "bound", "paid":
 					won, err := repos.BindOrderCheckout(ctx, orderID, domain.Checkout{TradeNo: "T-sub", ExpiresAt: c.ExpiresAt})
 					require.NoError(t, err)

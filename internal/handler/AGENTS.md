@@ -159,6 +159,20 @@
   `OpsOptions.PricingSync`。**不要把字段类型改回 `*pricing.SyncWorker`**——那会让
   本包重新认识 pricing 的 fetcher/repo/settings/cron/worker 实现面（就是被清掉的那条债）。
 
+## 人工核账（`orders.go`）
+
+- 管理面 `orders` tag，走真实 `adminAuth`（JWT 或管理 key）。`POST /orders/manual`、
+  `POST /orders/{id}/force-pay` 和 `POST /orders/{id}/close` 先拒绝 query，再按 4096 字节
+  限制严格解码（JSON v2，拒未知/重复键、显式 null、非法 UTF-8 和尾随值），不复原正文。
+  只有普通关单接受空体、`{}` 或 `{"force":false}`；此时禁止 `password` 和 `reason`。
+- 新增、补收及 `force:true` 关单从 `requireFundsActor` 取具名操作者，密码只交给 service
+  做本次复核，不入日志、回执或审计。`writeOrderCommandErr` 只输出固定消息，不能把原错误链
+  交给 `WriteServiceErr`；强关查到已付仍走网关入账，失败保留 502 与可判定的 `fail_reason`。
+  关单响应只代表本次操作时的快照。收款重放返回既有结果，不代表再次到账。
+- 仅管理详情 `GET /orders/{id}` 从同快照投影 `kind`、`exact_amount_usd`、`can_force_pay` 与
+  `admin_actions`（无动作 `[]`）。旧金额仍两位小数；列表、同步、关单、处置不逐行查凭证，
+  用户订单不投影人工审计。验收：`TestOrderAdminHTTPPG`、`TestPaymentVerifiedCloseQuery`。
+
 ## SIWC 登录面（`siwc_login.go`）
 
 - 两个端点（管理面 `POST /api/admin/accounts/codex-siwc-login[/complete]`；供应商面

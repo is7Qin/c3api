@@ -66,7 +66,8 @@ type fakeStore struct {
 	temps       []*fakeTempRow
 	// orders 支付订单（spec 支付网关 §4-1；key = id）：值语义拷贝，与其它 fake 同
 	// 纪律——外部拿到的指针不得污染"库内"行。
-	orders map[int64]*domain.Order
+	orders       map[int64]*domain.Order
+	orderActions repotest.OrderActions
 	// orderErrs 依次注入 LockOrderByOutTradeNo 的失败（FIFO 队列，**指针共享**给
 	// fakeTx：跨多次事务重试仍按序消费）。P25 需要「2 次 40P01 + 1 次成功」与
 	// 「3 次全 40P01」两种编排——PG 无法确定性注入死锁，故注入面只在 fake。
@@ -1961,12 +1962,13 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 		return err
 	}
 	tx := &fakeTx{
-		codes:  cloneCodeMap(f.codes),
-		uses:   cloneUseMap(f.uses),
-		users:  cloneUserMap(f.users),
-		temps:  slices.Clone(f.temps),
-		orders: cloneOrderMap(f.orders),
-		nextID: f.nextID,
+		codes:        cloneCodeMap(f.codes),
+		uses:         cloneUseMap(f.uses),
+		users:        cloneUserMap(f.users),
+		temps:        slices.Clone(f.temps),
+		orders:       cloneOrderMap(f.orders),
+		orderActions: slices.Clone(f.orderActions),
+		nextID:       f.nextID,
 		// 支付注入缝（orderErrs 共享指针：重试跨多次 WithTx 仍按 FIFO 消费）。
 		orderErrs:   f.orderErrs,
 		markPaidErr: f.markPaidErr,
@@ -2012,6 +2014,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	}
 	f.codes, f.uses, f.users, f.temps, f.orders, f.nextID = tx.codes, tx.uses, tx.users, tx.temps, tx.orders, tx.nextID
 	f.balanceLogs = tx.balanceLogs
+	f.orderActions = tx.orderActions
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
@@ -2226,7 +2229,8 @@ type fakeTx struct {
 	// reset_budget；WithTx 回写到 store 供 pgretry/锁序形态用例断言）。
 	orgFundTxOps []string
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
-	orders map[int64]*domain.Order
+	orders       map[int64]*domain.Order
+	orderActions repotest.OrderActions
 	// orderErrs 与 fakeStore **共享指针**（重试编排跨多次事务）；markPaidErr 单点注入。
 	orderErrs   *errQueue
 	markPaidErr error
@@ -3363,8 +3367,7 @@ func (q *errQueue) next() error {
 func cloneOrderMap(m map[int64]*domain.Order) map[int64]*domain.Order {
 	out := make(map[int64]*domain.Order, len(m))
 	for k, v := range m {
-		c := *v
-		out[k] = &c
+		out[k] = repotest.RawOrder(v)
 	}
 	return out
 }
@@ -3377,8 +3380,7 @@ func (t *fakeTx) LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (
 	}
 	for _, o := range t.orders {
 		if o.OutTradeNo == outTradeNo {
-			c := *o
-			return &c, nil
+			return repotest.EntOrder(o), nil
 		}
 	}
 	return nil, fmt.Errorf("%w: out_trade_no=%q", repository.ErrNotFound, outTradeNo)
@@ -3467,10 +3469,12 @@ func (f *fakeStore) CreateOrder(ctx context.Context, o *domain.Order) (*domain.O
 	}
 	o.ID = f.nextID
 	f.nextID++
-	c := *o
-	f.orders[c.ID] = &c
-	out := c
-	return &out, nil
+	stored := repotest.RawOrder(o)
+	if stored.Kind == "" {
+		stored.Kind = domain.OrderKindTopup // 0023 列默认值；建单返回值仍是 ent 形状。
+	}
+	f.orders[o.ID] = stored
+	return repotest.RawOrder(o), nil
 }
 
 func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, error) {
@@ -3480,8 +3484,7 @@ func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, 
 	if !ok {
 		return nil, missingErr(id)
 	}
-	c := *o
-	return &c, nil
+	return repotest.EntOrder(o), nil
 }
 
 // ListOrders 语义镜像真实 repo：筛选 + id 倒序 + limit 默认 20/上限 100。
@@ -3508,8 +3511,7 @@ func (f *fakeStore) ListOrders(ctx context.Context, q repository.OrderQuery) ([]
 		if q.CreatedTo != nil && o.CreatedAt.After(*q.CreatedTo) {
 			continue
 		}
-		c := *o
-		rows = append(rows, &c)
+		rows = append(rows, repotest.EntOrder(o))
 	}
 	slices.SortFunc(rows, func(a, b *domain.Order) int { return cmp.Compare(b.ID, a.ID) })
 	total := int64(len(rows))
@@ -3558,20 +3560,60 @@ func (t *fakeTx) CloseUnboundOrder(ctx context.Context, id int64) (bool, error) 
 	return repotest.CloseUnboundOrder(t.orders[id]), nil
 }
 
-// CloseOrder 单语句原子关单（WHERE id=? AND status='pending'）。
-func (f *fakeStore) CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error) {
+func (f *fakeStore) CloseOrder(_ context.Context, id int64, failReason *string) (*domain.Order, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	o, ok := f.orders[id]
-	if !ok || o.Status != domain.OrderStatusPending {
-		return false, nil
+	return repotest.CloseOrder(f.orders[id], failReason), nil
+}
+
+func (t *fakeTx) CloseOrder(_ context.Context, id int64, failReason *string) (*domain.Order, error) {
+	return repotest.CloseOrder(t.orders[id], failReason), nil
+}
+
+func (f *fakeStore) GetAdminOrder(_ context.Context, id int64) (*domain.AdminOrder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.orderActions.Detail(f.orders[id])
+}
+
+func (t *fakeTx) LockAdminOrder(_ context.Context, id int64) (*domain.Order, error) {
+	if err := t.orderErrs.next(); err != nil {
+		return nil, err
 	}
-	o.Status = domain.OrderStatusClosed
-	if failReason != nil {
-		r := *failReason
-		o.FailReason = &r
+	if t.orders[id] == nil {
+		return nil, missingErr(id)
 	}
-	return true, nil
+	return repotest.RawOrder(t.orders[id]), nil
+}
+
+func (t *fakeTx) LockOrderUsers(_ context.Context, actor domain.FundsActor, id int64) error {
+	return repotest.CheckOrderUsers(t.users, actor, id, repository.ErrFundsForbidden)
+}
+
+func (t *fakeTx) GetOrderReceipt(_ context.Context, ref string) (*domain.AdminOrder, error) {
+	return t.orderActions.Receipt(t.orders, ref)
+}
+
+func (t *fakeTx) InsertManualOrder(_ context.Context, in *domain.Order) (*domain.Order, error) {
+	return repotest.InsertManualOrder(t.orders, &t.nextID, in)
+}
+
+func (t *fakeTx) GetOrderAdjustment(_ context.Context, id int64) (*domain.BalanceLog, error) {
+	return repotest.OrderAdjustment(t.balanceLogs, id)
+}
+
+func (t *fakeTx) ClaimOrderAction(_ context.Context, action domain.OrderAdminAction) (bool, error) {
+	if t.orders[action.OrderID] == nil {
+		return false, repository.ErrNotFound
+	}
+	return t.orderActions.Claim(action, t.balanceLogs)
+}
+
+func (t *fakeTx) MarkManualPaid(_ context.Context, id int64, from domain.OrderStatus, action string, codeID *int64) error {
+	if t.markPaidErr != nil {
+		return t.markPaidErr
+	}
+	return t.orderActions.MarkPaid(t.orders[id], from, action, codeID)
 }
 
 // ResolveOrder 写 resolved_at（已标记 → false）。
@@ -3595,8 +3637,8 @@ func (f *fakeStore) UpdateOrderRawNotify(ctx context.Context, id int64, rawNotif
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	o, ok := f.orders[id]
-	if !ok {
-		return missingErr(id)
+	if !ok || o.Status != domain.OrderStatusPending {
+		return nil
 	}
 	if rawNotify != nil {
 		raw := *rawNotify

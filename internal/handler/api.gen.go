@@ -127,6 +127,12 @@ const (
 	None      ErrorType = "none"
 )
 
+// Defines values for ForcePayOrderRequestExpectedStatus.
+const (
+	ForcePayOrderRequestExpectedStatusClosed  ForcePayOrderRequestExpectedStatus = "closed"
+	ForcePayOrderRequestExpectedStatusPending ForcePayOrderRequestExpectedStatus = "pending"
+)
+
 // Defines values for GroupPriceOverrideMode.
 const (
 	GroupPriceOverrideModeCall  GroupPriceOverrideMode = "call"
@@ -185,10 +191,37 @@ const (
 	SubscriptionRenewalFailed MailTemplatePurpose = "subscription_renewal_failed"
 )
 
+// Defines values for ManualOrderRequestMode.
+const (
+	Credit         ManualOrderRequestMode = "credit"
+	LinkAdjustment ManualOrderRequestMode = "link_adjustment"
+)
+
 // Defines values for ModelMappingEntryMode.
 const (
 	Explicit ModelMappingEntryMode = "explicit"
 	Implicit ModelMappingEntryMode = "implicit"
+)
+
+// Defines values for OrderAdminActionAction.
+const (
+	Close        OrderAdminActionAction = "close"
+	ForcePay     OrderAdminActionAction = "force_pay"
+	ManualCredit OrderAdminActionAction = "manual_credit"
+	ManualLink   OrderAdminActionAction = "manual_link"
+)
+
+// Defines values for OrderDetailKind.
+const (
+	OrderDetailKindSubscription OrderDetailKind = "subscription"
+	OrderDetailKindTopup        OrderDetailKind = "topup"
+)
+
+// Defines values for OrderReceiptEffect.
+const (
+	BalanceCredited      OrderReceiptEffect = "balance_credited"
+	ExistingCreditLinked OrderReceiptEffect = "existing_credit_linked"
+	SubscriptionIssued   OrderReceiptEffect = "subscription_issued"
 )
 
 // Defines values for OrderStatus.
@@ -725,11 +758,11 @@ const (
 
 // Defines values for GetAdminSupplierSettlementsParamsStatus.
 const (
-	Approved GetAdminSupplierSettlementsParamsStatus = "approved"
-	Paid     GetAdminSupplierSettlementsParamsStatus = "paid"
-	Paying   GetAdminSupplierSettlementsParamsStatus = "paying"
-	Pending  GetAdminSupplierSettlementsParamsStatus = "pending"
-	Rejected GetAdminSupplierSettlementsParamsStatus = "rejected"
+	GetAdminSupplierSettlementsParamsStatusApproved GetAdminSupplierSettlementsParamsStatus = "approved"
+	GetAdminSupplierSettlementsParamsStatusPaid     GetAdminSupplierSettlementsParamsStatus = "paid"
+	GetAdminSupplierSettlementsParamsStatusPaying   GetAdminSupplierSettlementsParamsStatus = "paying"
+	GetAdminSupplierSettlementsParamsStatusPending  GetAdminSupplierSettlementsParamsStatus = "pending"
+	GetAdminSupplierSettlementsParamsStatusRejected GetAdminSupplierSettlementsParamsStatus = "rejected"
 )
 
 // Defines values for GetAdminSupplierSettlementsParamsKind.
@@ -1689,6 +1722,27 @@ type ErrorResponseStorage string
 // ErrorType defines model for ErrorType.
 type ErrorType string
 
+// ForcePayOrderRequest defines model for ForcePayOrderRequest.
+type ForcePayOrderRequest struct {
+	// ExpectedStatus 确认时原状态；变化后必须重新核对
+	ExpectedStatus ForcePayOrderRequestExpectedStatus `json:"expected_status"`
+
+	// OrderNo 核实的原单号
+	OrderNo string `json:"order_no"`
+
+	// Password 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样必填
+	Password *string `json:"password,omitempty"`
+
+	// Reason 去首尾空白后 1–256 个字符，禁止控制字符
+	Reason string `json:"reason"`
+
+	// ReceiptRef 全站唯一的来源:编号（如 BANK:TX-123），去首尾空白并转 ASCII 大写。来源 1–16 位，编号 1–80 位，均以 ASCII 字母或数字开头，后续可用 ASCII 字母、数字、_ 和 -，编号另可用 . 和 /。
+	ReceiptRef string `json:"receipt_ref"`
+}
+
+// ForcePayOrderRequestExpectedStatus 确认时原状态；变化后必须重新核对
+type ForcePayOrderRequestExpectedStatus string
+
 // GenerateRequest defines model for GenerateRequest.
 type GenerateRequest struct {
 	// Count 生成个数 1-1000（缺省 1）
@@ -1880,6 +1934,33 @@ type MailTemplateUpdate struct {
 	Subject  string `json:"subject"`
 }
 
+// ManualOrderRequest defines model for ManualOrderRequest.
+type ManualOrderRequest struct {
+	// AmountUsd 十进制正数 USD，整数部分最多 7 位、小数部分最多 2 位
+	AmountUsd string `json:"amount_usd"`
+
+	// BalanceLogId link_adjustment 必填；credit 禁填
+	BalanceLogId *int64 `json:"balance_log_id,omitempty"`
+
+	// Mode credit 立即充值；link_adjustment 仅关联同人同额的正向 admin_adjust 流水
+	Mode ManualOrderRequestMode `json:"mode"`
+
+	// Password 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样必填
+	Password *string `json:"password,omitempty"`
+
+	// Reason 去首尾空白后 1–256 个字符，禁止控制字符
+	Reason string `json:"reason"`
+
+	// ReceiptRef 全站唯一的来源:编号（如 BANK:TX-123），去首尾空白并转 ASCII 大写。来源 1–16 位，编号 1–80 位，均以 ASCII 字母或数字开头，后续可用 ASCII 字母、数字、_ 和 -，编号另可用 . 和 /。
+	ReceiptRef string `json:"receipt_ref"`
+
+	// UserId 受益用户，不是操作者
+	UserId int64 `json:"user_id"`
+}
+
+// ManualOrderRequestMode credit 立即充值；link_adjustment 仅关联同人同额的正向 admin_adjust 流水
+type ManualOrderRequestMode string
+
 // ModelMappingEntry defines model for ModelMappingEntry.
 type ModelMappingEntry struct {
 	MappedModel string                `json:"mapped_model"`
@@ -1889,15 +1970,47 @@ type ModelMappingEntry struct {
 // ModelMappingEntryMode defines model for ModelMappingEntry.Mode.
 type ModelMappingEntryMode string
 
-// OrderCloseRequest defines model for OrderCloseRequest.
+// OrderAdminAction defines model for OrderAdminAction.
+type OrderAdminAction struct {
+	Action  OrderAdminActionAction `json:"action"`
+	ActorId int64                  `json:"actor_id"`
+
+	// BalanceLogCreatedAt 原调账时间
+	BalanceLogCreatedAt *time.Time `json:"balance_log_created_at"`
+
+	// BalanceLogId 仅 manual_link 关联原调账
+	BalanceLogId *int64    `json:"balance_log_id"`
+	CreatedAt    time.Time `json:"created_at"`
+
+	// FromStatus 动作前状态，手工新增为空
+	FromStatus *string `json:"from_status"`
+
+	// OverrideUsed 仅 close 有值，表示实际越过查单
+	OverrideUsed *bool  `json:"override_used"`
+	Reason       string `json:"reason"`
+
+	// ReceiptRef 规范化的收款凭证号，关单为空
+	ReceiptRef *string `json:"receipt_ref"`
+}
+
+// OrderAdminActionAction defines model for OrderAdminAction.Action.
+type OrderAdminActionAction string
+
+// OrderCloseRequest force 为 true 时必须同时填写 password 和 reason；普通关闭禁止这两项。重复关闭返回 409。
 type OrderCloseRequest struct {
 	// Force 仅在无查单能力/查询本身失败时生效；查询明确报 paid 时**无效**（优先级写死）
 	Force *bool `json:"force,omitempty"`
+
+	// Password 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样复核
+	Password *string `json:"password,omitempty"`
+
+	// Reason 去首尾空白后 1–256 个字符，禁止控制字符
+	Reason *string `json:"reason,omitempty"`
 }
 
 // OrderCloseResponse defines model for OrderCloseResponse.
 type OrderCloseResponse struct {
-	// Credited status=paid 时：本次调用是否完成入账
+	// Credited 本次网关处理新确认付款，不保证订阅已发放；幂等命中或订单关闭时为 false
 	Credited bool        `json:"credited"`
 	Order    OrderDetail `json:"order"`
 
@@ -1910,13 +2023,22 @@ type OrderDetail struct {
 	// AccountKey 上游账户快照（不建外键：账户停用/改名后账本仍可读；按上游对账的索引键）
 	AccountKey string `json:"account_key"`
 
-	// AmountUsd 入账 USD 金额（%d.%02d，由 credit_milli 换算）
-	AmountUsd string    `json:"amount_usd"`
-	CreatedAt time.Time `json:"created_at"`
+	// AdminActions 人工凭证，关单在前，无凭证时为空数组
+	AdminActions *[]OrderAdminAction `json:"admin_actions,omitempty"`
 
-	// CreditMilli 入账单位（权威账本值）
+	// AmountUsd 订单 USD 金额（%d.%02d，由 credit_milli 换算）
+	AmountUsd string `json:"amount_usd"`
+
+	// CanForcePay 原单静态资格提示，是否可履约在提交时复核
+	CanForcePay *bool     `json:"can_force_pay,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+
+	// CreditMilli 订单金额快照（最小金额单位），不代表已履约
 	CreditMilli int64  `json:"credit_milli"`
 	Currency    string `json:"currency"`
+
+	// ExactAmountUsd 原单金额精确到最小单位（2–9 位小数），核对时不要用 JS number 还原
+	ExactAmountUsd *string `json:"exact_amount_usd,omitempty"`
 
 	// ExpiresAt 原始本地订单到期时间，不因托管收银台截止而提前
 	ExpiresAt time.Time `json:"expires_at"`
@@ -1924,17 +2046,18 @@ type OrderDetail struct {
 	// FailCount 尽力计数（不承担对账职责）
 	FailCount int `json:"fail_count"`
 
-	// FailReason 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null = 无异常）
-	FailReason   *string    `json:"fail_reason"`
-	Id           int64      `json:"id"`
-	LastNotifyAt *time.Time `json:"last_notify_at"`
-	OrderNo      string     `json:"order_no"`
-	PaidAt       *time.Time `json:"paid_at"`
+	// FailReason 网关处理失败或强制关单的信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null 不保证订阅已发放）
+	FailReason   *string          `json:"fail_reason"`
+	Id           int64            `json:"id"`
+	Kind         *OrderDetailKind `json:"kind,omitempty"`
+	LastNotifyAt *time.Time       `json:"last_notify_at"`
+	OrderNo      string           `json:"order_no"`
+	PaidAt       *time.Time       `json:"paid_at"`
 
-	// PayAmount 实付金额（渠道币种，%d.%02d）
+	// PayAmount 渠道应付金额（渠道币种，%d.%02d）
 	PayAmount string `json:"pay_amount"`
 
-	// PayMinor 实付最小单位（渠道币种分）
+	// PayMinor 渠道应付金额（渠道币种分）
 	PayMinor int64  `json:"pay_minor"`
 	PayType  string `json:"pay_type"`
 	Provider string `json:"provider"`
@@ -1959,11 +2082,28 @@ type OrderDetail struct {
 	UserId  int64   `json:"user_id"`
 }
 
+// OrderDetailKind defines model for OrderDetail.Kind.
+type OrderDetailKind string
+
 // OrderListResponse defines model for OrderListResponse.
 type OrderListResponse struct {
 	Rows  []OrderDetail `json:"rows"`
 	Total int64         `json:"total"`
 }
+
+// OrderReceipt defines model for OrderReceipt.
+type OrderReceipt struct {
+	// Effect 原收款效果（余额充值、发放订阅首期、仅关联旧流水）
+	Effect  OrderReceiptEffect `json:"effect"`
+	Id      int64              `json:"id"`
+	OrderNo string             `json:"order_no"`
+
+	// Replayed true 表示确认既有结果，未再次发放
+	Replayed bool `json:"replayed"`
+}
+
+// OrderReceiptEffect 原收款效果（余额充值、发放订阅首期、仅关联旧流水）
+type OrderReceiptEffect string
 
 // OrderResolveResponse defines model for OrderResolveResponse.
 type OrderResolveResponse struct {
@@ -1978,10 +2118,10 @@ type OrderStatus string
 
 // OrderSyncResponse defines model for OrderSyncResponse.
 type OrderSyncResponse struct {
-	// AlreadyPaid 查单时订单已 paid（幂等重放）
+	// AlreadyPaid 本次付款处理命中幂等分支；网关未报已付时为 false，即使订单已由其他操作支付
 	AlreadyPaid bool `json:"already_paid"`
 
-	// Credited 本次调用完成入账
+	// Credited 本次网关处理新确认付款，不保证订阅已发放；false 不表示订单未付款
 	Credited bool        `json:"credited"`
 	Order    OrderDetail `json:"order"`
 
@@ -5655,8 +5795,14 @@ type PostMailChannelTestJSONRequestBody = MailChannelTestRequest
 // PutMailTemplateJSONRequestBody defines body for PutMailTemplate for application/json ContentType.
 type PutMailTemplateJSONRequestBody = MailTemplateUpdate
 
+// PostOrdersManualJSONRequestBody defines body for PostOrdersManual for application/json ContentType.
+type PostOrdersManualJSONRequestBody = ManualOrderRequest
+
 // PostOrdersIdCloseJSONRequestBody defines body for PostOrdersIdClose for application/json ContentType.
 type PostOrdersIdCloseJSONRequestBody = OrderCloseRequest
+
+// PostOrdersIdForcePayJSONRequestBody defines body for PostOrdersIdForcePay for application/json ContentType.
+type PostOrdersIdForcePayJSONRequestBody = ForcePayOrderRequest
 
 // PostOrganizationsJSONRequestBody defines body for PostOrganizations for application/json ContentType.
 type PostOrganizationsJSONRequestBody = OrganizationCreate
@@ -5921,12 +6067,18 @@ type ServerInterface interface {
 	// 订单列表（全量；user_id/status/out_trade_no/created 区间筛选；limit 默认 20 上限 100，新单在前）
 	// (GET /orders)
 	GetOrders(w http.ResponseWriter, r *http.Request, params GetOrdersParams)
-	// 订单详情（含 raw_notify / fail_reason / fail_count / last_notify_at / resolved_at——运维闭环的唯一信号面）
+	// 登记无原单的线下 USD 收款（立即充值或仅关联已入账调账）
+	// (POST /orders/manual)
+	PostOrdersManual(w http.ResponseWriter, r *http.Request)
+	// 订单详情（含网关证据、异常信号与人工决定）
 	// (GET /orders/{id})
 	GetOrdersId(w http.ResponseWriter, r *http.Request, id int64)
-	// 关闭待付订单（三态；入账失败**绝不关单**）
+	// 关闭待付订单（查到已付款时**绝不关单**）
 	// (POST /orders/{id}/close)
 	PostOrdersIdClose(w http.ResponseWriter, r *http.Request, id int64)
+	// 核实收款后按原单整数金额补收（非网关验签）
+	// (POST /orders/{id}/force-pay)
+	PostOrdersIdForcePay(w http.ResponseWriter, r *http.Request, id int64)
 	// 标记人工处置完成（写 resolved_at；防同一订单被补两次，已标记 → 409）
 	// (POST /orders/{id}/resolve)
 	PostOrdersIdResolve(w http.ResponseWriter, r *http.Request, id int64)
@@ -6505,15 +6657,27 @@ func (_ Unimplemented) GetOrders(w http.ResponseWriter, r *http.Request, params 
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 订单详情（含 raw_notify / fail_reason / fail_count / last_notify_at / resolved_at——运维闭环的唯一信号面）
+// 登记无原单的线下 USD 收款（立即充值或仅关联已入账调账）
+// (POST /orders/manual)
+func (_ Unimplemented) PostOrdersManual(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 订单详情（含网关证据、异常信号与人工决定）
 // (GET /orders/{id})
 func (_ Unimplemented) GetOrdersId(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// 关闭待付订单（三态；入账失败**绝不关单**）
+// 关闭待付订单（查到已付款时**绝不关单**）
 // (POST /orders/{id}/close)
 func (_ Unimplemented) PostOrdersIdClose(w http.ResponseWriter, r *http.Request, id int64) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// 核实收款后按原单整数金额补收（非网关验签）
+// (POST /orders/{id}/force-pay)
+func (_ Unimplemented) PostOrdersIdForcePay(w http.ResponseWriter, r *http.Request, id int64) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -8484,6 +8648,20 @@ func (siw *ServerInterfaceWrapper) GetOrders(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// PostOrdersManual operation middleware
+func (siw *ServerInterfaceWrapper) PostOrdersManual(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrdersManual(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetOrdersId operation middleware
 func (siw *ServerInterfaceWrapper) GetOrdersId(w http.ResponseWriter, r *http.Request) {
 
@@ -8525,6 +8703,31 @@ func (siw *ServerInterfaceWrapper) PostOrdersIdClose(w http.ResponseWriter, r *h
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.PostOrdersIdClose(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostOrdersIdForcePay operation middleware
+func (siw *ServerInterfaceWrapper) PostOrdersIdForcePay(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+
+	// ------------- Path parameter "id" -------------
+	var id int64
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostOrdersIdForcePay(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -12469,10 +12672,16 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Get(options.BaseURL+"/orders", wrapper.GetOrders)
 	})
 	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/orders/manual", wrapper.PostOrdersManual)
+	})
+	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/orders/{id}", wrapper.GetOrdersId)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/orders/{id}/close", wrapper.PostOrdersIdClose)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/orders/{id}/force-pay", wrapper.PostOrdersIdForcePay)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/orders/{id}/resolve", wrapper.PostOrdersIdResolve)

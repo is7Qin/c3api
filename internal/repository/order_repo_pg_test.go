@@ -149,6 +149,61 @@ func TestOrderNotifyFailureSkipsPaidOrder_PG(t *testing.T) {
 	require.NoError(t, repos.MarkOrderNotifyFailure(ctx, "P20261112030405ZZZZZZZZZZ", domain.OrderFailReasonSignature))
 }
 
+// 非 paid 查单晚于关单或收款返回时，原来的网关证据不能被迟到结果覆盖或清空。
+func TestOrderStaleSyncDoesNotReplaceProofPG(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	proof, stale := `{"status":"original"}`, `{"status":"stale"}`
+	for _, status := range []domain.OrderStatus{domain.OrderStatusClosed, domain.OrderStatusPaid} {
+		t.Run(string(status), func(t *testing.T) {
+			o, err := r.CreateOrder(ctx, pgOrderFor("sync-"+string(status), domain.OrderStatusPending))
+			require.NoError(t, err)
+			require.NoError(t, r.UpdateOrderRawNotify(ctx, o.ID, &proof))
+			if status == domain.OrderStatusClosed {
+				_, err = r.CloseOrder(ctx, o.ID, nil)
+			} else {
+				err = r.MarkOrderPaid(ctx, o.ID, 21, "confirmed", &proof)
+			}
+			require.NoError(t, err)
+			for _, raw := range []*string{&stale, nil} {
+				require.NoError(t, r.UpdateOrderRawNotify(ctx, o.ID, raw))
+				got, err := r.GetOrderByID(ctx, o.ID)
+				require.NoError(t, err)
+				require.Equal(t, status, got.Status)
+				require.Equal(t, &proof, got.RawNotify)
+			}
+		})
+	}
+}
+
+func TestOrderCloseSnapshotPG(t *testing.T) {
+	r := newPGReposShared(t)
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name     string
+		override *string
+		want     string
+	}{
+		{"normal", nil, domain.OrderFailReasonAmount},
+		{"forced", new(domain.OrderFailReasonForced), domain.OrderFailReasonForced},
+	} {
+		o := pgOrderFor("close-"+tc.name, domain.OrderStatusPending)
+		o.FailReason = new(domain.OrderFailReasonAmount)
+		created, err := r.CreateOrder(ctx, o)
+		require.NoError(t, err)
+		closed, err := r.CloseOrder(ctx, created.ID, tc.override)
+		require.NoError(t, err)
+		require.NotNil(t, closed)
+		require.Equal(t, created.ID, closed.ID)
+		require.Equal(t, domain.OrderStatusClosed, closed.Status)
+		require.Equal(t, domain.OrderKindTopup, closed.Kind)
+		require.Equal(t, &tc.want, closed.FailReason)
+		again, err := r.CloseOrder(ctx, created.ID, new(domain.OrderFailReasonForced))
+		require.NoError(t, err)
+		require.Nil(t, again)
+	}
+}
+
 // TestMarkOrderPaidOnClosedOrderConflicts_PG `MarkOrderPaid` 在 closed 订单上命中
 // 0 行 → ErrConflict（M14 判定点；spec §13 P4b 的 repo 级用例）。
 func TestMarkOrderPaidOnClosedOrderConflicts_PG(t *testing.T) {

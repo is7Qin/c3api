@@ -378,12 +378,20 @@ type TxStore interface {
 	ListManagementKeysByUser(ctx context.Context, userID int64) ([]*domain.ManagementKey, error)
 	UpdateManagementKey(ctx context.Context, p *ManagementKeyPatch) (*domain.ManagementKey, error)
 	DeleteManagementKey(ctx context.Context, userID, id int64) (string, error)
-	// 支付订单（spec 支付网关 §4-4）：完成订单的唯一入账路径在单事务内经这两个
-	// 方法——行锁读单（FOR UPDATE）与条件迁移置 paid（0 行 → ErrConflict）。
+	// 网关收款：行锁读单（FOR UPDATE）与条件迁移置 paid（0 行 → ErrConflict）。
 	// MarkOrderPaid 的 `WHERE status='pending'` 是纵深防御，主判据是行锁 + 状态
 	// switch（F37）。
 	LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (*domain.Order, error)
 	MarkOrderPaid(ctx context.Context, id, codeID int64, tradeNo string, rawNotify *string) error
+	// 人工命令先锁原单或插入临时单，再锁用户、认领凭证，随履约一起提交。
+	LockAdminOrder(ctx context.Context, id int64) (*domain.Order, error)
+	LockOrderUsers(ctx context.Context, actor domain.FundsActor, beneficiaryID int64) error
+	GetOrderReceipt(ctx context.Context, ref string) (*domain.AdminOrder, error)
+	InsertManualOrder(ctx context.Context, order *domain.Order) (*domain.Order, error)
+	GetOrderAdjustment(ctx context.Context, id int64) (*domain.BalanceLog, error)
+	ClaimOrderAction(ctx context.Context, action domain.OrderAdminAction) (bool, error)
+	MarkManualPaid(ctx context.Context, id int64, from domain.OrderStatus, action string, codeID *int64) error
+	CloseOrder(ctx context.Context, id int64, failReason *string) (*domain.Order, error)
 	// 建收银台失败时，只有成功关闭未绑定订单的事务才可继续取消订阅。
 	CloseUnboundOrder(ctx context.Context, id int64) (bool, error)
 	// 组织政策轴的替换写（spec 2026-12-12-org-shared-balance P1）：成员与组织级

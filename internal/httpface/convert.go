@@ -7,8 +7,10 @@ package httpface
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
+	"strings"
 
 	"github.com/is7qin/c3api/internal/domain"
 )
@@ -27,6 +29,19 @@ import (
 // UnitsToUSD 单位 → USD float64（1 USD = domain.MoneyUnitsPerUSD 单位；API 边界
 // 展示换算，内部存储恒单位）。
 func UnitsToUSD(units int64) float64 { return float64(units) / float64(domain.MoneyUnitsPerUSD) }
+
+// FormatOrderUSDExact 管理详情保留原单美分以下金额；不经过浮点数，也不更改旧 amount_usd。
+func FormatOrderUSDExact(units int64) string {
+	if units%domain.MoneyUnitsPerCent == 0 {
+		return FormatUSDFromMilli(units)
+	}
+	whole, fraction := units/domain.MoneyUnitsPerUSD, units%domain.MoneyUnitsPerUSD
+	sign := ""
+	if units < 0 {
+		sign, whole, fraction = "-", -whole, -fraction
+	}
+	return strings.TrimRight(fmt.Sprintf("%s%d.%09d", sign, whole, fraction), "0")
+}
 
 // UnitsToUSDPtr *int64（单位）→ *float64（USD）；nil 透传（价格矩阵可选列）。
 func UnitsToUSDPtr(v *int64) *float64 {

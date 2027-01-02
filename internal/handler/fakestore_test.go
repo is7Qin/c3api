@@ -102,7 +102,8 @@ type fakeStore struct {
 	uses                map[int64]*domain.RedemptionUse
 	temps               []*fakeTempRow // 临时额度行（domain 无 TempBalance 类型，标量参数即全字段）
 	// orders 支付订单（spec 支付网关 §4-1；key = id）：值语义拷贝。
-	orders map[int64]*domain.Order
+	orders       map[int64]*domain.Order
+	orderActions repotest.OrderActions
 	// paymentAccounts / paymentChannels 支付账户与渠道（spec 支付网关 v2 §3-1/§3-2）。
 	// 账户按 key 索引（回调路径即 key），渠道按 account_id + pay_type 唯一。
 	paymentAccounts map[string]*domain.PaymentAccount
@@ -2042,16 +2043,17 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tx := &fakeTx{
-		codes:       cloneCodeMap(f.codes),
-		uses:        cloneUseMap(f.uses),
-		users:       cloneUserMap(f.users),
-		temps:       slices.Clone(f.temps),
-		orders:      cloneOrderMap(f.orders),
-		nextID:      f.nextID,
-		orderErrs:   f.orderErrs,
-		markPaidErr: f.markPaidErr,
-		mgmtKeys:    cloneMgmtKeyMap(f.mgmtKeys),
-		balanceLogs: slices.Clone(f.balanceLogs),
+		codes:        cloneCodeMap(f.codes),
+		uses:         cloneUseMap(f.uses),
+		users:        cloneUserMap(f.users),
+		temps:        slices.Clone(f.temps),
+		orders:       cloneOrderMap(f.orders),
+		orderActions: slices.Clone(f.orderActions),
+		nextID:       f.nextID,
+		orderErrs:    f.orderErrs,
+		markPaidErr:  f.markPaidErr,
+		mgmtKeys:     cloneMgmtKeyMap(f.mgmtKeys),
+		balanceLogs:  slices.Clone(f.balanceLogs),
 		// 组织政策轴替换写（暂存后随事务提交/回滚；commit 时写回 fakeStore）。
 		orgMembers:    cloneOrgMemberMap(f.orgMembers),
 		orgAssigns:    cloneOrgAssignMap(f.orgAssigns),
@@ -2081,6 +2083,7 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(repository.TxStore) erro
 	f.orgMembers, f.orgAssigns = tx.orgMembers, tx.orgAssigns
 	f.orgWallets, f.orgLedger, f.orgFundMembers = tx.orgWallets, tx.orgLedger, tx.orgFundMembers
 	f.balanceLogs = tx.balanceLogs
+	f.orderActions = tx.orderActions
 	f.assign, f.assignMult = tx.assign, tx.assignMult
 	f.accs, f.accExts, f.accGroups = tx.accs, tx.accExts, tx.accGroups
 	f.priceEntries, f.priceVariants = tx.priceEntries, tx.priceVariants
@@ -2217,7 +2220,8 @@ type fakeTx struct {
 	groupPriceOverrides map[int64]map[string]*domain.GroupPriceOverride
 	groupPriceLockOrder []int64
 	// 支付订单暂存（行锁读单 + 条件迁移置 paid；提交/回滚同 WithTx）。
-	orders map[int64]*domain.Order
+	orders       map[int64]*domain.Order
+	orderActions repotest.OrderActions
 	// orderErrs 与 fakeStore 共享指针；markPaidErr 单点注入。
 	orderErrs   *errQueue
 	markPaidErr error
@@ -3299,8 +3303,7 @@ func (q *errQueue) next() error {
 func cloneOrderMap(m map[int64]*domain.Order) map[int64]*domain.Order {
 	out := make(map[int64]*domain.Order, len(m))
 	for k, v := range m {
-		c := *v
-		out[k] = &c
+		out[k] = repotest.RawOrder(v)
 	}
 	return out
 }
@@ -3311,8 +3314,7 @@ func (t *fakeTx) LockOrderByOutTradeNo(ctx context.Context, outTradeNo string) (
 	}
 	for _, o := range t.orders {
 		if o.OutTradeNo == outTradeNo {
-			c := *o
-			return &c, nil
+			return repotest.EntOrder(o), nil
 		}
 	}
 	return nil, fmt.Errorf("%w: out_trade_no=%q", repository.ErrNotFound, outTradeNo)
@@ -3512,25 +3514,12 @@ func (f *fakeStore) CreateOrder(ctx context.Context, o *domain.Order) (*domain.O
 	}
 	o.ID = f.nextID
 	f.nextID++
-	c := *o
-	f.orders[c.ID] = &c
-	out := c
-	return &out, nil
-}
-
-// entShapedOrder 模拟 **ent 读回**的订单形状：`orders.kind`/`subscription_id`/
-// `cycle_index`/`segment` 是 0023 的 raw 列，ent 实体不认识它们 ⇒
-// `repository.toDomainOrder` 不填这四项（见 `repository/subscription_order_repo.go`
-// 的 `SubscriptionOrderMeta` 注释："`OrderRepo.GetOrderByID` 返回的
-// `domain.Order.Kind` 恒为空串"）。
-//
-// fake 必须同样抹掉，否则 handler 层的支付主题用例会对着一个**生产里不存在的**
-// `Kind` 断言（`paySubject` 的重签残差也就永远测不出来）。
-func entShapedOrder(o *domain.Order) *domain.Order {
-	c := *o
-	c.Kind = ""
-	c.SubscriptionID, c.CycleIndex, c.Segment = nil, nil, nil
-	return &c
+	stored := repotest.RawOrder(o)
+	if stored.Kind == "" {
+		stored.Kind = domain.OrderKindTopup // 0023 列默认值；建单返回值仍是 ent 形状。
+	}
+	f.orders[o.ID] = stored
+	return repotest.RawOrder(o), nil
 }
 
 func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, error) {
@@ -3540,7 +3529,7 @@ func (f *fakeStore) GetOrderByID(ctx context.Context, id int64) (*domain.Order, 
 	if !ok {
 		return nil, missingErr(id)
 	}
-	return entShapedOrder(o), nil
+	return repotest.EntOrder(o), nil
 }
 
 func (f *fakeStore) ListOrders(ctx context.Context, q repository.OrderQuery) ([]*domain.Order, int64, error) {
@@ -3566,7 +3555,7 @@ func (f *fakeStore) ListOrders(ctx context.Context, q repository.OrderQuery) ([]
 		if q.CreatedTo != nil && o.CreatedAt.After(*q.CreatedTo) {
 			continue
 		}
-		rows = append(rows, entShapedOrder(o))
+		rows = append(rows, repotest.EntOrder(o))
 	}
 	slices.SortFunc(rows, func(a, b *domain.Order) int { return cmp.Compare(b.ID, a.ID) })
 	total := int64(len(rows))
@@ -3613,19 +3602,60 @@ func (t *fakeTx) CloseUnboundOrder(ctx context.Context, id int64) (bool, error) 
 	return repotest.CloseUnboundOrder(t.orders[id]), nil
 }
 
-func (f *fakeStore) CloseOrder(ctx context.Context, id int64, failReason *string) (bool, error) {
+func (f *fakeStore) CloseOrder(_ context.Context, id int64, failReason *string) (*domain.Order, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	o, ok := f.orders[id]
-	if !ok || o.Status != domain.OrderStatusPending {
-		return false, nil
+	return repotest.CloseOrder(f.orders[id], failReason), nil
+}
+
+func (t *fakeTx) CloseOrder(_ context.Context, id int64, failReason *string) (*domain.Order, error) {
+	return repotest.CloseOrder(t.orders[id], failReason), nil
+}
+
+func (f *fakeStore) GetAdminOrder(_ context.Context, id int64) (*domain.AdminOrder, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.orderActions.Detail(f.orders[id])
+}
+
+func (t *fakeTx) LockAdminOrder(_ context.Context, id int64) (*domain.Order, error) {
+	if err := t.orderErrs.next(); err != nil {
+		return nil, err
 	}
-	o.Status = domain.OrderStatusClosed
-	if failReason != nil {
-		r := *failReason
-		o.FailReason = &r
+	if t.orders[id] == nil {
+		return nil, missingErr(id)
 	}
-	return true, nil
+	return repotest.RawOrder(t.orders[id]), nil
+}
+
+func (t *fakeTx) LockOrderUsers(_ context.Context, actor domain.FundsActor, id int64) error {
+	return repotest.CheckOrderUsers(t.users, actor, id, repository.ErrFundsForbidden)
+}
+
+func (t *fakeTx) GetOrderReceipt(_ context.Context, ref string) (*domain.AdminOrder, error) {
+	return t.orderActions.Receipt(t.orders, ref)
+}
+
+func (t *fakeTx) InsertManualOrder(_ context.Context, in *domain.Order) (*domain.Order, error) {
+	return repotest.InsertManualOrder(t.orders, &t.nextID, in)
+}
+
+func (t *fakeTx) GetOrderAdjustment(_ context.Context, id int64) (*domain.BalanceLog, error) {
+	return repotest.OrderAdjustment(t.balanceLogs, id)
+}
+
+func (t *fakeTx) ClaimOrderAction(_ context.Context, action domain.OrderAdminAction) (bool, error) {
+	if t.orders[action.OrderID] == nil {
+		return false, repository.ErrNotFound
+	}
+	return t.orderActions.Claim(action, t.balanceLogs)
+}
+
+func (t *fakeTx) MarkManualPaid(_ context.Context, id int64, from domain.OrderStatus, action string, codeID *int64) error {
+	if t.markPaidErr != nil {
+		return t.markPaidErr
+	}
+	return t.orderActions.MarkPaid(t.orders[id], from, action, codeID)
 }
 
 func (f *fakeStore) ResolveOrder(ctx context.Context, id int64) (bool, error) {
@@ -3647,8 +3677,8 @@ func (f *fakeStore) UpdateOrderRawNotify(ctx context.Context, id int64, rawNotif
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	o, ok := f.orders[id]
-	if !ok {
-		return missingErr(id)
+	if !ok || o.Status != domain.OrderStatusPending {
+		return nil
 	}
 	if rawNotify != nil {
 		raw := *rawNotify

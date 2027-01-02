@@ -25,6 +25,9 @@ helm install c3api ./deploy/helm \
 
 ## Upgrading
 
+**Before upgrading to 0029, [block and drain admin order writes](#manual-order-actions-0029).**
+Older servers accept a forced close without a password.
+
 **Crossing schema 0028 requires downtime.** Follow the [account re-entry steps](#account-re-entry-0028)
 before running the upgrade, including when crossing [0025](#account-egress-0025)
 in the same window. Neither boundary permits a rolling upgrade or automatic rollback.
@@ -53,14 +56,43 @@ stays an explicit operator action). A pod that finds an unusable schema stays
 alive and NotReady: `/healthz` 200, `/readyz` 503, business surfaces 503, and
 the log says `run c3api -migrate up`.
 
-This image requires schema **0028**. `-migrate up -target N` stops at N (0 =
+This image requires schema **0029**. `-migrate up -target N` stops at N (0 =
 image head); it never downgrades a newer database. Even when nothing is applied,
 the CLI provisions daily partitions for the version **actually reached**: six
 parents from 0001, `attempt_logs` from 0003 and `usage_org_group_hourly` from
 0021. A missing required parent is an error. Check `-migrate status` before
 retrying: completed migrations have already committed.
 
+### Manual order actions (0029)
+
+`0029_order_admin_actions` adds an empty audit table without changing orders
+or the 0024 contract. The migration does not enforce a shutdown when upgrading
+from 0028. Readiness alone cannot tell you whether a server still accepts
+passwordless forced closes.
+
+1. Block all writes under `/api/admin/orders` at every entry point, including
+   direct API clients. Drain in-flight admin order requests. **If you cannot
+   isolate these writes, stop the service for the upgrade.** If crossing 0028,
+   follow the [downtime procedure](#account-re-entry-0028) as well.
+2. Run `-migrate up` with the 0029 image or its Helm hook. Check `-migrate status`
+   and `-migrate verify`: head **0029**, contract **0024**, no pending migrations
+   or checksum mismatches, serve mode.
+3. Replace every old server and the console UI. Keep writes blocked until an
+   authenticated admin check against the new release confirms that the old
+   `{"force":true}` close request is rejected with **400** without changing an
+   order. Use a test order, not a customer's order. Then reopen writes.
+
+**Do not roll back to the old binary**: that restores passwordless forced
+closes. An explicit destructive down locks `order_admin_actions` and can drop
+it only while empty. Once any evidence exists, **fix forward only**. Never
+clear the table to force a rollback; it protects against duplicate credits.
+
 ### Account re-entry (0028)
+
+The version numbers below describe an upgrade **ending at 0028**. For a
+direct upgrade from an earlier version to 0029, keep the downtime and account
+checks, but migrate to 0029, start only the 0029 image and complete the
+[admin order checks](#manual-order-actions-0029) before reopening writes.
 
 `0028_account_reentry` keeps the contract at 0024. An older instance can
 still appear ready, revive a deleted account in place and use a different
@@ -236,7 +268,7 @@ A later release carries `0024_subscription_contract` — the tree's **third**
 
 For the **0024 binary only**, `migrate.RequiredVersion` stayed 23 while
 `DBContract` moved from 13 to 24. The following comparison describes that
-release, not the current image, which requires 0028:
+release, not the current image, which requires 0029:
 
 | binary \ database | head 23, contract 13 | head 24, contract 24 |
 |---|---|---|
@@ -362,7 +394,8 @@ rather than assuming silence means a stuck lock.
 **After reopening 0028, fix forward only.** For earlier releases prefer a
 forward fix or restore a verified backup, especially after money, organization
 or subscription writes. `-migrate down -allow-destructive` removes **one**
-applied version. There is no `down -target`. From 0028 it reaches only
+applied version. There is no `down -target`. From 0029 it reaches only
+[0028, if the evidence table is empty](#manual-order-actions-0029); from 0028 only
 [0027, before reopening traffic or writes](#account-re-entry-0028); from 0027 only
 0026, from 0026 only 0025, from 0025 only [0024](#account-egress-0025), from
 0024 only 0023, from 0023 only 0022, and from 0021 only 0020. **None of them

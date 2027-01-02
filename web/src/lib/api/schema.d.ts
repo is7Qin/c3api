@@ -1281,6 +1281,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/orders/manual": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 登记无原单的线下 USD 收款（立即充值或仅关联已入账调账）
+         * @description 有原单时必须使用原单补收。只接收 JSON 正文（≤4096 字节），拒绝查询参数。
+         *     同一操作者以相同收款凭证与相同意图重试仍需验密，只返回原回执，不重复入账。
+         *     400 输入无效；401 未认证；403 操作者或密码无效；404 受益人不存在；409 用户不可用、凭证冲突或调账不匹配；
+         *     429 操作者复核次数超限；500 内部错误；503 复核不可用或暂停新单（不影响已提交收款的重放）。
+         */
+        post: operations["PostOrdersManual"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/orders/{id}/force-pay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * 核实收款后按原单整数金额补收（非网关验签）
+         * @description 仅未处置的外部充值单（pending 或 closed）或待付订阅首购。只接收 JSON 正文（≤4096 字节），拒绝查询参数。
+         *     同一操作者以相同收款凭证与相同意图重试仍需验密，只返回原回执，不重复充值或发放首期。
+         *     400 输入无效；401 未认证；403 操作者或密码无效；404 缺单或用户；409 资格、原单快照或凭证冲突；
+         *     429 操作者复核次数超限；500 内部错误；503 复核不可用。
+         */
+        post: operations["PostOrdersIdForcePay"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/orders/{id}": {
         parameters: {
             query?: never;
@@ -1290,7 +1338,10 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** 订单详情（含 raw_notify / fail_reason / fail_count / last_notify_at / resolved_at——运维闭环的唯一信号面） */
+        /**
+         * 订单详情（含网关证据、异常信号与人工决定）
+         * @description 此 GET 必返 kind、exact_amount_usd、can_force_pay 和 admin_actions；列表及命令响应不含这些详情字段。
+         */
         get: operations["GetOrdersId"];
         put?: never;
         post?: never;
@@ -1313,9 +1364,9 @@ export interface paths {
         put?: never;
         /**
          * 手动查单（非 pending → 409；协议无查单能力 → 409；查单故障 → 502 且订单不变）
-         * @description 查单响应验签 → `status==1` 才进完成流程（与 notify 同一把行锁）；非 paid 只
-         *     写 raw_notify 与审计、不迁移状态。金额/币种不符等入账失败 → 502 + `fail_reason`
-         *     （订单保持 pending，可人工处置）。
+         * @description 查单响应验签 → `status==1` 才进完成流程（与 notify 同一把行锁）；网关未报已付时，
+         *     只对仍待付的订单记录 raw_notify，不迁移状态。此时 credited 和 already_paid 均为 false，
+         *     并发收款仍可能使 order.status 为 paid。金额/币种不符等处理失败 → 502 + `fail_reason`。
          */
         post: operations["PostOrdersIdSync"];
         delete?: never;
@@ -1336,12 +1387,16 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * 关闭待付订单（三态；入账失败**绝不关单**）
+         * 关闭待付订单（查到已付款时**绝不关单**）
          * @description 有查单能力时必须先查：
-         *     - 查询报 paid → 不关单，转 `CompleteOrder` 入账；成功 → `{status:"paid",credited:true}`
-         *     - 查询报 paid 但入账失败 → **不关单**，502 + 同一 `fail_reason` 落库（仍 pending）
+         *     - 查询报 paid → 不关单，转 `CompleteOrder`；成功返回 paid，幂等命中时 credited 为 false。
+         *       订阅单可能只记录付款而未发放权益，须核对订阅记录。
+         *     - 查询报 paid 但处理失败 → **不关单**，502 并记录失败原因
          *     - 查询报非 paid → 正常关单 → `{status:"closed"}`；0 行 → 409
-         *     `force` 只在「无查单能力 / 查询本身失败」时生效；查询明确报 paid 时**无效**。
+         *     空正文、`{}` 或 `{"force":false}` 为普通关闭；`force:true` 要求 reason 和操作者本人 password，查单前复核。
+         *     仅在无查单能力或查询本身失败时实际越过查询；查到 paid 时不能强关。仅实际关闭才记人工凭证。
+         *     只接收正文（≤4096 字节），拒绝查询参数。400 输入无效；401 未认证；403 操作者或密码无效；404 缺单；
+         *     409 非待付或普通关单无法查单；429 复核次数超限；500 内部错误；502 查单或付款处理失败；503 复核不可用。
          */
         post: operations["PostOrdersIdClose"];
         delete?: never;
@@ -7655,7 +7710,95 @@ export interface components {
             total: number;
             rows: components["schemas"]["UserOrder"][];
         };
+        ManualOrderRequest: {
+            /**
+             * @description credit 立即充值；link_adjustment 仅关联同人同额的正向 admin_adjust 流水
+             * @enum {string}
+             */
+            mode: "credit" | "link_adjustment";
+            /**
+             * Format: int64
+             * @description 受益用户，不是操作者
+             */
+            user_id: number;
+            /** @description 十进制正数 USD，整数部分最多 7 位、小数部分最多 2 位 */
+            amount_usd: string;
+            /** @description 全站唯一的来源:编号（如 BANK:TX-123），去首尾空白并转 ASCII 大写。来源 1–16 位，编号 1–80 位，均以 ASCII 字母或数字开头，后续可用 ASCII 字母、数字、_ 和 -，编号另可用 . 和 /。 */
+            receipt_ref: string;
+            /** @description 去首尾空白后 1–256 个字符，禁止控制字符 */
+            reason: string;
+            /** @description 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样必填 */
+            password: string;
+            /**
+             * Format: int64
+             * @description link_adjustment 必填；credit 禁填
+             */
+            balance_log_id?: number;
+        };
+        ForcePayOrderRequest: {
+            /** @description 核实的原单号 */
+            order_no: string;
+            /**
+             * @description 确认时原状态；变化后必须重新核对
+             * @enum {string}
+             */
+            expected_status: "pending" | "closed";
+            /** @description 全站唯一的来源:编号（如 BANK:TX-123），去首尾空白并转 ASCII 大写。来源 1–16 位，编号 1–80 位，均以 ASCII 字母或数字开头，后续可用 ASCII 字母、数字、_ 和 -，编号另可用 . 和 /。 */
+            receipt_ref: string;
+            /** @description 去首尾空白后 1–256 个字符，禁止控制字符 */
+            reason: string;
+            /** @description 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样必填 */
+            password: string;
+        };
+        OrderReceipt: {
+            /** Format: int64 */
+            id: number;
+            order_no: string;
+            /**
+             * @description 原收款效果（余额充值、发放订阅首期、仅关联旧流水）
+             * @enum {string}
+             */
+            effect: "balance_credited" | "subscription_issued" | "existing_credit_linked";
+            /** @description true 表示确认既有结果，未再次发放 */
+            replayed: boolean;
+        };
+        OrderAdminAction: {
+            /** @enum {string} */
+            action: "force_pay" | "manual_credit" | "manual_link" | "close";
+            /** Format: int64 */
+            actor_id: number;
+            /**
+             * @description 动作前状态，手工新增为空
+             * @enum {string|null}
+             */
+            from_status: "pending" | "closed" | null;
+            reason: string;
+            /** @description 规范化的收款凭证号，关单为空 */
+            receipt_ref: string | null;
+            /**
+             * Format: int64
+             * @description 仅 manual_link 关联原调账
+             */
+            balance_log_id: number | null;
+            /**
+             * Format: date-time
+             * @description 原调账时间
+             */
+            balance_log_created_at: string | null;
+            /** @description 仅 close 有值，表示实际越过查单 */
+            override_used: boolean | null;
+            /** Format: date-time */
+            created_at: string;
+        };
         OrderDetail: {
+            /** @enum {string} */
+            kind?: "topup" | "subscription";
+            /** @description 原单金额精确到最小单位（2–9 位小数），核对时不要用 JS number 还原 */
+            exact_amount_usd?: string;
+            /** @description 原单静态资格提示，是否可履约在提交时复核 */
+            can_force_pay?: boolean;
+            /** @description 人工凭证，关单在前，无凭证时为空数组 */
+            admin_actions?: components["schemas"]["OrderAdminAction"][];
             /** Format: int64 */
             id: number;
             order_no: string;
@@ -7666,21 +7809,21 @@ export interface components {
             account_key: string;
             pay_type: string;
             status: components["schemas"]["OrderStatus"];
-            /** @description 入账 USD 金额（%d.%02d，由 credit_milli 换算） */
+            /** @description 订单 USD 金额（%d.%02d，由 credit_milli 换算） */
             amount_usd: string;
-            /** @description 实付金额（渠道币种，%d.%02d） */
+            /** @description 渠道应付金额（渠道币种，%d.%02d） */
             pay_amount: string;
             currency: string;
             /** @description 汇率快照（%d.%06d） */
             rate: string;
             /**
              * Format: int64
-             * @description 入账单位（权威账本值）
+             * @description 订单金额快照（最小金额单位），不代表已履约
              */
             credit_milli: number;
             /**
              * Format: int64
-             * @description 实付最小单位（渠道币种分）
+             * @description 渠道应付金额（渠道币种分）
              */
             pay_minor: number;
             /** @description 网关流水号（托管收银台建单时即绑定，非付款凭据） */
@@ -7692,7 +7835,7 @@ export interface components {
             redemption_code_id?: number | null;
             /** @description 清洗后的通知原文（≤4 KiB 合法 UTF-8 JSON；含买家信息，仅管理面可见） */
             raw_notify?: string | null;
-            /** @description 已付款未入账/强制关单的唯一信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null = 无异常） */
+            /** @description 网关处理失败或强制关单的信号（sig/pid/amount/status/closed/provider/account/trade_no/user/internal/forced；trade_no 表示托管流水不符；null 不保证订阅已发放） */
             fail_reason?: string | null;
             /** @description 尽力计数（不承担对账职责） */
             fail_count: number;
@@ -7720,19 +7863,24 @@ export interface components {
         };
         OrderSyncResponse: {
             status: components["schemas"]["OrderStatus"];
-            /** @description 本次调用完成入账 */
+            /** @description 本次网关处理新确认付款，不保证订阅已发放；false 不表示订单未付款 */
             credited: boolean;
-            /** @description 查单时订单已 paid（幂等重放） */
+            /** @description 本次付款处理命中幂等分支；网关未报已付时为 false，即使订单已由其他操作支付 */
             already_paid: boolean;
             order: components["schemas"]["OrderDetail"];
         };
+        /** @description force 为 true 时必须同时填写 password 和 reason；普通关闭禁止这两项。重复关闭返回 409。 */
         OrderCloseRequest: {
             /** @description 仅在无查单能力/查询本身失败时生效；查询明确报 paid 时**无效**（优先级写死） */
             force?: boolean;
+            /** @description 操作者本人登录密码，1–72 字节，不去空白；管理 key 同样复核 */
+            password?: string;
+            /** @description 去首尾空白后 1–256 个字符，禁止控制字符 */
+            reason?: string;
         };
         OrderCloseResponse: {
             status: components["schemas"]["OrderStatus"];
-            /** @description status=paid 时：本次调用是否完成入账 */
+            /** @description 本次网关处理新确认付款，不保证订阅已发放；幂等命中或订单关闭时为 false */
             credited: boolean;
             order: components["schemas"]["OrderDetail"];
         };
@@ -11715,6 +11863,72 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    PostOrdersManual: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualOrderRequest"];
+            };
+        };
+        responses: {
+            /** @description 收款回执（含重放） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderReceipt"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            429: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
+    PostOrdersIdForcePay: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ForcePayOrderRequest"];
+            };
+        };
+        responses: {
+            /** @description 原单收款回执（含重放） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderReceipt"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            429: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            503: components["responses"]["Error"];
+        };
+    };
     GetOrdersId: {
         parameters: {
             query?: never;
@@ -11749,7 +11963,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description 已查单（credited = 本次调用完成入账） */
+            /** @description 已查单。付款状态以 order.status 为准；订阅是否发放请核对订阅记录。 */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -11776,7 +11990,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description 处置结果（status 是**处置后**状态） */
+            /** @description 本次操作时的快照（status 与 order.status 同源，查看最新状态请重新读取详情） */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -11785,7 +11999,27 @@ export interface operations {
                     "application/json": components["schemas"]["OrderCloseResponse"];
                 };
             };
-            default: components["responses"]["Error"];
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            429: components["responses"]["Error"];
+            500: components["responses"]["Error"];
+            /** @description 查单或付款处理失败，未关闭；可判定时返回 fail_reason */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        error: string;
+                        /** @enum {string} */
+                        fail_reason?: "provider" | "amount" | "status" | "closed" | "user";
+                    };
+                };
+            };
+            503: components["responses"]["Error"];
         };
     };
     PostOrdersIdResolve: {

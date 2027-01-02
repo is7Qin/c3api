@@ -414,6 +414,13 @@ go run ./internal/db/migrate/gen/cmd -snapshot-head
   因此是「契约真的落地」的机械证据（`runner_pg_test.go` 的 0024 段与
   `subscription_contract_pg_test.go`）。
 
+- 0029（`order_admin_actions`，**expand**）只建一张 raw 表，不回填、不改 `orders` 或 ent。
+  管理订单详情和人工操作依赖该表，`RequiredVersion=29`，`DBContract=24`，
+  `NeedsZeroInstances()` 仍是 `{16,25,28}`；head 快照 `testdata/0029.catalog.txt`。
+  同单最多一次关单、一次收款，收款凭证号和关联调账流水分别全局唯一；操作人 ID 保留历史值。
+  **升级须隔离管理订单写入**：旧实例可无口令强关；不能隔离就停服，跨 0028 仍必须停机。
+  down 同事务先取 `ACCESS EXCLUSIVE` 锁，仅空表可退，非空必须向前修复。详见 `deploy/helm/README.md`。
+
 ## 迁移文本禁用构造（`migrate.go` 的 `forbiddenSQLPattern`）
 
 所有 phase 的 **up.sql** 都禁 `DO $…` 块与 `CREATE INDEX CONCURRENTLY`：前者让文本

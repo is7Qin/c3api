@@ -41,7 +41,7 @@ func newEmptyDB(t *testing.T) *sql.DB {
 }
 
 func TestOrderCheckoutExpiryMigrationPG(t *testing.T) {
-	require.Equal(t, int64(28), RequiredVersion)
+	require.Equal(t, int64(29), RequiredVersion)
 	ctx := t.Context()
 	db := newEmptyDB(t)
 	_, err := Up(ctx, db, UpOptions{Target: 26, AllowContract: true})
@@ -64,7 +64,7 @@ func TestOrderCheckoutExpiryMigrationPG(t *testing.T) {
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
-	require.Equal(t, ModeReadonly, Decide(verdict).Mode, "0027 已可读订单，但本二进制还需要 0028")
+	require.Equal(t, ModeReadonly, Decide(verdict).Mode, "0027 已可读订单，但本二进制还需要 0028、0029")
 	require.Equal(t, int64(27), verdict.DBHead)
 	require.Equal(t, int64(24), verdict.DBContract)
 	require.Equal(t, []int64{16, 25, 28}, NeedsZeroInstances())
@@ -270,17 +270,17 @@ func TestUpMatchesHeadSnapshot(t *testing.T) {
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
 	require.Equal(t, head, verdict.DBHead)
-	require.Equal(t, int64(24), verdict.DBContract, "0025…0028 是 expand，最高的 contract 仍是 0024")
+	require.Equal(t, int64(24), verdict.DBContract, "0025…0029 是 expand，最高的 contract 仍是 0024")
 	require.Equal(t, verdict.BinaryContract, verdict.DBContract)
 	require.Equal(t, head, verdict.BinaryHead, "二进制 head 从内嵌迁移集推导，不写死")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 }
 
 // TestHeadSnapshotMatchesUpToHead 是「head 快照 == 空库跑到 head 的形状」的**显式**
-// 锚：tag 写死成当前 head 的 "0028"，而不是从 Head() 推导。0025、0028 均需要停机，不能直接 adopt。
+// 锚：tag 写死成当前 head 的 "0029"，而不是从 Head() 推导。0025、0028 均需要停机，不能直接 adopt。
 //
-// 0003 … 0027 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；它们的
-// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0028。0016 是纯数据迁移（金额
+// 0003 … 0028 快照是**历史冻结**（各自跑完时的 shape），不再随 head 重生成；它们的
+// 可收养性由 adopt 用例 / down 链覆盖，head 比对只认 0029。0016 是纯数据迁移（金额
 // 单位 ×10000），它的快照**与 0015 逐字节相同**——两个文件都必须在，缺一个说明快照
 // 生成没跑全；而「相同」本身就是「0016 没混进 ALTER」的判据。
 //
@@ -296,16 +296,16 @@ func TestHeadSnapshotMatchesUpToHead(t *testing.T) {
 	res, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 	head, _ := Head()
-	require.Equal(t, int64(28), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(29), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 	require.Equal(t, head, res.To)
 
 	got, err := Inspect(ctx, db)
 	require.NoError(t, err)
-	want, err := Snapshot("0028")
+	want, err := Snapshot("0029")
 	require.NoError(t, err)
-	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0028 快照的超集")
-	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0028 快照（重跑快照生成）")
-	require.Equal(t, want.Static, got.Static, "0028 快照必须与空库跑到 head 的 Static 逐字节相等")
+	require.Empty(t, catalog.Missing(want, got), "head 的 catalog 必须是 0029 快照的超集")
+	require.Empty(t, catalog.Missing(got, want), "head 的 catalog 不得超出 0029 快照（重跑快照生成）")
+	require.Equal(t, want.Static, got.Static, "0029 快照必须与空库跑到 head 的 Static 逐字节相等")
 }
 
 // T4：I3（expand-only）。同一条测试迁移写成 ADD COLUMN 必须通过，写成 DROP COLUMN
@@ -555,9 +555,10 @@ func TestChecksumMismatchOnRealBaselineOneByte(t *testing.T) {
 	// 0014 price_cache_ttl + 0015 usage_log_cache_ttl + 0016 money_unit_scale +
 	// 0017 org_policy + 0018 usage_log_payer + 0019 org_funds + 0020 org_invites +
 	// 0021 org_reports + 0022 wallet_active_grant_index + 0023 subscription_core +
-	// 0024 subscription_contract + 0025 account_egress + 0026 stream_observation + 0027 order_checkout_expiry + 0028 account_reentry；
+	// 0024 subscription_contract + 0025 account_egress + 0026 stream_observation +
+	// 0027 order_checkout_expiry + 0028 account_reentry + 0029 order_admin_actions；
 	// 写死是有意的——这条断言同时钉住 head 的完整迁移集。
-	require.Equal(t, versionRange(1, 28), appliedVersions(t, db))
+	require.Equal(t, versionRange(1, 29), appliedVersions(t, db))
 }
 
 // T7：Down 默认拒绝（必须显式 AllowDestructive），且拒绝信息里列出会丢什么。
@@ -1028,9 +1029,9 @@ func TestAdoptRefusesZeroInstanceDataMigration(t *testing.T) {
 			require.NotContains(t, err.Error(), "old unit")
 		}
 	}
-	// 0027 可收养（TestAdoptedBaselineCannotBeRolledBack 跑通正向路径），0025、0028 仍必须拒绝。
+	// 0029 可收养（TestAdoptedBaselineCannotBeRolledBack 跑通正向路径），0025、0028 仍必须拒绝。
 	_, tag := lastAdoptable(t)
-	require.Equal(t, "0027", tag)
+	require.Equal(t, "0029", tag)
 
 	// 拒绝发生在写入之前：账本仍不存在（或为空），数据一个字节都没动。
 	_, err = db.ExecContext(ctx, `SELECT count(*) FROM public.`+catalog.ControlTable)
@@ -1192,7 +1193,7 @@ func TestDown0002FailsLoudlyWhenIdentitiesCoexist(t *testing.T) {
 	_, err := Up(ctx, db, UpOptions{AllowContract: true})
 	require.NoError(t, err)
 
-	for _, want := range []int64{28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
+	for _, want := range []int64{29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4} {
 		rolled, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 		require.NoErrorf(t, err, "%04d 的 down 与本用例无关，必须先成功", want)
 		require.Len(t, rolled.Rolled, 1)
@@ -1254,6 +1255,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, int64(26), status.Pending[23].Version)
 	require.Equal(t, int64(27), status.Pending[24].Version)
 	require.Equal(t, int64(28), status.Pending[25].Version)
+	require.Equal(t, int64(29), status.Pending[26].Version)
 
 	var rows int
 	require.NoError(t, db.QueryRowContext(ctx,
@@ -1261,7 +1263,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 	require.Equal(t, 2, rows, "拒绝回滚不得删掉任何一行")
 }
 
-// head（0028）的正反面证据（S2a + 后续 expand + 本树**三条** contract）：
+// head（0029）的正反面证据（S2a + 后续 expand + 本树**三条** contract）：
 //
 //	正面（expand 段 0003..0010）：升到 Target=10 ⇒ I2（catalog ⊇ **0002** 快照）+
 //	      I3（0003..0010 相对 0002 只加不删）、0003 的 attempt_logs 父表与
@@ -1315,7 +1317,8 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 //	正面（0026，expand）：err_logs 只增三列。
 //	正面（0027，expand）：订单只新增收银台截止时间，catalog 与 0027 快照逐字节相等。
 //	正面（0028，expand）：删除时额度证明、集合水位与活号索引，catalog 与 0028 快照逐字节相等。
-//	反面：down 四步逐次回到 0027、0026、0025、0024；再回滚 0024 = 三条索引消失、外键动作回到
+//	正面（0029，expand）：只新增人工订单凭证表及其约束与索引，catalog 与 0029 快照逐字节相等。
+//	反面：down 五步逐次回到 0028、0027、0026、0025、0024；再回滚 0024 = 三条索引消失、外键动作回到
 //	      NO ACTION、catalog **逐字节**回到 **at0023**；再 down 一步回滚 0023 = 订阅四表与
 //	      orders 四列消失、catalog **逐字节**回到 **at0022**；再 down 一步回滚 0022 = temp_balances
 //	      部分索引消失、catalog **逐字节**回到 **at0021**；再 down 一步回滚 0021 = 组织**小时桶分区
@@ -1356,7 +1359,7 @@ VALUES (1, 'codex-oauth', 'both@example.com', 'acct-both', 'at-codex'),
 // 索引」——它不是只加不删，拿 0001 当 before 会让 ExpandOnly 断言变成在考别人的
 // 迁移。这里只证明「后续这些 expand 迁移」是纯 expand。
 //
-// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26 → 27 → 28）：
+// 为什么必须分段升（10 → 12 → 13 → 14 → 15 → 16 → 17 → 18 → 19 → 20 → 21 → 22 → 23 → 24 → 25 → 26 → 27 → 28 → 29）：
 // 0011/0013/0024 是 contract，默认 `UpOptions` 会整批拒绝
 // （`TestUpRefusesContractWithoutOptIn`）；而
 // atExpand10 是 0011 的 down 唯一可比的锚、atExpand12 是 0013 的 down 的锚、atHead13 是
@@ -1376,7 +1379,7 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	ctx := context.Background()
 	db := newEmptyDB(t)
 	head, _ := Head()
-	require.Equal(t, int64(28), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
+	require.Equal(t, int64(29), head, "这条锚写死了 head 版本：加迁移时必须一起改它")
 
 	// —— expand 段（第一段）：只跑 0001..0010，把 0011（contract）留到下一段显式确认 ——
 	expandRes, err := Up(ctx, db, UpOptions{Target: 10})
@@ -2121,11 +2124,11 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Len(t, catalog.Missing(atHead27, atHead26), 1)
 
 	// —— 0028（expand）：删除时额度证明、集合水位与活号索引 ——
-	headRes, err := Up(ctx, db, UpOptions{})
+	res28, err := Up(ctx, db, UpOptions{Target: 28})
 	require.NoError(t, err)
-	require.Equal(t, head, headRes.To)
-	require.Len(t, headRes.Applied, 1)
-	require.Equal(t, head, headRes.Applied[0].Version)
+	require.Equal(t, int64(28), res28.To)
+	require.Len(t, res28.Applied, 1)
+	require.Equal(t, int64(28), res28.Applied[0].Version)
 	atHead28, err := Inspect(ctx, db)
 	require.NoError(t, err)
 	wantHead28, err := Snapshot("0028")
@@ -2133,6 +2136,21 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.Equal(t, wantHead28.Static, atHead28.Static)
 	require.Empty(t, catalog.ExpandOnly(atHead27, atHead28))
 	require.Len(t, catalog.Missing(atHead28, atHead27), 10, "1 表、3 列、4 约束、2 索引（含水位主键）")
+
+	// —— 0029（expand）：人工订单凭证，唯一约束仅在新表上 ——
+	headRes, err := Up(ctx, db, UpOptions{})
+	require.NoError(t, err)
+	require.Equal(t, head, headRes.To)
+	require.Len(t, headRes.Applied, 1)
+	require.Equal(t, head, headRes.Applied[0].Version)
+	require.Equal(t, PhaseExpand, headRes.Applied[0].Phase)
+	atHead29, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	wantHead29, err := Snapshot("0029")
+	require.NoError(t, err)
+	require.Equal(t, wantHead29.Static, atHead29.Static)
+	require.Empty(t, catalog.ExpandOnly(atHead28, atHead29))
+	require.Len(t, catalog.Missing(atHead29, atHead28), 23, "1 表、9 列、9 约束、4 索引（含主键）")
 
 	verdict, err := Verify(ctx, db)
 	require.NoError(t, err)
@@ -2143,6 +2161,14 @@ func TestUpToHeadIsBaselineSupersetAndHeadRollsBack(t *testing.T) {
 	require.GreaterOrEqual(t, verdict.DBHead, RequiredVersion, "升到 head 后版本门必须放行")
 	require.True(t, verdict.Compatible(), strings.Join(verdict.Problems, "; "))
 	require.Equal(t, ModeServe, Decide(verdict).Mode)
+
+	rolled29, err := Down(ctx, db, DownOptions{AllowDestructive: true})
+	require.NoError(t, err)
+	require.Len(t, rolled29.Rolled, 1)
+	require.Equal(t, int64(29), rolled29.Rolled[0].Version)
+	after0029, err := Inspect(ctx, db)
+	require.NoError(t, err)
+	require.Equal(t, atHead28.Static, after0029.Static, "0029 的 down 必须逐字节恢复 0028")
 
 	rolled28, err := Down(ctx, db, DownOptions{AllowDestructive: true})
 	require.NoError(t, err)
@@ -2719,7 +2745,7 @@ func containsString(haystack []string, needle string) bool {
 // 构造方式：先升到 head，再逐步 down 到 0007，写入三条 0007 时代的规则（两条绑分组、一条全账号），
 // 然后 up 到 **0010**——回填只在**这一刻**有机会发生，所以这条用例钉的就是
 // 真实升级路径，而不是手工 UPDATE 出来的形状；最后一段再 up 到 head
-// （0011…0028 一次应用），
+// （0011…0029 一次应用），
 // 证明两条 contract 之后 group_id 列
 // **真的没了**（spec §8.3 第 10
 // 行：这条断言从「必须保留」翻转成「必须不存在」），且 0012 的种子回填把 0010 的阈值
@@ -2734,7 +2760,8 @@ func TestProbeObserverMigration(t *testing.T) {
 		version int64
 		why     string
 	}{
-		{28, "先回滚 0028（账号重新接入）以离开 head"},
+		{29, "先回滚 0029（人工订单凭证）以离开 head"},
+		{28, "再回滚 0028（账号重新接入）"},
 		{27, "再回滚 0027（收银台截止时间）"},
 		{26, "再回滚 0026（流式观测）"},
 		{25, "再回滚 0025（账号出口与 BPS 凭据代际）"},

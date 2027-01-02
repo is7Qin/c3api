@@ -269,7 +269,7 @@ type OrderStatus string
 const (
 	OrderStatusPending OrderStatus = "pending"
 	OrderStatusPaid    OrderStatus = "paid"   // 终态
-	OrderStatusClosed  OrderStatus = "closed" // 终态；之后的通知 → fail + closed
+	OrderStatusClosed  OrderStatus = "closed" // 网关通知 → fail + closed；仅未处置的外部充值单可经 force_pay 补收
 )
 
 // Valid 三态枚举校验（未知状态禁止入账，F43）。
@@ -283,8 +283,8 @@ func (s OrderStatus) Valid() bool {
 
 // 订单种类（`orders.kind`，迁移 0023 的 4 列之一；DB 有值域 CHECK
 // `orders_kind_check`）。**这一列 ent 实体不认识**（0023 是手写迁移，四列是 raw
-// 列），因此读它必须走 `repository.SubscriptionOrderMeta`，不得相信 `GetOrderByID`
-// 返回的 `domain.Order.Kind`（那里恒为空串）。
+// 列），读它必须走 `SubscriptionOrderMeta` 或整行 raw 投影（如 `GetAdminOrder`、
+// `LockAdminOrder`），不得相信 `GetOrderByID` 返回的 `domain.Order.Kind`（那里恒为空串）。
 const (
 	// OrderKindTopup 充值单（既有语义，逐字不变）。
 	OrderKindTopup = "topup"
@@ -293,7 +293,7 @@ const (
 )
 
 // Order 支付订单（spec v2 §3-3）。金额字段全是整数：CreditMilli 入账单位
-// （credit_milli = usd_cents*1000），PayMinor 实付渠道最小单位，
+// （充值单 credit_milli = usd_cents × MoneyUnitsPerCent），PayMinor 实付渠道最小单位，
 // RateMicro 下单时的汇率快照（×1e6）——下单后改汇率不影响既有订单（B15）。
 //
 // AccountKey 是上游账户快照（v1 预留下的 Account 已作废并删除）：**不建外键**
@@ -325,9 +325,7 @@ type Order struct {
 
 	// --- 订阅单的 raw 列（迁移 0023；ent 实体不认识 ⇒ 读回恒为零值） ---
 	//
-	// **Kind** 空串表示「ent 读出来的行」——订阅语义只认 raw 投影
-	// （`repository.SubscriptionOrderMeta`）。写面（`CreateSubscriptionOrder`）会
-	// 显式填这四项，因此「刚建的订单」与「读回的订单」在这一位上不可互换。
+	// **Kind** 空串是 ent 读面的零值，不代表充值；种类和槽位必须取 raw 投影。
 	Kind           string
 	SubscriptionID *int64 // 该单履约的订阅行（0023 的 FK，ON DELETE SET NULL）
 	CycleIndex     *int   // 槽号（边界槽号 n；NULL = 非订阅单）

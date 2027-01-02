@@ -281,11 +281,51 @@ func TestFakeOrderTxSemantics(t *testing.T) {
 		o := newOrder(t, fs, "P20261112010101YYYYYYYYYY")
 		closed, err := fs.CloseOrder(ctx, o.ID, nil)
 		require.NoError(t, err)
-		require.True(t, closed)
+		require.NotNil(t, closed)
+		require.Equal(t, domain.OrderStatusClosed, closed.Status)
 		err = fs.WithTx(ctx, func(tx repository.TxStore) error {
 			return tx.MarkOrderPaid(ctx, o.ID, 44, "GW-11", nil)
 		})
 		require.ErrorIs(t, err, repository.ErrConflict)
+	})
+
+	t.Run("close and evidence share commit and rollback", func(t *testing.T) {
+		fs := newFakeStore()
+		o := newOrder(t, fs, "P20260812010101YYYYYYYYYY")
+		a := domain.OrderAdminAction{OrderID: o.ID, ActorID: 8, Action: "close", FromStatus: &o.Status,
+			Reason: "check", OverrideUsed: new(true)}
+		closeTx := func(tx repository.TxStore) error {
+			result, err := tx.CloseOrder(ctx, o.ID, new(domain.OrderFailReasonForced))
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			ok, err := tx.ClaimOrderAction(ctx, a)
+			require.NoError(t, err)
+			require.True(t, ok)
+			return nil
+		}
+		boom := errors.New("abort")
+		require.ErrorIs(t, fs.WithTx(ctx, func(tx repository.TxStore) error {
+			require.NoError(t, closeTx(tx))
+			return boom
+		}), boom)
+		pending, err := fs.GetAdminOrder(ctx, o.ID)
+		require.NoError(t, err)
+		require.Equal(t, domain.OrderStatusPending, pending.Order.Status)
+		require.Equal(t, domain.OrderKindTopup, pending.Order.Kind)
+		require.Empty(t, pending.Actions)
+		ordinary, err := fs.GetOrderByID(ctx, o.ID)
+		require.NoError(t, err)
+		require.Empty(t, ordinary.Kind, "普通 ent 读面没有 raw kind")
+		require.NoError(t, fs.WithTx(ctx, closeTx))
+		got, err := fs.GetAdminOrder(ctx, o.ID)
+		require.NoError(t, err)
+		require.Len(t, got.Actions, 1)
+		*got.Actions[0].OverrideUsed = false
+		*got.Order.FailReason = "changed"
+		again, err := fs.GetAdminOrder(ctx, o.ID)
+		require.NoError(t, err)
+		require.True(t, *again.Actions[0].OverrideUsed)
+		require.Equal(t, domain.OrderFailReasonForced, *again.Order.FailReason)
 	})
 
 	// P25 的注入面：orderErrs 按 FIFO 消费，跨多次事务重试仍有效（2 次 40P01 → 第 3 次成功）。
@@ -308,6 +348,52 @@ func TestFakeOrderTxSemantics(t *testing.T) {
 			require.NoError(t, err, "第 3 次（队列耗尽）应成功")
 		}
 	})
+}
+
+type unpaidQueryProvider struct{ subTestProvider }
+
+func (unpaidQueryProvider) Query(context.Context, domain.AccountConfig, string) (domain.NotifyEvent, error) {
+	return domain.NotifyEvent{Status: domain.NotifyStatusOther}, nil
+}
+
+// 在普通关单写入成功、Service 尚未拿到返回值时，另一次事务按 closed 补收。
+type paidAfterCloseStore struct{ Store }
+
+func (s paidAfterCloseStore) CloseOrder(ctx context.Context, id int64, reason *string) (*domain.Order, error) {
+	closed, err := s.Store.CloseOrder(ctx, id, reason)
+	if err != nil || closed == nil {
+		return closed, err
+	}
+	err = s.WithTx(ctx, func(tx repository.TxStore) error {
+		a := domain.OrderAdminAction{OrderID: id, ActorID: 42, Action: "force_pay", FromStatus: new(domain.OrderStatusClosed),
+			ReceiptRef: new("BANK:LATE"), Reason: "delayed"}
+		claimed, err := tx.ClaimOrderAction(ctx, a)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return repository.ErrConflict
+		}
+		return tx.MarkManualPaid(ctx, id, domain.OrderStatusClosed, a.Action, new(int64(8)))
+	})
+	return closed, err
+}
+
+func TestCloseOrderUsesWrittenSnapshot(t *testing.T) {
+	ctx := t.Context()
+	svc, fs := newSubServiceWith(t, unpaidQueryProvider{subTestProvider{name: "subpay"}})
+	u := seedUser(t, fs, "buyer@example.com", 0, 0)
+	created, err := svc.CreateOrder(ctx, u.ID, CreateOrderInput{PayType: "alipay", AmountUSD: "1"})
+	require.NoError(t, err)
+	svc.store = paidAfterCloseStore{svc.store}
+	result, err := svc.CloseOrder(ctx, created.Order.ID, domain.FundsActor{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusClosed, result.Status)
+	require.Equal(t, result.Status, result.Order.Status)
+	latest, err := fs.GetAdminOrder(ctx, created.Order.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.OrderStatusPaid, latest.Order.Status)
+	require.Len(t, latest.Actions, 1)
 }
 
 // ---------- 可售方式列表的探针金额（§5-2 展示面 / §5-4 人工切流） ----------

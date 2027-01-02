@@ -9,6 +9,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/is7qin/c3api/internal/httpface"
@@ -76,6 +77,12 @@ func (h *AdminAPI) Router() http.Handler {
 	return HandlerWithOptions(h, ChiServerOptions{
 		BaseURL: "/api/admin",
 		ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+			// 生成路由在进入订单 handler 前绑定 id，绑定错误也不能回显输入。
+			if path := r.URL.Path; r.Method == http.MethodPost && strings.HasPrefix(path, "/api/admin/orders/") &&
+				(strings.HasSuffix(path, "/close") || strings.HasSuffix(path, "/force-pay")) {
+				writeOrderCommandErr(w, service.ErrInvalidInput)
+				return
+			}
 			httpface.WriteErr(w, http.StatusBadRequest, err.Error())
 		},
 	})
